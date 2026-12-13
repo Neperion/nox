@@ -6,7 +6,7 @@ constants into compiler/grammar.nox, for the compiler) and
 `python tools/editors.py` (the editor files). This module loads the JSON
 for those Python tools and tests/run.py.
 
-The Python compiler (nox-bootstrap-py, cloned as bootstrap/noxc) reads
+The Python compiler (noxc, cloned as bootstrap/noxc) reads
 its own frozen copy in noxc/grammar/.
 """
 from __future__ import annotations

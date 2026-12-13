@@ -102,8 +102,8 @@ if [ ! -f "$seed" ] && [ -f "$seed.xz" ]; then
 fi
 if [ ! -f "$seed" ]; then
     say "no seed for $arch-$os yet (bootstrap/seed/): build a first compiler"
-    say "with the frozen Python compiler (nox-bootstrap-py, cloned as bootstrap/noxc):"
-    say "  git clone https://github.com/Neperion/nox-bootstrap-py bootstrap/noxc"
+    say "with the frozen Python compiler (noxc, cloned as bootstrap/noxc):"
+    say "  git clone https://github.com/Neperion/noxc bootstrap/noxc"
     say "  python3 bootstrap/build.py --from python"
     exit 1
 fi

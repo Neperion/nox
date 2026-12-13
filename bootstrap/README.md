@@ -72,13 +72,13 @@ headers.
 lines). It wrote the C of the first compiler in Nox, and it is frozen
 since the compiler builds itself (roadmap phase 5): new language features
 go into `compiler/` only. It is archived in its own repository,
-[nox-bootstrap-py](https://github.com/Neperion/nox-bootstrap-py), and
+[noxc](https://github.com/Neperion/noxc), and
 stays to build a first compiler on a machine without a seed, and to make
 a seed without trusting the previous one. Clone it as `bootstrap/noxc`
 (the core repository ignores that folder):
 
 ```
-git clone https://github.com/Neperion/nox-bootstrap-py bootstrap/noxc
+git clone https://github.com/Neperion/noxc bootstrap/noxc
 python bootstrap/build.py --from python
 PYTHONPATH=bootstrap python -m noxc run examples/hello.nox
 ```

@@ -104,11 +104,11 @@ the tree-sitter grammar is [tree-sitter-nox](https://github.com/Neperion/tree-si
 
 ## Related repositories
 
-- [noxlang.dev](https://github.com/Neperion/noxlang.dev): the website, its blogs
+- [noxlang](https://github.com/Neperion/noxlang): the website, its blogs
   and the playground.
 - [tree-sitter-nox](https://github.com/Neperion/tree-sitter-nox): the
   tree-sitter grammar.
-- [nox-bootstrap-py](https://github.com/Neperion/nox-bootstrap-py): the
+- [noxc](https://github.com/Neperion/noxc): the
   first compiler, in Python, archived; it builds a first compiler on a
   system without a C seed.
 

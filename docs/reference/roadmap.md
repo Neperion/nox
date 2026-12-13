@@ -48,7 +48,7 @@ the typed form sits between checking and C.
 Windows) builds `bin/nox` from the checked-in C of the compiler
 (`bootstrap/seed/`) with a C compiler alone, then from itself; systems
 without a seed start from the frozen Python compiler (archived as
-nox-bootstrap-py, cloned as `bootstrap/noxc/`;
+noxc, cloned as `bootstrap/noxc/`;
 `python bootstrap/build.py --from python`); stage 2 and stage 3 write
 identical C. The Python compiler still checks and builds `compiler/`, but
 gets no new features.

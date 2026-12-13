@@ -7,7 +7,7 @@ and how to extend it. The language itself is described in the
 [language reference](language.md), the commands in the [tooling reference](tooling.md).
 
 The first compiler, `noxc` in Python, is frozen and archived in its own
-repository, [nox-bootstrap-py](https://github.com/Neperion/nox-bootstrap-py)
+repository, [noxc](https://github.com/Neperion/noxc)
 (its own page is `INTERNALS.md` there). `compiler/` was ported from it
 module by module, and each file's header names the part of `noxc` it
 follows, as a path under `bootstrap/noxc/`, where a clone of that
@@ -487,7 +487,7 @@ to know:
 | library code | the file of its namespace in `lib/std/` (prefer Nox plus `extern` over compiler changes; C functions are declared in `std/libc.nox`; on Linux, a system call goes through `std/os/linux.nox`, in an `if linux { } else { }` whose `else` keeps the C library's way, so Linux code reaches no C header) |
 | a Linux system call std doesn't make yet | `lib/std/os/linux.nox` (its numbers are in `linux_syscalls.nox` for every CPU: `python tools/gen_linux_syscalls.py` writes it from the cross compilers' `<asm/unistd.h>`), a test in `tests/std/linux.nox` |
 
-The Python compiler (nox-bootstrap-py, cloned as `bootstrap/noxc`) keeps
+The Python compiler (noxc, cloned as `bootstrap/noxc`) keeps
 its own copy of the grammar and is not changed: new features go into
 `compiler/` only.
 

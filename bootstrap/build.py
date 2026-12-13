@@ -15,7 +15,7 @@ By default an existing bin/nox builds the new one (when compiler/ or lib/
 changed since it was built); without one, the C seed of this machine
 (bootstrap/seed/ARCH-OS.c, built by the C compiler alone) or, for a
 machine without a seed, the Python compiler (a clone of
-nox-bootstrap-py in bootstrap/noxc) builds a first compiler, and that one builds bin/nox. The result is always a
+noxc in bootstrap/noxc) builds a first compiler, and that one builds bin/nox. The result is always a
 compiler built by the Nox compiler from today's sources, with run-time
 checks (`-O safe`).
 
@@ -166,7 +166,7 @@ def from_seed(first: str) -> bool:
 def from_python(first: str) -> bool:
     if not os.path.isfile(os.path.join(BOOTSTRAP, 'noxc', '__main__.py')):
         say('no Python compiler: clone it with')
-        say('  git clone https://github.com/Neperion/nox-bootstrap-py bootstrap/noxc')
+        say('  git clone https://github.com/Neperion/noxc bootstrap/noxc')
         return False
     say('the Python compiler (bootstrap/noxc) builds a first compiler')
     env = dict(os.environ, PYTHONPATH=BOOTSTRAP + os.pathsep + os.environ.get('PYTHONPATH', ''))
