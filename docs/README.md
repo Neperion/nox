@@ -50,5 +50,5 @@ The playground on the website runs the compiler in your browser: it
 checks a program as you type, formats it and shows its C. Every complete
 example of the tour, the book and the blogs opens there from the ▶
 button at its top right. In the repository, [playground/](../playground/README.md) has
-runnable starters with suggestions to break them, and `play.py`, which
+runnable starters with suggestions to break them, and `play.nox`, which
 reruns your program every time you save it.

@@ -2,7 +2,7 @@
 
 Nox is MIT-licensed (LICENSE). These parts come from elsewhere.
 
-## Ryu (lib/builtin/ryu.nox, lib/builtin/ryu_tables.nox, tools/gen_ryu.py)
+## Ryu (lib/builtin/ryu.nox, lib/builtin/ryu_tables.nox, tools/gen_ryu.nox)
 
 A port of Ulf Adams' Ryu (https://github.com/ulfjack/ryu, `d2s.c`), the
 shortest round-trip float-to-text algorithm. Ryu is offered under

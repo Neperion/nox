@@ -13,7 +13,7 @@ const os = require('os');
 const path = require('path');
 
 // The legend must list what compiler/lsp.nox's TOKEN_TYPES and TOKEN_MODIFIERS
-// list, in the same order (tests/ide/check.py checks it).
+// list, in the same order (tests/ide/check.nox checks it).
 const TOKEN_TYPES = ['namespace', 'type', 'struct', 'enum', 'typeParameter', 'function', 'method',
     'property', 'enumMember', 'variable', 'parameter', 'selfParameter', 'modifier'];
 const TOKEN_MODIFIERS = ['declaration', 'defaultLibrary', 'readonly'];

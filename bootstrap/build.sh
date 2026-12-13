@@ -2,29 +2,38 @@
 # Builds the Nox compiler, compiler/nox.nox, into bin/nox, where it finds
 # the standard library (../lib). Needs a C compiler and nothing else.
 #
-#   sh bootstrap/build.sh               bin/nox from whatever is there
-#   sh bootstrap/build.sh --from seed   start again from the C seed
+#   sh bootstrap/build.sh                 bin/nox from whatever is there
+#   sh bootstrap/build.sh --from seed     start again from the C seed
+#   sh bootstrap/build.sh --from python   start again from the Python compiler
 #
 # An existing bin/nox rebuilds itself when compiler/ or lib/ changed since
 # it was built. Without one, the C compiler builds the seed of this machine
 # (bootstrap/seed/ARCH-OS.c) into a first compiler, and that one builds
 # bin/nox from the sources of the checkout, with run-time checks (-O safe).
-# CC names the C compiler (default: the first of gcc, cc and clang).
-# On Windows, run it from an MSYS2 shell, or use bootstrap\build.cmd.
+# A machine without a seed (or `--from python`) gets its first compiler
+# from the frozen Python compiler, cloned as bootstrap/noxc (PYTHON names
+# the interpreter, default python3). CC names the C compiler (default: the
+# first of gcc, cc and clang). On Windows, run it from an MSYS2 shell, or
+# use bootstrap\build.cmd.
 set -eu
 
 say() { printf 'build: %s\n' "$*" >&2; }
-usage() { say 'usage: sh bootstrap/build.sh [--from seed]'; exit 2; }
+usage() { say 'usage: sh bootstrap/build.sh [--from seed|python]'; exit 2; }
 
 from=
 case $# in
     0) ;;
     1) case $1 in
            --from=seed) from=seed ;;
-           -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+           --from=python) from=python ;;
+           -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
            *) usage ;;
        esac ;;
-    2) [ "$1" = --from ] && [ "$2" = seed ] || usage; from=seed ;;
+    2) [ "$1" = --from ] || usage
+       case $2 in
+           seed|python) from=$2 ;;
+           *) usage ;;
+       esac ;;
     *) usage ;;
 esac
 
@@ -95,43 +104,70 @@ if [ -z "$from" ] && [ -e "$nox" ]; then
     exit 0
 fi
 
-seed=bootstrap/seed/$arch-$os.c
-if [ ! -f "$seed" ] && [ -f "$seed.xz" ]; then
-    xz -dc "$seed.xz" > "$work/seed.c"
-    seed=$work/seed.c
-fi
-if [ ! -f "$seed" ]; then
-    say "no seed for $arch-$os yet (bootstrap/seed/): build a first compiler"
-    say "with the frozen Python compiler (noxc, cloned as bootstrap/noxc):"
-    say "  git clone https://github.com/Neperion/noxc bootstrap/noxc"
-    say "  python3 bootstrap/build.py --from python"
-    exit 1
-fi
-cc=${CC:-}
-if [ -z "$cc" ]; then
-    for c in gcc cc clang; do
-        if command -v "$c" > /dev/null 2>&1; then cc=$c; break; fi
-    done
-fi
-[ -n "$cc" ] || { say 'no C compiler found (gcc, cc or clang; or set CC)'; exit 1; }
-
-# The C compiler's options are on the third line of the seed, with SEED for
-# the file and OUT for the executable. The first compiler goes in bin/, so
-# that it finds ../lib.
-flags=$(head -n 8 "$seed" | sed -n 's/^ \* Build: cc //p')
-[ -n "$flags" ] || { say "$seed has no Build: line"; exit 1; }
 first=bin/nox-stage0$exe
 mkdir -p bin
-set --
-for word in $flags; do
-    case $word in
-        SEED) word=$seed ;;
-        OUT) word=$first ;;
-    esac
-    set -- "$@" "$word"
-done
-say "$cc builds the C seed ($arch-$os)"
-"$cc" "$@" || { say 'the C compiler failed on the seed: nothing built'; exit 1; }
+
+# The first compiler from the frozen Python compiler (noxc,
+# cloned as bootstrap/noxc), with -O fast.
+from_python() {
+    if [ ! -f bootstrap/noxc/__main__.py ]; then
+        say 'no Python compiler: clone it with'
+        say '  git clone https://github.com/Neperion/noxc bootstrap/noxc'
+        return 1
+    fi
+    python=${PYTHON:-python3}
+    say "the Python compiler (bootstrap/noxc) builds a first compiler"
+    PYTHONPATH="bootstrap${PYTHONPATH:+:$PYTHONPATH}" "$python" -m noxc build compiler/nox.nox -O fast -o "$first"
+}
+
+# The first compiler from the C seed of this machine.
+from_seed() {
+    seed=bootstrap/seed/$arch-$os.c
+    if [ ! -f "$seed" ] && [ -f "$seed.xz" ]; then
+        xz -dc "$seed.xz" > "$work/seed.c"
+        seed=$work/seed.c
+    fi
+    if [ ! -f "$seed" ]; then
+        say "no seed for $arch-$os yet (bootstrap/seed/)"
+        return 2
+    fi
+    cc=${CC:-}
+    if [ -z "$cc" ]; then
+        for c in gcc cc clang; do
+            if command -v "$c" > /dev/null 2>&1; then cc=$c; break; fi
+        done
+    fi
+    [ -n "$cc" ] || { say 'no C compiler found (gcc, cc or clang; or set CC)'; return 1; }
+
+    # The C compiler's options are on the third line of the seed, with SEED
+    # for the file and OUT for the executable. The first compiler goes in
+    # bin/, so that it finds ../lib.
+    flags=$(head -n 8 "$seed" | sed -n 's/^ \* Build: cc //p')
+    [ -n "$flags" ] || { say "$seed has no Build: line"; return 1; }
+    set --
+    for word in $flags; do
+        case $word in
+            SEED) word=$seed ;;
+            OUT) word=$first ;;
+        esac
+        set -- "$@" "$word"
+    done
+    say "$cc builds the C seed ($arch-$os)"
+    "$cc" "$@" || { say 'the C compiler failed on the seed'; return 1; }
+}
+
+case $from in
+    python) from_python || { say 'no first compiler: nothing built'; exit 1; } ;;
+    *)
+        status=0
+        from_seed || status=$?
+        if [ "$status" = 2 ] && [ -z "$from" ]; then
+            say 'building a first compiler with the frozen Python compiler instead'
+            if from_python; then status=0; else status=1; fi
+        fi
+        [ "$status" = 0 ] || { say 'no first compiler: nothing built'; exit 1; }
+        ;;
+esac
 say 'the first compiler builds compiler/nox.nox into bin/nox'
 if self_build "$first"; then
     rm -f "$first"

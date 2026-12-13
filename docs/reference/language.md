@@ -1583,7 +1583,7 @@ warnings come first. `build`, `run`, `test` and `c` stop at the first
 error the compiler meets; which one, when there are several, isn't
 specified. Each error is one
 line `file:line:col: error: message`, then the source line, a caret, and
-`note:` lines. Tests compare the first line only (`tests/run.py`).
+`note:` lines. Tests compare the first line only (`tests/run.nox`).
 
 ### SIMD vectors
 

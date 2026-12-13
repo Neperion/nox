@@ -39,7 +39,7 @@ warning stops the build, and makes `check` fail), `--sanitize` (`build`,
 
 `check`, `build`, `run` and `test` compile every procedure of the
 program's own files, whether something calls it or not. The library's
-files are checked whole by its own tests instead (`tests/run.py`), so a
+files are checked whole by its own tests instead (`tests/run.nox`), so a
 program doesn't pay for all of it. Code for other systems is left out the
 usual way: a branch on `builtin.target.os` that can't be taken isn't
 compiled, nor is a procedure that only such branches use (a Linux-only
@@ -88,7 +88,8 @@ itself whenever `compiler/` or `lib/` changed; a C compiler is all it
 needs ([`bootstrap/README.md`](../../bootstrap/README.md)).
 It finds the standard library in `lib` next to its executable or one
 folder up (`bin/../lib`), else in `lib` of the current folder.
-`python tests/run.py` builds it first, then runs the suite with it.
+`bin/nox run tests/run.nox` builds it again first when it is out of date,
+then runs the suite with it.
 
 ## Audit
 
@@ -476,12 +477,12 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   `BusFault`, `UsageFault`, `SVC`, `DebugMon`, `PendSV`, `SysTick`); a
   misspelled one is a compile error, and on other targets there are none
   to name. The chip's own interrupts (`USART1`, `TIM2`...) come from its
-  package, which the root file exports as `chip`; `tools/svd2nox.py`
+  package, which the root file exports as `chip`; `tools/svd2nox.nox`
   writes one from the chip's SVD file (the XML that vendors publish):
 
   ```nox
   export { options, chip }
-  chip := import("stm32f411.nox");     // python tools/svd2nox.py STM32F411.svd
+  chip := import("stm32f411.nox");     // nox run tools/svd2nox.nox -- STM32F411.svd
   options := std.Options{ .interrupts = .{ .USART1 = received&, .SysTick = tick& } };
   ```
 
@@ -524,7 +525,7 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   interrupt writing the register between the read and the write.
 
   Without `-T`, the build writes the linker script itself when it knows
-  where flash and RAM are: from the chip package (`tools/svd2nox.py
+  where flash and RAM are: from the chip package (`nox run tools/svd2nox.nox --
   CHIP.svd --flash 0x08000000:512K --ram 0x20000000:128K`, from the
   datasheet, since SVD files don't say) or from `options.memory`, which
   wins (`.memory = .{ .flash = .{ .origin = 0x0800_0000, .size = 512 *
@@ -681,7 +682,7 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   Its callbacks are `proc.callconv(.C)` procedures. Vulkan's `vulkan.h`
   imports the same way (`-l vulkan`; its shaders are SPIR-V, compiled
   beforehand), and so should CUDA's driver API (kernels as PTX).
-  `tests/run.py` runs the example when `NOX_WGPU` names an unpacked
+  `tests/run.nox` runs the example when `NOX_WGPU` names an unpacked
   release of wgpu-native.
 - `run` and `test` run a program built for another target through an
   emulator from `grammar/backend.json` (`wine` for Windows, `qemu-aarch64`
@@ -840,7 +841,7 @@ is a tree-sitter grammar (with highlight, fold and indent queries) for
 editors that highlight with tree-sitter: Neovim, Helix, Zed. It lives in
 its own repository; see its README.
 
-**VS Code**: run `python tools/editors.py --install` once (and after
+**VS Code**: run `bin/nox run tools/editors.nox -- --install` once (and after
 changes to the extension or the grammar), then **Developer: Reload
 Window**. The extension is a client of the language server (everything
 above), plus the TextMate grammar, snippets (`main`, `proc`, `struct`,

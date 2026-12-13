@@ -69,7 +69,7 @@ open document.
 | File | Contents |
 |---|---|
 | `nox.nox` | the command line: `build`, `run`, `test`, `c`, `check`, `fmt`, `lsp`, `audit`, `stack`, and the views that print what one stage made (`tokens`, `ast`, `typed`) |
-| `grammar.nox` | generated from `grammar/*.json` by `tools/gen_grammar.py` (don't edit): keywords, symbols, operators and their levels, builtin types and their members, the C backend's names, the known targets |
+| `grammar.nox` | generated from `grammar/*.json` by `tools/gen_grammar.nox` (don't edit): keywords, symbols, operators and their levels, builtin types and their members, the C backend's names, the known targets |
 | **Front end** | |
 | `lexer.nox` | source text to tokens, one line at a time (no token spans two lines); an f-string's `{ }` expressions are lexed in place |
 | `ast.nox` | the syntax tree: a node is a position and a union of kinds, never changed once built |
@@ -368,7 +368,7 @@ its own linker.
 - **Seeing what it does.** `NOX_NATIVE_REPORT=1` prints how many
   procedures became machine code and why any others didn't;
   `NOX_DUMP_IR=1` prints the intermediate form of each one that did.
-  `python tests/run.py --backend native` runs the suite with it (by
+  `bin/nox run tests/run.nox -- --backend native` runs the suite with it (by
   default the suite builds through C, the backend every target has), and
   `NOX_NATIVE_REPORT=1` also prints the time spent lowering and making
   machine code.
@@ -460,7 +460,7 @@ to know:
   `sh bootstrap/build.sh --from seed`.
 - A seed only has to build today's `compiler/nox.nox`. When the compiler
   starts using something the seeded compiler doesn't know, write the
-  seeds again (`python bootstrap/build.py --seeds`) once the new `bin/nox` passes the tests. The
+  seeds again (`bin/nox run bootstrap/seeds.nox`) once the new `bin/nox` passes the tests. The
   compiler built by itself writes the same C as the compiler that built
   it (the fixpoint), so a first compiler made from a seed must lead to a
   byte-identical `nox c compiler/nox.nox`.
@@ -479,13 +479,13 @@ to know:
 | a builtin procedure | a declaration without a value in `lib/builtin.nox` (its type and documentation), its typing in `Checker.intrinsic` (`check_call.nox`), its C in `Gen.intrinsic` (`cgen_expr.nox`), and in `ctrun.nox` if it runs at compile time |
 | a method on numbers, or anything else Nox can express | `lib/builtin.nox` (every program) or `lib/std/` |
 | a C type in `import("c")`, a calling convention, C compiler flags | `grammar/backend.json` (`c_types`, `callconv`, `cc`) |
-| anything in `grammar/*.json` | then `python tools/gen_grammar.py`, which writes `compiler/grammar.nox`, and `python tools/editors.py` for the editor files (the tests check both are up to date) |
+| anything in `grammar/*.json` | then `bin/nox run tools/gen_grammar.nox`, which writes `compiler/grammar.nox`, and `bin/nox run tools/editors.nox` for the editor files (the tests check both are up to date) |
 | a syntax node | `compiler/ast.nox` and `parser.nox`; its typed form in `typed.nox` if it needs one; `check_expr.nox` or `check_stmt.nox`; `cgen_expr.nox` or `cgen_stmt.nox`; `ctrun.nox`; and the walkers that must know every node: `lint.nox`, `fmt.nox`, `names.nox`, `tdump.nox`, `audit.nox`, `purple.nox`, `cgen_prog.nox` (`collect_*`) |
 | an error or warning | where it is decided (`check_*.nox`, `lint.nox`, `purple.nox`), plus a test in `tests/errors/` or `tests/warnings/` |
 | a safety rule | usually `check_flow.nox`; then the [safety catalogue](safety.md) |
 | runtime support code | `compiler/prelude.c` (keep everything `static`) |
 | library code | the file of its namespace in `lib/std/` (prefer Nox plus `extern` over compiler changes; C functions are declared in `std/libc.nox`; on Linux, a system call goes through `std/os/linux.nox`, in an `if linux { } else { }` whose `else` keeps the C library's way, so Linux code reaches no C header) |
-| a Linux system call std doesn't make yet | `lib/std/os/linux.nox` (its numbers are in `linux_syscalls.nox` for every CPU: `python tools/gen_linux_syscalls.py` writes it from the cross compilers' `<asm/unistd.h>`), a test in `tests/std/linux.nox` |
+| a Linux system call std doesn't make yet | `lib/std/os/linux.nox` (its numbers are in `linux_syscalls.nox` for every CPU: `bin/nox run tools/gen_linux_syscalls.nox` writes it from the cross compilers' `<asm/unistd.h>`), a test in `tests/std/linux.nox` |
 
 The Python compiler (noxc, cloned as `bootstrap/noxc`) keeps
 its own copy of the grammar and is not changed: new features go into
@@ -493,8 +493,9 @@ its own copy of the grammar and is not changed: new features go into
 
 ## Testing
 
-`python tests/run.py [filter]` builds `bin/nox` if `compiler/` or `lib/`
-changed, then runs everything (its docstring has the full list):
+`bin/nox run tests/run.nox -- [filter]` builds `bin/nox` again if
+`compiler/` or `lib/` changed, then runs everything (the comment at its
+top has the full list), on all the processors at once (`-j N` for fewer):
 
 - the `nox` blocks of `docs/learn/` and `docs/book/` (an
   `output` block right after a program must match what it prints);
@@ -506,7 +507,7 @@ changed, then runs everything (its docstring has the full list):
 - the generated files (`compiler/grammar.nox`, the editor files,
   `lib/builtin/ryu_tables.nox`) up to date, and `lib/`, `compiler/`,
   `examples/` and `tests/` in the standard format;
-- the language server (`tests/ide/check.py`, which speaks JSON-RPC to
+- the language server (`tests/ide/check.nox`, which speaks JSON-RPC to
   `bin/nox lsp`);
 - `tests/std/` compiled for Windows and its C checked by clang;
 - every file of `lib/` and `compiler/` checked, every procedure in it,

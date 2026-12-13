@@ -215,8 +215,8 @@ compiler runs in your browser and checks your changes as you type.
 Changing a block and reading what the compiler says is the fastest way to
 learn what it accepts.
 
-On your own machine, `playground/` is a scratch area: `python
-playground/play.py` watches a file and reruns it every time you save, and
+On your own machine, `playground/` is a scratch area: `nox run
+playground/play.nox` watches a file and reruns it every time you save, and
 `playground/starters/` holds small programs, each with suggestions for
 breaking it on purpose.
 

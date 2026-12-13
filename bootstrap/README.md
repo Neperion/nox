@@ -6,7 +6,9 @@ Nox compiler. This folder is where a checkout gets its first one.
 ```
 sh bootstrap/build.sh                     bin/nox, from whatever is there
 sh bootstrap/build.sh --from seed         start again from the C seed
+sh bootstrap/build.sh --from python       start again from the Python compiler
 bootstrap\build.cmd [--from seed]         the same on Windows (cmd or PowerShell)
+bin/nox run bootstrap/seeds.nox           write the seeds again, with bin/nox
 ```
 
 `build.sh` makes `bin/nox` (`bin\nox.exe` on Windows) current with a C
@@ -24,16 +26,10 @@ rebuilds every time. On Windows, `nox.exe` gets the Nox icon
 compiled by `windres` and linked in; without `windres` it keeps the
 default icon.
 
-`build.py` does the same in Python, and two things more, for the people
-working on the compiler. `tests/run.py` and `playground/play.py` call it
-first.
-
-```
-python bootstrap/build.py                 bin/nox, from whatever is there
-python bootstrap/build.py --from seed     start again from the C seed
-python bootstrap/build.py --from python   start again from the Python compiler
-python bootstrap/build.py --seeds         write the seeds again, with bin/nox
-```
+`tests/run.nox` and `playground/play.nox` run `build.sh` (`build.cmd` on
+Windows) first when `bin/nox` is older than `compiler/` or `lib/`. On a
+machine without a seed, `build.sh` builds the first compiler with the
+Python compiler instead, when it is there (below).
 
 ## The seeds
 
@@ -57,11 +53,12 @@ The first compiler must be in `bin/` to find `lib/`. A seed may also be
 kept compressed, as `ARCH-OS.c.xz`; `build.sh` then unpacks it with `xz`.
 
 A seed only has to be able to build today's `compiler/nox.nox`. Write the
-seeds again (`--seeds`) when the compiler starts using something the
+seeds again (`bin/nox run bootstrap/seeds.nox`, or `-- TARGET...` for
+some) when the compiler starts using something the
 seeded compiler doesn't know (a new feature of the language or the
 library), after `bin/nox` built from the new sources passes the tests.
 Other systems (macOS, AArch64) build from the Python compiler
-(`python bootstrap/build.py --from python`, see below) until they get a
+(`sh bootstrap/build.sh --from python`, see below) until they get a
 seed; a
 macOS seed has to be written on a Mac, since its C uses the system's
 headers.
@@ -79,8 +76,8 @@ a seed without trusting the previous one. Clone it as `bootstrap/noxc`
 
 ```
 git clone https://github.com/Neperion/noxc bootstrap/noxc
-python bootstrap/build.py --from python
-PYTHONPATH=bootstrap python -m noxc run examples/hello.nox
+sh bootstrap/build.sh --from python
+PYTHONPATH=bootstrap python3 -m noxc run examples/hello.nox
 ```
 
 It has its own copies of the grammar (`noxc/grammar/`) and of the C

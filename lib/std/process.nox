@@ -17,6 +17,7 @@ export {
     StdIo,
     SpawnOptions,
     Term,
+    EnvVar,
     RunOptions,
     RunResult,
     RunError,
@@ -45,6 +46,7 @@ File := fs.File;
 StdIo := os.StdIo;
 SpawnOptions := os.SpawnOptions;
 Term := os.Term;
+EnvVar := os.EnvVar;
 
 // The command line arguments, starting with the program's path.
 args := os.args;
@@ -87,6 +89,12 @@ Child.close_stdin := proc(this: *mut Self, s: Stream) {
 
 // Closes the pipes still open, then waits for the child to end.
 Child.wait := proc(this: *mut Self, s: Stream) -> Result(os.Error, Term) {
+    this.close_pipes(s);
+    return s.vtable*.process_wait*(s.ctx, os.Child{ .id = this*.id });
+};
+
+// Closes the pipes still open.
+Child.close_pipes := proc(this: *mut Self, s: Stream) {
     this.close_stdin(s);
     if this*.stdout? => f: {
         f.close(s);
@@ -96,13 +104,15 @@ Child.wait := proc(this: *mut Self, s: Stream) -> Result(os.Error, Term) {
         f.close(s);
         this*.stderr = null;
     }
-    return s.vtable*.process_wait*(s.ctx, os.Child{ .id = this*.id });
 };
 
 RunOptions := struct {
     cwd: ?*str = null,
+    env: ?*[]EnvVar = null,                    // variables set for it (added, or in place of this process's)
     stdin: ?*[]u8 = null,                     // the program's input (it sees its end after it); none if null
     max_output: usize = 50 * 1024 * 1024,      // bytes of stdout and of stderr kept, at most
+    timeout: ?u64 = null,                      // nanoseconds: still running after them, it is stopped,
+    // with the programs it started (`timed_out` says so)
 };
 
 // What `run` gives: how it ended, and what it wrote (free with `drop`).
@@ -110,6 +120,7 @@ RunResult := struct {
     term: Term,
     stdout: *mut []u8,
     stderr: *mut []u8,
+    timed_out: bool = false,                   // stopped after `options.timeout`
 };
 
 RunResult.drop := proc(this: *mut Self, a: Allocator) {
@@ -142,8 +153,19 @@ RunError.describe := proc(self: Self) -> *str {
 // none (`Stream.blocking()`) on a thread of its own.
 run := proc(s: Stream, a: Allocator, argv: *[]*str, options: RunOptions) -> Result(RunError, RunResult) {
     input: StdIo = .ignore if options.stdin == null else .pipe;
-    spawn_options := SpawnOptions{ .stdin = input, .stdout = .pipe, .stderr = .pipe, .cwd = options.cwd };
+    spawn_options := SpawnOptions{
+        .stdin = input,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .cwd = options.cwd,
+        .env = options.env,
+        .group = options.timeout != null,
+    };
     child := try Child.spawn(s, a, argv, spawn_options);
+    clock := Deadline{ .child = os.Child{ .id = child.id } };
+    if options.timeout? => ns: {
+        clock.at = s.now(.monotonic) + i64.from(ns);
+    }
     feeding: Beside = .{ };
     if options.stdin? => bytes: {
         f := child.stdin?;
@@ -162,9 +184,32 @@ run := proc(s: Stream, a: Allocator, argv: *[]*str, options: RunOptions) -> Resu
     }
     out: Collected = .{ };
     err_out: Collected = .{ };
-    collect_both(s, a, [child.stdout?, child.stderr?], options.max_output, [out mut&, err_out mut&]);
+    collect_both(s, a, [child.stdout?, child.stderr?], options.max_output, [out mut&, err_out mut&], clock mut&);
     _ = feeding mut&.wait(s);
-    term := child mut&.wait(s);
+    reaped: ?Term = null;
+    if clock.at != null {
+        // its output ended: it may still run (without it) until the deadline
+        pause: u64 = 50_000;
+        while !clock mut&.check(s) {
+            got := os.try_wait(clock.child);
+            if got == .err {
+                break;                         // (`wait` reports it)
+            }
+            if got.ok? => t: {
+                reaped = t;
+                break;
+            }
+            _ = s.sleep(pause);
+            pause = std.math.min(pause * 2, 4_000_000);
+        }
+    }
+    term: Result(os.Error, Term) = .{ .ok = .{ .unknown = 0 } };
+    if reaped? => t: {
+        child mut&.close_pipes(s);
+        term = .{ .ok = t };
+    } else {
+        term = child mut&.wait(s);
+    }
     failure := out.failure;
     if failure == null {
         failure = err_out.failure;
@@ -181,7 +226,25 @@ run := proc(s: Stream, a: Allocator, argv: *[]*str, options: RunOptions) -> Resu
         }
         return .{ .err = f };
     }
-    return RunResult{ .term = term.ok, .stdout = out.bytes?, .stderr = err_out.bytes? };
+    return RunResult{ .term = term.ok, .stdout = out.bytes?, .stderr = err_out.bytes?, .timed_out = clock.killed };
+};
+
+// When `run` stops a program: `at` (the monotonic clock), if ever.
+Deadline := struct { child: os.Child, at: ?i64 = null, killed: bool = false };
+
+// Stops the program and what it started, once past the deadline; whether
+// it has been stopped.
+Deadline.check := proc(this: *mut Self, s: Stream) -> bool {
+    if this*.killed {
+        return true;
+    }
+    at := this*.at? orelse return false;
+    if s.now(.monotonic) < at {
+        return false;
+    }
+    _ = os.kill(this*.child, true);
+    this*.killed = true;
+    return true;
 };
 
 // Writes the input, then closes the pipe so the program sees its end. A
@@ -263,7 +326,7 @@ Beside.wait := proc(this: *mut Self, s: Stream) -> bool {
 // most `max` bytes of each. Everything happens in this thread: with
 // nothing to read, it sleeps a little longer each time (up to 4 ms),
 // through `s`, so other tasks of `s` run meanwhile.
-collect_both := proc(s: Stream, a: Allocator, files: [2]File, max: usize, outs: [2]*mut Collected) {
+collect_both := proc(s: Stream, a: Allocator, files: [2]File, max: usize, outs: [2]*mut Collected, clock: *mut Deadline) {
     lists: [2]List(u8) = [.{ }, .{ }];
     open := [true, true];
     buffer: [4096]u8;
@@ -282,6 +345,7 @@ collect_both := proc(s: Stream, a: Allocator, files: [2]File, max: usize, outs: 
             break;
         }
         if !ready.ok[0] and !ready.ok[1] {
+            _ = clock.check(s);                // (its pipes then end)
             pause = 50_000 if pause == 0 else std.math.min(pause * 2, 4_000_000);
             _ = s.sleep(pause);
             continue;

@@ -6,6 +6,34 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- The test suite is a Nox program: `bin/nox run tests/run.nox [-- pattern]`
+  (it was `python tests/run.py`), with the same cases, tags and options
+  (`--compiler`, `--timeout`, `--backend`), and `-j N` to choose how many
+  cases run at once (all processors by default). A case whose tool is
+  missing (QEMU, node, gdb, wasmtime...) is reported `SKIP` with the
+  reason, no longer as passed. The tools of `tools/`
+  are Nox programs too (`nox run tools/gen_grammar.nox`, `editors.nox`,
+  `svd2nox.nox`, ...), and so are the language server's checks
+  (`tests/ide/check.nox`) and the playground loop
+  (`nox run playground/play.nox`). `bin/nox run bootstrap/seeds.nox`
+  writes the seeds, `sh bootstrap/build.sh --from python` builds from the
+  frozen Python compiler; `bootstrap/build.py` is gone. Python is needed
+  only for the archived Python compiler and gdb's pretty printers
+  (lib/gdb/nox-gdb.py: gdb's own extension language).
+- `std.process.run` takes `env` (variables to set for the program) and
+  `timeout` (nanoseconds: past them the program and the ones it started
+  are stopped, and `timed_out` says so). `std.os` gains `try_wait`,
+  `kill` (with its process group), `set_current_dir`, `env` and `group`
+  in `SpawnOptions`, and `.file` in `StdIo` (a child's input or output
+  from a file).
+- `Stream.async` on `Evented` runs the task in place when the system has
+  no room for another stack (Linux maps about 32,000 at once): past that
+  it panicked with "access of inactive union variant 'ok'", and an
+  `-O fast` build crashed or quietly stopped. `concur` fails with
+  `.system_resources` there. A finished task's fiber keeps its stack for
+  the next one (up to 1,024), so starting a task costs 0.1 to 0.3 µs in
+  an `-O fast` build instead of 3 to 5 µs (three system calls and a page
+  fault fewer).
 - JavaScript glue: slices of structs and `js.Object`s reach JavaScript
   as arrays, a field that is a null optional is left out of its object,
   and unions cross as the variant's payload or, without one, its name

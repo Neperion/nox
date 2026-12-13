@@ -167,10 +167,15 @@ frees what it holds. There is no `init` or `deinit`.
   gcc); no API sets it. It sits above a guard page (mapped,
   so only the pages it touches use memory): an overflow is a crash,
   reported as "stack overflow" in checked builds, never a silent write
-  past the end. The same code runs on all three. `s.async(f, (args...))` starts `f`, maybe at the same time as
-  what follows (with `blocking()` it just runs then), and gives a
+  past the end. A fiber whose task has finished keeps its stack for the
+  next task (up to 1,024 of them, freed by `drop`), so starting a task
+  usually costs no system call. Linux lets a process map about 32,000
+  such stacks at once (`vm.max_map_count`: a stack and its guard page
+  take two of its 65,530 mappings). The same code runs on all three. `s.async(f, (args...))` starts `f`, maybe at the same time as
+  what follows (with `blocking()` it just runs then, and so it does
+  wherever the system has no room for another thread or stack), and gives a
   `Future(R)`; `s.concur(f, args)` must run at the same time (`.unavailable`
-  otherwise); `fut mut&.await(s)` waits for the result,
+  otherwise, `.system_resources` when there is no room); `fut mut&.await(s)` waits for the result,
   `fut&.is_done(s)` asks, `fut mut&.wait_for(s, ns)` waits at most `ns`
   (null if it isn't done: a timeout), `fut mut&.cancel(s)`
   asks the task to stop first (its `s.sleep` returns `.canceled` and

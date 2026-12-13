@@ -41,38 +41,38 @@ checked them, will be closed.
 ## Building and testing
 
 Building needs a C compiler (gcc or clang) and nothing else; the test
-suite and the tools in `tools/` still need Python 3.10+, until they are
-ported to Nox.
+suite and the tools in `tools/` are Nox programs that `bin/nox` runs.
 
 ```
-sh bootstrap/build.sh            # bin/nox, from the C seed the first time
-python tests/run.py              # the whole suite (a few minutes)
-python tests/run.py tour         # only the cases whose name contains "tour"
+sh bootstrap/build.sh                  # bin/nox, from the C seed the first time
+bin/nox run tests/run.nox              # the whole suite (a few minutes)
+bin/nox run tests/run.nox -- tour      # only the cases whose name contains "tour"
 ```
 
 The suite rebuilds `bin/nox` when `compiler/` or `lib/` changed. Some cases
 need extra tools and are skipped without them: clang and qemu-system-arm
 (bare-metal tests), wasmtime and a wasm32-wasi C library (Wasm tests), node
-(JavaScript glue). CI runs all of them.
+(JavaScript glue), gdb (debugger tests). The report says `SKIP` and why
+for each, and counts them apart from the passes. CI runs all of them.
 
 A change to the compiler must keep the compiler able to build itself: after
 `sh bootstrap/build.sh`, build once more and compare. If your change
 needs the new compiler to compile itself, regenerate the seeds with
-`python bootstrap/build.py --seeds` in a separate commit.
+`bin/nox run bootstrap/seeds.nox` in a separate commit.
 
 ## Where things are
 
 - `compiler/`: the compiler, in Nox (`nox.nox` is the command line).
   docs/reference/internals.md is the map.
 - `lib/`: the standard library.
-- `grammar/`: tokens, operators and types as data; `tools/gen_grammar.py`
+- `grammar/`: tokens, operators and types as data; `tools/gen_grammar.nox`
   turns them into `compiler/grammar.nox`.
-- `bootstrap/`: the C seeds, `build.sh`, `build.cmd` and `build.py`
+- `bootstrap/`: the C seeds, `build.sh`, `build.cmd` and `seeds.nox`
   (bootstrap/README.md). The frozen Python compiler is archived in
   noxc; clone it as `bootstrap/noxc` when you need it.
 - `editors/`: the VS Code extension and the Kate syntax file;
-  `tools/editors.py` keeps their keyword lists in sync with `grammar/`.
-- `tests/`: `run.py` and the test programs. Error tests state the expected
+  `tools/editors.nox` keeps their keyword lists in sync with `grammar/`.
+- `tests/`: `run.nox` and the test programs. Error tests state the expected
   first error in a `// error:` comment.
 - `docs/`: the book, the tour and the reference. Their `nox` code blocks are
   tests; mark an excerpt with `<!-- fragment -->` on the line before it.

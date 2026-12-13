@@ -7,13 +7,13 @@ from and a loop that reruns your program every time you save it.
 ## The loop
 
 ```
-python playground/play.py                       watch playground/scratch/main.nox (made for you)
-python playground/play.py --new idea            start playground/scratch/idea.nox
-python playground/play.py --new s --from shapes start from a starter instead
-python playground/play.py FILE                  watch any file
-python playground/play.py FILE --test           run its test... procedures
-python playground/play.py FILE --c              show the C it compiles to
-python playground/play.py FILE -- -O fast       pass options on to nox
+nox run playground/play.nox                             watch playground/scratch/main.nox (made for you)
+nox run playground/play.nox -- --new idea               start playground/scratch/idea.nox
+nox run playground/play.nox -- --new s --from shapes    start from a starter instead
+nox run playground/play.nox -- FILE                     watch any file
+nox run playground/play.nox -- FILE --test              run its test... procedures
+nox run playground/play.nox -- FILE --c                 show the C it compiles to
+nox run playground/play.nox -- FILE -- -O fast          pass options on to nox
 ```
 
 Each save of the file (or of a `.nox` file next to it, or of the standard
@@ -21,8 +21,8 @@ library) clears the terminal and runs it again. `playground/scratch/` is
 ignored by git: it's yours to fill with half-finished ideas. Move what you
 want to keep somewhere else.
 
-The loop is a Python script, for now. Without it, `bin/nox run FILE` does
-a single run.
+The loop is a Nox program; `nox run FILE` does a single run. It builds
+`bin/nox` again first when `compiler/` or `lib/` changed.
 
 ## Starters
 

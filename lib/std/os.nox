@@ -31,6 +31,8 @@ export {
     Term,
     spawn,
     wait,
+    try_wait,
+    kill,
     Socket,
     Shutdown,
     shutdown,
@@ -64,6 +66,7 @@ export {
     random_bytes,
     exe_path,
     current_dir,
+    set_current_dir,
     path_max,
     has_files,
     has_processes,
@@ -874,6 +877,24 @@ current_dir := proc(buffer: *mut [path_max + 1]u8) -> Result(Error, *str) {
     }
 };
 
+// Makes `path` the current directory (C's `chdir`), for this process and
+// those it starts.
+set_current_dir := proc(path: *str) -> Result(Error) {
+    buffer: [path_max + 1]u8;
+    p := try c_path(path, buffer mut&);
+    if linux_os {
+        _ = try linux_value(linux.chdir(p));
+    } else if builtin.target.os == .windows {
+        if _chdir(p) != 0 {
+            return last_error();
+        }
+    } else if posix_unistd.chdir(p) != 0 {
+        return last_error();
+    }
+    return .ok;
+};
+
+extern _chdir: proc(path: [*]u8) -> c.int;                                     // Windows
 extern readlink: proc(path: [*]u8, buffer: [*mut]u8, size: usize) -> isize;    // POSIX
 extern getcwd: proc(buffer: [*mut]u8, size: usize) -> ?[*mut]u8;               // POSIX
 extern _getcwd: proc(buffer: [*mut]u8, size: c.int) -> ?[*mut]u8;              // Windows
@@ -1167,18 +1188,23 @@ Error.from_windows := proc(code: u32) -> Self {
 // ------------------------------------------------------------ processes
 
 posix_unistd := import("unistd.h");
+posix_signal := import("signal.h");
 posix_wait := import("sys/wait.h");
 posix_fcntl := import("fcntl.h");
 
 // What a child's standard stream is: the parent's, a pipe to the parent,
-// or nothing.
-StdIo := union { inherit:, pipe:, ignore: };
+// nothing, or a file the parent has open (a pseudo-terminal, a log), which
+// the parent keeps.
+StdIo := union { inherit:, pipe:, ignore:, file: Handle };
 
 SpawnOptions := struct {
     stdin: StdIo = .inherit,
     stdout: StdIo = .inherit,
     stderr: StdIo = .inherit,
     cwd: ?*str = null,           // where it runs; the parent's directory by default
+    env: ?*[]EnvVar = null,      // variables set for it (added, or in place of the parent's)
+    group: bool = false,         // a process group of its own (a new session on POSIX), so that
+    // `kill(child, true)` also stops the programs it starts
 };
 
 // A started process: its id (a pid, or a Windows process handle), and the
@@ -1213,12 +1239,24 @@ spawn := proc(a: std.mem.Allocator, argv: *[]*str, options: SpawnOptions) -> Res
 
 // Waits for the child to end (and releases it).
 wait := proc(child: Child) -> Result(Error, Term) {
+    term := try wait_or_not(child, true);
+    return term?;                               // (it waited: never null)
+};
+
+// How the child ended (and releases it), or null while it still runs.
+try_wait := proc(child: Child) -> Result(Error, ?Term) {
+    return wait_or_not(child, false);
+};
+
+wait_or_not := proc(child: Child, block: bool) -> Result(Error, ?Term) {
     if !has_processes {
         no_support("processes");
     }
     if windows {
         h := ([*mut]u8).from(child.id);
-        _ = WaitForSingleObject(h, 0xffff_ffff);
+        if WaitForSingleObject(h, 0xffff_ffff if block else 0) == 0x102 { // WAIT_TIMEOUT
+            return null;
+        }
         code: u32 = 0;
         ok := GetExitCodeProcess(h, code mut&);
         _ = CloseHandle(h);
@@ -1231,15 +1269,24 @@ wait := proc(child: Child) -> Result(Error, Term) {
         if linux_os {
             got: c.int = 0;
             while true {
-                r := linux.wait4(c.int.from(child.id), got mut&, 0);
+                r := linux.wait4(c.int.from(child.id), got mut&, 0 if block else 1);   // WNOHANG
                 if !interrupted(r) {
-                    _ = try linux_value(r);
+                    if try linux_value(r) == 0 {
+                        return null;                    // still running
+                    }
                     break;
                 }
             }
             status = got;
         } else {
-            while posix_wait.waitpid(c.int.from(child.id), status mut&, 0) < 0 {
+            while true {
+                r := posix_wait.waitpid(c.int.from(child.id), status mut&, 0 if block else 1);
+                if r == 0 {
+                    return null;
+                }
+                if r > 0 {
+                    break;
+                }
                 e := last_error();
                 if !(e == .unexpected and e.unexpected == eintr) {
                     return e;
@@ -1263,6 +1310,81 @@ c_string := proc(a: std.mem.Allocator, text: *str) -> Result(Error, [*mut]u8) {
     std.mem.copy(out[0..text.len], text);
     out[text.len]* = 0;
     return out.ptr;
+};
+
+// The environment for a child: this process's, with `changes` set (C
+// strings `NAME=value` in `a`, ending with a null).
+child_environment := proc(a: std.mem.Allocator, changes: *[]EnvVar) -> Result(Error, [*]?[*]u8) {
+    list: std.List(?[*]u8) = .{ };
+    if environment()? => all: {
+        with i: usize = 0 while all[i]*? => entry: {
+            defer i += 1;
+            text := entry[0..c_len(entry)];
+            replaced := false;
+            for change: in changes {
+                if text.len > change*.name.len and text[change*.name.len]* == '=' and same_name(text[0..change*.name.len], change*.name) {
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                list mut&.append(a, entry).ok orelse return .out_of_memory;
+            }
+        }
+    }
+    for change: in changes {
+        n := change*.name.len;
+        out := a.alloc(u8, n + 1 + change*.value.len + 1).ok orelse return .out_of_memory;
+        std.mem.copy(out[0..n], change*.name);
+        out[n]* = '=';
+        std.mem.copy(out[n + 1..out.len - 1], change*.value);
+        out[out.len - 1]* = 0;
+        list mut&.append(a, out.ptr).ok orelse return .out_of_memory;
+    }
+    list mut&.append(a, null).ok orelse return .out_of_memory;
+    return list.elems.ptr;
+};
+
+// Whether two variable names are the same (Windows ignores case).
+same_name := proc(x: *str, y: *str) -> bool {
+    if windows {
+        return std.ascii.eq_ignore_case(x, y);
+    }
+    return x.eq(y);
+};
+
+// Stops a started process at once (SIGKILL, TerminateProcess); with
+// `group`, the programs it started too, if it was started with
+// `.group = true`. It still has to be waited for.
+kill := proc(child: Child, group: bool) -> Result(Error) {
+    if !has_processes {
+        no_support("processes");
+    }
+    if windows {
+        h := ([*mut]u8).from(child.id);
+        if group {
+            // every process started from it: `taskkill /T` walks the tree
+            pid := GetProcessId(h);
+            text: [32]u8 = undefined;
+            number: *str = f"{pid}".write_to(text mut&[..]).ok orelse "0"&;
+            argv := ["taskkill"&, "/F"&, "/T"&, "/PID"&, number]&[..];
+            if spawn(std.heap.allocator, argv, .{ .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }).ok => tk: {
+                _ = wait(tk);
+            }
+        }
+        if TerminateProcess(h, 1) == 0 {
+            return win_error();
+        }
+        return .ok;
+    } else {
+        id := c.int.from(child.id);
+        target := -id if group else id;
+        if linux_os {
+            _ = try linux_value(linux.syscall(linux.SYS.kill, (usize.bitcast(isize.from(target)), 9)));
+        } else if posix_signal.kill(target, 9) != 0 {
+            return last_error();
+        }
+        return .ok;
+    }
 };
 
 // Pipe ends: [read, write], or -1 where none is made.
@@ -1329,6 +1451,9 @@ spawn_linux := proc(a: std.mem.Allocator, argv: *[]*str, options: SpawnOptions) 
     if environment()? => all: {
         env = all;
     }
+    if options.env? => changes: {
+        env = try child_environment(m, changes);
+    }
     stdin := try make_pipe(options.stdin);
     stdout_made := make_pipe(options.stdout);
     if stdout_made.err => e: {
@@ -1353,6 +1478,9 @@ spawn_linux := proc(a: std.mem.Allocator, argv: *[]*str, options: SpawnOptions) 
     report := report_made.ok;
     pid := linux.fork();
     if pid == 0 {
+        if options.group {
+            _ = linux.syscall(linux.SYS.setsid, (0,));     // (an argument it ignores: the frozen Python compiler has no empty tuple)
+        }
         linux_child_stdio(0, options.stdin, stdin.read, 0);
         linux_child_stdio(1, options.stdout, stdout.write, 1);
         linux_child_stdio(2, options.stderr, stderr.write, 1);
@@ -1437,6 +1565,8 @@ linux_exec := proc(name: *str, search: *str, argv: [*]?[*]u8, env: [*]?[*]u8) ->
 linux_child_stdio := proc(fd: c.int, io: StdIo, end: c.int, write: u32) {
     if io == .pipe {
         _ = linux.dup3(end, fd, 0);
+    } else if io.file => h: {
+        _ = linux.dup3(h, fd, 0);
     } else if io == .ignore {
         n := linux.openat(linux.AT_FDCWD, "/dev/null\x00"&.ptr, write, 0);
         if linux.error_of(n) == null {
@@ -1470,6 +1600,10 @@ spawn_posix := proc(a: std.mem.Allocator, argv: *[]*str, options: SpawnOptions) 
             cwd = try c_string(m, dir);
         }
         null_path := try c_string(m, "/dev/null"&);
+        env: ?[*]?[*]u8 = null;
+        if options.env? => changes: {
+            env = try child_environment(m, changes);
+        }
         stdin := try make_pipe(options.stdin);
         stdout_made := make_pipe(options.stdout);
         if stdout_made.err => e: {
@@ -1495,6 +1629,12 @@ spawn_posix := proc(a: std.mem.Allocator, argv: *[]*str, options: SpawnOptions) 
         pid := posix_unistd.fork();
         if pid == 0 {
             // the child: only calls that are safe after fork, then exec
+            if options.group {
+                _ = posix_unistd.setsid();
+            }
+            if env? => e: {
+                libc.environ = e;
+            }
             child_stdio(0, options.stdin, stdin.read, null_path, 0);
             child_stdio(1, options.stdout, stdout.write, null_path, 1);
             child_stdio(2, options.stderr, stderr.write, null_path, 1);
@@ -1540,6 +1680,8 @@ spawn_posix := proc(a: std.mem.Allocator, argv: *[]*str, options: SpawnOptions) 
 child_stdio := proc(fd: c.int, io: StdIo, end: c.int, null_path: [*mut]u8, write: c.int) {
     if io == .pipe {
         _ = posix_unistd.dup2(end, fd);
+    } else if io.file => h: {
+        _ = posix_unistd.dup2(h, fd);
     } else if io == .ignore {
         flags: c.int = 1 if write != 0 else 0;  // O_WRONLY or O_RDONLY
         n := libc.open(null_path, flags, c.int.from(0));
@@ -1584,6 +1726,10 @@ extern "kernel32" CreateFileA: proc.callconv(.winapi)(name: [*]u8, access: u32, 
 extern "kernel32" WaitForSingleObject: proc.callconv(.winapi)(h: [*mut]u8, ms: u32) -> u32;
 extern "kernel32" GetExitCodeProcess: proc.callconv(.winapi)(h: [*mut]u8, code: *mut u32) -> i32;
 extern "kernel32" CloseHandle: proc.callconv(.winapi)(h: [*mut]u8) -> i32;
+extern "kernel32" GetCurrentProcess: proc.callconv(.winapi)() -> ?[*mut]u8;
+extern "kernel32" DuplicateHandle: proc.callconv(.winapi)(from_process: ?[*mut]u8, h: ?[*mut]u8, to_process: ?[*mut]u8, copy: *mut ?[*mut]u8, access: u32, inherit: i32, options: u32) -> i32;
+extern "kernel32" GetProcessId: proc.callconv(.winapi)(h: [*mut]u8) -> u32;
+extern "kernel32" TerminateProcess: proc.callconv(.winapi)(h: [*mut]u8, code: u32) -> i32;
 extern _open_osfhandle: proc(h: isize, flags: c.int) -> c.int;
 extern _get_osfhandle: proc(fd: c.int) -> isize;
 extern "kernel32" GetFileType: proc.callconv(.winapi)(h: ?[*mut]u8) -> u32;
@@ -1597,6 +1743,19 @@ win_stdio := proc(io: StdIo, which: u32, child_reads: bool) -> Result(Error, Win
     sa := WinSecurity{ .length = WinSecurity.size, .descriptor = null, .inherit = 1 };
     if io == .inherit {
         return WinStdio{ .child = GetStdHandle(which) };
+    }
+    if io.file => fd: {
+        // a copy the child inherits (closed here once it started)
+        native := _get_osfhandle(fd);
+        if native == -1 {
+            return .invalid_argument;
+        }
+        me := GetCurrentProcess();
+        copy: ?[*mut]u8 = null;
+        if DuplicateHandle(me, (?[*mut]u8).from(usize.bitcast(native)), me, copy mut&, 0, 1, 2) == 0 { // DUPLICATE_SAME_ACCESS
+            return win_error();
+        }
+        return WinStdio{ .child = copy };
     }
     if io == .ignore {
         h := CreateFileA("NUL\x00"&[..].ptr, 0xC000_0000, 3, sa&, 3, 0, null);
@@ -1668,7 +1827,21 @@ spawn_windows := proc(a: std.mem.Allocator, argv: *[]*str, options: SpawnOptions
     startup.stdout = stdout.child;
     startup.stderr = stderr.child;
     info: WinProcessInfo = std.mem.zeroes(WinProcessInfo);
-    ok := CreateProcessA(null, line.elems.ptr, null, null, 1, 0, null, cwd, startup&, info mut&);
+    block: std.List(u8) = .{ };         // the environment, when it changes: `NAME=value` strings, then a 0
+    defer block mut&.drop(a);
+    if options.env? => changes: {
+        arena := std.heap.ArenaAllocator.new(a);
+        defer arena mut&.drop();
+        all := try child_environment(arena mut&.allocator(), changes);
+        with i: usize = 0 while all[i]*? => entry: {
+            defer i += 1;
+            block mut&.extend(a, entry[0..c_len(entry) + 1]).ok orelse return .out_of_memory;
+        }
+        block mut&.append(a, 0).ok orelse return .out_of_memory;
+    }
+    env_block: ?[*mut]u8 = block.elems.ptr if options.env != null else null;
+    flags: u32 = 0x200 if options.group else 0;           // CREATE_NEW_PROCESS_GROUP
+    ok := CreateProcessA(null, line.elems.ptr, null, null, 1, flags, env_block, cwd, startup&, info mut&);
     for io: in [options.stdin, options.stdout, options.stderr], end: in [stdin, stdout, stderr] {
         if io != .inherit and end.child != null {
             _ = CloseHandle(end.child?);

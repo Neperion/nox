@@ -7,7 +7,7 @@ before, in any language; it doesn't assume C, Zig or Rust, though it
 points out where Nox agrees with them and where it doesn't.
 
 Every `nox` block in these chapters is compiled and run by the test suite
-(`python tests/run.py book`): a block with `test` procedures must pass
+(`bin/nox run tests/run.nox -- book`): a block with `test` procedures must pass
 them, and an `output` block right after a program must match what it
 prints. A block marked as a fragment, or one that shows a compile error,
 isn't run. So the code here is current; if a block and the prose disagree,

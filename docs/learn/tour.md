@@ -1,7 +1,7 @@
 # Nox by example
 
 A tour of Nox through small, complete programs. Every `nox` block on this
-page is compiled and run by the test suite (`python tests/run.py tour`).
+page is compiled and run by the test suite (`bin/nox run tests/run.nox -- tour`).
 A block with `test` procedures must pass them, and an `output` block right
 after a program must match what it prints. The [language reference](../reference/language.md)
 gives the precise rules, and [the book](../book/README.md) covers the same ground slowly,

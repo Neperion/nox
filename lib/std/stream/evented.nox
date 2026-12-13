@@ -74,8 +74,15 @@ ws := import("../os/winsock.nox");
 // counts it (`builtin.stack_need`, from gcc's call graph of the program),
 // plus `c_room` for the C library's own frames, which that doesn't count;
 // `stack_size` where the most isn't known (recursion, another C compiler).
+// A fiber whose task has finished waits, with its stack, for the next
+// task (`spare_limit` of them at most, freed by `drop`): starting one then
+// costs no system call and no page fault. Linux allows a process 65,530
+// mappings (vm.max_map_count), and a stack with its guard page takes two,
+// so about 32,000 tasks can be alive at once; past that `async` runs the
+// task in place, and `concur` fails with `.system_resources`.
 stack_size: usize = 256 * 1024;
 c_room: usize = 64 * 1024;
+spare_limit: usize = 1024;
 
 stack_for := proc(task: *Task) -> usize {
     need := builtin.stack_need(task*.start);
@@ -90,6 +97,7 @@ stack_for := proc(task: *Task) -> usize {
 Fiber := struct {
     ctx: Context,
     stack: *mut []u8,                    // POSIX: the mapping, guard page first
+    room: usize = 0,                     // the stack's size for the task (without the guard page)
     task: ?*mut Task,
     next: ?*mut Fiber = null,            // in the ready queue
     // what it waits for
@@ -127,6 +135,7 @@ Evented := struct {
     tail: ?*mut Fiber = null,
     waiting: std.List(*mut Fiber) = .{ },
     dead: std.List(*mut Fiber) = .{ },   // finished: their stacks are freed by the next fiber to run
+    spare: std.List(*mut Fiber) = .{ },  // finished, waiting for another task (spare_limit)
     kind: Evented.Backend,
     ring: uring.Ring,                    // `.io_uring`
     port: ?[*mut]u8,                     // `.iocp`
@@ -171,6 +180,8 @@ Evented.new := proc(a: Allocator, options: Self.Options = .{ }) -> Self {
     }
     e.a = a;
     clear(e.main mut&, null);
+    e.main.stack = mem.empty(u8);
+    e.main.room = 0;
     if windows {
         e.main.ctx = 0;                   // the thread becomes a fiber in `stream`
     }
@@ -178,6 +189,7 @@ Evented.new := proc(a: Allocator, options: Self.Options = .{ }) -> Self {
     e.tail = null;
     e.waiting = .{ };
     e.dead = .{ };
+    e.spare = .{ };
     e.polled = .{ };
     e.owners = .{ };
     e.kind = .poll;
@@ -209,6 +221,8 @@ Evented.new := proc(a: Allocator, options: Self.Options = .{ }) -> Self {
 // Frees what the loop holds; every task must have been awaited.
 Evented.drop := proc(this: *mut Self) {
     reap(this);
+    free_spares(this);
+    this*.spare mut&.drop(this*.a);
     this*.waiting mut&.drop(this*.a);
     this*.dead mut&.drop(this*.a);
     this*.polled mut&.drop(this*.a);
@@ -252,9 +266,9 @@ Evented.stream := proc(this: *mut Self) -> Stream {
     return .{ .ctx = usize.from(this), .vtable = evented_vtable& };
 };
 
-// Every field but the context: a fiber that waits for nothing.
+// Every field but the context and the stack: a fiber that waits for
+// nothing.
 clear := proc(f: *mut Fiber, task: ?*mut Task) {
-    f*.stack = mem.empty(u8);
     f*.task = task;
     f*.next = null;
     f*.wake_at = -1;
@@ -297,17 +311,22 @@ static.thread starting_loop: ?*mut Evented = null;
 entry := proc() {
     f := starting?;
     e := starting_loop?;
-    task := f*.task?;
-    task*.start*(task);
-    task*.done mut&.store(true, .release);
-    f*.finished = true;
-    for w: in e*.waiting.elems { // whoever awaits this task can go on
-        if w**.task_waited == task {
-            w**.task_waited = null;
+    while true {
+        task := f*.task?;
+        task*.start*(task);
+        task*.done mut&.store(true, .release);
+        f*.finished = true;
+        for w: in e*.waiting.elems { // whoever awaits this task can go on
+            if w**.task_waited == task {
+                w**.task_waited = null;
+            }
         }
+        if e*.spare.elems.len >= spare_limit or e*.spare mut&.append(e*.a, f) == .err {
+            _ = e*.dead mut&.append(e*.a, f);
+            run_next(e);                  // never comes back
+        }
+        run_next(e);                      // back with the next task (ev_start)
     }
-    _ = e*.dead mut&.append(e*.a, f);
-    run_next(e);                          // never comes back
 };
 
 entry_win := proc.callconv(.winapi)(param: ?[*mut]u8) {
@@ -421,16 +440,47 @@ reap := proc(e: *mut Evented) {
             i += 1;
             continue;
         }
-        if windows {
-            DeleteFiber(([*mut]u8).from(f*.ctx));
-        } else if linux {
-            _ = sys.munmap(usize.from(f*.stack.ptr), f*.stack.len);
-        } else {
-            _ = posix_mman.munmap(f*.stack.ptr, posix_mman.size_t.from(f*.stack.len));
-        }
-        e*.a.destroy(f);
+        free_fiber(e, f);
         _ = e*.dead mut&.swap_remove(i);
     }
+};
+
+free_fiber := proc(e: *mut Evented, f: *mut Fiber) {
+    if windows {
+        DeleteFiber(([*mut]u8).from(f*.ctx));
+    } else if linux {
+        _ = sys.munmap(usize.from(f*.stack.ptr), f*.stack.len);
+    } else {
+        _ = posix_mman.munmap(f*.stack.ptr, posix_mman.size_t.from(f*.stack.len));
+    }
+    e*.a.destroy(f);
+};
+
+// A spare fiber whose stack has room for `size` bytes, the latest first
+// (its stack's pages are the likeliest to be in memory), or null. It looks
+// at the last few only: most programs start one kind of task.
+spare_for := proc(e: *mut Evented, size: usize) -> ?*mut Fiber {
+    k := e*.spare.elems.len;
+    looked: usize = 0;
+    while k > 0 and looked < 16 {
+        k -= 1;
+        looked += 1;
+        f := e*.spare.elems[k]*;
+        if f*.room >= size {
+            _ = e*.spare mut&.swap_remove(k);
+            return f;
+        }
+    }
+    return null;
+};
+
+// Frees the spare fibers (none is running), so that their mappings can
+// serve a new stack.
+free_spares := proc(e: *mut Evented) {
+    for f: in e*.spare.elems {
+        free_fiber(e, f*);
+    }
+    e*.spare mut&.clear();
 };
 
 make_ready := proc(e: *mut Evented, f: *mut Fiber) {
@@ -1006,23 +1056,46 @@ iocp_accept := proc(e: *mut Evented, listener: os.Socket) -> Result(os.Error, os
 
 ev_start := proc(ctx: usize, task: *mut Task, concurrent: bool) -> Result(stream.ConcurError, bool) {
     e := loop_of(ctx);
+    size := stack_for(task);
+    if spare_for(e, size)? => f: {
+        // a finished fiber, waiting in `entry` for its next task
+        clear(f, task);
+        make_ready(e, e*.current);
+        switch_to(e, f);
+        return true;
+    }
     f := e*.a.create(Fiber).ok orelse return .system_resources;
     clear(f, task);
-    size := stack_for(task);
+    f*.stack = mem.empty(u8);
+    f*.room = size;
+    made := new_context(f, size);
+    if !made and e*.spare.elems.len > 0 {
+        free_spares(e);                  // their mappings may be what's missing
+        made = new_context(f, size);
+    }
+    if !made {
+        e*.a.destroy(f);
+        return .system_resources;
+    }
+    // start it now: the caller goes on when it waits (or ends)
+    starting = f;
+    starting_loop = e;
+    make_ready(e, e*.current);
+    switch_to(e, f);
+    return true;
+};
+
+// A new fiber's stack and context, to start at `entry`: false if the
+// system has no room for them.
+new_context := proc(f: *mut Fiber, size: usize) -> bool {
     if windows {
         h := CreateFiber(size, entry_win&, null);
         if h == null {
-            e*.a.destroy(f);
-            return .system_resources;
+            return false;
         }
         f*.ctx = usize.from(h?);
     } else {
-        mapped := map_stack(size);
-        if mapped == null {
-            e*.a.destroy(f);
-            return .system_resources;
-        }
-        stack := mapped?;
+        stack := map_stack(size)? orelse return false;
         f*.stack = stack;
         if own_fibers {
             f*.ctx = first_frame(usize.from(stack.ptr) + stack.len);
@@ -1034,11 +1107,6 @@ ev_start := proc(ctx: usize, task: *mut Task, concurrent: bool) -> Result(stream
             posix_uc.makecontext(f*.ctx mut&, entry&, 0);
         }
     }
-    // start it now: the caller goes on when it waits (or ends)
-    starting = f;
-    starting_loop = e;
-    make_ready(e, e*.current);
-    switch_to(e, f);
     return true;
 };
 

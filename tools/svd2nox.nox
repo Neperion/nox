@@ -1,0 +1,997 @@
+// Writes a chip package, a Nox module, from the chip's CMSIS-SVD file (the
+// XML description vendors publish for each microcontroller): its
+// interrupts, which a program names in `options.interrupts` once its root
+// file exports the package as `chip` (lib/std/start/cortex_m.nox builds the
+// vector table from it), and its peripherals' registers, typed:
+//
+//   export { options, chip }
+//   chip := import("stm32f411.nox");
+//   options := std.Options{ .interrupts = .{ .USART1 = received& } };
+//
+//   chip.TIM2*.ARR = 999;                        // a register without fields: a number
+//   chip.TIM2*.CR1.CEN = true;                   // a field: the register read, changed, written
+//   chip.TIM2*.CR1 = .{ .CEN = true, .URS = true };  // written whole, the rest at its reset value
+//
+// The package declares `Interrupts` (the core's exceptions, then the chip's
+// interrupts by number, each a `?*proc()`), `irq_count` and `irqs(set)`,
+// the handlers of IRQ 0, 1, ... in order. Each peripheral is a pointer
+// constant, `TIM2 := (*mut volatile TIM2_Registers).from(0x4000_0000);`, to a
+// `struct.ordered` of its registers at their offsets; a register with
+// fields is a `struct.packed` (a 1-bit field a `bool`), whose fields
+// default to the register's reset value; one with fields a write of 1
+// changes (`modifiedWriteValues` oneToClear, oneToSet or oneToToggle:
+// status flags) says which bits, `struct.packed.ones_clear(mask)`, and
+// writing one field writes them as 0 (`chip.UART0*.STATE.TXOVERRUN = true`
+// clears that flag alone); registers at the same address
+// (one read, one written) are a `using` `union.raw`, so both names work;
+// `dim` registers are arrays (or numbered, `CCR%s` -> CCR1, CCR2...);
+// clusters are structs of their own. A peripheral `derivedFrom` another
+// has its type. Registers are read and written whole, never a byte at a
+// time (language.md, Types: volatile pointers).
+//
+// With `--flash` and `--ram` (SVD files don't say where memory is; the
+// chip's datasheet does) it also gives `flash_origin`, `flash_size`,
+// `ram_origin` and `ram_size`, from which the build writes the linker
+// script when `-T` names none.
+//
+//   nox run tools/svd2nox.nox -- CHIP.svd [-o OUT.nox] [--flash ORIGIN:SIZE --ram ORIGIN:SIZE]
+//       write the package (default: the device's name, lowercased, next
+//       to the SVD); sizes in bytes, or with K or M: `--flash 0x08000000:512K`
+//   nox run tools/svd2nox.nox -- --check
+//       exit 1 if tests/freestanding/mps2_an385.nox isn't what
+//       tests/freestanding/mps2_an385.svd gives
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+fs := std.fs;
+os := std.os;
+json := std.json;
+common := import("common.nox");
+xml := import("xml.nox");
+Element := xml.Element;
+
+SAMPLE_SVD := "tests/freestanding/mps2_an385.svd";
+SAMPLE_NOX := "tests/freestanding/mps2_an385.nox";
+LEXICON := builtin.read_file("../grammar/lexicon.json");
+
+USAGE := [
+    "svd2nox: a chip package (a Nox module) from the chip's CMSIS-SVD file"&,
+    ""&,
+    "  nox run tools/svd2nox.nox -- CHIP.svd [-o OUT.nox] [--flash ORIGIN:SIZE --ram ORIGIN:SIZE]"&,
+    "      write the package (default: the device's name, lowercased, next"&,
+    "      to the SVD); sizes in bytes, or with K or M: `--flash 0x08000000:512K`"&,
+    "  nox run tools/svd2nox.nox -- --check"&,
+    "      exit 1 if tests/freestanding/mps2_an385.nox isn't what"&,
+    "      tests/freestanding/mps2_an385.svd gives"&,
+];
+
+// `modifiedWriteValues` of the fields a write of 0 leaves as they are and a
+// write of 1 changes (`struct.packed.ones_clear`): written as 0 when another
+// field of the register is written.
+ONES := ["oneToClear"&, "oneToSet"&, "oneToToggle"&];
+
+// The core's exceptions, as lib/std/start/cortex_m.nox's `Core` names them.
+CORE := ["NMI"&, "HardFault"&, "MemManage"&, "BusFault"&, "UsageFault"&, "SVC"&, "DebugMon"&, "PendSV"&, "SysTick"&];
+
+// Where flash and RAM are.
+Memory := struct { flash_origin: u64, flash_size: u64, ram_origin: u64, ram_size: u64 };
+
+// QEMU's mps2-an385
+SAMPLE_MEMORY := Memory{ .flash_origin = 0, .flash_size = 4 << 20, .ram_origin = 0x2000_0000, .ram_size = 4 << 20 };
+
+// Stops with an error.
+die := proc(message: *str) {
+    eprintln(f"svd2nox: {message}");
+    os.exit(1);
+};
+
+// ------------------------------------------------------------ reading the SVD
+
+Svd := struct { a: Allocator, reserved: *[]*str };
+
+// The text of the child `tag` (its spaces collapsed), or null.
+Svd.text := proc(this: *Self, e: *Element, tag: *str) -> ?*str {
+    found := e.find(tag)? orelse return null;
+    raw := found*.text? orelse return null;
+    out: List(u8) = .{ };
+    for word: in words(this*.a, raw) {
+        if out.elems.len > 0 {
+            _ = out mut&.append(this*.a, ' ');
+        }
+        _ = out mut&.extend(this*.a, word*);
+    }
+    return out.elems;
+};
+
+words := proc(a: Allocator, text: *str) -> *[]*str {
+    out: List(*str) = .{ };
+    i: usize = 0;
+    while i < text.len {
+        while i < text.len and is_space(text[i]*) {
+            i += 1;
+        }
+        start := i;
+        while i < text.len and !is_space(text[i]*) {
+            i += 1;
+        }
+        if i > start {
+            _ = out mut&.append(a, text[start..i]);
+        }
+    }
+    return out.elems;
+};
+
+is_space := proc(c: u8) -> bool {
+    return c == ' ' or c == '\n' or c == '\r' or c == '\t' or c == 0x0b or c == 0x0c;
+};
+
+Svd.about := proc(this: *Self, e: *Element) -> *str {
+    return this.text(e, "description"&)? orelse ""&;
+};
+
+// The number of the child `tag` (0x hexadecimal, # binary, else decimal:
+// `0010` too), or `default`.
+Svd.number := proc(this: *Self, e: *Element, tag: *str, default: ?u64 = null) -> ?u64 {
+    found := this.text(e, tag)? orelse return default;
+    if found.len >= 2 and found[0]* == '0' and (found[1]* == 'x' or found[1]* == 'X') {
+        return parse_number(found[2..], 16, found);
+    }
+    if found.starts_with("#"&) {
+        return parse_number(found[1..], 2, found);
+    }
+    return parse_number(found, 10, found);
+};
+
+parse_number := proc(digits: *str, base: u8, whole: *str) -> u64 {
+    r := u64.parse(digits, base);
+    if r == .err {
+        die(f"not a number: {whole}".allocate(std.heap.allocator).ok);
+    }
+    return r.ok;
+};
+
+// A number as Python's `int(text, 0)` reads it (0x, 0o, 0b, or decimal).
+int_any := proc(text: *str) -> u64 {
+    if text.len > 2 and text[0]* == '0' {
+        c := text[1]* | 0x20;
+        if c == 'x' {
+            return parse_number(text[2..], 16, text);
+        }
+        if c == 'o' {
+            return parse_number(text[2..], 8, text);
+        }
+        if c == 'b' {
+            return parse_number(text[2..], 2, text);
+        }
+    }
+    return parse_number(text, 10, text);
+};
+
+Svd.ident := proc(this: *Self, name: *str) -> *str {
+    plain := name.len > 0 and !(name[0]* >= '0' and name[0]* <= '9');
+    for ch: in name {
+        plain = plain and is_word(ch*);
+    }
+    for k: in this*.reserved {
+        plain = plain and !k*.eq(name);
+    }
+    if plain {
+        return name;
+    }
+    return f"@\"{name}\"".allocate(this*.a).ok;
+};
+
+is_word := proc(c: u8) -> bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
+};
+
+// The parts, each with anything but letters, digits and `_` as `_`, joined by `_`.
+type_name := proc(a: Allocator, parts: *[]*str) -> *str {
+    out: List(u8) = .{ };
+    for part: in parts {
+        if part*.len == 0 {
+            continue;
+        }
+        if out.elems.len > 0 {
+            _ = out mut&.append(a, '_');
+        }
+        for ch: in part* {
+            _ = out mut&.append(a, ch* if is_word(ch*) else '_');
+        }
+    }
+    return out.elems;
+};
+
+// The names a `dim` element repeats with (`dimIndex`: `0-3`, `A,B,C`).
+Svd.indexes := proc(this: *Self, e: *Element) -> *[]*str {
+    a := this*.a;
+    out: List(*str) = .{ };
+    given := this.text(e, "dimIndex"&);
+    if given? => g: {
+        if g.index_of("-"&)? => dash: {
+            low := u64.parse(g[0..dash], 10);
+            high := u64.parse(g[dash + 1..], 10);
+            if low == .ok and high == .ok {
+                for i: in low.ok..high.ok + 1 {
+                    _ = out mut&.append(a, f"{i}".allocate(a).ok);
+                }
+                return out.elems;
+            }
+        }
+        rest := g;
+        while true {
+            cut := rest.index_of(","&)? orelse rest.len;
+            _ = out mut&.append(a, trim(rest[0..cut]));
+            if cut == rest.len {
+                break;
+            }
+            rest = rest[cut + 1..];
+        }
+        return out.elems;
+    }
+    dim := this.number(e, "dim"&)? orelse 0;
+    for i: in 0..dim {
+        _ = out mut&.append(a, f"{i}".allocate(a).ok);
+    }
+    return out.elems;
+};
+
+trim := proc(text: *str) -> *str {
+    start: usize = 0;
+    end := text.len;
+    while start < end and is_space(text[start]*) {
+        start += 1;
+    }
+    while end > start and is_space(text[end - 1]*) {
+        end -= 1;
+    }
+    return text[start..end];
+};
+
+// (lowest bit, width) of a field, in any of SVD's three ways.
+Bits := struct { lsb: u64, width: u64 };
+
+Svd.bits_of := proc(this: *Self, f: *Element) -> Bits {
+    if f.find("bitOffset"&) != null {
+        return Bits{ .lsb = this.number(f, "bitOffset"&)?, .width = this.number(f, "bitWidth"&, 1)? };
+    }
+    if f.find("lsb"&) != null {
+        lsb := this.number(f, "lsb"&)?;
+        return Bits{ .lsb = lsb, .width = this.number(f, "msb"&)? - lsb + 1 };
+    }
+    range := this.text(f, "bitRange"&)? orelse ""&;
+    colon := range.index_of(":"&);
+    if range.len >= 5 and range[0]* == '[' and range[range.len - 1]* == ']' and colon != null {
+        msb := u64.parse(range[1..colon?], 10);
+        lsb := u64.parse(range[colon? + 1..range.len - 1], 10);
+        if msb == .ok and lsb == .ok {
+            return Bits{ .lsb = lsb.ok, .width = msb.ok - lsb.ok + 1 };
+        }
+    }
+    die(f"field {this.text(f, "name"&)? orelse ""&}: no bitOffset, lsb or bitRange".allocate(this*.a).ok);
+    return Bits{ .lsb = 0, .width = 0 };
+};
+
+// ------------------------------------------------------------ writing the types
+
+// A register or cluster in a peripheral or cluster: its field there.
+Member := struct { name: *str, offset: u64, size: u64, nox_type: *str, alignment: u64, note: *str };
+
+// A size and reset value, inherited from the device down to each register.
+Defaults := struct { size: u64, reset: u64 };
+
+// A line of a struct: the field, then its note lined up.
+Row := struct { field: *str, note: *str };
+
+Field := struct { lsb: u64, width: u64, name: *str, note: *str };
+
+field_less := proc(x: Field, y: Field) -> bool {
+    if x.lsb != y.lsb {
+        return x.lsb < y.lsb;
+    }
+    if x.width != y.width {
+        return x.width < y.width;
+    }
+    order := x.name.order(y.name);
+    if order != .equal {
+        return order == .less;
+    }
+    return x.note.order(y.note) == .less;
+};
+
+member_less := proc(x: Member, y: Member) -> bool {
+    if x.offset != y.offset {
+        return x.offset < y.offset;
+    }
+    return x.size > y.size;
+};
+
+// The types of the registers, in the order they are needed.
+Writer := struct { svd: *Svd, lines: List(*str) = .{ }, types: List(*str) = .{ } };
+
+Writer.declare := proc(this: *mut Self, name: *str, lines: *[]*str) -> *str {
+    for t: in this*.types.elems {
+        if t*.eq(name) {
+            die(f"two types named {name}".allocate(this*.svd*.a).ok);
+        }
+    }
+    a := this*.svd*.a;
+    _ = this*.types mut&.append(a, name);
+    _ = this*.lines mut&.extend(a, lines);
+    _ = this*.lines mut&.append(a, ""&);
+    return name;
+};
+
+// Each row, its note at column `pad` (the longest field + 2).
+put_rows := proc(a: Allocator, lines: *mut List(*str), rows: *[]Row) {
+    pad: usize = 0;
+    for r: in rows {
+        pad = std.math.max(pad, r*.field.len + 2);
+    }
+    for r: in rows {
+        if r*.field.len == 0 {
+            _ = lines.append(a, f"    {r*.note}".allocate(a).ok);
+        } else if r*.note.len > 0 {
+            _ = lines.append(a, f"    {ljust(a, r*.field, pad)}{r*.note}".allocate(a).ok);
+        } else {
+            _ = lines.append(a, f"    {r*.field}".allocate(a).ok);
+        }
+    }
+};
+
+ljust := proc(a: Allocator, text: *str, width: usize) -> *str {
+    if text.len >= width {
+        return text;
+    }
+    out: List(u8) = .{ };
+    _ = out mut&.extend(a, text);
+    _ = out mut&.append_n(a, ' ', width - text.len);
+    return out.elems;
+};
+
+mask_of := proc(width: u64) -> u64 {
+    return u64.max if width >= 64 else (u64.from(1) << u6.truncate(width)) - 1;
+};
+
+shift := proc(x: u64, n: u64) -> u64 {
+    return 0 if n >= 64 else x >> u6.truncate(n);
+};
+
+shift_left := proc(x: u64, n: u64) -> u64 {
+    return 0 if n >= 64 else x << u6.truncate(n);
+};
+
+// The type of a register: a number, or a packed struct of its fields.
+Writer.fields := proc(this: *mut Self, owner: *str, reg: *Element, bits: u64, reset: u64) -> *str {
+    svd := this*.svd;
+    a := svd*.a;
+    found: List(Field) = .{ };
+    ones: u64 = 0;             // the bits a write of 1 changes (and a write of 0 leaves)
+    for f: in reg.iter(a, "field"&) {
+        b := svd.bits_of(f*);
+        name := svd.text(f*, "name"&)? orelse ""&;
+        step := svd.number(f*, "dimIncrement"&, 0)?;
+        names: List(*str) = .{ };
+        if name.contains("%s"&) {
+            for i: in svd.indexes(f*) {
+                _ = names mut&.append(a, replace(a, name, "%s"&, i*));
+            }
+        } else {
+            _ = names mut&.append(a, name);
+        }
+        writes := svd.text(f*, "modifiedWriteValues"&)? orelse (svd.text(reg, "modifiedWriteValues"&)? orelse ""&);
+        changes := false;
+        for w: in ONES {
+            changes = changes or w.eq(writes);
+        }
+        for n: in names.elems, k: in 0.. {
+            at := b.lsb + u64.from(k) * step;
+            _ = found mut&.append(a, Field{ .lsb = at, .width = b.width, .name = n*, .note = svd.about(f*) });
+            if changes {
+                ones |= shift_left(mask_of(b.width), at);
+            }
+        }
+    }
+    std.sort.sort_by(found.elems, field_less);
+    if found.elems.len == 0 or (found.elems.len == 1 and found.elems[0]*.lsb == 0 and found.elems[0]*.width == bits) {
+        return f"u{bits}".allocate(a).ok;
+    }
+    ones &= mask_of(bits);
+    lines: List(*str) = .{ };
+    if ones != 0 {
+        _ = lines mut&.append(a, f"{owner} := struct.packed.ones_clear(0x{ones#X}) \{".allocate(a).ok);
+    } else {
+        _ = lines mut&.append(a, f"{owner} := struct.packed \{".allocate(a).ok);
+    }
+    at: u64 = 0;
+    rows: List(Row) = .{ };
+    for f: in found.elems {
+        lsb := f*.lsb;
+        width := f*.width;
+        if lsb < at {
+            _ = rows mut&.append(a, Row{ .field = ""&, .note = f"// {f*.name} (bits {lsb}..{lsb + width - 1}) overlaps the field before: left out".allocate(a).ok });
+            continue;
+        }
+        if lsb > at {
+            _ = rows mut&.append(a, Row{ .field = reserved_bits(a, at, lsb - at, reset), .note = ""& });
+        }
+        value := shift(reset, lsb) & mask_of(width);
+        field := ""&;
+        if width == 1 {
+            field = f"{svd.ident(f*.name)}: bool = {value != 0},".allocate(a).ok;
+        } else {
+            field = f"{svd.ident(f*.name)}: u{width} = {value},".allocate(a).ok;
+        }
+        where := f"bit {lsb}".allocate(a).ok if width == 1 else f"bits {lsb}..{lsb + width - 1}".allocate(a).ok;
+        note := f"// {where}: {f*.note}".allocate(a).ok if f*.note.len > 0 else f"// {where}".allocate(a).ok;
+        _ = rows mut&.append(a, Row{ .field = field, .note = note });
+        at = lsb + width;
+    }
+    if at > bits {
+        die(f"{owner}: fields past bit {bits - 1}".allocate(a).ok);
+    }
+    if at < bits {
+        _ = rows mut&.append(a, Row{ .field = reserved_bits(a, at, bits - at, reset), .note = ""& });
+    }
+    put_rows(a, lines mut&, rows.elems);
+    _ = lines mut&.append(a, "};"&);
+    return this.declare(owner, lines.elems);
+};
+
+reserved_bits := proc(a: Allocator, lsb: u64, width: u64, reset: u64) -> *str {
+    value := shift(reset, lsb) & mask_of(width);
+    if width == 1 {
+        return f"_{lsb}: bool = {value != 0},".allocate(a).ok;
+    }
+    return f"_{lsb}: u{width} = {value},".allocate(a).ok;
+};
+
+replace := proc(a: Allocator, text: *str, from: *str, to: *str) -> *str {
+    out: List(u8) = .{ };
+    rest := text;
+    while rest.index_of(from)? => i: {
+        _ = out mut&.extend(a, rest[0..i]);
+        _ = out mut&.extend(a, to);
+        rest = rest[i + from.len..];
+    }
+    _ = out mut&.extend(a, rest);
+    return out.elems;
+};
+
+// A name without its `[%s]` or `%s`.
+plain_name := proc(a: Allocator, name: *str) -> *str {
+    return replace(a, replace(a, name, "[%s]"&, ""&), "%s"&, ""&);
+};
+
+// The registers and clusters of a peripheral or cluster.
+Writer.block := proc(this: *mut Self, owner: *str, parent: *Element, defaults: Defaults) -> *[]Member {
+    svd := this*.svd;
+    a := svd*.a;
+    members: List(Member) = .{ };
+    for child: in parent*.children {
+        e := child*;
+        is_register := e*.tag.eq("register"&);
+        if !is_register and !e*.tag.eq("cluster"&) {
+            continue;
+        }
+        here := Defaults{
+            .size = svd.number(e, "size"&, defaults.size)?,
+            .reset = svd.number(e, "resetValue"&, defaults.reset)?,
+        };
+        name := svd.text(e, "name"&)? orelse ""&;
+        offset := svd.number(e, "addressOffset"&, 0)?;
+        nox_type := ""&;
+        size: u64 = 0;
+        alignment: u64 = 1;
+        if is_register {
+            bits := here.size;
+            if bits != 8 and bits != 16 and bits != 32 and bits != 64 {
+                die(f"{owner}.{name}: a {bits}-bit register".allocate(a).ok);
+            }
+            nox_type = this.fields(type_name(a, [owner, plain_name(a, name)]&), e, bits, here.reset);
+            size = bits / 8;
+            alignment = size if nox_type.starts_with("u"&) else 1;
+        } else {
+            inner := type_name(a, [owner, plain_name(a, name)]&);
+            parts := this.block(inner, e, here);
+            stride := svd.number(e, "dimIncrement"&);
+            nox_type = this.structure(inner, parts, stride, null);
+            if stride? => s: {
+                size = s;
+            }
+            for m: in parts {
+                if stride == null {
+                    size = std.math.max(size, m*.offset + m*.size);
+                }
+                alignment = std.math.max(alignment, m*.alignment);
+            }
+        }
+        note := svd.about(e);
+        if svd.number(e, "dim"&) == null {
+            _ = members mut&.append(a, Member{ .name = name, .offset = offset, .size = size, .nox_type = nox_type, .alignment = alignment, .note = note });
+            continue;
+        }
+        names := svd.indexes(e);
+        step := svd.number(e, "dimIncrement"&)? orelse 0;
+        if name.ends_with("[%s]"&) and step == size {
+            array := f"[{names.len}]{nox_type}".allocate(a).ok;
+            _ = members mut&.append(a, Member{ .name = name[0..name.len - 4], .offset = offset, .size = size * u64.from(names.len), .nox_type = array, .alignment = alignment, .note = note });
+        } else {
+            for i: in names, k: in 0.. {
+                numbered := replace(a, replace(a, name, "[%s]"&, i*), "%s"&, i*);
+                _ = members mut&.append(a, Member{ .name = numbered, .offset = offset + u64.from(k) * step, .size = size, .nox_type = nox_type, .alignment = alignment, .note = note });
+            }
+        }
+    }
+    return members.elems;
+};
+
+// A `struct.ordered` of registers at their offsets (`prefix`: of the
+// types of registers sharing an address).
+Writer.structure := proc(this: *mut Self, owner: *str, given: *[]Member, size: ?u64, prefix: ?*str) -> *str {
+    svd := this*.svd;
+    a := svd*.a;
+    members := (List(Member).from(a, given)).ok.elems;
+    _ = std.sort.stable_sort_by(a, members, member_less);
+    groups: List(List(Member)) = .{ };
+    for m: in members {
+        if groups.elems.len > 0 {
+            last := groups.elems[groups.elems.len - 1];
+            first := last*.elems[0]*;
+            if m*.offset < first.offset + first.size {
+                if m*.offset != first.offset or m*.size != first.size {
+                    die(f"{owner}: {m*.name} overlaps {first.name} without being at its address".allocate(a).ok);
+                }
+                _ = last.append(a, m*);
+                continue;
+            }
+        }
+        group: List(Member) = .{ };
+        _ = group mut&.append(a, m*);
+        _ = groups mut&.append(a, group);
+    }
+    rows: List(Row) = .{ };
+    at: u64 = 0;
+    gaps: usize = 0;
+    for g: in groups.elems {
+        group := g*.elems;
+        m := group[0]*;
+        if m.offset > at {
+            _ = rows mut&.append(a, Row{ .field = f"_reserved{gaps}: [{m.offset - at}]u8,".allocate(a).ok, .note = ""& });
+            gaps += 1;
+        }
+        if m.offset % m.alignment != 0 {
+            die(f"{owner}.{m.name}: at offset {m.offset}, not a multiple of {m.alignment}".allocate(a).ok);
+        }
+        field := ""&;
+        names: List(*str) = .{ };
+        for each: in group {
+            _ = names mut&.append(a, each*.name);
+        }
+        if group.len == 1 {
+            field = f"{svd.ident(m.name)}: {m.nox_type},".allocate(a).ok;
+        } else {
+            parts: List(*str) = .{ };
+            _ = parts mut&.append(a, prefix? orelse owner);
+            _ = parts mut&.extend(a, names.elems);
+            shared := type_name(a, parts.elems);
+            lines: List(*str) = .{ };
+            _ = lines mut&.append(a, f"{shared} := union.raw \{".allocate(a).ok);
+            for each: in group {
+                _ = lines mut&.append(a, f"    {svd.ident(each*.name)}: {each*.nox_type},".allocate(a).ok);
+            }
+            _ = lines mut&.append(a, "};"&);
+            _ = this.declare(shared, lines.elems);
+            field = f"using {type_name(a, names.elems)}: {shared},".allocate(a).ok;
+        }
+        note := m.note;
+        if group.len > 1 {
+            note = join(a, notes_of(a, group), " / "&);
+        }
+        text: List(u8) = .{ };
+        _ = text mut&.extend(a, f"// 0x{m.offset#02X}".allocate(a).ok);
+        if group.len > 1 {
+            _ = text mut&.extend(a, f" {join(a, names.elems, " / "&)}".allocate(a).ok);
+        }
+        if note.len > 0 {
+            _ = text mut&.extend(a, f": {note}".allocate(a).ok);
+        }
+        _ = rows mut&.append(a, Row{ .field = field, .note = text.elems });
+        at = m.offset + m.size;
+    }
+    if size? => s: {
+        if s > at {
+            _ = rows mut&.append(a, Row{ .field = f"_reserved{gaps}: [{s - at}]u8,".allocate(a).ok, .note = ""& });
+        }
+    }
+    lines: List(*str) = .{ };
+    _ = lines mut&.append(a, f"{owner} := struct.ordered \{".allocate(a).ok);
+    put_rows(a, lines mut&, rows.elems);
+    _ = lines mut&.append(a, "};"&);
+    return this.declare(owner, lines.elems);
+};
+
+notes_of := proc(a: Allocator, group: *[]Member) -> *[]*str {
+    out: List(*str) = .{ };
+    for m: in group {
+        if m*.note.len > 0 {
+            _ = out mut&.append(a, m*.note);
+        }
+    }
+    return out.elems;
+};
+
+join := proc(a: Allocator, parts: *[]*str, between: *str) -> *str {
+    out: List(u8) = .{ };
+    for p: in parts, i: in 0.. {
+        if i > 0 {
+            _ = out mut&.extend(a, between);
+        }
+        _ = out mut&.extend(a, p*);
+    }
+    return out.elems;
+};
+
+// ------------------------------------------------------------ the package
+
+Peripherals := struct { lines: *[]*str, names: *[]*str };
+
+Block := struct { source: *str, nox_type: *str };
+
+// The lines declaring each peripheral and its registers' types, and the
+// names to export.
+peripherals := proc(svd: *Svd, root: *Element) -> Peripherals {
+    a := svd*.a;
+    w := Writer{ .svd = svd };
+    device := Defaults{ .size = svd.number(root, "size"&, 32)?, .reset = svd.number(root, "resetValue"&, 0)? };
+    all := root.iter(a, "peripheral"&);
+    blocks: List(Block) = .{ };
+    out: List(*str) = .{ };
+    names: List(*str) = .{ };
+    for item: in all {
+        p := item*;
+        name := svd.text(p, "name"&)? orelse ""&;
+        base := svd.number(p, "baseAddress"&)? orelse 0;
+        source := p;
+        if p.get("derivedFrom"&)? => derived: {
+            if p.find("registers"&) == null {
+                found: ?*Element = null;
+                for other: in all { // (the last of that name, as a dict keeps it)
+                    if (svd.text(other*, "name"&)? orelse ""&).eq(derived) {
+                        found = other*;
+                    }
+                }
+                if found == null {
+                    die(f"{name}: derived from {derived}, which isn't there".allocate(a).ok);
+                }
+                source = found?;
+            }
+        }
+        regs := source.find("registers"&)? orelse continue;
+        source_name := svd.text(source, "name"&)? orelse ""&;
+        block: ?*str = null;
+        for b: in blocks.elems {
+            if b*.source.eq(source_name) {
+                block = b*.nox_type;
+            }
+        }
+        if block == null {
+            defaults := Defaults{
+                .size = svd.number(source, "size"&, device.size)?,
+                .reset = svd.number(source, "resetValue"&, device.reset)?,
+            };
+            owner := type_name(a, [svd.text(source, "headerStructName"&)? orelse source_name]&);
+            members := w mut&.block(owner, regs, defaults);
+            made := w mut&.structure(f"{owner}_Registers".allocate(a).ok, members, null, owner);
+            _ = blocks mut&.append(a, Block{ .source = source_name, .nox_type = made });
+            block = made;
+        }
+        note := svd.about(p);
+        if note.len == 0 {
+            note = svd.about(source);
+        }
+        line := f"{svd.ident(name)} := (*mut volatile {block?}).from({hex_text(a, base)});".allocate(a).ok;
+        if note.len > 0 {
+            line = f"{line}  // {note}".allocate(a).ok;
+        }
+        _ = out mut&.append(a, line);
+        _ = names mut&.append(a, svd.ident(name));
+    }
+    if out.elems.len == 0 {
+        return Peripherals{ .lines = no_lines&, .names = no_lines& };
+    }
+    lines: List(*str) = .{ };
+    _ = lines mut&.append(a, "// The peripherals, each a pointer to its registers"&);
+    _ = lines mut&.extend(a, out.elems);
+    _ = lines mut&.append(a, ""&);
+    _ = lines mut&.extend(a, w.lines.elems);
+    _ = names mut&.extend(a, w.types.elems);
+    return Peripherals{ .lines = lines.elems, .names = names.elems };
+};
+
+no_lines: [0]*str = [];
+
+hex_text := proc(a: Allocator, n: u64) -> *str {
+    digits := f"{n#08X}".allocate(a).ok;
+    out: List(u8) = .{ };
+    _ = out mut&.extend(a, "0x"&);
+    for ch: in digits, i: in 0.. {
+        if i > 0 and i % 4 == 0 {
+            _ = out mut&.append(a, '_');
+        }
+        _ = out mut&.append(a, ch*);
+    }
+    return out.elems;
+};
+
+size_text := proc(a: Allocator, n: u64) -> *str {
+    if n >= 1 << 20 and n % (1 << 20) == 0 {
+        return f"{n >> 20} * 1024 * 1024".allocate(a).ok;
+    }
+    if n >= 1 << 10 and n % (1 << 10) == 0 {
+        return f"{n >> 10} * 1024".allocate(a).ok;
+    }
+    return f"{n}".allocate(a).ok;
+};
+
+Irq := struct { n: u64, name: *str, about: *str };
+
+irq_less := proc(x: Irq, y: Irq) -> bool {
+    return x.n < y.n;
+};
+
+base_name := proc(path: *str) -> *str {
+    i := path.len;
+    while i > 0 and path[i - 1]* != '/' and path[i - 1]* != '\\' {
+        i -= 1;
+    }
+    return path[i..];
+};
+
+// The text of the package.
+package := proc(svd: *Svd, svd_path: *str, root: *Element, memory: ?Memory) -> *str {
+    a := svd*.a;
+    file := base_name(svd_path);
+    stem := file[0..(file.index_of("."&)? orelse file.len)];
+    if file.len > 0 {
+        k := file.len;
+        while k > 0 { // (the last dot, as os.path.splitext)
+            k -= 1;
+            if file[k]* == '.' and k > 0 {
+                stem = file[0..k];
+                break;
+            }
+        }
+    }
+    device := svd.text(root, "name"&)? orelse stem;
+    cpu := svd.text(root, "cpu/name"&);
+    // IRQ number -> name and description: every peripheral's `<interrupt>`,
+    // the first name for a number listed twice
+    irqs: List(Irq) = .{ };
+    for p: in root.iter(a, "peripheral"&) {
+        for irq: in p*.find_all(a, "interrupt"&) {
+            name := svd.text(irq*, "name"&)? orelse continue;
+            value := svd.text(irq*, "value"&)? orelse continue;
+            n := int_any(value);
+            seen := false;
+            for old: in irqs.elems {
+                seen = seen or old*.n == n;
+            }
+            if !seen {
+                _ = irqs mut&.append(a, Irq{ .n = n, .name = name, .about = svd.about(irq*) });
+            }
+        }
+    }
+    clash: List(*str) = .{ };
+    for x: in irqs.elems, i: in 0.. {
+        twice := false;
+        for y: in irqs.elems, j: in 0.. {
+            twice = twice or (i != j and x*.name.eq(y*.name));
+        }
+        for c: in CORE {
+            twice = twice or x*.name.eq(c);
+        }
+        listed := false;
+        for c: in clash.elems {
+            listed = listed or c*.eq(x*.name);
+        }
+        if twice and !listed {
+            _ = clash mut&.append(a, x*.name);
+        }
+    }
+    if clash.elems.len > 0 {
+        std.sort.sort_by(clash.elems, proc(x: *str, y: *str) -> bool { return x.order(y) == .less });
+        die(f"{svd_path}: interrupt names used twice: {join(a, clash.elems, ", "&)}".allocate(a).ok);
+    }
+    registers := peripherals(svd, root);
+    std.sort.sort_by(irqs.elems, irq_less);
+    count: u64 = 0;
+    if irqs.elems.len > 0 {
+        count = irqs.elems[irqs.elems.len - 1]*.n + 1;
+    }
+    width: usize = 0;
+    for irq: in irqs.elems {
+        width = std.math.max(width, svd.ident(irq*.name).len);
+    }
+    for c: in CORE {
+        width = std.math.max(width, svd.ident(c).len);
+    }
+    out := common.Text{ .a = a };
+    about_cpu := f" ({cpu?})".allocate(a).ok if cpu != null else ""&;
+    out mut&.line(f"// The {device}{about_cpu}, written by tools/svd2nox.nox from");
+    out mut&.line(f"// {file}: its interrupts (the core's exceptions, then the");
+    out mut&.line(f"// chip's by number), which a root file exporting it as `chip` names in");
+    out mut&.line(f"// `options.interrupts` (lib/std/start/cortex_m.nox), and its registers.");
+    out mut&.line(f"export \{");
+    out mut&.line(f"    Interrupts,");
+    out mut&.line(f"    irq_count,");
+    out mut&.line(f"    irqs,");
+    if memory != null {
+        out mut&.line(f"    flash_origin,");
+        out mut&.line(f"    flash_size,");
+        out mut&.line(f"    ram_origin,");
+        out mut&.line(f"    ram_size,");
+    }
+    for n: in registers.names {
+        out mut&.line(f"    {n*},");
+    }
+    out mut&.line(f"\}");
+    out mut&.line(f"");
+    out mut&.line(f"Interrupts := struct \{");
+    for c: in CORE {
+        out mut&.line(f"    {svd.ident(c)}: ?*proc() = null,");
+    }
+    for irq: in irqs.elems {
+        field := f"    {svd.ident(irq*.name)}: ?*proc() = null,".allocate(a).ok;
+        note := f"IRQ {irq*.n}: {irq*.about}".allocate(a).ok if irq*.about.len > 0 else f"IRQ {irq*.n}".allocate(a).ok;
+        out mut&.line(f"{ljust(a, field, width + 25)}// {note}");
+    }
+    out mut&.line(f"\};");
+    out mut&.line(f"");
+    out mut&.line(f"irq_count := {count};");
+    out mut&.line(f"");
+    out mut&.line(f"// The handlers of IRQ 0, 1, ... (null: none set, or no interrupt there)");
+    out mut&.line(f"irqs := proc(set: Interrupts) -> [{count}]?*proc() \{");
+    out mut&.line(f"    return [");
+    next: usize = 0;
+    for n: in 0..count {
+        if next < irqs.elems.len and irqs.elems[next]*.n == n {
+            out mut&.line(f"        set.{svd.ident(irqs.elems[next]*.name)},");
+            next += 1;
+        } else {
+            out mut&.line(f"        null,");
+        }
+    }
+    out mut&.line(f"    ];");
+    out mut&.line(f"\};");
+    out mut&.line(f"");
+    if memory? => m: {
+        out mut&.line(f"// Where flash and RAM are (from the datasheet: SVD files don't say)");
+        out mut&.line(f"flash_origin := {hex_text(a, m.flash_origin)};");
+        out mut&.line(f"flash_size := {size_text(a, m.flash_size)};");
+        out mut&.line(f"ram_origin := {hex_text(a, m.ram_origin)};");
+        out mut&.line(f"ram_size := {size_text(a, m.ram_size)};");
+        out mut&.line(f"");
+    }
+    for line: in registers.lines {
+        out mut&.line(f"{line*}");
+    }
+    text := out&.text();
+    end := text.len;
+    while end > 0 and text[end - 1]* == '\n' {
+        end -= 1;
+    }
+    return f"{text[0..end]}\n".allocate(a).ok;
+};
+
+// The root element of an SVD file.
+read_svd := proc(s: std.Stream, a: Allocator, path: *str) -> *Element {
+    bytes := fs.read_file(s, a, path);
+    if bytes.err => e: {
+        die(f"{path}: {e.describe()}".allocate(a).ok);
+    }
+    parsed := xml.parse(a, bytes.ok);
+    if parsed.err => e: {
+        die(f"{path}: {e}".allocate(a).ok);
+    }
+    return parsed.ok;
+};
+
+// `0x08000000:512K` -> origin and size.
+region := proc(spec: *str) -> (u64, u64) {
+    colon := spec.index_of(":"&)? orelse spec.len;
+    origin := int_any(spec[0..colon]);
+    size := spec[(colon + 1 if colon < spec.len else colon)..];
+    scale: u64 = 1;
+    while size.len > 0 {
+        last := size[size.len - 1]* | 0x20;
+        if last == 'k' {
+            scale = 1 << 10;
+        } else if last == 'm' {
+            scale = 1 << 20;
+        } else {
+            break;
+        }
+        size = size[0..size.len - 1];
+    }
+    return (origin, int_any(size) * scale);
+};
+
+main := proc() -> Result(Error) {
+    arena := std.heap.ArenaAllocator.new(std.heap.allocator);
+    defer arena mut&.drop();
+    a := arena mut&.allocator();
+    s := std.Stream.blocking();
+    lexicon := try json.parse_value(a, LEXICON&);
+    svd := Svd{ .a = a, .reserved = common.strings(a, common.get(lexicon.value, "keywords"&)) };
+    args := os.args()[1..];
+    if common.has_flag("--check"&) {
+        try common.go_to_root(a, builtin.caller_location()&);
+        want := package(svd&, SAMPLE_SVD&, read_svd(s, a, SAMPLE_SVD&), SAMPLE_MEMORY);
+        have := try fs.read_file(s, a, SAMPLE_NOX&);
+        if !common.without_cr(a, have).eq(want) {
+            println(f"{SAMPLE_NOX} is not what tools/svd2nox.nox writes from {base_name(SAMPLE_SVD&)}");
+            os.exit(1);
+        }
+        return .ok;
+    }
+    if args.len == 0 or args[0]*.starts_with("-"&) {
+        for line: in USAGE {
+            println(f"{line}");
+        }
+        os.exit(2);
+    }
+    path := args[0]*;
+    out: ?*str = null;
+    flash: ?*str = null;
+    ram: ?*str = null;
+    i: usize = 1;
+    while i < args.len {
+        arg := args[i]*;
+        value: ?*str = args[i + 1]* if i + 1 < args.len else null;
+        if arg.eq("-o"&) {
+            out = value;
+            i += 1;
+        } else if arg.eq("--flash"&) {
+            flash = value;
+            i += 1;
+        } else if arg.eq("--ram"&) {
+            ram = value;
+            i += 1;
+        }
+        i += 1;
+    }
+    root := read_svd(s, a, path);
+    memory: ?Memory = null;
+    if flash != null or ram != null {
+        if flash == null or ram == null {
+            println("error: --flash and --ram go together");
+            os.exit(2);
+        }
+        (fo:, fs_:) = region(flash?);
+        (ro:, rs:) = region(ram?);
+        memory = Memory{ .flash_origin = fo, .flash_size = fs_, .ram_origin = ro, .ram_size = rs };
+    }
+    text := package(svd&, path, root, memory);
+    if out == null {
+        file := base_name(path);
+        stem := file;
+        k := file.len;
+        while k > 0 {
+            k -= 1;
+            if file[k]* == '.' and k > 0 {
+                stem = file[0..k];
+                break;
+            }
+        }
+        device := svd&.text(root, "name"&)? orelse stem;
+        lower := try a.alloc(u8, device.len);
+        for ch: in device, j: in 0.. {
+            lower[j]* = ch* | 0x20 if ch* >= 'A' and ch* <= 'Z' else ch*;
+        }
+        out = try f"{path[0..path.len - file.len]}{lower}.nox".allocate(a);
+    }
+    try fs.write_file(s, out?, text);
+    println(f"wrote {out?}");
+    return .ok;
+};

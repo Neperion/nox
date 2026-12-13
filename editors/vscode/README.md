@@ -85,12 +85,12 @@ Setups for Neovim, Helix, Zed and Kate are in
 ## Working on the extension
 
 In a checkout of Nox, install or update the extension from the
-repository root with `python tools/editors.py --install`, then run
+repository root with `bin/nox run tools/editors.nox -- --install`, then run
 **Developer: Reload Window**. The first install also copies
 `workspace-tasks.json` to the repository's `.vscode/tasks.json`
 (**nox: run file** is Ctrl+Shift+B). The keyword, type and escape lists
 in `syntaxes/nox.tmLanguage.json` are generated from `grammar/*.json` by
-`tools/editors.py`; the rest of the grammar is written by hand.
+`tools/editors.nox`; the rest of the grammar is written by hand.
 
 ## License
 

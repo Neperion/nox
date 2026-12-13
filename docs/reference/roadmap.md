@@ -49,7 +49,7 @@ Windows) builds `bin/nox` from the checked-in C of the compiler
 (`bootstrap/seed/`) with a C compiler alone, then from itself; systems
 without a seed start from the frozen Python compiler (archived as
 noxc, cloned as `bootstrap/noxc/`;
-`python bootstrap/build.py --from python`); stage 2 and stage 3 write
+`sh bootstrap/build.sh --from python`); stage 2 and stage 3 write
 identical C. The Python compiler still checks and builds `compiler/`, but
 gets no new features.
 
@@ -403,14 +403,24 @@ The redesigned middle: the larger part of the work.
   2026-12-10), so that building Nox needs only a C compiler;
   `sh bootstrap/build.sh` (`bootstrap\build.cmd`) builds `bin/nox` from
   the seed with a C compiler alone and then from itself
-  (`python bootstrap/build.py --from python` where there is no seed)
+  (`sh bootstrap/build.sh --from python` where there is no seed)
   ([`bootstrap/README.md`](../../bootstrap/README.md)).
 - [x] Editor support (`ide.py`, `semantic.py`, `lsp.py`) ported on top of
   phase 3: `nox lsp` (`compiler/names.nox`, `ide.nox`, `lsp.nox`; the
   check it shares with `nox check` is `compiler/diagnose.nox`, and the
   checker notes what each name stands for, `check.NameNote`). The VS
-  Code extension starts `bin/nox lsp`; `tests/ide/check.py` drives it
+  Code extension starts `bin/nox lsp`; `tests/ide/check.nox` drives it
   over JSON-RPC.
+- [x] No Python in the work on Nox (2026-12-13): the test suite is
+  `tests/run.nox` (the same cases as `tests/run.py`, run in parallel),
+  the tools of `tools/` (grammar, editors, Ryu tables, wide-integer cases,
+  Linux call numbers, SVD to chip packages, the Windows check) and the
+  language server's checks are Nox programs that write the same files
+  as their Python versions did, the seeds are written by
+  `bootstrap/seeds.nox`, the playground loop is `playground/play.nox`,
+  and the TLS test certificates come from OpenSSL scripts. Python is
+  left only for the frozen compiler (`build.sh --from python`) and gdb's
+  pretty printers (`lib/gdb/nox-gdb.py`: gdb's extension language).
 
 ## After self-hosting
 
@@ -512,7 +522,7 @@ The redesigned middle: the larger part of the work.
     Linux CPU (x86-64, x86, AArch64, Arm and RISC-V checked under QEMU).
     On it, `std.os.linux` (`lib/std/os/linux.nox`): each CPU's call
     numbers (`lib/std/os/linux_syscalls.nox`, written by
-    `tools/gen_linux_syscalls.py` from the kernel's headers), its
+    `tools/gen_linux_syscalls.nox` from the kernel's headers), its
     constants and structures, a procedure per call; std's files,
     directories (`getdents64`), `stat` (`statx`), processes (`clone` and
     `execve`, with its own `PATH` search), pipes, sockets, `poll`,
@@ -651,7 +661,7 @@ The redesigned middle: the larger part of the work.
     in `options.interrupts` (the Cortex-M vector table built in Nox at
     compile time, a misspelled name a compile error); the chip's own interrupts from a
     chip package the root exports as `chip`, written from SVD by
-    `tools/svd2nox.py`; the linker script written from the chip
+    `tools/svd2nox.nox`; the linker script written from the chip
     package's memory or `options.memory` when `-T` names none; a
     flash and RAM line after each build for a chip and `nox size` (what
     takes the room, by procedure and global); string literals kept in
@@ -743,6 +753,17 @@ The redesigned middle: the larger part of the work.
   short list of C functions that wait; a lock held across a wait;
   `Stream.blocking()`), which found `process.run` joining threads that
   used an `Evented` stream (a deadlock; now tasks of the Stream).
+  Done 2026-12-13 (the release audit's find): where the system has no
+  room for another stack (about 32,000 on Linux: each stack and its guard
+  page take two of the 65,530 mappings `vm.max_map_count` allows),
+  `async` runs the task in place and `concur` fails with
+  `.system_resources` (`async` panicked); a finished fiber keeps its
+  stack for the next task (up to 1,024): starting one costs 0.1 to 0.3 µs
+  instead of 3 to 5 µs. Decided 2026-12-13: the guard pages and that cap
+  stay for the release (Linux users can raise `vm.max_map_count`); more
+  tasks at once would need stacks without a guard page each and a stack
+  check in the code instead, looked at again after the release if a real
+  program needs it.
 - **Safety**: shrink the uncaught list of the [safety catalogue](safety.md) (section 6 has
   the plan per hole: `noxc audit` listing every unsafe site (done),
   "free makes it undefined" across procedures (done), a worst-case stack
@@ -820,7 +841,7 @@ The redesigned middle: the larger part of the work.
       and `i128` are two 64-bit halves (prelude.c, `NOX_SOFT_128` forces
       them anywhere) and the generated C writes every operation on them
       as the prelude's, so they exist on every target; tested with
-      `gcc -m32` and against Python's integers (tools/gen_wide_test.py),
+      `gcc -m32` and against values computed separately (tools/gen_wide_test.nox),
       and the whole suite passes with the halves forced on x86-64.
     - A debugger shows the C: procedures as `f_<name>`, locals with a `_N`
       suffix, slices and optionals as C structs; only the lines are Nox's
