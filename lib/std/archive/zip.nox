@@ -1,0 +1,216 @@
+// ZIP archives (with ZIP64), read in memory: members stored or
+// compressed with DEFLATE.
+//
+//   archive := try zip.open(bytes);
+//   it := archive.iterator();
+//   while (try it mut&.next())? => entry: {
+//       contents := try archive.extract(a, entry);   // checked against its CRC-32
+//       defer a.free(contents);
+//   }
+//
+// Names point into `bytes`; `extract` allocates the contents (a stored
+// member's bytes are also `archive.stored(entry)`, without a copy).
+std := import("../../std.nox");
+using std.prelude;
+shared := import("shared.nox");
+flate := import("../compress/flate.nox");
+checksum := import("../compress/checksum.nox");
+
+export { Archive, Iterator, Entry, open }
+
+Error := shared.Error;
+Kind := shared.Kind;
+Allocator := std.mem.Allocator;
+
+Archive := struct {
+    bytes: *[]u8,
+    directory: usize,           // where the central directory starts
+    count: u64,
+};
+
+Entry := struct {
+    name: *str,
+    kind: Kind,                 // file, directory, symlink (Unix modes)
+    mode: u32,                  // the Unix permission bits, 0 when none were kept
+    method: u16,                // 0 stored, 8 DEFLATE
+    size: u64,
+    compressed: u64,
+    crc: u32,
+    data_at: usize,             // where its compressed bytes start
+};
+
+Iterator := struct { archive: *Archive, at: usize, left: u64 };
+
+le16 := proc(b: *[]u8, at: usize) -> u16 {
+    return u16.from(b[at]*) | u16.from(b[at + 1]*) << 8;
+};
+
+le32 := proc(b: *[]u8, at: usize) -> u32 {
+    return u32.from(b[at]*) | u32.from(b[at + 1]*) << 8 | u32.from(b[at + 2]*) << 16 | u32.from(b[at + 3]*) << 24;
+};
+
+le64 := proc(b: *[]u8, at: usize) -> u64 {
+    return u64.from(le32(b, at)) | u64.from(le32(b, at + 4)) << 32;
+};
+
+// Finds the central directory from the end record (and ZIP64's).
+open := proc(bytes: *[]u8) -> Result(Error, Archive) {
+    if bytes.len < 22 {
+        return .{ .err = .truncated };
+    }
+    // the end record: 22 bytes and a comment of up to 65535
+    end: ?usize = null;
+    i := bytes.len - 22;
+    lowest := bytes.len - 22 - (65535 if bytes.len - 22 > 65535 else bytes.len - 22);
+    while true {
+        if le32(bytes, i) == 0x06054b50 and i + 22 + usize.from(le16(bytes, i + 20)) == bytes.len {
+            end = i;
+            break;
+        }
+        if i == lowest {
+            break;
+        }
+        i -= 1;
+    }
+    e := end? orelse return .{ .err = .corrupt };
+    count := u64.from(le16(bytes, e + 10));
+    offset := u64.from(le32(bytes, e + 16));
+    if (count == 0xffff or offset == 0xffffffff) and e >= 20 and le32(bytes, e - 20) == 0x07064b50 {
+        z := le64(bytes, e - 20 + 8);
+        if z > u64.from(bytes.len) - 56 or le32(bytes, usize.from(z)) != 0x06064b50 {
+            return .{ .err = .corrupt };
+        }
+        count = le64(bytes, usize.from(z) + 32);
+        offset = le64(bytes, usize.from(z) + 48);
+    }
+    if offset > u64.from(bytes.len) {
+        return .{ .err = .corrupt };
+    }
+    return Archive{ .bytes = bytes, .directory = usize.from(offset), .count = count };
+};
+
+Archive.iterator := proc(this: *Self) -> Iterator {
+    return .{ .archive = this, .at = this*.directory, .left = this*.count };
+};
+
+Iterator.next := proc(this: *mut Self) -> Result(Error, ?Entry) {
+    if this*.left == 0 {
+        return null;
+    }
+    b := this*.archive*.bytes;
+    at := this*.at;
+    if at + 46 > b.len or le32(b, at) != 0x02014b50 {
+        return .{ .err = .corrupt };
+    }
+    flags := le16(b, at + 8);
+    method := le16(b, at + 10);
+    crc := le32(b, at + 16);
+    compressed := u64.from(le32(b, at + 20));
+    size := u64.from(le32(b, at + 24));
+    name_len := usize.from(le16(b, at + 28));
+    extra_len := usize.from(le16(b, at + 30));
+    comment_len := usize.from(le16(b, at + 32));
+    made_by := le16(b, at + 4) >> 8;
+    attributes := le32(b, at + 38);
+    local := u64.from(le32(b, at + 42));
+    end := at + 46 + name_len + extra_len + comment_len;
+    if end > b.len {
+        return .{ .err = .truncated };
+    }
+    name := b[at + 46..at + 46 + name_len];
+    // ZIP64: the full values of those written as 0xffffffff, in order
+    extra := b[at + 46 + name_len..at + 46 + name_len + extra_len];
+    while extra.len >= 4 {
+        id := le16(extra, 0);
+        len := usize.from(le16(extra, 2));
+        if 4 + len > extra.len {
+            break;
+        }
+        if id == 0x0001 {
+            field := extra[4..4 + len];
+            k: usize = 0;
+            if size == 0xffffffff and k + 8 <= field.len {
+                size = le64(field, k);
+                k += 8;
+            }
+            if compressed == 0xffffffff and k + 8 <= field.len {
+                compressed = le64(field, k);
+                k += 8;
+            }
+            if local == 0xffffffff and k + 8 <= field.len {
+                local = le64(field, k);
+            }
+        }
+        extra = extra[4 + len..];
+    }
+    this*.at = end;
+    this*.left -= 1;
+    if flags & 1 != 0 {
+        return .{ .err = .unsupported };        // encrypted
+    }
+    // the local header: its own name and extra lengths
+    if local + 30 > u64.from(b.len) or le32(b, usize.from(local)) != 0x04034b50 {
+        return .{ .err = .corrupt };
+    }
+    l := usize.from(local);
+    data_at := l + 30 + usize.from(le16(b, l + 26)) + usize.from(le16(b, l + 28));
+    if u64.from(data_at) + compressed > u64.from(b.len) {
+        return .{ .err = .truncated };
+    }
+    kind: Kind = .file;
+    mode: u32 = 0;
+    if made_by == 3 {
+        // Unix: the mode in the high half
+        unix := attributes >> 16;
+        mode = unix & 0o7777;
+        switch unix & 0o170000 {
+            0o040000 do { kind = .directory }
+            0o120000 do { kind = .symlink }
+            0o100000, 0 do { }
+            else { kind = .other }
+        }
+    }
+    if name.len > 0 and name[name.len - 1]* == '/' {
+        kind = .directory;
+    }
+    return Entry{ .name = name, .kind = kind, .mode = mode, .method = method, .size = size, .compressed = compressed, .crc = crc, .data_at = data_at };
+};
+
+// A stored member's bytes, inside the archive (null for a compressed one).
+Archive.stored := proc(this: *Self, e: Entry) -> ?*[]u8 {
+    if e.method != 0 {
+        return null;
+    }
+    return this*.bytes[e.data_at..e.data_at + usize.from(e.compressed)];
+};
+
+// A member's contents, in memory from `a`, checked against its CRC-32.
+Archive.extract := proc(this: *Self, a: Allocator, e: Entry) -> Result(Error, *mut []u8) {
+    raw := this*.bytes[e.data_at..e.data_at + usize.from(e.compressed)];
+    out := try inflate(a, e.method, raw);
+    c: checksum.Crc32 = .{ };
+    c mut&.update(out);
+    if u64.from(out.len) != e.size or c&.value() != e.crc {
+        a.free(out);
+        return .{ .err = .checksum };
+    }
+    return out;
+};
+
+// The bytes of an entry stored (`method` 0) or deflated (8), in memory from `a`.
+inflate := proc(a: Allocator, method: u16, raw: *[]u8) -> Result(Error, *mut []u8) {
+    switch method {
+        0 do {
+            out := try a.alloc(u8, raw.len);
+            std.mem.copy(out, raw);
+            return out;
+        }
+        8 do {
+            switch flate.decompress(a, raw) {
+                .ok => bytes: do { return bytes }
+                .err => problem: do { return Error{ .compress = problem } }
+            }
+        }
+        else { return .{ .err = .unsupported } }
+    }
+};

@@ -1,0 +1,1038 @@
+// `Stream`: how a program waits for the outside world (after Zig's `Io`).
+// Everything that waits takes one: files, directories, processes, the
+// network, sleeping and clocks. The code doing the work doesn't decide how
+// waiting happens; whoever creates the Stream does:
+//
+//   s := Stream.blocking();                // everything in this thread, one thing at a time
+//
+//   pool := stream.Threaded.new(a);       // tasks on OS threads
+//   defer pool mut&.drop();
+//   s := pool mut&.stream();
+//
+// Then, with any of them:
+//
+//   f := s.async(fetch, (s, "a.txt"&));    // may start fetch(...) elsewhere
+//   g := s.async(fetch, (s, "b.txt"&));
+//   a_size := f mut&.await(s);             // its result, once it has finished
+//   b_size := g mut&.await(s);
+//
+// `async` says "this may run at the same time": with `blocking()` it simply
+// runs then and there, so the same code is correct both ways. `concur`
+// says "this must run at the same time" (a server's accept loop next to its
+// clients): it fails with `.unavailable` where that's impossible. Every
+// future is awaited or canceled exactly once. `f mut&.cancel(s)` asks the
+// task to stop (its `s.sleep` returns `.canceled`, and `s.canceled()`
+// becomes true for it to check), then waits for it.
+//
+// Waiting for something another task, a thread or the host sets (a GPU's
+// answer, a page's promise): with `done: atomic.Value(u32)`,
+// `s.wait_while(done&, 0, null)` waits while it is still 0, until whoever
+// sets it calls `s.wake(done&, 1)`.
+//
+// A Stream is two words (`ctx`, `vtable`), passed by value. Its vtable has
+// defaults for every operation (the OS's blocking calls), so an
+// implementation sets only what it changes.
+
+export {
+    Stream,
+    VTable,
+    Task,
+    Future,
+    Clock,
+    Canceled,
+    ConcurError,
+    Threaded,
+    Evented,
+    Group,
+}
+
+std := import("../std.nox");
+builtin := import("builtin");
+mem := import("mem.nox");
+atomic := import("atomic.nox");
+thread := import("thread.nox");
+libc := import("libc.nox");
+linux := import("os/linux.nox");
+os := import("os.nox");
+wasm := import("wasm.nox");
+List := import("list.nox").List;
+Evented := import("stream/evented.nox").Evented;
+c := import("c");
+
+Result := std.Result;
+Allocator := mem.Allocator;
+
+Stream := struct {
+    ctx: usize,
+    vtable: *VTable,
+};
+
+// Which clock `s.now(clock)` reads: the wall clock (since 1970-01-01 UTC;
+// it can jump) or one that never goes back (for durations).
+Clock := union { real:, monotonic: };
+
+// The task was asked to stop (`future.cancel(s)`).
+Canceled := union { canceled: };
+
+ConcurError := union {
+    unavailable:,                // this Stream runs one thing at a time
+    system_resources:,           // no thread could be started
+};
+
+// What the error means, in a few words: `e.describe()`.
+Canceled.describe := proc(self: Self) -> *str {
+    switch self {
+        .canceled do { return "canceled"& }
+    }
+};
+
+// What the error means, in a few words: `e.describe()`.
+ConcurError.describe := proc(self: Self) -> *str {
+    switch self {
+        .unavailable do { return "this Stream runs one thing at a time"& }
+        .system_resources do { return "no thread could be started"& }
+    }
+};
+
+// The start of every task's memory: what the implementation needs to run
+// it. `start(task)` runs it to the end.
+Task := struct {
+    start: *proc(task: *mut Task),
+    thread: ?thread.Thread = null,                  // its own thread (`concur` on `Threaded`)
+    cancel: atomic.Value(bool) = .{ .raw = false },
+    done: atomic.Value(bool) = .{ .raw = false },   // set when `start` has returned
+    next: ?*mut Task = null,                        // in a queue of the implementation's
+    sibling: ?*mut Task = null,                     // in a `Group`
+    size: usize = 0,                                // of its memory, to free it
+    alignment: usize = 1,
+};
+
+VTable := struct {
+    // Memory for a task, or null to run it in place (no concurrency here).
+    alloc: *proc(ctx: usize, size: usize, alignment: usize) -> ?[*mut]u8 = no_alloc&,
+    free: *proc(ctx: usize, memory: *mut []u8, alignment: usize) = no_free&,
+    // Starts a task: true if it runs elsewhere (wait with `await`), false
+    // if it already ran. With `concurrent`, it must run elsewhere.
+    start: *proc(ctx: usize, task: *mut Task, concurrent: bool) -> Result(ConcurError, bool) = run_here&,
+    // Waits for a task `start` sent elsewhere.
+    await: *proc(ctx: usize, task: *mut Task) = no_await&,
+    // Whether a task has finished (`future.wait_for(s, ns)` asks it).
+    done: *proc(ctx: usize, task: *mut Task) -> bool = task_done&,
+    // Whether the running task was asked to stop.
+    canceled: *proc(ctx: usize) -> bool = never_canceled&,
+    sleep: *proc(ctx: usize, ns: u64) -> Result(Canceled) = sleep_blocking&,
+    now: *proc(ctx: usize, clock: Clock) -> i64 = now_blocking&,
+    // Waits while `word*` is `expected` (`Stream.wait_while`), and wakes
+    // whoever waits on `word` (`Stream.wake`).
+    wait_while: *proc(ctx: usize, word: *atomic.Value(u32), expected: u32, ns: ?u64) -> Result(Canceled) = wait_while_blocking&,
+    wake: *proc(ctx: usize, word: *atomic.Value(u32), count: u32) = wake_blocking&,
+    // Files and directories (std/fs.nox), by the OS's handles.
+    file_open: *proc(ctx: usize, path: *str, options: os.OpenOptions) -> Result(os.Error, os.Handle) = file_open&,
+    file_close: *proc(ctx: usize, h: os.Handle) = file_close&,
+    file_read: *proc(ctx: usize, h: os.Handle, buffer: *mut []u8) -> Result(os.Error, usize) = file_read&,
+    // until `h` has something to read, at most `ns` (null: no limit); false if they passed
+    file_wait_readable: *proc(ctx: usize, h: os.Handle, ns: ?u64) -> Result(os.Error, bool) = file_wait_readable&,
+    file_write: *proc(ctx: usize, h: os.Handle, bytes: *[]u8) -> Result(os.Error, usize) = file_write&,
+    file_seek: *proc(ctx: usize, h: os.Handle, offset: i64, whence: os.Whence) -> Result(os.Error, u64) = file_seek&,
+    stat: *proc(ctx: usize, path: *str) -> Result(os.Error, os.Stat) = stat&,
+    dir_open: *proc(ctx: usize, path: *str) -> Result(os.Error, os.Dir) = dir_open&,
+    dir_next: *proc(ctx: usize, d: *mut os.Dir) -> Result(os.Error, ?os.DirEntry) = dir_next&,
+    dir_close: *proc(ctx: usize, d: *mut os.Dir) = dir_close&,
+    make_dir: *proc(ctx: usize, path: *str) -> Result(os.Error) = make_dir&,
+    delete_file: *proc(ctx: usize, path: *str) -> Result(os.Error) = delete_file&,
+    delete_dir: *proc(ctx: usize, path: *str) -> Result(os.Error) = delete_dir&,
+    rename: *proc(ctx: usize, from: *str, to: *str) -> Result(os.Error) = rename&,
+    // Processes (std/process.nox).
+    process_spawn: *proc(ctx: usize, a: Allocator, argv: *[]*str, options: os.SpawnOptions) -> Result(os.Error, os.Child) = process_spawn&,
+    process_wait: *proc(ctx: usize, child: os.Child) -> Result(os.Error, os.Term) = process_wait&,
+    // The network (std/net.nox).
+    net_resolve: *proc(ctx: usize, a: Allocator, host: *str, port: u16) -> Result(os.Error, *mut []os.Address) = net_resolve&,
+    net_connect: *proc(ctx: usize, address: os.Address) -> Result(os.Error, os.Socket) = net_connect&,
+    net_listen: *proc(ctx: usize, address: os.Address, backlog: u32, reuse_address: bool) -> Result(os.Error, os.Socket) = net_listen&,
+    net_accept: *proc(ctx: usize, listener: os.Socket) -> Result(os.Error, os.Accepted) = net_accept&,
+    net_address: *proc(ctx: usize, socket: os.Socket) -> Result(os.Error, os.Address) = net_address&,
+    net_receive: *proc(ctx: usize, socket: os.Socket, buffer: *mut []u8) -> Result(os.Error, usize) = net_receive&,
+    net_send: *proc(ctx: usize, socket: os.Socket, bytes: *[]u8) -> Result(os.Error, usize) = net_send&,
+    net_close: *proc(ctx: usize, socket: os.Socket) = net_close&,
+    net_shutdown: *proc(ctx: usize, socket: os.Socket, how: os.Shutdown) -> Result(os.Error) = net_shutdown&,
+    net_udp_bind: *proc(ctx: usize, address: os.Address) -> Result(os.Error, os.Socket) = net_udp_bind&,
+    net_send_to: *proc(ctx: usize, socket: os.Socket, bytes: *[]u8, to: os.Address) -> Result(os.Error, usize) = net_send_to&,
+    net_receive_from: *proc(ctx: usize, socket: os.Socket, buffer: *mut []u8) -> Result(os.Error, os.Received) = net_receive_from&,
+};
+
+blocking_vtable := VTable{ };
+
+// Everything in the calling thread: `async` runs the task right away,
+// `concur` fails, and waiting blocks.
+Stream.blocking := proc() -> Self {
+    return .{ .ctx = 0, .vtable = blocking_vtable& };
+};
+
+// Whether the task this runs in was asked to stop: long loops check it.
+Stream.canceled := proc(self: Self) -> bool {
+    return self.vtable*.canceled*(self.ctx);
+};
+
+// Waits at least `ns` nanoseconds; `.canceled` if the task is canceled.
+Stream.sleep := proc(self: Self, ns: u64) -> Result(Canceled) {
+    return self.vtable*.sleep*(self.ctx, ns);
+};
+
+// Nanoseconds on a clock: since 1970-01-01 UTC for `.real`.
+Stream.now := proc(self: Self, clock: Clock) -> i64 {
+    return self.vtable*.now*(self.ctx, clock);
+};
+
+// Waits while `word*` holds `expected`: until another task, a thread or
+// the host changes it and calls `wake(word, n)`, or `ns` nanoseconds have
+// passed (null: no limit). It can also return early for no reason, so
+// wait in a loop that checks what it waits for:
+//
+//   while done&.load(.acquire) == 0 {     // done: atomic.Value(u32)
+//       try s.wait_while(done&, 0, null);
+//   }
+//
+// `.canceled` if the task is canceled. Zig's `Io.futexWait`: blocking, a
+// futex on Linux; on a page (wasm32-freestanding), the program suspends
+// until the host wakes it (JSPI: nox.js's `suspending` exports), and the
+// page runs meanwhile.
+Stream.wait_while := proc(self: Self, word: *atomic.Value(u32), expected: u32, ns: ?u64) -> Result(Canceled) {
+    return self.vtable*.wait_while*(self.ctx, word, expected, ns);
+};
+
+// Wakes at most `count` of those waiting on `word` (`wait_while`), after
+// it was changed.
+Stream.wake := proc(self: Self, word: *atomic.Value(u32), count: u32) {
+    self.vtable*.wake*(self.ctx, word, count);
+};
+
+// ------------------------------------------------------------ futures
+
+// The result of a task, once it has finished (`await`). It is null until
+// then: a result left undefined could hold any bits, and a `bool` or a
+// union holding them inside `Result(ConcurError, Future(R))` reads as the
+// error (their spare bit patterns are its tag).
+Future := proc(R: type) -> type {
+    return struct { task: ?*mut Task, result: ?R = null, size: usize, alignment: usize };
+};
+
+// Where the result sits in a task's memory (the same start as `Job`).
+Done := proc(R: type) -> type {
+    return struct.ordered { task: Task, result: R };
+};
+
+with A: type {
+    // Starts `f(args...)`, maybe at the same time as what follows (see the
+    // top of this file): `s.async(f, (x, y))`. `args` is copied.
+    Stream.async := proc(self: Self, f: compl, args: A) -> Future(f.type.return_type) {
+        return begin(self, f, args, false).ok;
+    };
+
+    // The same, but it must run at the same time as what follows:
+    // `.unavailable` where it can't (`Stream.blocking()`).
+    Stream.concur := proc(self: Self, f: compl, args: A) -> Result(ConcurError, Future(f.type.return_type)) {
+        return begin(self, f, args, true);
+    };
+
+    begin := proc(s: Stream, f: compl, args: A, concurrent: bool) -> Result(ConcurError, Future(f.type.return_type)) {
+        R := f.type.return_type;
+        Job := struct.ordered { task: Task, result: R, args: A };
+        out: Future(R);
+        out.task = null;
+        out.result = null;
+        out.size = Job.size;
+        out.alignment = Job.align;
+        got := s.vtable*.alloc*(s.ctx, Job.size, Job.align);
+        if got == null { // no concurrency here: run it now
+            if concurrent {
+                return .unavailable;
+            }
+            if R == () {
+                builtin.call(f, args);
+            } else {
+                out.result = builtin.call(f, args);
+            }
+            return out;
+        }
+        memory := got?;
+        start := proc(t: *mut Task) {
+            job := (*mut Job).from(t);
+            if R == () {
+                builtin.call(f, job*.args);
+            } else {
+                job*.result = builtin.call(f, job*.args);
+            }
+        };
+        job := (*mut Job).from(memory);
+        job*.task = .{ .start = start&, .size = Job.size, .alignment = Job.align };
+        job*.args = args;
+        elsewhere := s.vtable*.start*(s.ctx, job*.task mut&, concurrent);
+        if elsewhere.err => e: {
+            s.vtable*.free*(s.ctx, memory[0..Job.size], Job.align);
+            return .{ .err = e };
+        }
+        out.task = job*.task mut&;
+        return out;
+    };
+}
+
+with R: type {
+    // Waits for the task to finish and gives its result.
+    Future(R).await := proc(this: *mut Self, s: Stream) -> R {
+        if this*.task? => t: {
+            s.vtable*.await*(s.ctx, t);
+            if R != () {
+                this*.result = (*mut Done(R)).from(t)*.result;
+            }
+            s.vtable*.free*(s.ctx, ([*mut]u8).from(t)[0..this*.size], this*.alignment);
+            this*.task = null;
+        }
+        if R == () {
+            return;
+        } else {
+            return this*.result?;
+        }
+    };
+
+    // Whether the task has finished (its result is ready for `await`).
+    Future(R).is_done := proc(this: *Self, s: Stream) -> bool {
+        t := this*.task? orelse return true;
+        return s.vtable*.done*(s.ctx, t);
+    };
+
+    // Waits at most `ns` nanoseconds: the result if the task finished by
+    // then (awaited), else null, the task still running (await or cancel
+    // it later). A timeout is `f mut&.wait_for(s, ns) orelse f mut&.cancel(s)`.
+    Future(R).wait_for := proc(this: *mut Self, s: Stream, ns: u64) -> ?R {
+        deadline := s.now(.monotonic) + i64.from(ns);
+        while !this.is_done(s) {
+            if s.now(.monotonic) >= deadline {
+                return null;
+            }
+            if s.sleep(500_000) == .err { // canceled itself: give up waiting
+                return null;
+            }
+        }
+        return this.await(s);
+    };
+
+    // Asks the task to stop, then waits for it, as `await`.
+    Future(R).cancel := proc(this: *mut Self, s: Stream) -> R {
+        if this*.task? => t: {
+            t*.cancel mut&.store(true, .release);
+        }
+        if R == () {
+            this.await(s);
+        } else {
+            return this.await(s);
+        }
+    };
+}
+
+// ------------------------------------------------------------ select
+
+with F: type {
+    // Waits for the first of several futures to finish: `futures` is a
+    // tuple of pointers to them (`s.select((a mut&, b mut&))`), the result
+    // the index of one that has. Await or cancel each of them afterwards.
+    Stream.select := proc(self: Self, futures: F) -> usize {
+        while true {
+            for f: in F.fields {
+                if f.get(futures).is_done(self) {
+                    return f.index;
+                }
+            }
+            _ = self.sleep(200_000);
+        }
+    };
+}
+
+// ------------------------------------------------------------ blocking defaults
+
+no_alloc := proc(ctx: usize, size: usize, alignment: usize) -> ?[*mut]u8 {
+    return null;
+};
+
+no_free := proc(ctx: usize, memory: *mut []u8, alignment: usize) { };
+
+run_here := proc(ctx: usize, task: *mut Task, concurrent: bool) -> Result(ConcurError, bool) {
+    if concurrent {
+        return .unavailable;
+    }
+    task*.start*(task);
+    task*.done mut&.store(true, .release);
+    return false;
+};
+
+no_await := proc(ctx: usize, task: *mut Task) { };
+
+task_done := proc(ctx: usize, task: *mut Task) -> bool {
+    return task*.done&.load(.acquire);
+};
+
+never_canceled := proc(ctx: usize) -> bool {
+    return false;
+};
+
+sleep_blocking := proc(ctx: usize, ns: u64) -> Result(Canceled) {
+    if wasm.is_target {
+        if wasm.can_suspend() {
+            _ = wasm.wait(0, 0, f64.from(ns) / 1_000_000.0);   // the page runs meanwhile
+        } else {
+            // no way to wait: watch the host's clock (the page doesn't
+            // draw meanwhile)
+            end := wasm.now(false) + i64.from(ns);
+            while wasm.now(false) < end { }
+        }
+    } else if builtin.target.os == .linux {
+        request := linux.Timespec{ .seconds = i64.from(ns / 1_000_000_000), .nanoseconds = i64.from(ns % 1_000_000_000) };
+        left := request;
+        while linux.error_of(linux.clock_nanosleep(linux.CLOCK_MONOTONIC, 0, request&, left mut&)) != null {
+            request = left;                     // (woken by a signal: the rest)
+        }
+    } else if windows {
+        windows_sleep(ns);
+    } else {
+        t := libc.Timespec{
+            .seconds = libc.Time.from(ns / 1_000_000_000),
+            .nanoseconds = c.long.from(ns % 1_000_000_000),
+        };
+        while libc.nanosleep(t&, t mut&) != 0 { }
+    }
+    return .ok;
+};
+
+file_open := proc(ctx: usize, path: *str, options: os.OpenOptions) -> Result(os.Error, os.Handle) {
+    if os.has_files {
+        return os.open(path, options);
+    }
+    return .unsupported;
+};
+
+file_close := proc(ctx: usize, h: os.Handle) {
+    if os.has_files {
+        os.close(h);
+    }
+};
+
+file_read := proc(ctx: usize, h: os.Handle, buffer: *mut []u8) -> Result(os.Error, usize) {
+    if os.has_files {
+        return os.read(h, buffer);
+    }
+    return .unsupported;
+};
+
+file_wait_readable := proc(ctx: usize, h: os.Handle, ns: ?u64) -> Result(os.Error, bool) {
+    if !os.has_files or wasm.is_target {
+        return .unsupported;
+    }
+    ms: i32 = -1;
+    if ns? => n: {
+        ms = i32.truncate(std.math.min((n + 999_999) / 1_000_000, 0x7fff_ffff));
+    }
+    return os.file_ready(h, ms);
+};
+
+file_write := proc(ctx: usize, h: os.Handle, bytes: *[]u8) -> Result(os.Error, usize) {
+    if os.has_files {
+        return os.write(h, bytes);
+    }
+    return .unsupported;
+};
+
+file_seek := proc(ctx: usize, h: os.Handle, offset: i64, whence: os.Whence) -> Result(os.Error, u64) {
+    if os.has_files {
+        return os.seek(h, offset, whence);
+    }
+    return .unsupported;
+};
+
+stat := proc(ctx: usize, path: *str) -> Result(os.Error, os.Stat) {
+    if os.has_files {
+        return os.stat(path);
+    }
+    return .unsupported;
+};
+
+dir_open := proc(ctx: usize, path: *str) -> Result(os.Error, os.Dir) {
+    if os.has_files {
+        return os.open_dir(path);
+    }
+    return .unsupported;
+};
+
+dir_next := proc(ctx: usize, d: *mut os.Dir) -> Result(os.Error, ?os.DirEntry) {
+    if os.has_files {
+        return d.next();
+    }
+    return .unsupported;
+};
+
+dir_close := proc(ctx: usize, d: *mut os.Dir) {
+    if os.has_files {
+        d.close();
+    }
+};
+
+make_dir := proc(ctx: usize, path: *str) -> Result(os.Error) {
+    if os.has_files {
+        return os.make_dir(path);
+    }
+    return .unsupported;
+};
+
+delete_file := proc(ctx: usize, path: *str) -> Result(os.Error) {
+    if os.has_files {
+        return os.delete_file(path);
+    }
+    return .unsupported;
+};
+
+delete_dir := proc(ctx: usize, path: *str) -> Result(os.Error) {
+    if os.has_files {
+        return os.delete_dir(path);
+    }
+    return .unsupported;
+};
+
+rename := proc(ctx: usize, from: *str, to: *str) -> Result(os.Error) {
+    if os.has_files {
+        return os.rename(from, to);
+    }
+    return .unsupported;
+};
+
+process_spawn := proc(ctx: usize, a: Allocator, argv: *[]*str, options: os.SpawnOptions) -> Result(os.Error, os.Child) {
+    if os.has_processes {
+        return os.spawn(a, argv, options);
+    }
+    return .unsupported;
+};
+
+process_wait := proc(ctx: usize, child: os.Child) -> Result(os.Error, os.Term) {
+    if os.has_processes {
+        return os.wait(child);
+    }
+    return .unsupported;
+};
+
+net_resolve := proc(ctx: usize, a: Allocator, host: *str, port: u16) -> Result(os.Error, *mut []os.Address) {
+    if os.has_sockets {
+        return os.resolve(a, host, port);
+    }
+    return .unsupported;
+};
+
+net_connect := proc(ctx: usize, address: os.Address) -> Result(os.Error, os.Socket) {
+    if os.has_sockets {
+        return os.connect(address);
+    }
+    return .unsupported;
+};
+
+net_listen := proc(ctx: usize, address: os.Address, backlog: u32, reuse_address: bool) -> Result(os.Error, os.Socket) {
+    if os.has_sockets {
+        return os.listen(address, backlog, reuse_address);
+    }
+    return .unsupported;
+};
+
+net_accept := proc(ctx: usize, listener: os.Socket) -> Result(os.Error, os.Accepted) {
+    if os.has_sockets {
+        return os.accept(listener);
+    }
+    return .unsupported;
+};
+
+net_address := proc(ctx: usize, socket: os.Socket) -> Result(os.Error, os.Address) {
+    if os.has_sockets {
+        return os.socket_address(socket);
+    }
+    return .unsupported;
+};
+
+net_receive := proc(ctx: usize, socket: os.Socket, buffer: *mut []u8) -> Result(os.Error, usize) {
+    if os.has_sockets {
+        return os.receive(socket, buffer);
+    }
+    return .unsupported;
+};
+
+net_send := proc(ctx: usize, socket: os.Socket, bytes: *[]u8) -> Result(os.Error, usize) {
+    if os.has_sockets {
+        return os.send(socket, bytes);
+    }
+    return .unsupported;
+};
+
+net_close := proc(ctx: usize, socket: os.Socket) {
+    if os.has_sockets {
+        os.close_socket(socket);
+    }
+};
+
+net_shutdown := proc(ctx: usize, socket: os.Socket, how: os.Shutdown) -> Result(os.Error) {
+    if os.has_sockets {
+        return os.shutdown(socket, how);
+    }
+    return .unsupported;
+};
+
+net_udp_bind := proc(ctx: usize, address: os.Address) -> Result(os.Error, os.Socket) {
+    if os.has_sockets {
+        return os.udp_bind(address);
+    }
+    return .unsupported;
+};
+
+net_send_to := proc(ctx: usize, socket: os.Socket, bytes: *[]u8, to: os.Address) -> Result(os.Error, usize) {
+    if os.has_sockets {
+        return os.send_to(socket, bytes, to);
+    }
+    return .unsupported;
+};
+
+net_receive_from := proc(ctx: usize, socket: os.Socket, buffer: *mut []u8) -> Result(os.Error, os.Received) {
+    if os.has_sockets {
+        return os.receive_from(socket, buffer);
+    }
+    return .unsupported;
+};
+
+now_blocking := proc(ctx: usize, clock: Clock) -> i64 {
+    if wasm.is_target {
+        return wasm.now(clock == .real);
+    } else if builtin.target.os == .linux {
+        t := linux.Timespec{ .seconds = 0, .nanoseconds = 0 };
+        _ = linux.clock_gettime(linux.CLOCK_REALTIME if clock == .real else linux.CLOCK_MONOTONIC, t mut&);
+        return t.seconds * 1_000_000_000 + t.nanoseconds;
+    } else if windows {
+        return windows_now(clock);
+    } else {
+        t: libc.Timespec;
+        _ = libc.clock_gettime(libc.clock_id(clock == .real), t mut&);
+        return i64.from(t.seconds) * 1_000_000_000 + i64.from(t.nanoseconds);
+    }
+};
+
+// ------------------------------------------------------------ Windows's own
+// Its clocks, sleep and futex (WaitOnAddress, Windows 8 and later), not the
+// C library's: MinGW has `nanosleep` and `clock_gettime` only in
+// libwinpthread, a DLL of its own.
+
+windows := builtin.target.os == .windows;
+
+extern "kernel32" QueryPerformanceCounter: proc.callconv(.winapi)(count: *mut i64) -> i32;
+extern "kernel32" QueryPerformanceFrequency: proc.callconv(.winapi)(frequency: *mut i64) -> i32;
+extern "kernel32" GetSystemTimePreciseAsFileTime: proc.callconv(.winapi)(time: *mut [2]u32);
+extern "kernel32" CreateWaitableTimerExW: proc.callconv(.winapi)(attributes: ?[*mut]u8, name: ?[*]u16, flags: u32, access: u32) -> ?[*mut]u8;
+extern "kernel32" SetWaitableTimer: proc.callconv(.winapi)(timer: [*mut]u8, due: *i64, period: i32, completion: ?[*mut]u8, arg: ?[*mut]u8, resume: i32) -> i32;
+extern "kernel32" WaitForSingleObject: proc.callconv(.winapi)(handle: [*mut]u8, ms: u32) -> u32;
+extern "kernel32" CloseHandle: proc.callconv(.winapi)(handle: [*mut]u8) -> i32;
+extern "kernel32" Sleep: proc.callconv(.winapi)(ms: u32);
+extern "synchronization" WaitOnAddress: proc.callconv(.winapi)(address: [*]u8, compare: [*]u8, size: usize, ms: u32) -> i32;
+extern "synchronization" WakeByAddressSingle: proc.callconv(.winapi)(address: [*]u8);
+extern "synchronization" WakeByAddressAll: proc.callconv(.winapi)(address: [*]u8);
+
+WIN_INFINITE: u32 = 0xFFFF_FFFF;
+CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 2;
+TIMER_ALL_ACCESS: u32 = 0x1F_0003;
+UNIX_EPOCH_IN_FILETIME: u64 = 116_444_736_000_000_000;    // 1970-01-01 in 100 ns steps since 1601
+
+windows_now := proc(clock: Clock) -> i64 {
+    if clock == .real {
+        t: [2]u32 = [0, 0];
+        GetSystemTimePreciseAsFileTime(t mut&);
+        steps := u64.from(t[1]) << 32 | u64.from(t[0]);
+        return (i64.from(steps) - i64.from(UNIX_EPOCH_IN_FILETIME)) * 100;
+    }
+    count: i64 = 0;
+    frequency: i64 = 1;
+    _ = QueryPerformanceCounter(count mut&);
+    _ = QueryPerformanceFrequency(frequency mut&);
+    return i64.from(i128.from(count) * 1_000_000_000 / i128.from(frequency));
+};
+
+// Milliseconds for a Win32 wait: `ns` rounded up, short of INFINITE.
+windows_ms := proc(ns: u64) -> u32 {
+    return u32.from(std.math.min((ns + 999_999) / 1_000_000, u64.from(WIN_INFINITE - 1)));
+};
+
+windows_sleep := proc(ns: u64) {
+    // a high-resolution timer (Windows 10 1803 and later), else whole
+    // milliseconds
+    if CreateWaitableTimerExW(null, null, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)? => timer: {
+        due: i64 = -i64.from(std.math.min((ns + 99) / 100, u64.from(i64.max)));   // relative, in 100 ns steps
+        if SetWaitableTimer(timer, due&, 0, null, null, 0) != 0 {
+            _ = WaitForSingleObject(timer, WIN_INFINITE);
+            _ = CloseHandle(timer);
+            return;
+        }
+        _ = CloseHandle(timer);
+    }
+    Sleep(windows_ms(ns));
+};
+
+// Linux's futex, where the kernel takes 64-bit times (std's Timespec).
+futex_linux := builtin.target.os == .linux and (builtin.target.arch == .x86_64 or builtin.target.arch == .aarch64 or builtin.target.arch == .riscv64);
+FUTEX_WAIT_PRIVATE: usize = 128;
+FUTEX_WAKE_PRIVATE: usize = 129;
+
+wait_while_blocking := proc(ctx: usize, word: *atomic.Value(u32), expected: u32, ns: ?u64) -> Result(Canceled) {
+    if word.load(.acquire) != expected {
+        return .ok;
+    }
+    if wasm.is_target {
+        if !wasm.can_suspend() {
+            std.panic("Stream.wait_while: the page can't wait here: call the export through nox.js's `suspending`, not `exports` (in a JavaScript engine with JSPI)");
+        }
+        ms: f64 = -1.0;
+        if ns? => n: {
+            ms = f64.from(n) / 1_000_000.0;
+        }
+        _ = wasm.wait(usize.from(word*.raw&), expected, ms);
+    } else if futex_linux {
+        timeout := linux.Timespec{ .seconds = 0, .nanoseconds = 0 };
+        limit: usize = 0;
+        if ns? => n: {
+            timeout = .{ .seconds = i64.from(n / 1_000_000_000), .nanoseconds = i64.from(n % 1_000_000_000) };
+            limit = usize.from(timeout&);
+        }
+        _ = linux.syscall(linux.SYS.futex, (usize.from(word*.raw&), FUTEX_WAIT_PRIVATE, usize.from(expected), limit, 0, 0));
+    } else if windows {
+        ms := WIN_INFINITE;
+        if ns? => n: {
+            ms = windows_ms(n);
+        }
+        _ = WaitOnAddress(([*]u8).from(word*.raw&), ([*]u8).from(expected&), 4, ms);
+    } else {
+        // no futex here: look again in a moment (an early return is allowed)
+        step: u64 = 100_000;
+        if ns? => n: {
+            step = std.math.min(n, step);
+        }
+        _ = sleep_blocking(ctx, step);
+    }
+    return .ok;
+};
+
+wake_blocking := proc(ctx: usize, word: *atomic.Value(u32), count: u32) {
+    if wasm.is_target {
+        wasm.wake(usize.from(word*.raw&), count);
+    } else if futex_linux {
+        n := std.math.min(count, u32.from(i32.max));
+        _ = linux.syscall(linux.SYS.futex, (usize.from(word*.raw&), FUTEX_WAKE_PRIVATE, usize.from(n), 0, 0, 0));
+    } else if windows {
+        if count == 1 {
+            WakeByAddressSingle(([*]u8).from(word*.raw&));
+        } else if count > 1 {
+            WakeByAddressAll(([*]u8).from(word*.raw&));
+        }
+    }
+    // (elsewhere the waiters look again by themselves)
+};
+
+// ------------------------------------------------------------ threads
+
+// Tasks on a pool of OS threads, at most one per CPU: `async` queues a
+// task for an idle thread (starting one if there are fewer than the
+// limit), and runs it in place when every thread is busy; `concur` gives
+// a task a thread of its own. Set it up where it will stay (`pool :=
+// Threaded.new(a);` then `pool mut&.stream()`), and drop it after every
+// task has been awaited: it stops its threads.
+Threaded := struct {
+    a: Allocator,
+    lock: thread.Mutex,
+    work: thread.Condition,                          // a task was queued, or the pool stops
+    finished: thread.Condition,                      // a task finished
+    head: ?*mut Task = null,                         // the queue
+    tail: ?*mut Task = null,
+    workers: List(thread.Thread) = .{ },
+    idle: usize = 0,
+    queued: usize = 0,
+    limit: usize,
+    stopping: bool = false,
+};
+
+threaded_vtable := VTable{
+    .alloc = threaded_alloc&,
+    .free = threaded_free&,
+    .start = threaded_start&,
+    .await = threaded_await&,
+    .canceled = threaded_canceled&,
+    .sleep = threaded_sleep&,
+    .wait_while = threaded_wait_while&,
+    .file_read = threaded_file_read&,
+    .net_receive = threaded_receive&,
+    .net_accept = threaded_accept&,
+    .net_receive_from = threaded_receive_from&,
+};
+
+// The task the current thread runs (null outside any).
+static.thread current_task: ?*mut Task = null;
+
+Threaded.new := proc(a: Allocator) -> Self {
+    return .{
+        .a = a,
+        .lock = thread.Mutex.new(),
+        .work = thread.Condition.new(),
+        .finished = thread.Condition.new(),
+        .limit = std.math.max(thread.cpu_count(), 2),
+    };
+};
+
+// Stops the pool's threads (after the tasks still queued).
+Threaded.drop := proc(this: *mut Self) {
+    this*.lock mut&.lock();
+    this*.stopping = true;
+    this*.work mut&.broadcast();
+    this*.lock mut&.unlock();
+    for w: in this*.workers.elems {
+        w*.join();
+    }
+    this*.workers mut&.drop(this*.a);
+    this*.lock mut&.drop();
+    this*.work mut&.drop();
+    this*.finished mut&.drop();
+    this* = undefined;
+};
+
+Threaded.stream := proc(this: *mut Self) -> Stream {
+    return .{ .ctx = usize.from(this), .vtable = threaded_vtable& };
+};
+
+threaded_alloc := proc(ctx: usize, size: usize, alignment: usize) -> ?[*mut]u8 {
+    t := (*mut Threaded).from(ctx);
+    return t*.a.vtable*.alloc*(t*.a.ctx, size, alignment);
+};
+
+threaded_free := proc(ctx: usize, memory: *mut []u8, alignment: usize) {
+    t := (*mut Threaded).from(ctx);
+    t*.a.vtable*.free*(t*.a.ctx, memory, alignment);
+};
+
+// Runs a task in this thread, as itself (for `canceled`), and marks it done.
+run_here_as := proc(task: *mut Task) {
+    saved := current_task;
+    current_task = task;
+    task*.start*(task);
+    current_task = saved;
+    task*.done mut&.store(true, .release);
+};
+
+// A task with a thread of its own (`concur`).
+run_alone := proc(task: *mut Task, pool: *mut Threaded) {
+    run_here_as(task);
+    pool*.lock mut&.lock();
+    pool*.finished mut&.broadcast();
+    pool*.lock mut&.unlock();
+};
+
+// A thread of the pool: runs queued tasks until the pool stops.
+worker := proc(pool: *mut Threaded) {
+    pool*.lock mut&.lock();
+    while true {
+        while pool*.head == null and !pool*.stopping {
+            pool*.idle += 1;
+            pool*.work mut&.wait(pool*.lock mut&);
+            pool*.idle -= 1;
+        }
+        task := pool*.head? orelse break;      // empty and stopping
+        pool*.head = task*.next;
+        if pool*.head == null {
+            pool*.tail = null;
+        }
+        pool*.queued -= 1;
+        pool*.lock mut&.unlock();
+        run_here_as(task);
+        pool*.lock mut&.lock();
+        pool*.finished mut&.broadcast();
+    }
+    pool*.lock mut&.unlock();
+};
+
+threaded_start := proc(ctx: usize, task: *mut Task, concurrent: bool) -> Result(ConcurError, bool) {
+    pool := (*mut Threaded).from(ctx);
+    if concurrent {
+        spawned := thread.Thread.spawn(pool*.a, run_alone, (task, pool));
+        if spawned.ok => th: {
+            task*.thread = th;
+            return true;
+        }
+        return .system_resources;
+    }
+    pool*.lock mut&.lock();
+    if pool*.idle <= pool*.queued and pool*.workers.elems.len < pool*.limit {
+        spawned := thread.Thread.spawn(pool*.a, worker, (pool,));
+        if spawned.ok => th: {
+            if pool*.workers mut&.append(pool*.a, th) == .err {
+                th.detach();
+            }
+        }
+    }
+    if pool*.idle <= pool*.queued and pool*.workers.elems.len >= pool*.limit or pool*.workers.elems.len == 0 {
+        pool*.lock mut&.unlock();          // every thread busy: run it here
+        run_here_as(task);
+        return false;
+    }
+    task*.next = null;
+    if pool*.tail? => t: {
+        t*.next = task;
+    } else {
+        pool*.head = task;
+    }
+    pool*.tail = task;
+    pool*.queued += 1;
+    pool*.work mut&.signal();
+    pool*.lock mut&.unlock();
+    return true;
+};
+
+threaded_await := proc(ctx: usize, task: *mut Task) {
+    if task*.thread? => th: {
+        th.join();
+        task*.thread = null;
+        return;
+    }
+    pool := (*mut Threaded).from(ctx);
+    if task*.done&.load(.acquire) {
+        return;
+    }
+    pool*.lock mut&.lock();
+    while !task*.done&.load(.acquire) {
+        pool*.finished mut&.wait(pool*.lock mut&);
+    }
+    pool*.lock mut&.unlock();
+};
+
+threaded_canceled := proc(ctx: usize) -> bool {
+    task := current_task? orelse return false;
+    return task*.cancel&.load(.acquire);
+};
+
+// Sleeps in steps of at most 10 ms, to notice a cancel.
+threaded_sleep := proc(ctx: usize, ns: u64) -> Result(Canceled) {
+    left := ns;
+    while left > 0 {
+        if threaded_canceled(ctx) {
+            return .canceled;
+        }
+        step := std.math.min(left, 10_000_000);
+        _ = sleep_blocking(ctx, step);
+        left -= step;
+    }
+    if threaded_canceled(ctx) {
+        return .canceled;
+    }
+    return .ok;
+};
+
+// Waits in steps of at most 10 ms, to notice a cancel (returning early is
+// allowed).
+threaded_wait_while := proc(ctx: usize, word: *atomic.Value(u32), expected: u32, ns: ?u64) -> Result(Canceled) {
+    if threaded_canceled(ctx) {
+        return .canceled;
+    }
+    step: u64 = 10_000_000;
+    if ns? => n: {
+        step = std.math.min(n, step);
+    }
+    _ = wait_while_blocking(ctx, word, expected, step);
+    if threaded_canceled(ctx) {
+        return .canceled;
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ groups
+
+// Tasks started together and awaited together, their results dropped (Zig's
+// `Io.Group`): `g: Group = .{ }; g mut&.async(s, f, (x,)); ... g mut&.wait(s);`.
+Group := struct { head: ?*mut Task = null };
+
+with A: type {
+    // Starts `f(args...)` in the group, maybe at the same time as what follows.
+    Group.async := proc(this: *mut Self, s: Stream, f: compl, args: A) {
+        fut := begin(s, f, args, false).ok;
+        this.adopt(fut.task);
+    };
+
+    // The same, but it must run at the same time as what follows.
+    Group.concur := proc(this: *mut Self, s: Stream, f: compl, args: A) -> Result(ConcurError) {
+        fut := try begin(s, f, args, true);
+        this.adopt(fut.task);
+        return .ok;
+    };
+}
+
+Group.adopt := proc(this: *mut Self, task: ?*mut Task) {
+    if task? => t: {
+        t*.sibling = this*.head;
+        this*.head = t;
+    }
+};
+
+// Waits for every task of the group (the group is empty afterwards).
+Group.wait := proc(this: *mut Self, s: Stream) {
+    while this*.head? => t: {
+        this*.head = t*.sibling;
+        s.vtable*.await*(s.ctx, t);
+        s.vtable*.free*(s.ctx, ([*mut]u8).from(t)[0..t*.size], t*.alignment);
+    }
+};
+
+// Asks every task of the group to stop, then waits for them.
+Group.cancel := proc(this: *mut Self, s: Stream) {
+    node := this*.head;
+    while node? => t: {
+        t*.cancel mut&.store(true, .release);
+        node = t*.sibling;
+    }
+    this.wait(s);
+};
+
+// ------------------------------------------------------------ waiting that a cancel interrupts
+
+// Waits until the socket is readable, looking every 10 ms whether the task
+// was canceled (`.canceled` then).
+wait_socket := proc(ctx: usize, socket: os.Socket) -> Result(os.Error) {
+    while true {
+        if threaded_canceled(ctx) {
+            return .canceled;
+        }
+        if try os.wait_readable(socket, 10) {
+            return .ok;
+        }
+    }
+};
+
+// Reading a pipe or a terminal waits the same way (a regular file is
+// always ready); on Windows, where only sockets can be polled, a pipe is
+// looked into (`os.pipe_ready`) and anything else is a plain read.
+threaded_file_read := proc(ctx: usize, h: os.Handle, buffer: *mut []u8) -> Result(os.Error, usize) {
+    if builtin.target.os != .windows {
+        try wait_socket(ctx, usize.from(h));
+    } else {
+        while !os.pipe_ready(h, 10) {
+            if threaded_canceled(ctx) {
+                return .canceled;
+            }
+        }
+    }
+    return os.read(h, buffer);
+};
+
+threaded_receive := proc(ctx: usize, socket: os.Socket, buffer: *mut []u8) -> Result(os.Error, usize) {
+    try wait_socket(ctx, socket);
+    return os.receive(socket, buffer);
+};
+
+threaded_accept := proc(ctx: usize, listener: os.Socket) -> Result(os.Error, os.Accepted) {
+    try wait_socket(ctx, listener);
+    return os.accept(listener);
+};
+
+threaded_receive_from := proc(ctx: usize, socket: os.Socket, buffer: *mut []u8) -> Result(os.Error, os.Received) {
+    try wait_socket(ctx, socket);
+    return os.receive_from(socket, buffer);
+};

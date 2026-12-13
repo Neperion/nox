@@ -1,0 +1,323 @@
+// Other programs: starting them, talking to them through pipes, and
+// waiting for them to end (after Zig's `std.process.Child`), through a
+// `Stream` (std/stream.nox).
+//
+//   result := try process.run(s, a, ["git"&, "status"&]&[..], .{ });
+//   defer result mut&.drop(a);
+//   if result.term == .{ .exited = 0 } { print(result.stdout) }
+//
+//   child := try process.Child.spawn(s, a, ["sort"&]&[..], .{ .stdin = .pipe, .stdout = .pipe });
+//   try child.stdin?.write_all(s, "b\na\n"&);
+//   child mut&.close_stdin(s);              // sort reads to the end of its input
+//   ... read child.stdout? ...
+//   term := try child mut&.wait(s);
+
+export {
+    Child,
+    StdIo,
+    SpawnOptions,
+    Term,
+    RunOptions,
+    RunResult,
+    RunError,
+    run,
+    find_program,
+    args,
+    exit,
+}
+
+std := import("../std.nox");
+mem := import("mem.nox");
+os := import("os.nox");
+fs := import("fs.nox");
+stream := import("stream.nox");
+thread := import("thread.nox");
+List := import("list.nox").List;
+path := import("path.nox");
+builtin := import("builtin");
+
+windows := builtin.target.os == .windows;
+
+Result := std.Result;
+Allocator := mem.Allocator;
+Stream := stream.Stream;
+File := fs.File;
+StdIo := os.StdIo;
+SpawnOptions := os.SpawnOptions;
+Term := os.Term;
+
+// The command line arguments, starting with the program's path.
+args := os.args;
+
+// Ends the program with an exit code.
+exit := os.exit;
+
+// A started program, and the parent's ends of the pipes asked for.
+Child := struct {
+    id: usize,
+    stdin: ?File = null,
+    stdout: ?File = null,
+    stderr: ?File = null,
+};
+
+// Starts `argv[0]` (looked up in PATH) with the arguments `argv`. `.pipe`
+// in the options gives a `File` in `stdin`, `stdout` or `stderr`.
+Child.spawn := proc(s: Stream, a: Allocator, argv: *[]*str, options: SpawnOptions = .{ }) -> Result(os.Error, Self) {
+    c := try s.vtable*.process_spawn*(s.ctx, a, argv, options);
+    out := Self{ .id = c.id };
+    if c.stdin? => h: {
+        out.stdin = File{ h };
+    }
+    if c.stdout? => h: {
+        out.stdout = File{ h };
+    }
+    if c.stderr? => h: {
+        out.stderr = File{ h };
+    }
+    return out;
+};
+
+// Closes the child's input, so that it sees its end.
+Child.close_stdin := proc(this: *mut Self, s: Stream) {
+    if this*.stdin? => f: {
+        f.close(s);
+        this*.stdin = null;
+    }
+};
+
+// Closes the pipes still open, then waits for the child to end.
+Child.wait := proc(this: *mut Self, s: Stream) -> Result(os.Error, Term) {
+    this.close_stdin(s);
+    if this*.stdout? => f: {
+        f.close(s);
+        this*.stdout = null;
+    }
+    if this*.stderr? => f: {
+        f.close(s);
+        this*.stderr = null;
+    }
+    return s.vtable*.process_wait*(s.ctx, os.Child{ .id = this*.id });
+};
+
+RunOptions := struct {
+    cwd: ?*str = null,
+    stdin: ?*[]u8 = null,                     // the program's input (it sees its end after it); none if null
+    max_output: usize = 50 * 1024 * 1024,      // bytes of stdout and of stderr kept, at most
+};
+
+// What `run` gives: how it ended, and what it wrote (free with `drop`).
+RunResult := struct {
+    term: Term,
+    stdout: *mut []u8,
+    stderr: *mut []u8,
+};
+
+RunResult.drop := proc(this: *mut Self, a: Allocator) {
+    a.free(this*.stdout);
+    a.free(this*.stderr);
+    this* = undefined;
+};
+
+RunError := union {
+    os: os.Error,
+    alloc: mem.AllocError,
+    spawn: thread.SpawnError,
+    too_much_output:,
+};
+
+// What the error means, in a few words: `e.describe()`.
+RunError.describe := proc(self: Self) -> *str {
+    switch self {
+        .os => e: do { return e.describe() }
+        .alloc => e: do { return e.describe() }
+        .spawn => e: do { return e.describe() }
+        .too_much_output do { return "the program wrote too much output"& }
+    }
+};
+
+// Runs a program to its end, collecting what it writes to stdout and
+// stderr (both read in turns, in this thread, so neither pipe fills up and
+// stops it, and `a` needs no thread safety); `options.stdin` is written to
+// its input meanwhile, as a task of `s` (`s.concur`), or where `s` runs
+// none (`Stream.blocking()`) on a thread of its own.
+run := proc(s: Stream, a: Allocator, argv: *[]*str, options: RunOptions) -> Result(RunError, RunResult) {
+    input: StdIo = .ignore if options.stdin == null else .pipe;
+    spawn_options := SpawnOptions{ .stdin = input, .stdout = .pipe, .stderr = .pipe, .cwd = options.cwd };
+    child := try Child.spawn(s, a, argv, spawn_options);
+    feeding: Beside = .{ };
+    if options.stdin? => bytes: {
+        f := child.stdin?;
+        child.stdin = null;                    // the feeder closes it
+        if s.concur(feed, (s, f, bytes)).ok => task: {
+            feeding.task = task;
+        } else if thread.has_threads {
+            if thread.Thread.spawn(a, feed, (s, f, bytes)).ok => t: {
+                feeding.thread = t;
+            } else {
+                feed(s, f, bytes);             // before reading (fine for small inputs)
+            }
+        } else {
+            feed(s, f, bytes);
+        }
+    }
+    out: Collected = .{ };
+    err_out: Collected = .{ };
+    collect_both(s, a, [child.stdout?, child.stderr?], options.max_output, [out mut&, err_out mut&]);
+    _ = feeding mut&.wait(s);
+    term := child mut&.wait(s);
+    failure := out.failure;
+    if failure == null {
+        failure = err_out.failure;
+    }
+    if term.err => e: {
+        failure = .{ .os = e };
+    }
+    if failure? => f: {
+        if out.bytes? => b: {
+            a.free(b);
+        }
+        if err_out.bytes? => b: {
+            a.free(b);
+        }
+        return .{ .err = f };
+    }
+    return RunResult{ .term = term.ok, .stdout = out.bytes?, .stderr = err_out.bytes? };
+};
+
+// Writes the input, then closes the pipe so the program sees its end. A
+// program that stops reading early (a broken pipe) isn't an error here:
+// how it ended says enough.
+feed := proc(s: Stream, f: File, bytes: *[]u8) {
+    _ = f.write_all(s, bytes);
+    f.close(s);
+};
+
+// Where `name` is, as `Child.spawn` would find it: `name` itself when it
+// has a separator, else the first directory of `PATH` holding an
+// executable file of that name (on Windows, also with `.exe`, `.cmd` or
+// `.bat`). The path is in new memory; null if there is none.
+find_program := proc(s: Stream, a: Allocator, name: *str) -> Result(mem.AllocError, ?*mut []u8) {
+    for ch: in name {
+        if path.is_separator(ch*) {
+            if fs.exists(s, name) {
+                return try a.dupe(name);
+            }
+            return null;
+        }
+    }
+    dirs := os.getenv("PATH"&)? orelse return null;
+    list_separator: u8 = ';' if windows else ':';
+    extensions := [""&, ".exe"&, ".cmd"&, ".bat"&];
+    tried := extensions&[..] if windows else extensions&[0..1];
+    start: usize = 0;
+    while start <= dirs.len {
+        end := start;
+        while end < dirs.len and dirs[end]* != list_separator {
+            end += 1;
+        }
+        dir := dirs[start..end];
+        if dir.len == 0 {
+            dir = "."&;
+        }
+        for ext: in tried {
+            candidate := try f"{dir}{path.separator#c}{name}{ext*}".allocate(a);
+            if is_program(s, candidate) {
+                return candidate;
+            }
+            a.free(candidate);
+        }
+        start = end + 1;
+    }
+    return null;
+};
+
+// A file that can be run (on POSIX, with an execute permission).
+is_program := proc(s: Stream, file: *str) -> bool {
+    info := fs.stat(s, file);
+    if info == .err or info.ok.kind != .file {
+        return false;
+    }
+    return windows or os.can_execute(file);
+};
+
+Collected := struct { bytes: ?*mut []u8 = null, failure: ?RunError = null };
+
+// What `run` does beside reading stdout: a task of the Stream, or a thread
+// where the Stream runs no tasks.
+Beside := struct { task: ?stream.Future(()) = null, thread: ?thread.Thread = null };
+
+// Waits for it to end: false if there was nothing started.
+Beside.wait := proc(this: *mut Self, s: Stream) -> bool {
+    if this*.task? mut& => task: {
+        task.await(s);
+        return true;
+    }
+    if this*.thread? => t: {
+        t.join();                              // (`s` is `Stream.blocking()` then: it would block anyway)
+        return true;
+    }
+    return false;
+};
+
+// Reads both pipes to their ends, each when it has something, keeping at
+// most `max` bytes of each. Everything happens in this thread: with
+// nothing to read, it sleeps a little longer each time (up to 4 ms),
+// through `s`, so other tasks of `s` run meanwhile.
+collect_both := proc(s: Stream, a: Allocator, files: [2]File, max: usize, outs: [2]*mut Collected) {
+    lists: [2]List(u8) = [.{ }, .{ }];
+    open := [true, true];
+    buffer: [4096]u8;
+    pause: u64 = 0;
+    while open[0] or open[1] {
+        first: os.Handle = files[0].handle if open[0] else -1;
+        second: os.Handle = files[1].handle if open[1] else -1;
+        ready := os.pipes_ready(first, second);
+        if ready.err => e: {
+            for k: usize in 0..2 {
+                if open[k] {
+                    outs[k]*.failure = .{ .os = e };
+                    open[k] = false;
+                }
+            }
+            break;
+        }
+        if !ready.ok[0] and !ready.ok[1] {
+            pause = 50_000 if pause == 0 else std.math.min(pause * 2, 4_000_000);
+            _ = s.sleep(pause);
+            continue;
+        }
+        pause = 0;
+        for k: usize in 0..2 {
+            if !open[k] or !ready.ok[k] {
+                continue;
+            }
+            r := files[k].read(s, buffer mut&[..]);
+            if r.err => e: {
+                outs[k]*.failure = .{ .os = e };
+                open[k] = false;
+                continue;
+            }
+            n := r.ok;
+            if n == 0 {
+                open[k] = false;
+            } else if lists[k].elems.len + n > max {
+                outs[k]*.failure = .too_much_output;
+                open[k] = false;
+            } else if lists[k] mut&.extend(a, buffer&[0..n]) == .err {
+                outs[k]*.failure = .{ .alloc = .out_of_memory };
+                open[k] = false;
+            }
+        }
+    }
+    for k: usize in 0..2 {
+        if outs[k]*.failure == null {
+            owned := lists[k] mut&.to_owned_slice(a);
+            if owned.ok => b: {
+                outs[k]*.bytes = b;
+                continue;
+            }
+            outs[k]*.failure = .{ .alloc = .out_of_memory };
+        }
+        lists[k] mut&.drop(a);
+    }
+};

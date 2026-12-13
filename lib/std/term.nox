@@ -1,0 +1,493 @@
+// The terminal a program runs in: raw mode (each key as it is pressed, no
+// echo), its size, its input as events (keys, the mouse, pasted text,
+// focus, new sizes) and output gathered and sent at once. Linux talks to
+// the kernel (termios by `ioctl`, SIGWINCH through a signalfd), Windows to
+// its console in virtual terminal mode; both hand the same VT sequences
+// to term/input.nox. Waiting goes through the Stream
+// (`File.wait_readable`), so on `stream.Evented` the terminal waits next
+// to sockets and timers.
+//
+//   t := try term.Terminal.open(s, a, .{ .mouse = true });
+//   defer t mut&.close(s);
+//   while (try t mut&.next(s, null))? => e: {    // null: wait as long as it takes
+//       if e.key => k: and k.code == .{ .char = 'q' } { break }
+//       try t mut&.print(s, f"\x1b[H\x1b[2K{e}");
+//       try t mut&.flush(s);
+//   }
+//
+// A panic gives the terminal back before it prints (`std.default_panic`
+// calls `restore`); a program with its own panic handler calls
+// `term.restore()` in it. macOS and FreeBSD come next: there `open` says
+// `.unsupported` for now.
+std := import("../std.nox");
+builtin := import("builtin");
+c := import("c");
+os := import("os.nox");
+fs := import("fs.nox");
+mem := import("mem.nox");
+unicode := import("unicode.nox");
+input := import("term/input.nox");
+linux := import("os/linux.nox");
+Stream := import("stream.nox").Stream;
+
+export {
+    Terminal,
+    Options,
+    restore,
+    Event,
+    Key,
+    Code,
+    Mods,
+    Mouse,
+    MouseKind,
+    Size,
+    Parser,
+    ESCAPE_WAIT_MS,
+}
+
+Event := input.Event;
+Key := input.Key;
+Code := input.Code;
+Mods := input.Mods;
+Mouse := input.Mouse;
+MouseKind := input.MouseKind;
+Size := input.Size;
+Parser := input.Parser;
+ESCAPE_WAIT_MS := input.ESCAPE_WAIT_MS;
+
+Allocator := mem.Allocator;
+Result := std.Result;
+File := fs.File;
+
+windows := builtin.target.os == .windows;
+on_linux := builtin.target.os == .linux;
+
+// What `open` turns on besides raw mode.
+Options := struct {
+    alternate_screen: bool = true,   // a screen of its own: the shell's text is back after `close`
+    mouse: bool = false,             // clicks, drags and the wheel as events
+    mouse_moves: bool = false,       // ... and moves with no button held
+    paste: bool = true,              // pasted text as one `.paste` event, not as keys
+    focus: bool = false,             // `.focus` events
+};
+
+Terminal := struct {
+    a: Allocator,
+    options: Options,
+    parser: Parser = .{ },
+    saved: Saved = undefined,
+    waits_on: os.Handle = 0,         // Linux: an epoll of stdin and the signalfd; Windows: stdin
+    signal_fd: c.int = -1,           // Linux: SIGWINCH as a file
+    console_in: ?[*mut]u8 = null,    // Windows: the console's handles
+    console_out: ?[*mut]u8 = null,
+    surrogate: u16 = 0,              // Windows: a UTF-16 high surrogate waiting for its low half
+    resized: bool = false,
+    out: [4096]u8 = undefined,
+    out_len: usize = 0,
+};
+
+// The settings `open` changed, as they were.
+Saved := struct { termios: Termios, in_mode: u32, out_mode: u32, in_cp: u32, out_cp: u32 };
+
+// What `restore` needs, without the terminal itself (a panic may happen
+// anywhere).
+Opened := struct { saved: Saved, console_in: ?[*mut]u8, console_out: ?[*mut]u8, leave: Sequence };
+static opened: ?Opened = null;
+
+// Puts the terminal of stdin and stdout in raw mode, with what `options`
+// asks for. `.not_a_terminal` when they aren't one (a pipe, a file).
+Terminal.open := proc(s: Stream, a: Allocator, options: Options = .{ }) -> Result(os.Error, Self) {
+    t: Self = .{ .a = a, .options = options };
+    if windows {
+        t.console_in = GetStdHandle(STD_INPUT);
+        t.console_out = GetStdHandle(STD_OUTPUT);
+        (input_h:, output_h:) = (t.console_in? orelse return .not_a_terminal, t.console_out? orelse return .not_a_terminal);
+        if GetConsoleMode(input_h, t.saved.in_mode mut&) == 0 or GetConsoleMode(output_h, t.saved.out_mode mut&) == 0 {
+            return .not_a_terminal;
+        }
+        t.saved.in_cp = GetConsoleCP();
+        t.saved.out_cp = GetConsoleOutputCP();
+        _ = SetConsoleCP(65001);
+        _ = SetConsoleOutputCP(65001);
+        // keys as VT sequences, size events, no echo, no line editing,
+        // Ctrl+C as a key, the mouse for the program (not quick edit)
+        _ = SetConsoleMode(input_h, ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS);
+        _ = SetConsoleMode(output_h, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN);
+        t.waits_on = 0;
+    } else if on_linux {
+        if !os.is_terminal(0) or !os.is_terminal(1) {
+            return .not_a_terminal;
+        }
+        if linux.error_of(ioctl(0, TCGETS, usize.from(t.saved.termios mut&)))? => e: {
+            return os.Error.from_errno(e);
+        }
+        raw := t.saved.termios;
+        raw.iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+        raw.oflag &= ~OPOST;
+        raw.lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+        raw.cflag &= ~(CSIZE | PARENB);
+        raw.cflag |= CS8;
+        raw.cc[VMIN] = 1;
+        raw.cc[VTIME] = 0;
+        if linux.error_of(ioctl(0, TCSETSW, usize.from(raw&)))? => e: {
+            return os.Error.from_errno(e);
+        }
+        t.waits_on = 0;
+        // SIGWINCH as a readable file instead of a handler, and one
+        // descriptor (an epoll) that is readable when it or stdin is
+        mask: u64 = u64.from(1) << (SIGWINCH - 1);
+        _ = linux.syscall(linux.SYS.rt_sigprocmask, (0, usize.from(mask&), 0, 8));      // SIG_BLOCK
+        r := linux.syscall(linux.SYS.signalfd4, (usize.max, usize.from(mask&), 8, 0o4000 | 0o2000000));   // nonblocking, close on exec
+        if linux.error_of(r) == null {
+            t.signal_fd = c.int.truncate(r);
+            ep := linux.syscall(linux.SYS.epoll_create1, (0o2000000,));
+            if linux.error_of(ep) == null {
+                both := true;
+                for fd: in [0, usize.from(r)] {
+                    event: [16]u8 = [0].repeat(16);          // EPOLLIN, the data unused (12 or 16 bytes by architecture)
+                    event[0] = 1;
+                    both = both and linux.error_of(linux.syscall(linux.SYS.epoll_ctl, (ep, 1, fd, usize.from(event&)))) == null;   // EPOLL_CTL_ADD
+                }
+                if both {
+                    t.waits_on = c.int.truncate(ep);
+                } else {
+                    _ = linux.close(c.int.truncate(ep));
+                }
+            }
+        }
+    } else {
+        return .unsupported;
+    }
+    // what turns the options on, and what `close` and `restore` send to
+    // turn them off (in the opposite order)
+    leave: Sequence = .{ };
+    leave mut&.add(true, "\x1b[0m\x1b[?25h"&);       // plain colours and a cursor afterwards
+    leave mut&.add(options.focus, "\x1b[?1004l"&);
+    leave mut&.add(options.mouse_moves, "\x1b[?1003l"&);
+    leave mut&.add(options.mouse or options.mouse_moves, "\x1b[?1006l\x1b[?1002l\x1b[?1000l"&);
+    leave mut&.add(options.paste, "\x1b[?2004l"&);
+    leave mut&.add(options.alternate_screen, "\x1b[?1049l"&);
+    enter: Sequence = .{ };
+    enter mut&.add(options.alternate_screen, "\x1b[?1049h"&);
+    enter mut&.add(options.paste, "\x1b[?2004h"&);
+    enter mut&.add(options.mouse or options.mouse_moves, "\x1b[?1000h\x1b[?1002h\x1b[?1006h"&);
+    enter mut&.add(options.mouse_moves, "\x1b[?1003h"&);
+    enter mut&.add(options.focus, "\x1b[?1004h"&);
+    opened = Opened{ .saved = t.saved, .console_in = t.console_in, .console_out = t.console_out, .leave = leave };
+    std.panic_cleanup = restore&;
+    if t mut&.write(s, enter.bytes&[0..enter.len]) == .ok and t mut&.flush(s) == .ok {
+        return t;
+    }
+    restore();
+    return .input_output;
+};
+
+// Escape sequences to send at once.
+Sequence := struct { bytes: [64]u8 = undefined, len: usize = 0 };
+
+Sequence.add := proc(this: *mut Self, on: bool, text: *[]u8) {
+    if on {
+        this*.bytes mut&[this*.len..this*.len + text.len] = text;
+        this*.len += text.len;
+    }
+};
+
+// Gives the terminal back as `open` found it.
+Terminal.close := proc(this: *mut Self, s: Stream) {
+    if opened? => o: {
+        _ = this.write(s, o.leave.bytes&[0..o.leave.len]);
+        _ = this.flush(s);
+    }
+    restore_settings();
+    if on_linux {
+        if this*.waits_on != 0 {
+            _ = linux.close(this*.waits_on);
+        }
+        if this*.signal_fd >= 0 {
+            _ = linux.close(this*.signal_fd);
+            mask: u64 = u64.from(1) << (SIGWINCH - 1);
+            _ = linux.syscall(linux.SYS.rt_sigprocmask, (1, usize.from(mask&), 0, 8));  // SIG_UNBLOCK
+        }
+    }
+    this*.parser mut&.drop(this*.a);
+};
+
+// Gives the terminal back from anywhere (a panic), without allocating or
+// a Stream: the settings `open` saved, and the sequences that turn its
+// options off. Nothing if no terminal is open.
+restore := proc() {
+    o := opened? orelse return;
+    leave := o.leave.bytes&[0..o.leave.len];
+    if windows {
+        if o.console_out? => h: {
+            written: u32 = 0;
+            _ = WriteFile(h, leave.ptr, u32.truncate(leave.len), written mut&, null);
+        }
+    } else if on_linux {
+        _ = linux.write(1, leave.ptr, leave.len);
+    }
+    restore_settings();
+};
+
+restore_settings := proc() {
+    o := opened? orelse return;
+    opened = null;
+    if std.panic_cleanup == restore& {
+        std.panic_cleanup = null;
+    }
+    if windows {
+        if o.console_in? => h: { _ = SetConsoleMode(h, o.saved.in_mode) }
+        if o.console_out? => h: { _ = SetConsoleMode(h, o.saved.out_mode) }
+        _ = SetConsoleCP(o.saved.in_cp);
+        _ = SetConsoleOutputCP(o.saved.out_cp);
+    } else if on_linux {
+        _ = ioctl(0, TCSETSW, usize.from(o.saved.termios&));
+    }
+};
+
+// The window's size in character cells (80 by 24 if it can't tell).
+Terminal.size := proc(this: *Self) -> Size {
+    if windows {
+        info: ScreenBufferInfo = undefined;
+        if this*.console_out? => h: and GetConsoleScreenBufferInfo(h, info mut&) != 0 {
+            return .{
+                .cols = u16.truncate(i32.from(info.window.right) - i32.from(info.window.left) + 1),
+                .rows = u16.truncate(i32.from(info.window.bottom) - i32.from(info.window.top) + 1),
+            };
+        }
+    } else if on_linux {
+        ws: Winsize = undefined;
+        if linux.error_of(ioctl(1, TIOCGWINSZ, usize.from(ws mut&))) == null and ws.cols > 0 and ws.rows > 0 {
+            return .{ .cols = ws.cols, .rows = ws.rows };
+        }
+    }
+    return .{ .cols = 80, .rows = 24 };
+};
+
+// The next event, waiting for it at most `ns` nanoseconds (null: as long
+// as it takes; 0: only what has arrived); null if none came in time. A
+// `.paste` event's text is valid until the next call.
+Terminal.next := proc(this: *mut Self, s: Stream, ns: ?u64) -> Result(std.Error, ?Event) {
+    start := s.now(.monotonic);
+    while true {
+        if this*.resized {
+            this*.resized = false;
+            return Event{ .resize = this.size() };
+        }
+        now := s.now(.monotonic);
+        if (try this*.parser mut&.next(this*.a, ms(now)))? => e: {
+            return e;
+        }
+        // how long to wait: what is left of `ns`, less if an Escape may
+        // still turn out to start a sequence
+        wait: ?u64 = null;
+        late := false;
+        if ns? => n: {
+            spent := u64.from(now - start);
+            late = spent >= n;
+            wait = 0 if late else n - spent;
+        }
+        if this*.parser&.pending() {
+            escape := ESCAPE_WAIT_MS * 1_000_000;
+            wait = escape if wait == null else std.math.min(wait?, escape);
+        } else if late and ns != 0 {
+            return null;
+        }
+        waited_on := File{ this*.waits_on };
+        if try waited_on.wait_readable(s, wait) {
+            try this.read_input(s);
+        } else if late and !this*.parser&.pending() {
+            return null;
+        }
+    }
+};
+
+ms := proc(ns: i64) -> u64 {
+    return u64.from(ns) / 1_000_000;
+};
+
+// Reads what is there (it was said to be ready) into the parser.
+Terminal.read_input := proc(this: *mut Self, s: Stream) -> Result(std.Error) {
+    buffer: [1024]u8;
+    now := ms(s.now(.monotonic));
+    if windows {
+        n := this.read_console(buffer mut&[..]);
+        try this*.parser mut&.feed(this*.a, buffer&[0..n], now);
+    } else if on_linux {
+        if this*.signal_fd >= 0 {
+            info: [128]u8 = undefined;
+            while linux.error_of(linux.read(this*.signal_fd, info mut&[..].ptr, 128)) == null {
+                this*.resized = true;
+            }
+        }
+        if try os.file_ready(0, 0) {
+            n := try File{ 0 }.read(s, buffer mut&[..]);
+            try this*.parser mut&.feed(this*.a, buffer&[0..n], now);
+        }
+    }
+    return .ok;
+};
+
+// Windows: the console's key events as UTF-8 (VT sequences included, in
+// virtual terminal input mode), and whether the window changed size.
+Terminal.read_console := proc(this: *mut Self, buffer: *mut []u8) -> usize {
+    if !windows {
+        return 0;
+    } else {
+        h := this*.console_in? orelse return 0;
+        records: [32]InputRecord = undefined;
+        got: u32 = 0;
+        if ReadConsoleInputW(h, records mut&[..].ptr, 32, got mut&) == 0 {
+            return 0;
+        }
+        n: usize = 0;
+        for r: in records&[0..got] {
+            if r*.event_type == WINDOW_BUFFER_SIZE_EVENT {
+                this*.resized = true;
+            } else if r*.event_type == KEY_EVENT and r*.key_down != 0 and r*.char != 0 {
+                unit := r*.char;
+                point: u32 = u32.from(unit);
+                if unit >= 0xd800 and unit < 0xdc00 {
+                    this*.surrogate = unit;
+                    continue;
+                } else if unit >= 0xdc00 and unit < 0xe000 {
+                    if this*.surrogate == 0 {
+                        continue;
+                    }
+                    point = 0x10000 + ((u32.from(this*.surrogate) - 0xd800) << 10) + (u32.from(unit) - 0xdc00);
+                    this*.surrogate = 0;
+                }
+                for _ in 0..std.math.max(r*.repeat, 1) {
+                    if buffer.len - n < 4 {
+                        break;
+                    }
+                    bytes: [4]u8 = undefined;
+                    k := unicode.utf8_encode(point, bytes mut&).ok orelse 0;
+                    buffer[n..n + k] = bytes&[0..k];
+                    n += k;
+                }
+            }
+        }
+        return n;
+    }
+};
+
+// Adds `bytes` to what `flush` sends (sending first when there is no room).
+Terminal.write := proc(this: *mut Self, s: Stream, bytes: *[]u8) -> Result(os.Error) {
+    rest := bytes;
+    while rest.len > 0 {
+        if this*.out_len == this*.out.len {
+            try this.flush(s);
+        }
+        n := std.math.min(rest.len, this*.out.len - this*.out_len);
+        this*.out mut&[this*.out_len..this*.out_len + n] = rest[0..n];
+        this*.out_len += n;
+        rest = rest[n..];
+    }
+    return .ok;
+};
+
+// `t.print(s, f"\x1b[{row + 1};{col + 1}H{text}")`
+Terminal.print := proc(this: *mut Self, s: Stream, f: builtin.Format) -> Result(os.Error) {
+    buffer: [512]u8;
+    if f.write_to(buffer mut&).ok => text: {
+        return this.write(s, text);
+    }
+    text := f.allocate(this*.a).ok orelse return .out_of_memory;     // longer than the buffer
+    defer this*.a.free(text);
+    return this.write(s, text);
+};
+
+// Sends what was written.
+Terminal.flush := proc(this: *mut Self, s: Stream) -> Result(os.Error) {
+    bytes := this*.out&[0..this*.out_len];
+    this*.out_len = 0;
+    if windows {
+        h := this*.console_out? orelse return .not_a_terminal;
+        with left := bytes while left.len > 0 {
+            written: u32 = 0;
+            if WriteFile(h, left.ptr, u32.truncate(std.math.min(left.len, 1 << 20)), written mut&, null) == 0 {
+                return .input_output;
+            }
+            left = left[usize.from(written)..];
+        }
+        return .ok;
+    }
+    return File{ 1 }.write_all(s, bytes);
+};
+
+// ------------------------------------------------------------ Linux
+
+Termios := struct.ordered { iflag: u32, oflag: u32, cflag: u32, lflag: u32, line: u8, cc: [19]u8 };
+Winsize := struct.ordered { rows: u16, cols: u16, xpixel: u16, ypixel: u16 };
+
+TCGETS := 0x5401;
+TCSETSW := 0x5403;
+TIOCGWINSZ := 0x5413;
+SIGWINCH := 28;
+IGNBRK: u32 = 0o1;
+BRKINT: u32 = 0o2;
+PARMRK: u32 = 0o10;
+ISTRIP: u32 = 0o40;
+INLCR: u32 = 0o100;
+IGNCR: u32 = 0o200;
+ICRNL: u32 = 0o400;
+IXON: u32 = 0o2000;
+OPOST: u32 = 0o1;
+ISIG: u32 = 0o1;
+ICANON: u32 = 0o2;
+ECHO: u32 = 0o10;
+ECHONL: u32 = 0o100;
+IEXTEN: u32 = 0o100000;
+CSIZE: u32 = 0o60;
+CS8: u32 = 0o60;
+PARENB: u32 = 0o400;
+VTIME := 5;
+VMIN := 6;
+
+ioctl := proc(fd: c.int, request: usize, arg: usize) -> usize {
+    if !on_linux {
+        return 0;
+    } else {
+        return linux.syscall(linux.SYS.ioctl, (usize.bitcast(isize.from(fd)), request, arg));
+    }
+};
+
+// ------------------------------------------------------------ Windows
+
+STD_INPUT: u32 = 0xffff_fff6;
+STD_OUTPUT: u32 = 0xffff_fff5;
+ENABLE_PROCESSED_OUTPUT: u32 = 0x1;
+ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x4;
+DISABLE_NEWLINE_AUTO_RETURN: u32 = 0x8;
+ENABLE_WINDOW_INPUT: u32 = 0x8;
+ENABLE_EXTENDED_FLAGS: u32 = 0x80;
+ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x200;
+KEY_EVENT: u16 = 1;
+WINDOW_BUFFER_SIZE_EVENT: u16 = 4;
+
+Coord := struct.ordered { column: i16, row: i16 };    // (COORD: X, Y)
+SmallRect := struct.ordered { left: i16, top: i16, right: i16, bottom: i16 };
+ScreenBufferInfo := struct.ordered { size: Coord, cursor: Coord, attributes: u16, window: SmallRect, max_size: Coord };
+// INPUT_RECORD seen as a KEY_EVENT_RECORD (20 bytes, its largest member).
+InputRecord := struct.ordered {
+    event_type: u16,
+    _pad: u16,
+    key_down: i32,
+    repeat: u16,
+    key_code: u16,
+    scan_code: u16,
+    char: u16,
+    control: u32,
+};
+
+extern "kernel32" GetStdHandle: proc.callconv(.winapi)(which: u32) -> ?[*mut]u8;
+extern "kernel32" GetConsoleMode: proc.callconv(.winapi)(h: [*mut]u8, mode: *mut u32) -> i32;
+extern "kernel32" SetConsoleMode: proc.callconv(.winapi)(h: [*mut]u8, mode: u32) -> i32;
+extern "kernel32" GetConsoleCP: proc.callconv(.winapi)() -> u32;
+extern "kernel32" GetConsoleOutputCP: proc.callconv(.winapi)() -> u32;
+extern "kernel32" SetConsoleCP: proc.callconv(.winapi)(cp: u32) -> i32;
+extern "kernel32" SetConsoleOutputCP: proc.callconv(.winapi)(cp: u32) -> i32;
+extern "kernel32" GetConsoleScreenBufferInfo: proc.callconv(.winapi)(h: [*mut]u8, info: *mut ScreenBufferInfo) -> i32;
+extern "kernel32" ReadConsoleInputW: proc.callconv(.winapi)(h: [*mut]u8, records: [*mut]InputRecord, count: u32, read: *mut u32) -> i32;
+extern "kernel32" WriteFile: proc.callconv(.winapi)(h: [*mut]u8, bytes: [*]u8, count: u32, written: *mut u32, overlapped: ?[*mut]u8) -> i32;

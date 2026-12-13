@@ -1,0 +1,1287 @@
+// JSON: text to values and back, as a tree of `Value`s or straight into
+// and out of your own types.
+//
+//   parsed := try json.parse_value(a, text);       // any JSON
+//   defer parsed mut&.drop();
+//   name := parsed.value.get("name"&)?.string;
+//
+//   Config := struct { port: u16, hosts: *[]*str, debug: bool = false };
+//   config := try json.parse(Config, a, text);     // checked against the type
+//   defer config mut&.drop();
+//   try json.write(w, config.value);               // and back to text
+//
+// What parsing makes lives in an arena that `drop` frees at once. Typed
+// parsing fills structs field by field (a missing field takes its default,
+// else it is an error; unknown fields are skipped), integers and floats
+// (a value that doesn't fit is an error), `bool`, optionals (`null`),
+// strings (`*str`), slices and arrays, unions without payloads from their
+// names (`"red"`) and unions with payloads from an object of one member
+// (`{"circle": 2.5}`), which is also how `write` writes them.
+// `write_pretty(w, value, 2)` writes the same with a member or an item per
+// line, indented.
+//
+// For documents too big to hold, or arriving bit by bit: `read(T, a, r)`
+// is `parse` from an `io.Reader`; a `Scanner` reads a token at a time (and
+// a value at a time with `read`), and a `WriteStream` writes a piece at a
+// time.
+
+export {
+    Value,
+    Member,
+    Parsed,
+    ParseError,
+    parse_value,
+    parse,
+    read,
+    Token,
+    Scanner,
+    stringify,
+    write,
+    write_pretty,
+    WriteStream,
+}
+
+std := import("../std.nox");
+builtin := import("builtin");
+mem := import("mem.nox");
+heap := import("heap.nox");
+io := import("io/reader_writer.nox");
+List := import("list.nox").List;
+
+Result := std.Result;
+Allocator := mem.Allocator;
+Writer := io.Writer;
+WriteError := io.WriteError;
+Reader := io.Reader;
+
+// Any JSON value. Integers that fit in an `i64` are `.integer`, other
+// numbers `.float`; an object keeps its members in order.
+Value := union {
+    @"null":,
+    @"bool": bool,
+    integer: i64,
+    float: f64,
+    string: *str,
+    array: *[]Value,
+    object: *[]Member,
+};
+
+Member := struct { key: *str, value: Value };
+
+// The member of an object with this key (the last one, if repeated); null
+// if there is none or the value isn't an object.
+Value.get := proc(self: Self, key: *str) -> ?Self {
+    if self.object => members: {
+        i := members.len;
+        while i > 0 {
+            i -= 1;
+            if members[i]*.key.eq(key) {
+                return members[i]*.value;
+            }
+        }
+    }
+    return null;
+};
+
+ParseError := union {
+    out_of_memory:,
+    syntax: u32,                 // the offset of the first byte that doesn't fit (u32.max past 4 GiB)
+    unexpected_end:,
+    too_deep:,                   // more than 256 nested arrays and objects
+    value_too_long:,             // a string or number longer than the scanner's `max_value_len`
+    read: io.ReadError,          // the reader failed
+    type_mismatch:,              // (typed parsing) a value of another kind than the type wants
+    overflow:,                   // (typed parsing) a number out of the type's range
+    missing_field: u32,          // (typed parsing) the index in `T.fields` of a field without a default
+    unknown_variant:,            // (typed parsing) a name that isn't one of the union's
+};
+
+// What the error means, in a few words: `e.describe()`.
+ParseError.describe := proc(self: Self) -> *str {
+    switch self {
+        .out_of_memory do { return "out of memory"& }
+        .syntax do { return "invalid JSON"& }
+        .unexpected_end do { return "the JSON ends too early"& }
+        .too_deep do { return "JSON nested too deeply"& }
+        .value_too_long do { return "a JSON string or number too long"& }
+        .read => e: do { return e.describe() }
+        .type_mismatch do { return "a JSON value of the wrong kind"& }
+        .overflow do { return "a JSON number out of range"& }
+        .missing_field do { return "a JSON object is missing a field"& }
+        .unknown_variant do { return "an unknown name in JSON"& }
+    }
+};
+
+// A parsed value and the arena holding it: `p mut&.drop()` frees all.
+Parsed := proc(T: type) -> type {
+    return struct { value: T, arena: *mut heap.ArenaAllocator };
+};
+
+with T: type {
+    Parsed(T).drop := proc(this: *mut Self) {
+        child := this*.arena*.child;
+        this*.arena.drop();
+        child.destroy(this*.arena);
+        this* = undefined;
+    };
+}
+
+// ------------------------------------------------------------ reading
+
+// An offset as an error payload (u32.max for offsets past 4 GiB).
+offset := proc(i: usize) -> u32 {
+    if i > 0xffff_ffff { return u32.max }
+    return u32.truncate(i);
+};
+
+max_depth := 256;
+
+// Any JSON text, as a tree of values.
+parse_value := proc(a: Allocator, text: *str) -> Result(ParseError, Parsed(Value)) {
+    return parse(Value, a, text);
+};
+
+// JSON text into a value of type T (see the top of this file).
+parse := proc(T: type, a: Allocator, text: *str) -> Result(ParseError, Parsed(T)) {
+    r := Reader.fixed(text);
+    return read_whole(T, a, r mut&, text.len);
+};
+
+// A whole JSON document from a reader into a value of type T, as `parse`
+// does, without holding the text: at most 4 MiB in one string or number.
+read := proc(T: type, a: Allocator, r: *mut Reader) -> Result(ParseError, Parsed(T)) {
+    return read_whole(T, a, r, Scanner{ .r = r, .a = a }.max_value_len);
+};
+
+read_whole := proc(T: type, a: Allocator, r: *mut Reader, longest: usize) -> Result(ParseError, Parsed(T)) {
+    arena := a.create(heap.ArenaAllocator).ok orelse return .out_of_memory;
+    arena* = heap.ArenaAllocator.new(a);
+    scanner := Scanner.new(a, r);
+    defer scanner mut&.drop();
+    scanner.max_value_len = longest;
+    result := scanner mut&.document(T, arena.allocator());
+    if result.err => e: {
+        arena.drop();
+        a.destroy(arena);
+        return .{ .err = e };
+    }
+    return Parsed(T){ .value = result.ok, .arena = arena };
+};
+
+// One piece of JSON, as `Scanner.next` hands it out. The text of a key, a
+// string or a number is the scanner's: valid until it reads on.
+Token := union {
+    object_begin:,
+    object_end:,
+    array_begin:,
+    array_end:,
+    key: *str,                   // a member's name, escapes decoded (its `:` read too)
+    string: *str,                // escapes decoded
+    number: *str,                // as written: `i64.parse(text)`, `f64.parse(text)`
+    @"bool": bool,
+    @"null":,
+    end:,                        // the document is over (at every call after it)
+};
+
+// Reads JSON from an `io.Reader` a token at a time, checking it as it
+// goes. It holds one string or number at a time (at most `max_value_len`
+// bytes), whatever the size of the document:
+//
+//   scanner := json.Scanner.new(a, reader);
+//   defer scanner mut&.drop();
+//   if try scanner mut&.next() != .array_begin { ... }
+//   while try scanner mut&.peek() != .array_end {
+//       record := try scanner mut&.read(Record, arena.allocator());
+//       ...
+//   }
+//
+// `read(T, a)` reads the next value into a T as `parse` does (its memory
+// from `a`), `skip()` passes over it, `peek()` shows the next token
+// without taking it.
+Scanner := struct {
+    r: *mut Reader,
+    a: Allocator,                // for `text`
+    max_value_len: usize = 4 * 1024 * 1024,
+    text: List(u8) = .{ },       // the key, string or number just read
+    pos: usize = 0,              // the offset of the next byte in the input
+    depth: usize = 0,
+    objects: Bits = .{ },        // whether each open container is an object
+    expect: Expect = .value,
+    peeked: ?Token = null,
+};
+
+// What may come next.
+Expect := union {
+    value:,                      // at the start, after `:`, after `,` in an array
+    item_or_end:,                // after `[`
+    key_or_end:,                 // after `{`
+    key:,                        // after `,` in an object
+    next:,                       // after a value: `,`, the container's end, or the document's
+};
+
+// One bit for each level of nesting.
+Bits := struct { words: [4]u64 = [0, 0, 0, 0] };
+
+Bits.get := proc(self: Self, i: usize) -> bool {
+    return (self.words[i / 64] >> u64.from(i % 64)) & 1 == 1;
+};
+
+Bits.set := proc(this: *mut Self, i: usize, on: bool) {
+    mask := u64.from(1) << u64.from(i % 64);
+    if on {
+        this*.words[i / 64] |= mask;
+    } else {
+        this*.words[i / 64] &= ~mask;
+    }
+};
+
+Scanner.new := proc(a: Allocator, r: *mut Reader) -> Self {
+    return .{ .r = r, .a = a };
+};
+
+Scanner.drop := proc(this: *mut Self) {
+    this*.text mut&.drop(this*.a);
+    this* = undefined;
+};
+
+// The next token.
+Scanner.next := proc(this: *mut Self) -> Result(ParseError, Token) {
+    if this*.peeked? => t: {
+        this*.peeked = null;
+        return t;
+    }
+    return this.scan();
+};
+
+// The next token, left for `next` to take.
+Scanner.peek := proc(this: *mut Self) -> Result(ParseError, Token) {
+    if this*.peeked? => t: {
+        return t;
+    }
+    t := try this.scan();
+    this*.peeked = t;
+    return t;
+};
+
+// Passes over the next value and all it holds (after a key: the member).
+Scanner.skip := proc(this: *mut Self) -> Result(ParseError) {
+    depth: usize = 0;
+    while true {
+        t := try this.next();
+        if t == .object_begin or t == .array_begin {
+            depth += 1;
+        } else if t == .object_end or t == .array_end {
+            if depth == 0 {
+                return .type_mismatch;  // no value here, only the container's end
+            }
+            depth -= 1;
+        } else if t == .end {
+            return .unexpected_end;
+        } else if t == .key {
+            continue;
+        }
+        if depth == 0 {
+            return .ok;
+        }
+    }
+};
+
+// The next value, and the end of the document after it.
+Scanner.document := proc(this: *mut Self, T: type, a: Allocator) -> Result(ParseError, T) {
+    v := try this.read(T, a);
+    _ = try this.next();                 // `.end`: anything else is a syntax error
+    return v;
+};
+
+// The next value as a T, its memory from `a` (see the top of this file).
+Scanner.read := proc(this: *mut Self, T: type, a: Allocator) -> Result(ParseError, T) {
+    if T == Value {
+        return this.tree(a);
+    } else if T.kind == .optional {
+        if try this.peek() == .null {
+            _ = try this.next();
+            none: T = null;
+            return none;
+        }
+        return try this.read(T.child, a);
+    } else if T.kind == .void {
+        try this.skip();
+        return ();
+    } else if T.kind == .bool {
+        t := try this.next();
+        if t.@"bool" => b: {
+            return b;
+        }
+        return .type_mismatch;
+    } else if T.kind == .int {
+        t := try this.next();
+        if t.number => text: {
+            if !whole(text) {
+                return .type_mismatch;
+            }
+            return T.parse(text).ok orelse return .overflow;
+        }
+        return .type_mismatch;
+    } else if T.kind == .float {
+        t := try this.next();
+        if t.number => text: {
+            f := f64.parse(text).ok orelse return .type_mismatch;
+            return T.from(f);
+        }
+        return .type_mismatch;
+    } else if T.kind == .slice and T.child.child == u8 {
+        t := try this.next();
+        if t.string => text: {
+            return a.dupe(text).ok orelse return .out_of_memory;
+        }
+        return .type_mismatch;
+    } else if T.kind == .slice {
+        if try this.next() != .array_begin {
+            return .type_mismatch;
+        }
+        items: List(T.child.child) = .{ };
+        while try this.peek() != .array_end {
+            item := try this.read(T.child.child, a);
+            items mut&.append(a, item).ok orelse return .out_of_memory;
+        }
+        _ = try this.next();
+        return items.elems;
+    } else if T.kind == .array {
+        if try this.next() != .array_begin {
+            return .type_mismatch;
+        }
+        out: T;
+        for i: in 0..T.len {
+            if try this.peek() == .array_end {
+                return .type_mismatch;
+            }
+            out[i] = try this.read(T.child, a);
+        }
+        if try this.next() != .array_end {
+            return .type_mismatch;
+        }
+        return out;
+    } else if T.kind == .struct {
+        if try this.next() != .object_begin {
+            return .type_mismatch;
+        }
+        out: T;
+        given: [T.fields.len + 1]bool;
+        for g: in given mut& { g* = false }
+        while true {
+            t := try this.next();
+            if t == .object_end {
+                break;
+            }
+            name := t.key;
+            found := false;
+            for f: in T.fields {
+                if !found and name.eq(f.name&) {
+                    found = true;
+                    f.set(out mut&, try this.read(f.value_type, a));
+                    given[f.index] = true;   // (the last of repeated keys wins)
+                }
+            }
+            if !found {
+                try this.skip();
+            }
+        }
+        for f: in T.fields {
+            if !given[f.index] {
+                if f.has_default {
+                    f.set(out mut&, f.default);
+                } else {
+                    return .{ .missing_field = u32.from(f.index) };
+                }
+            }
+        }
+        return out;
+    } else if T.kind == .union {
+        t := try this.next();
+        if t.string => name: {
+            for var: in T.variants {
+                if var.value_type == () and name.eq(var.name&) {
+                    out: T;
+                    var.set(out mut&, ());
+                    return out;
+                }
+            }
+            return .unknown_variant;
+        }
+        if t != .object_begin {
+            return .type_mismatch;
+        }
+        k := try this.next();
+        if k == .object_end {
+            return .type_mismatch;
+        }
+        name := k.key;
+        for var: in T.variants {
+            if name.eq(var.name&) {
+                out: T;
+                var.set(out mut&, try this.read(var.value_type, a));
+                if try this.next() != .object_end {
+                    return .type_mismatch;   // more than one member
+                }
+                return out;
+            }
+        }
+        return .unknown_variant;
+    } else {
+        builtin.compile_error("json.parse: values of this type can't be read from JSON");
+    }
+};
+
+// The next value as a tree.
+Scanner.tree := proc(this: *mut Self, a: Allocator) -> Result(ParseError, Value) {
+    return this.tree_from(try this.next(), a);
+};
+
+// The value that starts with token `t`, as a tree.
+Scanner.tree_from := proc(this: *mut Self, t: Token, a: Allocator) -> Result(ParseError, Value) {
+    if t == .object_begin {
+        members: List(Member) = .{ };
+        while true {
+            k := try this.next();
+            if k == .object_end {
+                break;
+            }
+            key := a.dupe(k.key).ok orelse return .out_of_memory;
+            v := try this.tree(a);
+            members mut&.append(a, .{ .key = key, .value = v }).ok orelse return .out_of_memory;
+        }
+        return Value{ .object = members.elems };
+    } else if t == .array_begin {
+        items: List(Value) = .{ };
+        while true {
+            item := try this.next();
+            if item == .array_end {
+                break;
+            }
+            v := try this.tree_from(item, a);
+            items mut&.append(a, v).ok orelse return .out_of_memory;
+        }
+        return Value{ .array = items.elems };
+    } else if t.string => text: {
+        return Value{ .string = a.dupe(text).ok orelse return .out_of_memory };
+    } else if t.number => text: {
+        if whole(text) {
+            n := i64.parse(text);
+            if n.ok => v: {
+                return Value{ .integer = v };
+            }
+        }
+        f := f64.parse(text).ok orelse return .type_mismatch;
+        return Value{ .float = f };
+    } else if t.@"bool" => b: {
+        return Value{ .@"bool" = b };
+    } else if t == .null {
+        return .null;
+    } else if t == .end {
+        return .unexpected_end;
+    }
+    return .type_mismatch;               // a container's end: no value here
+};
+
+// Whether a number has no fraction and no exponent.
+whole := proc(text: *str) -> bool {
+    for c: in text {
+        if c* == '.' or c* == 'e' or c* == 'E' {
+            return false;
+        }
+    }
+    return true;
+};
+
+// ---- the tokens
+
+Scanner.scan := proc(this: *mut Self) -> Result(ParseError, Token) {
+    this*.text mut&.clear();
+    while true {
+        there := try this.space();
+        if this*.expect == .next {
+            if this*.depth == 0 {
+                if there {
+                    return .{ .syntax = offset(this*.pos) };
+                }
+                return .end;
+            }
+            if !there {
+                return .unexpected_end;
+            }
+            c := this.byte();
+            object := this*.objects.get(this*.depth - 1);
+            if c == ',' {
+                this.advance(1);
+                this*.expect = .key if object else .value;
+                continue;
+            }
+            if object and c == '}' or !object and c == ']' {
+                return this.close(c);
+            }
+            return .{ .syntax = offset(this*.pos) };
+        }
+        if !there {
+            return .unexpected_end;
+        }
+        c := this.byte();
+        if this*.expect == .item_or_end and c == ']' or this*.expect == .key_or_end and c == '}' {
+            return this.close(c);
+        }
+        if this*.expect == .key or this*.expect == .key_or_end {
+            if c != '"' {
+                return .{ .syntax = offset(this*.pos) };
+            }
+            key := try this.string(true);
+            this*.expect = .value;
+            return Token{ .key = key };
+        }
+        return this.value(c);
+    }
+};
+
+// A value starting with `c` (not taken yet).
+Scanner.value := proc(this: *mut Self, c: u8) -> Result(ParseError, Token) {
+    this*.expect = .next;
+    if c == '{' or c == '[' {
+        if this*.depth >= max_depth {
+            return .too_deep;
+        }
+        this*.objects mut&.set(this*.depth, c == '{');
+        this*.depth += 1;
+        this.advance(1);
+        if c == '{' {
+            this*.expect = .key_or_end;
+            return .object_begin;
+        }
+        this*.expect = .item_or_end;
+        return .array_begin;
+    } else if c == '"' {
+        text := try this.string(false);
+        return Token{ .string = text };
+    } else if c == 't' {
+        try this.word("true"&);
+        return Token{ .@"bool" = true };
+    } else if c == 'f' {
+        try this.word("false"&);
+        return Token{ .@"bool" = false };
+    } else if c == 'n' {
+        try this.word("null"&);
+        return .null;
+    } else if c == '-' or c >= '0' and c <= '9' {
+        text := try this.number();
+        return Token{ .number = text };
+    }
+    return .{ .syntax = offset(this*.pos) };
+};
+
+// The `]` or `}` that is next.
+Scanner.close := proc(this: *mut Self, c: u8) -> Result(ParseError, Token) {
+    this.advance(1);
+    this*.depth -= 1;
+    this*.expect = .next;
+    if c == '}' {
+        return .object_end;
+    }
+    return .array_end;
+};
+
+// Skips spaces; whether a byte follows.
+Scanner.space := proc(this: *mut Self) -> Result(ParseError, bool) {
+    while try this.more() {
+        r := this*.r;
+        i := r*.seek;
+        while i < r*.end {
+            c := r*.buffer[i]*;
+            if c != ' ' and c != '\t' and c != '\n' and c != '\r' {
+                this.advance(i - r*.seek);
+                return true;
+            }
+            i += 1;
+        }
+        this.advance(i - r*.seek);
+    }
+    return false;
+};
+
+// Whether a byte is next (reading more if needed): `byte()`.
+Scanner.more := proc(this: *mut Self) -> Result(ParseError, bool) {
+    r := this*.r;
+    if r*.seek < r*.end {
+        return true;
+    }
+    got := r.fill_more();
+    if got.err => e: {
+        return .{ .read = e };
+    }
+    return got.ok;
+};
+
+Scanner.byte := proc(this: *Self) -> u8 {
+    return this*.r*.buffer[this*.r*.seek]*;
+};
+
+Scanner.advance := proc(this: *mut Self, n: usize) {
+    this*.r*.seek += n;
+    this*.pos += n;
+};
+
+Scanner.word := proc(this: *mut Self, word: *str) -> Result(ParseError) {
+    start := this*.pos;
+    for b: in word {
+        if !(try this.more()) {
+            return .unexpected_end;
+        }
+        if this.byte() != b* {
+            return .{ .syntax = offset(start) };
+        }
+        this.advance(1);
+    }
+    return .ok;
+};
+
+// Adds to the text of the token.
+Scanner.keep := proc(this: *mut Self, bytes: *[]u8) -> Result(ParseError) {
+    if bytes.len > this*.max_value_len - this*.text.elems.len {
+        return .value_too_long;
+    }
+    this*.text mut&.extend(this*.a, bytes).ok orelse return .out_of_memory;
+    return .ok;
+};
+
+// Whether the byte `k` bytes after the next one can be looked at, reading
+// more without dropping what is not taken yet: `.end` at the end of the
+// input, `.full` when the reader's buffer can't hold that much.
+Scanner.ahead := proc(this: *mut Self, k: usize) -> Result(ParseError, Ahead) {
+    r := this*.r;
+    while r*.seek + k >= r*.end {
+        got := r.fill_more();
+        if got.err => e: {
+            if e == .too_long {
+                full: Ahead = .full;
+                return full;
+            }
+            return .{ .read = e };
+        }
+        if !got.ok {
+            end: Ahead = .end;
+            return end;
+        }
+    }
+    there: Ahead = .there;
+    return there;
+};
+
+Ahead := union { there:, end:, full: };
+
+// A string (its `"` is next), escapes decoded: a slice of the reader's
+// buffer when it has no escapes and fits there, else the scanner's `text`.
+// For a key, the `:` after it is taken too.
+Scanner.string := proc(this: *mut Self, key: bool) -> Result(ParseError, *str) {
+    r := this*.r;
+    k: usize = 1;                        // looking ahead: nothing taken yet
+    while true {
+        while r*.seek + k < r*.end {
+            c := r*.buffer[r*.seek + k]*;
+            if c == '"' or c == '\\' or c < 0x20 {
+                break;
+            }
+            k += 1;
+        }
+        if r*.seek + k < r*.end {
+            break;
+        }
+        got := try this.ahead(k);
+        if got == .end {
+            return .unexpected_end;
+        }
+        if got == .full {
+            break;                       // longer than the buffer
+        }
+    }
+    if r*.seek + k < r*.end and r*.buffer[r*.seek + k]* == '"' {
+        if k - 1 > this*.max_value_len {
+            return .value_too_long;
+        }
+        if !key {
+            text := r*.buffer[r*.seek + 1..r*.seek + k];
+            this.advance(k + 1);
+            return text;
+        }
+        // a key's `:`, looked for before the key is taken
+        j := k + 1;
+        while true {
+            got := try this.ahead(j);
+            if got == .end {
+                return .unexpected_end;
+            }
+            if got == .full {
+                break;
+            }
+            c := r*.buffer[r*.seek + j]*;
+            if c == ':' {
+                text := r*.buffer[r*.seek + 1..r*.seek + k];
+                this.advance(j + 1);
+                return text;
+            }
+            if c != ' ' and c != '\t' and c != '\n' and c != '\r' {
+                return .{ .syntax = offset(this*.pos + j) };
+            }
+            j += 1;
+        }
+        try this.keep(r*.buffer[r*.seek + 1..r*.seek + k]);
+        this.advance(k + 1);
+        return this.colon();
+    }
+    // escapes, a control character, or longer than the buffer: into `text`
+    try this.keep(r*.buffer[r*.seek + 1..r*.seek + k]);
+    this.advance(k);
+    try this.decode();
+    if key {
+        return this.colon();
+    }
+    return this*.text.elems;
+};
+
+// The `:` after a key kept in `text`.
+Scanner.colon := proc(this: *mut Self) -> Result(ParseError, *str) {
+    if !(try this.space()) {
+        return .unexpected_end;
+    }
+    if this.byte() != ':' {
+        return .{ .syntax = offset(this*.pos) };
+    }
+    this.advance(1);
+    return this*.text.elems;
+};
+
+// The rest of a string, its escapes decoded, into `text`, and its `"`.
+Scanner.decode := proc(this: *mut Self) -> Result(ParseError) {
+    high: u32 = 0;                       // a high surrogate waiting for its low half
+    while true {
+        if !(try this.more()) {
+            return .unexpected_end;
+        }
+        // the plain bytes already read, at once
+        r := this*.r;
+        start := r*.seek;
+        i := start;
+        while i < r*.end {
+            c := r*.buffer[i]*;
+            if c == '"' or c == '\\' or c < 0x20 {
+                break;
+            }
+            i += 1;
+        }
+        if i > start {
+            if high != 0 {
+                try this.code_point(high);
+                high = 0;
+            }
+            try this.keep(r*.buffer[start..i]);
+            this.advance(i - start);
+            continue;
+        }
+        c := this.byte();
+        if c == '"' {
+            if high != 0 {
+                try this.code_point(high);
+            }
+            this.advance(1);
+            return .ok;
+        }
+        if c < 0x20 {
+            return .{ .syntax = offset(this*.pos) };
+        }
+        this.advance(1);                 // the `\`
+        if !(try this.more()) {
+            return .unexpected_end;
+        }
+        e := this.byte();
+        if e == 'u' {
+            this.advance(1);
+            cp := try this.hex4();
+            if high != 0 {
+                if cp >= 0xDC00 and cp < 0xE000 {
+                    try this.code_point(0x10000 + ((high - 0xD800) << 10) + (cp - 0xDC00));
+                    high = 0;
+                    continue;
+                }
+                try this.code_point(high);
+                high = 0;
+            }
+            if cp >= 0xD800 and cp < 0xDC00 {
+                high = cp;
+            } else {
+                try this.code_point(cp);
+            }
+            continue;
+        }
+        if high != 0 {
+            try this.code_point(high);
+            high = 0;
+        }
+        b: u8 = 0;
+        if e == '"' or e == '\\' or e == '/' {
+            b = e;
+        } else if e == 'n' {
+            b = '\n';
+        } else if e == 't' {
+            b = '\t';
+        } else if e == 'r' {
+            b = '\r';
+        } else if e == 'b' {
+            b = 8;
+        } else if e == 'f' {
+            b = 12;
+        } else {
+            return .{ .syntax = offset(this*.pos) };
+        }
+        this.advance(1);
+        bytes: [1]u8 = [b];
+        try this.keep(bytes&[..]);
+    }
+};
+
+Scanner.hex4 := proc(this: *mut Self) -> Result(ParseError, u32) {
+    v: u32 = 0;
+    for _ in 0..4 {
+        if !(try this.more()) {
+            return .unexpected_end;
+        }
+        d := u8.digit_value(this.byte())? orelse return .{ .syntax = offset(this*.pos) };
+        if d >= 16 {
+            return .{ .syntax = offset(this*.pos) };
+        }
+        v = v * 16 + u32.from(d);
+        this.advance(1);
+    }
+    return v;
+};
+
+// A code point, in UTF-8, into the text.
+Scanner.code_point := proc(this: *mut Self, cp: u32) -> Result(ParseError) {
+    bytes: [4]u8;
+    n: usize = 0;
+    if cp < 0x80 {
+        bytes[0] = u8.truncate(cp);
+        n = 1;
+    } else if cp < 0x800 {
+        bytes[0] = u8.truncate(0xC0 | (cp >> 6));
+        bytes[1] = u8.truncate(0x80 | (cp & 0x3F));
+        n = 2;
+    } else if cp < 0x10000 {
+        bytes[0] = u8.truncate(0xE0 | (cp >> 12));
+        bytes[1] = u8.truncate(0x80 | ((cp >> 6) & 0x3F));
+        bytes[2] = u8.truncate(0x80 | (cp & 0x3F));
+        n = 3;
+    } else {
+        bytes[0] = u8.truncate(0xF0 | (cp >> 18));
+        bytes[1] = u8.truncate(0x80 | ((cp >> 12) & 0x3F));
+        bytes[2] = u8.truncate(0x80 | ((cp >> 6) & 0x3F));
+        bytes[3] = u8.truncate(0x80 | (cp & 0x3F));
+        n = 4;
+    }
+    return this.keep(bytes&[0..n]);
+};
+
+// A number (its first byte is next), checked against JSON's grammar: a
+// slice of the reader's buffer when it fits there, else in `text`.
+Scanner.number := proc(this: *mut Self) -> Result(ParseError, *str) {
+    r := this*.r;
+    start := this*.pos;
+    k: usize = 0;                        // looking ahead: nothing taken yet
+    spilled := false;
+    while true {
+        while r*.seek + k < r*.end and number_byte(r*.buffer[r*.seek + k]*) {
+            k += 1;
+        }
+        if r*.seek + k < r*.end {
+            break;
+        }
+        got := try this.ahead(k);
+        if got == .end {
+            break;
+        }
+        if got == .full {
+            try this.keep(r*.buffer[r*.seek..r*.seek + k]);   // longer than the buffer
+            this.advance(k);
+            k = 0;
+            spilled = true;
+        }
+    }
+    if !spilled {
+        text := r*.buffer[r*.seek..r*.seek + k];
+        n := try number_length(text, start);
+        if n > this*.max_value_len {
+            return .value_too_long;
+        }
+        this.advance(n);                 // after a shorter number: a syntax error, found next
+        return text[0..n];
+    }
+    try this.keep(r*.buffer[r*.seek..r*.seek + k]);
+    this.advance(k);
+    n := try number_length(this*.text.elems, start);
+    if n < this*.text.elems.len {
+        return .{ .syntax = offset(start + n) };
+    }
+    return this*.text.elems;
+};
+
+number_byte := proc(c: u8) -> bool {
+    return c >= '0' and c <= '9' or c == '-' or c == '+' or c == '.' or c == 'e' or c == 'E';
+};
+
+// How long the number at the start of `text` is, by JSON's grammar
+// (`at`: the offset of `text` in the input, for errors).
+number_length := proc(text: *str, at: usize) -> Result(ParseError, usize) {
+    i: usize = 0;
+    if i < text.len and text[i]* == '-' {
+        i += 1;
+    }
+    digits := i;
+    i = skip_digits(text, i);
+    if i == digits or text[digits]* == '0' and i > digits + 1 {
+        return .{ .syntax = offset(at + digits) };   // no digits, or a leading zero
+    }
+    if i < text.len and text[i]* == '.' {
+        i += 1;
+        frac := i;
+        i = skip_digits(text, i);
+        if i == frac {
+            return .{ .syntax = offset(at + i) };
+        }
+    }
+    if i < text.len and (text[i]* == 'e' or text[i]* == 'E') {
+        i += 1;
+        if i < text.len and (text[i]* == '+' or text[i]* == '-') {
+            i += 1;
+        }
+        exp := i;
+        i = skip_digits(text, i);
+        if i == exp {
+            return .{ .syntax = offset(at + i) };
+        }
+    }
+    return i;
+};
+
+skip_digits := proc(text: *str, from: usize) -> usize {
+    i := from;
+    while i < text.len and text[i]* >= '0' and text[i]* <= '9' {
+        i += 1;
+    }
+    return i;
+};
+
+// ------------------------------------------------------------ writing
+
+// A tree of values as JSON text, compact.
+stringify := proc(w: *mut Writer, v: Value) -> Result(WriteError) {
+    return write(w, v);
+};
+
+// How `put` lays the text out: compact (`indent` 0), or each member and
+// item on its own line, `indent` spaces deeper than its container.
+Style := struct { indent: usize = 0, depth: usize = 0 };
+
+// `[` or `{`, opening one level deeper.
+Style.open := proc(self: Self, w: *mut Writer, c: u8) -> Result(WriteError, Self) {
+    try w.write_byte(c);
+    return Self{ .indent = self.indent, .depth = self.depth + 1 };
+};
+
+// Before item `i` of a container opened with `open`.
+Style.item := proc(self: Self, w: *mut Writer, i: usize) -> Result(WriteError) {
+    if i > 0 {
+        try w.write_byte(',');
+    }
+    return self.line(w, self.depth);
+};
+
+// `]` or `}`, after `n` items.
+Style.close := proc(self: Self, w: *mut Writer, c: u8, n: usize) -> Result(WriteError) {
+    if n > 0 {
+        try self.line(w, self.depth - 1);
+    }
+    return w.write_byte(c);
+};
+
+// A member's key and its colon.
+Style.key := proc(self: Self, w: *mut Writer, key: *str) -> Result(WriteError) {
+    try write_string(w, key);
+    return w.write_all(":"& if self.indent == 0 else ": "&);
+};
+
+Style.line := proc(self: Self, w: *mut Writer, depth: usize) -> Result(WriteError) {
+    if self.indent > 0 {
+        try w.write_byte('\n');
+        for _ in 0..self.indent * depth {
+            try w.write_byte(' ');
+        }
+    }
+    return .ok;
+};
+
+with T: type {
+    // A value as JSON text, compact (see the top of this file).
+    write := proc(w: *mut Writer, value: T) -> Result(WriteError) {
+        return put(w, value, Style{ });
+    };
+
+    // A value as JSON text for people to read: a member or an item per
+    // line, each level `indent` spaces deeper (`write_pretty(w, v, 2)`).
+    write_pretty := proc(w: *mut Writer, value: T, indent: usize) -> Result(WriteError) {
+        return put(w, value, Style{ .indent = indent });
+    };
+
+    put := proc(w: *mut Writer, value: T, s: Style) -> Result(WriteError) {
+        if T == Value {
+            switch value {
+                .null do { try w.write_all("null"&) }
+                .@"bool" => b: do { try put(w, b, s) }
+                .integer => n: do { try w.print(n) }
+                .float => f: do { try put(w, f, s) }
+                .string => text: do { try write_string(w, text) }
+                .array => items: do { try put(w, items, s) }
+                .object => members: do {
+                    inner := try s.open(w, '{');
+                    for m: in members, i: in 0.. {
+                        try inner.item(w, i);
+                        try inner.key(w, m*.key);
+                        try put(w, m*.value, inner);
+                    }
+                    try inner.close(w, '}', members.len);
+                }
+            }
+        } else if T.kind == .bool {
+            try w.write_all("true"& if value else "false"&);
+        } else if T.kind == .int {
+            try w.print(value);
+        } else if T.kind == .float {
+            if value != value or value - value != value - value {
+                try w.write_all("null"&);   // JSON has no NaN or infinities
+            } else {
+                try w.print(value);
+            }
+        } else if T.kind == .optional {
+            if value == null {
+                try w.write_all("null"&);
+            } else {
+                try put(w, value?, s);
+            }
+        } else if T.kind == .slice and T.child.child == u8 {
+            try write_string(w, value);
+        } else if T.kind == .array and T.child == u8 {
+            try write_string(w, value&[..]);
+        } else if T.kind == .slice or T.kind == .array {
+            inner := try s.open(w, '[');
+            for i: in 0..value.len {
+                try inner.item(w, i);
+                if T.kind == .slice {
+                    try put(w, value[i]*, inner);
+                } else {
+                    try put(w, value[i], inner);
+                }
+            }
+            try inner.close(w, ']', value.len);
+        } else if T.kind == .struct {
+            inner := try s.open(w, '{');
+            for f: in T.fields {
+                try inner.item(w, f.index);
+                try inner.key(w, f.name&);
+                try put(w, f.get(value), inner);
+            }
+            try inner.close(w, '}', T.fields.len);
+        } else if T.kind == .union {
+            named := false;
+            for var: in T.variants {
+                if var.active(value) {
+                    named = true;
+                    if var.value_type == () {
+                        try write_string(w, var.name&);
+                    } else {
+                        inner := try s.open(w, '{');
+                        try inner.item(w, 0);
+                        try inner.key(w, var.name&);
+                        try put(w, var.get(value), inner);
+                        try inner.close(w, '}', 1);
+                    }
+                }
+            }
+            if !named {
+                try w.print(T.tag_of(value));      // a value a `union.open` doesn't name: its number
+            }
+        } else if T.kind == .void {
+            try w.write_all("null"&);
+        } else {
+            builtin.compile_error("json.write: values of this type can't be written as JSON");
+        }
+        return .ok;
+    };
+}
+
+// A string, quoted, with what JSON needs escaped.
+write_string := proc(w: *mut Writer, s: *str) -> Result(WriteError) {
+    hex := "0123456789abcdef";
+    try w.write_byte('"');
+    start: usize = 0;
+    for i: in 0..s.len {
+        c := s[i]*;
+        if c == '"' or c == '\\' or c < 0x20 {
+            try w.write_all(s[start..i]);
+            start = i + 1;
+            if c == '"' {
+                try w.write_all("\\\""&);
+            } else if c == '\\' {
+                try w.write_all("\\\\"&);
+            } else if c == '\n' {
+                try w.write_all("\\n"&);
+            } else if c == '\t' {
+                try w.write_all("\\t"&);
+            } else if c == '\r' {
+                try w.write_all("\\r"&);
+            } else {
+                escaped: [6]u8 = ['\\', 'u', '0', '0', hex[usize.from(c >> 4)], hex[usize.from(c & 15)]];
+                try w.write_all(escaped&[..]);
+            }
+        }
+    }
+    try w.write_all(s[start..]);
+    try w.write_byte('"');
+    return .ok;
+};
+
+// ------------------------------------------------------------ writing a piece at a time
+
+// Writes JSON a piece at a time, putting the commas, the colons and (with
+// an `indent`) the line breaks where they go:
+//
+//   out := json.WriteStream.new(w, 2);
+//   try out mut&.begin_object();
+//   try out mut&.key("name"&);
+//   try out mut&.value(name);          // any value, as `write` writes it
+//   try out mut&.key("items"&);
+//   try out mut&.begin_array();
+//   for item: in items { try out mut&.value(item*); }
+//   try out mut&.end_array();
+//   try out mut&.end_object();
+//
+// Values written one after another at the top level are put on lines of
+// their own (JSON Lines). A key outside an object, a value in an object
+// without its key, or an end that doesn't match its beginning panics.
+WriteStream := struct {
+    w: *mut Writer,
+    indent: usize = 0,
+    depth: usize = 0,
+    objects: Bits = .{ },        // whether each open container is an object
+    filled: Bits = .{ },         // whether it has an item yet
+    keyed: bool = false,         // a key is written, its value not yet
+    started: bool = false,       // a value was written at the top level
+};
+
+WriteStream.new := proc(w: *mut Writer, indent: usize) -> Self {
+    return .{ .w = w, .indent = indent };
+};
+
+WriteStream.begin_object := proc(this: *mut Self, location: *str = builtin.caller_location()&) -> Result(WriteError) {
+    return this.begin('{', true, location);
+};
+
+WriteStream.end_object := proc(this: *mut Self, location: *str = builtin.caller_location()&) -> Result(WriteError) {
+    return this.end('}', true, location);
+};
+
+WriteStream.begin_array := proc(this: *mut Self, location: *str = builtin.caller_location()&) -> Result(WriteError) {
+    return this.begin('[', false, location);
+};
+
+WriteStream.end_array := proc(this: *mut Self, location: *str = builtin.caller_location()&) -> Result(WriteError) {
+    return this.end(']', false, location);
+};
+
+// A member's key, in an object; its value comes next.
+WriteStream.key := proc(this: *mut Self, name: *str, location: *str = builtin.caller_location()&) -> Result(WriteError) {
+    if this*.depth == 0 or !this*.objects.get(this*.depth - 1) {
+        std.panic("json.WriteStream: a key outside an object", location);
+    }
+    if this*.keyed {
+        std.panic("json.WriteStream: a key after a key", location);
+    }
+    try this.item();
+    try this.style().key(this*.w, name);
+    this*.keyed = true;
+    return .ok;
+};
+
+with T: type {
+    // Any value, as `write` writes it: an array's item, a member's value
+    // after its key, or a value at the top level.
+    WriteStream.value := proc(this: *mut Self, v: T, location: *str = builtin.caller_location()&) -> Result(WriteError) {
+        try this.before_value(location);
+        return put(this*.w, v, this.style());
+    };
+}
+
+WriteStream.style := proc(this: *Self) -> Style {
+    return Style{ .indent = this*.indent, .depth = this*.depth };
+};
+
+WriteStream.begin := proc(this: *mut Self, c: u8, object: bool, location: *str) -> Result(WriteError) {
+    try this.before_value(location);
+    if this*.depth >= max_depth {
+        std.panic("json.WriteStream: more than 256 nested arrays and objects", location);
+    }
+    this*.objects mut&.set(this*.depth, object);
+    this*.filled mut&.set(this*.depth, false);
+    this*.depth += 1;
+    return this*.w.write_byte(c);
+};
+
+WriteStream.end := proc(this: *mut Self, c: u8, object: bool, location: *str) -> Result(WriteError) {
+    if this*.depth == 0 or this*.objects.get(this*.depth - 1) != object {
+        if object {
+            std.panic("json.WriteStream: end_object() without an object open", location);
+        }
+        std.panic("json.WriteStream: end_array() without an array open", location);
+    }
+    if this*.keyed {
+        std.panic("json.WriteStream: a key without its value", location);
+    }
+    filled := this*.filled.get(this*.depth - 1);
+    this*.depth -= 1;
+    if filled {
+        try this.style().line(this*.w, this*.depth);
+    }
+    return this*.w.write_byte(c);
+};
+
+// Before a value: the comma and the line break of an array's item, or
+// nothing after a key.
+WriteStream.before_value := proc(this: *mut Self, location: *str) -> Result(WriteError) {
+    if this*.depth == 0 {
+        if this*.started {
+            try this*.w.write_byte('\n');
+        }
+        this*.started = true;
+        return .ok;
+    }
+    if this*.objects.get(this*.depth - 1) {
+        if !this*.keyed {
+            std.panic("json.WriteStream: a value in an object without its key", location);
+        }
+        this*.keyed = false;
+        return .ok;
+    }
+    return this.item();
+};
+
+// The comma and the line break before an item or a key.
+WriteStream.item := proc(this: *mut Self) -> Result(WriteError) {
+    d := this*.depth - 1;
+    if this*.filled.get(d) {
+        try this*.w.write_byte(',');
+    }
+    this*.filled mut&.set(d, true);
+    return this.style().line(this*.w, this*.depth);
+};

@@ -1,0 +1,326 @@
+// Ed25519 (RFC 8032): signatures. A key pair signs messages; anyone with
+// the 32-byte public key can check a 64-byte signature.
+//
+//   pair := ed25519.KeyPair.generate();
+//   sig := pair.sign(message&);
+//   try ed25519.verify(sig, message&, pair.public_key);
+//
+// Signing takes time independent of the secret key; verifying is public
+// and takes the faster, variable-time route.
+
+export { KeyPair, verify, SignatureError }
+
+fe := import("field25519.nox");
+sha512 := import("sha512.nox");
+os := import("../os.nox");
+std := import("../../std.nox");
+
+Result := std.Result;
+Fe := fe.Fe;
+
+SignatureError := union {
+    invalid_signature:,       // doesn't match the message and key
+    invalid_public_key:,      // not a point of the curve
+};
+
+SignatureError.describe := proc(self: Self) -> *str {
+    switch self {
+        .invalid_signature do { return "invalid signature"& }
+        .invalid_public_key do { return "invalid public key"& }
+    }
+};
+
+// ------------------------------------------------------------ points
+
+// A point in extended coordinates: x = X/Z, y = Y/Z, x*y = T/Z.
+Point := struct { ex: Fe, ey: Fe, ez: Fe, et: Fe };   // extended: (ex/ez, ey/ez), et = ex*ey/ez
+
+identity := Point{ .ex = fe.zero, .ey = fe.one, .ez = fe.one, .et = fe.zero };
+
+point_add := proc(p: Point, q: Point) -> Point {
+    a := fe.mul(fe.sub(p.ey, p.ex), fe.sub(q.ey, q.ex));
+    b := fe.mul(fe.add(p.ey, p.ex), fe.add(q.ey, q.ex));
+    c := fe.mul(fe.mul(p.et, fe.D2), q.et);
+    d := fe.mul(fe.add(p.ez, p.ez), q.ez);
+    e := fe.sub(b, a);
+    f := fe.sub(d, c);
+    g := fe.add(d, c);
+    h := fe.add(b, a);
+    return .{ .ex = fe.mul(e, f), .ey = fe.mul(g, h), .ez = fe.mul(f, g), .et = fe.mul(e, h) };
+};
+
+point_double := proc(p: Point) -> Point {
+    a := fe.square(p.ex);
+    b := fe.square(p.ey);
+    c := fe.add(fe.square(p.ez), fe.square(p.ez));
+    h := fe.add(a, b);
+    e := fe.sub(h, fe.square(fe.add(p.ex, p.ey)));
+    g := fe.sub(a, b);
+    f := fe.add(c, g);
+    return .{ .ex = fe.mul(e, f), .ey = fe.mul(g, h), .ez = fe.mul(f, g), .et = fe.mul(e, h) };
+};
+
+point_neg := proc(p: Point) -> Point {
+    return .{ .ex = fe.neg(p.ex), .ey = p.ey, .ez = p.ez, .et = fe.neg(p.et) };
+};
+
+point_cmov := proc(a: Point, b: Point, pick: u64) -> Point {
+    return .{ .ex = fe.cmov(a.ex, b.ex, pick), .ey = fe.cmov(a.ey, b.ey, pick), .ez = fe.cmov(a.ez, b.ez, pick), .et = fe.cmov(a.et, b.et, pick) };
+};
+
+encode := proc(p: Point) -> [32]u8 {
+    zi := fe.invert(p.ez);
+    x := fe.mul(p.ex, zi);
+    y := fe.mul(p.ey, zi);
+    out := fe.to_bytes(y);
+    out[31] |= u8.truncate(fe.is_negative(x) << 7);
+    return out;
+};
+
+// The point of an encoding, or null if it isn't one.
+decode := proc(bytes: *[32]u8) -> ?Point {
+    y := fe.from_bytes(bytes);
+    // the encoding must be canonical (y < p)
+    if fe.to_bytes(y) != bytes_without_sign(bytes) {
+        return null;
+    }
+    sign := u64.from(bytes*[31] >> 7);
+    yy := fe.square(y);
+    u := fe.sub(yy, fe.one);                    // y^2 - 1
+    v := fe.add(fe.mul(yy, fe.D), fe.one);      // d y^2 + 1
+    v3 := fe.mul(fe.square(v), v);
+    x := fe.mul(fe.mul(u, v3), fe.pow22523(fe.mul(u, fe.mul(v3, fe.mul(v3, v)))));
+    vxx := fe.mul(v, fe.square(x));
+    if !fe.equal(vxx, u) {
+        if !fe.equal(vxx, fe.neg(u)) {
+            return null;
+        }
+        x = fe.mul(x, fe.SQRT_M1);
+    }
+    if fe.is_zero(x) and sign == 1 {
+        return null;
+    }
+    if fe.is_negative(x) != sign {
+        x = fe.neg(x);
+    }
+    return Point{ .ex = x, .ey = y, .ez = fe.one, .et = fe.mul(x, y) };
+};
+
+bytes_without_sign := proc(b: *[32]u8) -> [32]u8 {
+    out := b*;
+    out[31] &= 0x7f;
+    return out;
+};
+
+base_encoding: [32]u8 = [
+    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+];
+
+base := proc() -> Point {
+    return decode(base_encoding&)?;
+};
+
+// `scalar` (32 little-endian bytes) times `p`, in time independent of the
+// scalar.
+mul_ct := proc(p: Point, scalar: *[32]u8) -> Point {
+    q := identity;
+    for i: in ..256 by -1 {
+        q = point_double(q);
+        bit := u64.from((scalar*[i >> 3] >> u8.truncate(i & 7)) & 1);
+        q = point_cmov(q, point_add(q, p), bit);
+    }
+    return q;
+};
+
+// a * A + b * B, faster but in time that depends on the scalars (only
+// for public values).
+mul_double_vartime := proc(a: *[32]u8, pa: Point, b: *[32]u8, pb: Point) -> Point {
+    both := point_add(pa, pb);
+    q := identity;
+    for i: in ..256 by -1 {
+        q = point_double(q);
+        x := (a*[i >> 3] >> u8.truncate(i & 7)) & 1;
+        y := (b*[i >> 3] >> u8.truncate(i & 7)) & 1;
+        if x == 1 and y == 1 {
+            q = point_add(q, both);
+        } else if x == 1 {
+            q = point_add(q, pa);
+        } else if y == 1 {
+            q = point_add(q, pb);
+        }
+    }
+    return q;
+};
+
+// ------------------------------------------------------------ scalars mod L
+
+// L = 2^252 + 27742317777372353535851937790883648493, the group order.
+L: [4]u64 = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0, 0x1000000000000000];
+
+// `x` (64-bit words, least significant first) modulo L, bit by bit with a
+// subtraction chosen by a mask (no branches on the value).
+reduce := proc(x: *[]u64) -> [4]u64 {
+    using u64.wrapping;
+    r: [5]u64 = [0, 0, 0, 0, 0];
+    for i: in ..x.len * 64 by -1 {
+        bit := (x[i >> 6]* >> u64.from(i & 63)) & 1;
+        // r = 2 r + bit
+        r[4] = (r[4] << 1) | (r[3] >> 63);
+        r[3] = (r[3] << 1) | (r[2] >> 63);
+        r[2] = (r[2] << 1) | (r[1] >> 63);
+        r[1] = (r[1] << 1) | (r[0] >> 63);
+        r[0] = (r[0] << 1) | bit;
+        // t = r - L; keep it unless it borrowed
+        t: [5]u64 = undefined;
+        borrow: u64 = 0;
+        for k: in 0..5 {
+            l := L[k] if k < 4 else 0;
+            d := sub(sub(r[k], l), borrow);
+            borrow = ((~r[k] & l) | (~(r[k] ^ l) & d)) >> 63;
+            t[k] = d;
+        }
+        keep := sub(borrow, 1);                  // all ones when r >= L
+        for k: in 0..5 {
+            r[k] = (r[k] & ~keep) | (t[k] & keep);
+        }
+    }
+    return [r[0], r[1], r[2], r[3]];
+};
+
+scalar_bytes := proc(s: [4]u64) -> [32]u8 {
+    out: [32]u8 = undefined;
+    for i: in 0..4 {
+        s[i].write(out mut&[i * 8..i * 8 + 8], .little);
+    }
+    return out;
+};
+
+scalar_words := proc(b: *[]u8) -> [8]u64 {
+    out: [8]u64 = [0].repeat(8);
+    for i: in 0..b.len / 8 {
+        out[i] = u64.read(b[i * 8..i * 8 + 8], .little);
+    }
+    return out;
+};
+
+// A 64-byte hash modulo L.
+reduce_hash := proc(h: *[64]u8) -> [4]u64 {
+    w := scalar_words(h[..]);
+    return reduce(w&[..]);
+};
+
+// (a * b + c) mod L.
+mul_add := proc(a: [4]u64, b: [4]u64, c: [4]u64) -> [4]u64 {
+    p: [9]u64 = [0].repeat(9);
+    for i: in 0..4 {
+        carry: u128 = 0;
+        for j: in 0..4 {
+            t := u128.from(a[i]) * b[j] + p[i + j] + carry;
+            p[i + j] = u64.truncate(t);
+            carry = t >> 64;
+        }
+        p[i + 4] = u64.truncate(carry);
+    }
+    carry: u128 = 0;
+    for k: in 0..9 {
+        t := u128.from(p[k]) + (c[k] if k < 4 else 0) + carry;
+        p[k] = u64.truncate(t);
+        carry = t >> 64;
+    }
+    return reduce(p&[..]);
+};
+
+// Whether 32 bytes, read as a number, are below L.
+is_canonical := proc(s: *[]u8) -> bool {
+    w := scalar_words(s);
+    for k: in ..4 by -1 {
+        if w[k] < L[k] {
+            return true;
+        }
+        if w[k] > L[k] {
+            return false;
+        }
+    }
+    return false;
+};
+
+// ------------------------------------------------------------ keys
+
+KeyPair := struct {
+    seed: [32]u8,            // the secret key, as RFC 8032 has it
+    public_key: [32]u8,
+};
+
+// A new key pair from the OS's secure random bytes.
+KeyPair.generate := proc() -> Self {
+    seed: [32]u8 = undefined;
+    os.random_bytes(seed mut&[..]);
+    return Self.from_seed(seed);
+};
+
+expand := proc(seed: [32]u8) -> [64]u8 {
+    h := sha512.hash(seed&[..]);
+    h[0] &= 248;
+    h[31] &= 127;
+    h[31] |= 64;
+    return h;
+};
+
+// The key pair of a 32-byte secret seed.
+KeyPair.from_seed := proc(seed: [32]u8) -> Self {
+    h := expand(seed);
+    a: [32]u8 = h[0..32];
+    return .{ .seed = seed, .public_key = encode(mul_ct(base(), a&)) };
+};
+
+// The 64-byte signature of `message`.
+KeyPair.sign := proc(self: *Self, message: *[]u8) -> [64]u8 {
+    h := expand(self*.seed);
+    a: [32]u8 = h[0..32];
+    hr: sha512.Sha512 = .{ };
+    hr mut&.update(h&[32..64]);
+    hr mut&.update(message);
+    rh := hr mut&.final();
+    r := reduce_hash(rh&);
+    rb := scalar_bytes(r);
+    big_r := encode(mul_ct(base(), rb&));
+    hk: sha512.Sha512 = .{ };
+    hk mut&.update(big_r&[..]);
+    hk mut&.update(self*.public_key&[..]);
+    hk mut&.update(message);
+    kh := hk mut&.final();
+    k := reduce_hash(kh&);
+    aw := scalar_words(a&[..]);
+    s := mul_add(k, [aw[0], aw[1], aw[2], aw[3]], r);
+    sb := scalar_bytes(s);
+    out: [64]u8 = undefined;
+    out[0..32] = big_r;
+    out[32..64] = sb;
+    return out;
+};
+
+// Checks a signature of `message` against a public key.
+verify := proc(signature: [64]u8, message: *[]u8, public_key: [32]u8) -> Result(SignatureError) {
+    if !is_canonical(signature&[32..64]) {
+        return .invalid_signature;
+    }
+    a := decode(public_key&)? orelse return .invalid_public_key;
+    big_r: [32]u8 = signature[0..32];
+    if decode(big_r&) == null {
+        return .invalid_signature;
+    }
+    hk: sha512.Sha512 = .{ };
+    hk mut&.update(big_r&[..]);
+    hk mut&.update(public_key&[..]);
+    hk mut&.update(message);
+    kh := hk mut&.final();
+    k := scalar_bytes(reduce_hash(kh&));
+    s: [32]u8 = signature[32..64];
+    // [s]B - [k]A must be R
+    check := encode(mul_double_vartime(s&, base(), k&, point_neg(a)));
+    if check != big_r {
+        return .invalid_signature;
+    }
+    return .ok;
+};

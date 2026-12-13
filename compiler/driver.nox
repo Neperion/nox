@@ -1,0 +1,2000 @@
+// The commands that make programs, as stage 0's `noxc c|build|run|test|stack`:
+// the C file of a program (compiler/cgen.nox), built by the C compiler,
+// then run.
+//
+//   nox c FILE [--test] [-o OUT.c]
+//   nox build FILE [FILES...] [-o OUT] [-O MODE] [-l LIB] [--keep-c] [--lib | --shared]
+//   nox run FILE [FILES...] [-O MODE] [--coverage[=LCOV]] [-- ARGS...]
+//   nox test FILE [FILES...] [-O MODE] [--filter TEXT] [--fuzz[=TIME]] [--bench[=TIME]] [--coverage[=LCOV]]
+//   nox stack FILE [-O MODE] [--limit BYTES] [--all]   (compiler/stack.nox)
+//   nox size FILE [FILES...] [-O MODE] [--all]          (compiler/size.nox)
+//
+// FILES: C, assembly and object files built and linked in. MODE: debug
+// (the default: run-time checks, error return traces, -O0 -g), safe
+// (checks, -O3), fast (no checks, -O3), small (no checks, -Os). Every
+// command takes `--target ARCH-OS` and `--cc PROGRAM` (compiler/target.nox),
+// `--cpu NAME` (-mcpu) and `--cflag FLAG` (any C compiler flag), build,
+// run and test `--sanitize[=LIST]` (the C compiler's sanitizers) and
+// `-T FILE` (a linker script: what an `ARCH-freestanding` program needs).
+// build, run, test and stack take `--backend c|native`, the code generator:
+// by default the native one for debug builds on x86_64-linux, C otherwise.
+std := import("std.nox");
+using std.prelude;
+modules := import("modules.nox");
+cache := import("cache.nox");
+decls := import("decls.nox");
+types := import("types.nox");
+check := import("check.nox");
+target := import("target.nox");
+cgen := import("cgen.nox");
+jsglue := import("jsglue.nox");
+cgen_prog := import("cgen_prog.nox");
+lower := import("lower.nox");
+dwarf := import("dwarf.nox");
+stack := import("stack.nox");
+size := import("size.nox");
+link := import("link.nox");
+asm := import("asm.nox");
+g := import("grammar.nox");
+builtin := import("builtin");
+process := std.process;
+fs := std.fs;
+linux := std.os.linux;
+
+export { Options, Checked, parse, command, uses_c, cpu_named, links_libc, header_compiler }
+
+Options := struct {
+    command: *str,
+    file: ?*str = null,
+    extra: List(*str) = .{ },        // C, assembly and object files
+    links: List(*str) = .{ },        // `-l LIB`
+    output: ?*str = null,
+    cc: ?*str = null,
+    target: ?*str = null,            // `--target ARCH-OS`
+    cpu: ?*str = null,               // `--cpu NAME`: the C compiler's -mcpu
+    cflags: List(*str) = .{ },       // `--cflag FLAG`, for every C compile and the link
+    linker_script: ?*str = null,     // `-T FILE`
+    keep_c: bool = false,
+    backend: *str = ""&,             // `--backend c|native` (lower.nox: machine code where it can); none given: backend_for
+    mode: *str = "debug"&,
+    test: bool = false,
+    filter: *str = ""&,
+    lib: ?*str = null,               // "static" (`--lib`) or "shared" (`--shared`)
+    sanitize: ?*str = null,          // `--sanitize=LIST`
+    fuzz: ?*str = null,              // `--fuzz[=TIME]` (test): the time limit as written, "" for none
+    mode_given: bool = false,        // `-O` given (`--fuzz` builds `safe` by default)
+    coverage: ?*str = null,          // `--coverage[=FILE]` (run, test): the LCOV file to write, "" for none
+    bench: ?*str = null,             // `--bench[=TIME]` (test): how long each benchmark runs
+    werror: bool = false,            // `-Werror`, `--warnings-as-errors`
+    std: bool = false,               // audit: `--std`
+    limit: ?u64 = null,              // stack: `--limit BYTES`
+    all: bool = false,               // stack: `--all`
+    run_args: List(*str) = .{ },     // after `--`
+    js: ?*str = null,                // `--js FILE`: the JavaScript glue (jsglue.nox), for wasm32-freestanding
+    checked: ?Checked = null,        // what the check before the build made of the program
+};
+
+// A program loaded and its own files checked, without an error, by the
+// check every build starts with (nox.nox, diagnose.check_found): the
+// build goes on from there (compile_to_c) instead of loading and checking
+// it all again.
+Checked := struct { program: *mut modules.Program, c: *mut check.Checker };
+
+MODE_NAMES := ["debug"&, "safe"&, "fast"&, "small"&];
+
+// Whether `command` is one of those taking these options.
+uses_c := proc(command: *str) -> bool {
+    for c: in ["build"&, "run"&, "test"&, "c"&, "stack"&, "size"&, "check"&, "audit"&] {
+        if c.eq(command) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The options of `nox COMMAND ...`, or null (a message is written).
+parse := proc(a: Allocator, words: *[]*str) -> Result(AllocError, ?Options) {
+    o := Options{ .command = words[0]* };
+    k: usize = 1;
+    while k < words.len {
+        w := words[k]*;
+        k += 1;
+        if w.eq("--"&) {
+            for rest: in words[k..] {
+                try o.run_args mut&.append(a, rest*);
+            }
+            break;
+        }
+        if w.eq("--sanitize"&) {
+            w = "--sanitize=address,undefined"&;     // the default list (never the file)
+        }
+        if w.eq("--bench"&) {
+            o.bench = "1s"&;
+            continue;
+        }
+        if w.starts_with("--bench="&) {
+            limit := w["--bench=".len..];
+            if fuzz_seconds(limit) == null {
+                eprintln(f"error: --bench=TIME: expected a time like 2s or 1m, found '{limit}'");
+                return null;
+            }
+            o.bench = limit;
+            continue;
+        }
+        if w.eq("--coverage"&) {
+            o.coverage = ""&;
+            continue;
+        }
+        if w.starts_with("--coverage="&) and w.len > "--coverage=".len {
+            o.coverage = w["--coverage=".len..];
+            continue;
+        }
+        if w.eq("--fuzz"&) {
+            o.fuzz = ""&;
+            continue;
+        }
+        if w.starts_with("--fuzz="&) {
+            limit := w["--fuzz=".len..];
+            if fuzz_seconds(limit) == null {
+                eprintln(f"error: --fuzz=TIME: expected a time like 30s, 10m or 2h, found '{limit}'");
+                return null;
+            }
+            o.fuzz = limit;
+            continue;
+        }
+        if w.starts_with("--sanitize="&) {
+            list := w["--sanitize=".len..];
+            ok := list.len > 0;
+            for ch: in list {
+                ok = ok and (ch* >= 'a' and ch* <= 'z' or ch* == ',' or ch* == '-');
+            }
+            if !ok {
+                eprintln(f"error: --sanitize: expected a list like address,undefined, found '{list}'");
+                return null;
+            }
+            o.sanitize = list;
+            continue;
+        }
+        takes_value := false;
+        for name: in ["-o"&, "--output"&, "-O"&, "--mode"&, "--cc"&, "--filter"&, "-l"&, "--limit"&, "--target"&, "--cpu"&, "--cflag"&, "-T"&, "--backend"&, "--js"&] {
+            takes_value = takes_value or w.eq(name);
+        }
+        if takes_value {
+            if k >= words.len {
+                eprintln(f"error: {w} needs a value");
+                return null;
+            }
+            v := words[k]*;
+            k += 1;
+            if w.eq("-o"&) or w.eq("--output"&) {
+                o.output = v;
+            } else if w.eq("-O"&) or w.eq("--mode"&) {
+                o.mode = (try mode_named(a, v))? orelse return null;
+                o.mode_given = true;
+            } else if w.eq("--cc"&) {
+                o.cc = v;
+            } else if w.eq("--target"&) {
+                o.target = v;
+            } else if w.eq("--cpu"&) {
+                o.cpu = v;
+            } else if w.eq("--cflag"&) {
+                try o.cflags mut&.append(a, v);
+            } else if w.eq("-T"&) {
+                o.linker_script = v;
+            } else if w.eq("--backend"&) {
+                if !v.eq("c"&) and !v.eq("native"&) {
+                    eprintln(f"error: --backend is c or native, not '{v}'");
+                    return null;
+                }
+                o.backend = v;
+            } else if w.eq("--filter"&) {
+                o.filter = v;
+            } else if w.eq("--js"&) {
+                o.js = v;
+            } else if w.eq("--limit"&) {
+                if u64.parse(v).ok => n: {
+                    o.limit = n;
+                } else {
+                    eprintln(f"error: --limit takes a number of bytes, not '{v}'");
+                    return null;
+                }
+            } else {
+                try o.links mut&.append(a, v);
+            }
+        } else if w.starts_with("-l"&) and w.len > 2 {
+            try o.links mut&.append(a, w[2..]);
+        } else if w.starts_with("-O"&) and w.len > 2 {
+            o.mode = (try mode_named(a, w[2..]))? orelse return null;
+            o.mode_given = true;
+        } else if w.starts_with("--target="&) {
+            o.target = w["--target=".len..];
+        } else if w.starts_with("--cc="&) {
+            o.cc = w["--cc=".len..];
+        } else if w.starts_with("--cpu="&) {
+            o.cpu = w["--cpu=".len..];
+        } else if w.eq("--keep-c"&) {
+            o.keep_c = true;
+        } else if w.eq("--test"&) {
+            o.test = true;
+        } else if w.eq("--lib"&) {
+            o.lib = "static"&;
+        } else if w.eq("--shared"&) {
+            o.lib = "shared"&;
+        } else if w.eq("-Werror"&) or w.eq("--warnings-as-errors"&) {
+            o.werror = true;
+        } else if w.eq("--std"&) {
+            o.std = true;
+        } else if w.eq("--all"&) {
+            o.all = true;
+        } else if w.starts_with("-"&) and w.len > 1 {
+            eprintln(f"error: unknown option {w}");
+            return null;
+        } else if o.file == null {
+            o.file = w;
+        } else {
+            try o.extra mut&.append(a, w);
+        }
+    }
+    cmd := o.command;
+    if o.file == null {
+        eprintln(f"error: nox {cmd}: which file?");
+        return null;
+    }
+    builds := cmd.eq("build"&) or cmd.eq("run"&) or cmd.eq("test"&) or cmd.eq("size"&);
+    if o.extra.elems.len > 0 and !builds {
+        eprintln(f"error: {cmd} takes one file; C and assembly files go with build, run and test");
+        return null;
+    }
+    if o.lib != null and !cmd.eq("build"&) {
+        eprintln("error: --lib and --shared go with build");
+        return null;
+    }
+    if o.linker_script != null and !builds {
+        eprintln("error: -T goes with build, run and test");
+        return null;
+    }
+    if o.sanitize != null and !builds {
+        eprintln("error: --sanitize goes with build, run and test");
+        return null;
+    }
+    if o.bench != null {
+        if !cmd.eq("test"&) {
+            eprintln("error: --bench goes with test");
+            return null;
+        }
+        if !o.mode_given {
+            o.mode = "fast"&;               // what the program ships as
+        }
+    }
+    if o.coverage != null {
+        if !cmd.eq("test"&) and !cmd.eq("run"&) {
+            eprintln("error: --coverage goes with test and run");
+            return null;
+        }
+        if o.backend.eq("native"&) {
+            eprintln("error: --coverage needs the C backend for now");
+            return null;
+        }
+    }
+    if o.fuzz != null {
+        if !cmd.eq("test"&) {
+            eprintln("error: --fuzz goes with test");
+            return null;
+        }
+        if o.backend.eq("native"&) {
+            eprintln("error: --fuzz needs the C backend (the C compiler instruments the program)");
+            return null;
+        }
+        if !o.mode_given {
+            o.mode = "safe"&;               // optimized, with the checks that find the bugs
+        }
+    }
+    if o.backend.eq("native"&) and !(cmd.eq("build"&) or cmd.eq("run"&) or cmd.eq("test"&) or cmd.eq("stack"&)) {
+        eprintln("error: --backend native goes with build, run, test and stack");
+        return null;
+    }
+    if o.std and !cmd.eq("audit"&) {
+        eprintln("error: --std goes with audit");
+        return null;
+    }
+    if o.limit != null and !cmd.eq("stack"&) {
+        eprintln("error: --limit goes with stack");
+        return null;
+    }
+    if o.all and !cmd.eq("stack"&) and !cmd.eq("size"&) {
+        eprintln("error: --all goes with stack and size");
+        return null;
+    }
+    return o;
+};
+
+// A build mode (any case), or null after a message.
+mode_named := proc(a: Allocator, text: *str) -> Result(AllocError, ?*str) {
+    lower := try a.alloc(u8, text.len);
+    for ch: in text, k: usize in 0.. {
+        lower[k]* = std.ascii.to_lower(ch*);
+    }
+    for m: in MODE_NAMES& {
+        if m*.eq(lower) {
+            return m*;
+        }
+    }
+    eprintln(f"error: unknown build mode '{text}' (debug, safe, fast, small)");
+    return null;
+};
+
+LINK_SUFFIXES := [".s"&, ".S"&, ".c"&, ".o"&, ".a"&, ".obj"&, ".lib"&];
+OBJECT_SUFFIXES := [".o"&, ".a"&, ".obj"&, ".lib"&];
+
+has_suffix := proc(path: *str, suffixes: *[]*str) -> bool {
+    for s: in suffixes {
+        if path.ends_with(s*) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The C compiler's command with `--cpu` and `--cflag`s: for every C file
+// of the program and its link.
+with_flags := proc(a: Allocator, cc: *[]*str, o: Options) -> Result(AllocError, *[]*str) {
+    if o.cpu == null and o.cflags.elems.len == 0 {
+        return cc;
+    }
+    words: List(*str) = .{ };
+    try words mut&.extend(a, cc);
+    if o.cpu? => cpu: {
+        try words mut&.append(a, try f"-mcpu={cpu}".allocate(a));
+    }
+    try words mut&.extend(a, o.cflags.elems);
+    return words.elems;
+};
+
+// The C compiler that preprocesses imported C headers: the target's, else
+// the host's, with the `--cpu` and `--cflag`s the program's C gets (`-I`,
+// `-D`, `-mcpu` change what a header declares).
+header_compiler := proc(a: Allocator, r: target.Resolved, o: Options) -> Result(AllocError, *[]*str) {
+    return try with_flags(a, r.cc? orelse ["cc"&]&[..], o);
+};
+
+// The code generator of command `o` for target `name`: the one `--backend`
+// names, else the native code generator for a debug build, run, test or
+// stack report on the target it makes code for, unless sanitizers are on
+// (they instrument the C), and C for the rest: the optimized modes keep
+// C until the native code generator optimizes too.
+backend_for := proc(o: Options, name: *str) -> *str {
+    if o.backend.len > 0 {
+        return o.backend;
+    }
+    makes := o.command.eq("build"&) or o.command.eq("run"&) or o.command.eq("test"&) or o.command.eq("stack"&);
+    if makes and o.mode.eq("debug"&) and name.eq("x86_64-linux"&) and o.sanitize == null and o.fuzz == null and o.coverage == null {
+        return "native"&;
+    }
+    return "c"&;
+};
+
+// Runs a command of the driver (`c`, `build`, `run`, `test`, `stack`) for
+// target `r`; its exit status.
+command := proc(a: Allocator, given: Options, r: target.Resolved) -> Result(Error, u8) {
+    o := given;
+    o.backend = backend_for(given, r.target.name);
+    file := o.file?;
+    s := std.Stream.blocking();
+    header_cc := try header_compiler(a, r, o);
+    if o.command.eq("c"&) {
+        kind := "test"& if o.test else "exe"&;
+        built := (try compile_to_c(a, file, kind, o, r.target, header_cc, null))? orelse return 1;
+        if o.output? => out: {
+            try fs.write_file(s, out, try cgen.finish_lines(a, built.code, out));
+        } else {
+            print(try cgen.finish_lines(a, built.code, "out.c"&));
+        }
+        return 0;
+    }
+    if o.command.eq("stack"&) {
+        if r.cc == null {
+            eprintln("error: no C compiler found: nox stack needs gcc or Clang");
+            return 1;
+        }
+        info := try a.create(cgen.StackInfo);
+        info* = .{ };
+        built := (try compile_to_c(a, file, "exe"&, o, r.target, header_cc, info))? orelse return 1;
+        extra := try stack.frames_for(a, r.cc?[0]*, target_arch(r.target.name), target_os(r.target.name));
+        return stack.report(a, built.code, info, file, o.mode, try measuring_compiler(a, header_cc, r.target), extra, o.limit, o.all);
+    }
+    compiler: *[]*str = []&;        // (none: the build says if it needs one)
+    if r.cc? => cc: {
+        compiler = try with_flags(a, cc, o);
+    } else if !machine_only(o, r) {
+        no_compiler(r);
+        return 1;
+    }
+    wasm_host := r.target.name.eq("wasm32-freestanding"&);       // `nox run` through node and lib/js/nox.js
+    if r.target.name.ends_with("-freestanding"&) and !o.command.eq("build"&) and !o.command.eq("size"&) and !(wasm_host and o.command.eq("run"&)) {
+        eprintln(f"error: nox {o.command} needs an operating system; build for {r.target.name} with `nox build`, then run the program on its board or an emulator");
+        return 1;
+    }
+    if o.command.eq("build"&) {
+        kind := "lib"& if o.lib != null else "exe"&;
+        return 0 if (try build(a, o, r, compiler, kind, o.output, header_cc)) != null else 1;
+    }
+    if o.command.eq("size"&) {
+        // built with its symbols in a temporary directory, then read
+        info := try a.create(cgen.StackInfo);
+        info* = .{ };
+        kept := try a.create(?Built);
+        kept* = null;
+        tmp := try fs.TempDir.create(s, a, "nox-size-"&);
+        defer tmp mut&.drop(s, a);
+        exe := try tmp&.join(a, "program"&);
+        out := (try build(a, o, r, compiler, "exe"&, exe, header_cc, info, kept))? orelse return 1;
+        k := kept*? orelse return 1;
+        return try size.report(a, out, file, info, k.flash_size, k.ram_size, o.all, chip_target(r.target.name));
+    }
+    // run, test: built in a temporary directory, then run (through an
+    // emulator for another target)
+    found := try target.runner(a, r.target, r.cc);
+    if found == null {
+        progs: List(u8) = .{ };
+        for entry: in g.TARGETS& {
+            if entry*.name.eq(r.target.name) {
+                for p: in entry*.run, k: usize in 0.. {
+                    if k > 0 {
+                        try progs mut&.extend(a, " or "&);
+                    }
+                    try progs mut&.extend(a, p*);
+                }
+            }
+        }
+        without := try f" without {progs.elems}".allocate(a) if progs.elems.len > 0 else ""&;
+        eprintln(f"error: a program built for {r.target.name} can't run on this machine{without}; use `nox build`");
+        return 1;
+    }
+    tmp := try fs.TempDir.create(s, a, "nox-"&);
+    defer tmp mut&.drop(s, a);
+    exe := ".exe"& if r.target.name.ends_with("-windows"&) else ""&;
+    out := o.output? orelse try tmp&.join(a, try f"prog{exe}".allocate(a));
+    kind := "test"& if o.command.eq("test"&) else "exe"&;
+    built := (try build(a, o, r, compiler, kind, out, header_cc))? orelse return 1;
+    std.io.flush();
+    run_argv: List(*str) = .{ };
+    try run_argv mut&.extend(a, found?);
+    if wasm_host {
+        // node runs it through the loader pages use (lib/js/nox.js)
+        if (try js_loader(a))? => loader: {
+            try run_argv mut&.append(a, loader);
+        } else {
+            eprintln("error: lib/js/nox.js is missing next to the compiler's lib/");
+            return 1;
+        }
+    }
+    if std.path.is_absolute(built) {
+        try run_argv mut&.append(a, built);
+    } else {
+        try run_argv mut&.append(a, try f"./{built}".allocate(a));
+    }
+    try run_argv mut&.extend(a, o.run_args.elems);
+    if o.fuzz? => limit: and limit.len > 0 {
+        // std.testing.fuzz stops after this many seconds
+        _ = std.os.setenv("NOX_FUZZ_TIME"&, try f"{fuzz_seconds(limit)?}".allocate(a));
+    }
+    if o.bench? => limit: {
+        // std.testing.bench times each benchmark for this many seconds
+        _ = std.os.setenv("NOX_BENCH"&, try f"{fuzz_seconds(limit)?}".allocate(a));
+    }
+    counts := ""&;
+    if o.coverage != null {
+        counts = try tmp&.join(a, "coverage.out"&);
+        _ = std.os.setenv("NOX_COVERAGE_FILE"&, counts);
+    }
+    child := try process.Child.spawn(s, a, run_argv.elems, .{ });
+    status: u8 = 1;
+    switch try child mut&.wait(s) {
+        .exited => code: do { status = code }
+        .signal => n: do { status = u8.truncate(128 + n) }
+        .unknown do { status = 1 }
+    }
+    if o.coverage? => lcov: {
+        std.io.flush();
+        if !(try coverage_report(s, a, counts, lcov)) and status == 0 {
+            status = 1;
+        }
+    }
+    return status;
+};
+
+// What `--coverage` found: for each of the program's files, the lines with
+// statements and those never run (the program wrote `counts`: a line
+// `FILE<tab>LINE<tab>COUNT` per statement, cgen_prog.nox coverage_tables);
+// and in LCOV, which editors show, if `lcov` names a file. False if the
+// program wrote nothing.
+coverage_report := proc(s: std.Stream, a: Allocator, counts: *str, lcov: *str) -> Result(Error, bool) {
+    text: *[]u8 = ""&;
+    if fs.read_file(s, a, counts).ok => bytes: {
+        text = bytes;
+    } else {
+        eprintln("coverage: the program wrote no counts");
+        return false;
+    }
+    // file -> line -> runs (a line may have several statements, a generic
+    // procedure several copies: their counts add up)
+    files: List(*str) = .{ };
+    lines: std.HashMap(*str, std.HashMap(u32, u64)) = .{ };
+    it := text.split("\n"&);
+    while it mut&.next()? => row: {
+        fields := row.split("\t"&);
+        file := fields mut&.next()? orelse continue;
+        line := u32.parse(fields mut&.next()? orelse continue).ok orelse continue;
+        runs := u64.parse(fields mut&.next()? orelse continue).ok orelse continue;
+        got := try lines mut&.get_or_put(a, file);
+        if !got.found_existing {
+            got.value* = .{ };
+            try files mut&.append(a, file);
+        }
+        count := try got.value.get_or_put(a, line);
+        count.value* = (count.value* + runs) if count.found_existing else runs;
+    }
+    try std.sort.stable_sort_by(a, files.elems, proc(x:, y:) -> { return x.order(y) == .less });
+    out: List(u8) = .{ };
+    total: usize = 0;
+    run: usize = 0;
+    println("coverage:");
+    for file: in files.elems {
+        per_line := lines&.get(file*)?;
+        numbers: List(u32) = .{ };
+        with k := per_line&.iterator() while k mut&.next()? => e: {
+            try numbers mut&.append(a, e.key*);
+        }
+        std.sort.sort(numbers.elems);
+        missed: List(u8) = .{ };
+        hit: usize = 0;
+        k: usize = 0;
+        while k < numbers.elems.len {
+            line := numbers.elems[k]*;
+            if per_line&.get(line)? > 0 {
+                hit += 1;
+                k += 1;
+                continue;
+            }
+            // a run of lines never run, between statements
+            last := line;
+            while k + 1 < numbers.elems.len and per_line&.get(numbers.elems[k + 1]*)? == 0 {
+                k += 1;
+                last = numbers.elems[k]*;
+            }
+            k += 1;
+            if missed.elems.len > 0 {
+                try missed mut&.extend(a, ", "&);
+            }
+            if last == line {
+                try missed mut&.extend(a, try f"{line}".allocate(a));
+            } else {
+                try missed mut&.extend(a, try f"{line}-{last}".allocate(a));
+            }
+        }
+        total += numbers.elems.len;
+        run += hit;
+        percent := 100.0 * f64.from(hit) / f64.from(std.math.max(numbers.elems.len, 1));
+        println(f"  {file*}: {percent#.1f}% of {numbers.elems.len} lines");
+        if missed.elems.len > 0 {
+            println(f"    never run: {missed.elems}");
+        }
+        if lcov.len > 0 {
+            full := file*;
+            if !std.path.is_absolute(full) {
+                buffer: [std.os.path_max + 1]u8;
+                if std.os.current_dir(buffer mut&).ok => cwd: {
+                    full = try std.path.join(a, [cwd, full]&[..]);
+                }
+            }
+            try out mut&.extend(a, try f"TN:\nSF:{full}\n".allocate(a));
+            for n: in numbers.elems {
+                try out mut&.extend(a, try f"DA:{n*},{per_line&.get(n*)?}\n".allocate(a));
+            }
+            try out mut&.extend(a, try f"LF:{numbers.elems.len}\nLH:{hit}\nend_of_record\n".allocate(a));
+        }
+    }
+    percent := 100.0 * f64.from(run) / f64.from(std.math.max(total, 1));
+    println(f"  total: {percent#.1f}% of {total} lines");
+    if lcov.len > 0 {
+        try fs.write_file(s, lcov, out.elems);
+        println(f"coverage: LCOV written to {lcov}");
+    }
+    return true;
+};
+
+no_compiler := proc(r: target.Resolved) {
+    if r.from_table and !r.target.name.eq(target.host()) {
+        names := ""&;
+        for entry: in g.TARGETS& {
+            if entry*.name.eq(r.target.name) and entry*.cc.len > 0 {
+                names = entry*.cc[0]*;
+            }
+        }
+        if names.len == 0 {
+            names = "clang"&;
+        }
+        eprintln(f"error: no C compiler for {r.target.name}: install one ({names}) or name it with --cc");
+        return;
+    }
+    eprintln("error: no C compiler found: looked for gcc, cc and clang on the PATH");
+    if target.host().ends_with("-windows"&) {
+        eprintln("note: with MSYS2, install gcc for your environment (UCRT64: `pacman -S mingw-w64-ucrt-x86_64-gcc`) and put its bin folder on the PATH (C:\\msys64\\ucrt64\\bin), then open a new terminal; or name it with --cc");
+    } else {
+        eprintln("note: install gcc or clang, or name a compiler with --cc");
+    }
+};
+
+// Builds the program (or library, `kind` "lib") into `out_given` (null:
+// named after the file); its path, or null after a message.
+// With `info` (`nox size`): the program keeps its symbols, and `kept` gets
+// what compiling it found.
+build := proc(a: Allocator, o: Options, r: target.Resolved, compiler: *[]*str, kind: *str, out_given: ?*str, header_cc: *[]*str, info: ?*mut cgen.StackInfo = null, kept: ?*mut ?Built = null) -> Result(Error, ?*str) {
+    s := std.Stream.blocking();
+    file := o.file?;
+    for f: in o.extra.elems {
+        if !has_suffix(f*, LINK_SUFFIXES&) {
+            eprintln(f"error: {f*}: only C, assembly and object files (.c, .s, .S, .o, .a) can be added to a Nox program");
+            return null;
+        }
+        if !fs.exists(s, f*) {
+            eprintln(f"error: {f*}: no such file");
+            return null;
+        }
+    }
+    built := (try compile_to_c(a, file, kind, o, r.target, header_cc, info))? orelse return null;
+    if kept? => k: {
+        k* = built;
+    }
+    windows := r.target.name.ends_with("-windows"&);
+    base := file[..file.len - 4] if file.ends_with(".nox"&) else file;
+    out := ""&;
+    if out_given? => given: {
+        out = given;
+    } else if kind.eq("lib"&) {
+        name := std.path.basename(base);
+        prefix := ""& if windows else "lib"&;
+        suffix := ""&;
+        if o.lib?.eq("static"&) {
+            suffix = ".lib"& if windows else ".a"&;
+        } else if windows {
+            suffix = ".dll"&;
+        } else if r.target.name.ends_with("-macos"&) {
+            suffix = ".dylib"&;
+        } else {
+            suffix = ".so"&;
+        }
+        out = try f"{base[..base.len - name.len]}{prefix}{name}{suffix}".allocate(a);
+    } else {
+        suffix := ".test"& if kind.eq("test"&) else ""&;
+        exe := ".exe"& if windows else ""&;
+        out = try f"{base}{suffix}{exe}".allocate(a);
+    }
+    c_path := try f"{out[..out.len - std.path.extension(out).len]}.c".allocate(a);
+    tmp := try fs.TempDir.create(s, a, "nox-"&);
+    defer tmp mut&.drop(s, a);
+    src := c_path if o.keep_c else try tmp&.join(a, "out.c"&);
+    objs := (try compile_extra(a, compiler, o, tmp&, drops_unused(r.target.name)))? orelse return null;
+    objs = (try assemble_apart(a, compiler, built.assembly, objs, tmp&))? orelse return null;
+    flags: List(*str) = .{ };
+    try flags mut&.extend(a, compiler);
+    for f: in g.CC_FLAGS {
+        try flags mut&.append(a, f);
+    }
+    for m: in g.MODES {
+        if m.name.eq(o.mode) {
+            for f: in m.flags {
+                if info != null and f*.eq("-s"&) {
+                    continue;                // (`nox size` reads the symbols)
+                }
+                try flags mut&.append(a, f*);
+            }
+        }
+    }
+    try flags mut&.extend(a, try sanitize_flags(a, o.sanitize));
+    if drops_unused(r.target.name) {
+        try flags mut&.extend(a, ["-ffunction-sections"&, "-fdata-sections"&]&[..]);
+    }
+    if o.fuzz != null {
+        try flags mut&.extend(a, FUZZ_FLAGS&);
+        if try is_clang(a, compiler) {
+            // the callbacks are prelude.c's: no sanitizer runtime to link
+            try flags mut&.append(a, "-fno-sanitize-link-runtime"&);
+        }
+    }
+    if !r.target.libc and !r.target.name.ends_with("-freestanding"&) {
+        // no C library to call when the C compiler's stack check fails
+        // (`__stack_chk_fail`, on by default in some distributions)
+        try flags mut&.append(a, "-fno-stack-protector"&);
+    }
+    if built.native != null and o.mode.eq("debug"&) {
+        // the C's unused types in its debug information too, as before the
+        // machine code described its own (lower.nox Native.debug_type):
+        // kept until it is checked that gdb needs none of them
+        try flags mut&.append(a, "-fno-eliminate-unused-debug-types"&);
+    }
+    code := built.code;
+    native := built.native;
+    // a program all in machine code: assembled and linked here
+    started := try start_up(a, o, r, kind, info, built);
+    if built.stack_needs.len > 0 and info == null and !(o.lib != null and o.lib?.eq("static"&)) {
+        if (try fill_stack_needs(a, o, r, kind, header_cc, file, flags.elems, tmp&, built, started != null))? => filled: {
+            // made again with what `nox stack` reads, and the table filled in
+            code = filled.code;
+            native = filled.native;
+        }
+    }
+    why := ""&;                         // why the C compiler is needed after all
+    if started? => st: {
+        if o.keep_c {
+            try fs.write_file(s, c_path, try cgen.finish_lines(a, code, c_path));
+        }
+        switch try own_link(a, native?, st) {
+            .program => program: do {
+                try fs.write_file(s, out, program);
+                executable(a, out);
+                return out;
+            }
+            .missing => names: do {
+                why = names;             // (a procedure left in C)
+            }
+            .failed do {
+                return null;
+            }
+        }
+    }
+    if compiler.len == 0 {
+        if why.len == 0 {
+            no_compiler(r);
+        } else {
+            eprintln(f"error: no C compiler found, and this program needs one: the machine code has {why["no definition of ".len..]}");
+            eprintln("note: install gcc or clang, or name a compiler with --cc");
+        }
+        return null;
+    }
+    if native? => object: {
+        // the machine code of `--backend native`, linked with the C
+        path := try tmp&.join(a, "native.o"&);
+        try fs.write_file(s, path, object);
+        with_native: List(*str) = .{ };
+        try with_native mut&.extend(a, objs);
+        try with_native mut&.append(a, path);
+        objs = with_native.elems;
+    }
+    try fs.write_file(s, src, try cgen.finish_lines(a, code, src));
+    freestanding := r.target.name.ends_with("-freestanding"&);
+    libs: List(*str) = .{ };
+    if freestanding {
+        // no C library to link: the program's start-up code and memory map
+        try libs mut&.append(a, "-nostdlib"&);
+        if kind.eq("exe"&) and !r.target.name.starts_with("wasm32-"&) {
+            // at the addresses its linker script gives, not position
+            // independent (where the linker is gcc's, PIE is its default)
+            try libs mut&.extend(a, ["-static"&, "-no-pie"&]&[..]);
+        }
+        if drops_unused(r.target.name) and kind.eq("exe"&) {
+            try libs mut&.append(a, "-Wl,--gc-sections"&);
+        }
+    } else if !r.target.libc {
+        // no C library either: std's start-up code (std/start/linux.nox),
+        // one file with everything in it, and libgcc for what the C
+        // compiler calls on its own (`long double` arithmetic) and its
+        // unwinder (builtin.call_stack in C, which finds the unwinding
+        // tables through .eh_frame_hdr: prelude.c)
+        try libs mut&.extend(a, ["-nostdlib"&, "-static"&, "-Wl,--eh-frame-hdr"&, "-lgcc"&, "-lgcc_eh"&]&[..]);
+    } else {
+        for l: in g.CC_LIBS {
+            try libs mut&.append(a, l);
+        }
+    }
+    if r.target.name.eq("wasm32-wasi"&) {
+        // Wasm's stack is in linear memory, 64 KB unless told: Linux's 8 MB
+        try libs mut&.append(a, "-Wl,-z,stack-size=8388608"&);
+    } else if r.target.name.eq("wasm32-freestanding"&) {
+        // the host calls the exports (`main`, `extern f := proc`, each
+        // marked in the C): no entry point; 1 MB of stack (as on Windows),
+        // first in linear memory, so that overflowing it traps
+        try libs mut&.extend(a, ["-Wl,--no-entry"&, "-Wl,--stack-first"&, "-Wl,-z,stack-size=1048576"&]&[..]);
+    }
+    if r.target.name.eq("wasm32-wasi"&) {
+        // wasi-libc's printf and strtold take `long double` (f128) only with this
+        try libs mut&.append(a, "-lc-printscan-long-double"&);
+    }
+    runtime: ?*str = null;
+    if freestanding {
+        // what the C compiler calls for operations the processor lacks
+        // (64-bit division on a Cortex-M): the matching GCC's libgcc, when there is one
+        runtime = try runtime_library(a, r.target.name, compiler);
+        if runtime? => lib: {
+            try libs mut&.append(a, lib);
+        }
+    }
+    if o.linker_script? => script: {
+        try libs mut&.extend(a, ["-T"&, script]&[..]);
+    } else if built.linker_script? => text: {
+        // written from the chip's memory (lib/std/start/cortex_m.nox)
+        script := try tmp&.join(a, "memory.ld"&);
+        try fs.write_file(s, script, text);
+        try libs mut&.extend(a, ["-T"&, script]&[..]);
+    } else if freestanding and kind.eq("exe"&) and r.target.name.starts_with("arm-"&) and cpu_named(o).starts_with("cortex-m"&) {
+        // (else the linker misses the start-up code's `_sdata`, `_estack`...)
+        eprintln("error: a Cortex-M program needs to know where flash and RAM are: give a linker script (`-T FILE`), or the memory in the chip package (`tools/svd2nox.py CHIP.svd --flash ORIGIN:SIZE --ram ORIGIN:SIZE`) or in `options.memory`");
+        return null;
+    }
+    names: List(*str) = .{ };
+    for l: in built.libs {
+        try add_name(a, names mut&, l*);
+    }
+    for l: in o.links.elems {
+        try add_name(a, names mut&, l*);
+    }
+    try std.sort.stable_sort_by(a, names.elems, proc(x:, y:) -> { return x.order(y) == .less });
+    for l: in names.elems {
+        try libs mut&.append(a, try f"-l{l*}".allocate(a));
+    }
+    argv: List(*str) = .{ };
+    try argv mut&.extend(a, flags.elems);
+    obj := try tmp&.join(a, "out.o"&);
+    is_static := o.lib != null and o.lib?.eq("static"&);
+    input: *str = src;                       // the C, or its object
+    if native != null and !is_static and o.lib == null and !o.keep_c {
+        if built.cache? => kept: {
+            if (try compiled_c(a, kept, flags.elems, code, src, tmp&))? => c_obj: {
+                input = c_obj;
+            }
+        }
+    }
+    if is_static {
+        // objects in an archive; linking the C libraries is left to its user
+        try argv mut&.extend(a, ["-c"&, src, "-o"&, obj]&[..]);
+    } else {
+        if o.lib != null {
+            try argv mut&.extend(a, ["-shared"&, "-fPIC"&]&[..]);
+        }
+        try argv mut&.append(a, input);
+        try argv mut&.extend(a, objs);
+        try argv mut&.extend(a, ["-o"&, out]&[..]);
+        try argv mut&.extend(a, libs.elems);
+    }
+    res := try process.run(s, a, argv.elems, .{ });
+    ok := res.term == .{ .exited = 0 };
+    if ok and is_static {
+        _ = fs.delete_file(s, out);
+        ar: List(*str) = .{ };
+        try ar mut&.extend(a, ["ar"&, "rcs"&, out, obj]&[..]);
+        try ar mut&.extend(a, objs);
+        archived := try process.run(s, a, ar.elems, .{ });
+        if archived.term != .{ .exited = 0 } {
+            eprintln(f"error: ar failed: {archived.stderr}");
+            return null;
+        }
+    }
+    if ok {
+        if freestanding and kind.eq("exe"&) and info == null {
+            // what it takes of the chip (`nox size` for the biggest parts)
+            if fs.read_file(s, a, out).ok => linked: and (try size.read(a, linked))? => e: {
+                println(f"{out}: {try size.summary(a, size.totals(e&), built.flash_size, built.ram_size, chip_target(r.target.name))}");
+            }
+        }
+        return out;
+    }
+    stderr := res.stderr;
+    missing := try undefined_names(a, stderr);
+    if missing.len > 0 {
+        eprintln(f"error: no definition of {missing} to link with");
+        if r.target.name.starts_with("wasm32-"&) and runtime == null and missing.starts_with("__"&) {
+            // a helper of the C compiler's (128-bit arithmetic, 64-bit overflow checks)
+            eprintln("note: these are helpers from Clang's compiler-rt (libclang_rt.builtins-wasm32.a), which this clang lacks; on Ubuntu, install libclang-rt-N-dev-wasm32 for clang N");
+        } else {
+            // an `extern` nobody defines: not a nox bug
+            eprintln(f"note: an `extern` procedure comes from C libraries (`extern \"lib\" name: ...` links -llib), `builtin.assemble`, or an assembly file on the command line (`nox build {file} file.s`)");
+        }
+        return null;
+    }
+    if missing_header(stderr)? => header: {
+        // the C compiler can't build for this target here (no C library for it)
+        eprintln(f"error: the C compiler '{try joined(a, compiler)}' has no C library for {r.target.name} (it can't find {header})");
+        eprintln("note: install a toolchain for that target (for Windows: MinGW-w64), or name one with --cc");
+        return null;
+    }
+    if stderr.index_of("_Float16 is not supported on this target"&) != null {
+        // a lone f16 is its 16 bits where C has no `_Float16`, but a
+        // vector of them computes in C's type
+        eprintln(f"error: a Vec of f16 needs a C compiler with `_Float16` for {r.target.name}, and '{try joined(a, compiler)}' has none");
+        eprintln("note: GCC and Clang have it on x86, ARM, AArch64 and RISC-V; Clang 18 not on wasm32");
+        return null;
+    }
+    if o.sanitize? => list: and mentions_sanitizer(stderr) {
+        eprintln(f"error: the C compiler '{try joined(a, compiler)}' can't build with --sanitize={list} here");
+        eprintln(f"{stderr[stderr.len - std.math.min(stderr.len, 1500)..]}");
+        eprintln("note: the sanitizers need their runtime libraries: gcc and clang have them on Linux and macOS; MinGW (Windows) gcc has none, clang for MSVC has AddressSanitizer");
+        return null;
+    }
+    if built.texts.len > 0 and assembler_failed(stderr) {
+        // an error in the program's assembly (`builtin.assemble`), found
+        // again by assembling each text on its own: not a nox bug
+        if try own_assembly_errors(a, compiler, built, tmp&) {
+            return null;
+        }
+    }
+    if linking_failed(stderr) and (built.texts.len > 0 or o.linker_script != null or o.extra.elems.len > 0) {
+        // the program's own assembly, linker script or object files are
+        // more likely the cause than the C nox wrote
+        eprintln("error: linking failed:");
+        eprint(f"{stderr[stderr.len - std.math.min(stderr.len, 4000)..]}");
+        eprintln("note: the program brings its own assembly (`builtin.assemble`, .s files), linker script (`-T`) or object files: look there first");
+        return null;
+    }
+    eprintln("error: the C compiler failed on the generated code (this is a nox bug):");
+    eprint(f"{stderr[stderr.len - std.math.min(stderr.len, 4000)..]}");
+    if !o.keep_c {
+        _ = fs.write_file(s, c_path, code);
+    }
+    eprintln(f"note: generated C kept at {c_path}");
+    return null;
+};
+
+// Where each of `builtin.assemble`'s texts is given, "file:line:col".
+assembly_calls := proc(a: Allocator, c: *check.Checker) -> Result(AllocError, *[]*str) {
+    out := try a.alloc(*str, c*.assembly_at.elems.len);
+    for at: in c*.assembly_at.elems, k: usize in 0.. {
+        out[k]* = try f"{at*.file}:{at*.pos.line}:{at*.pos.col}".allocate(a);
+    }
+    return out;
+};
+
+// `text` with every `from` written `to`.
+replaced := proc(a: Allocator, text: *str, from: *str, to: *str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    rest := text;
+    while rest.index_of(from)? => i: {
+        try out mut&.extend(a, rest[0..i]);
+        try out mut&.extend(a, to);
+        rest = rest[i + from.len..];
+    }
+    try out mut&.extend(a, rest);
+    return out.elems;
+};
+
+// Whether the C compiler's messages are its assembler's: Clang's for the
+// C file's `__asm__` (`<inline asm>:6:5: error: ...`), GNU as's.
+assembler_failed := proc(stderr: *str) -> bool {
+    return stderr.index_of("<inline asm>:"&) != null or stderr.index_of("Assembler messages:"&) != null;
+};
+
+// Whether the messages are the linker's (GNU ld, lld, through gcc or clang).
+linking_failed := proc(stderr: *str) -> bool {
+    for word: in ["collect2:"&, "ld returned"&, "linker command failed"&, "ld.lld:"&, "/ld:"&] {
+        if stderr.index_of(word) != null {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Each of `builtin.assemble`'s texts assembled on its own, and the
+// errors of those that fail shown where their lines are (the file read
+// with `builtin.read_file`, else the call): whether any failed.
+own_assembly_errors := proc(a: Allocator, compiler: *[]*str, built: Built, tmp: *fs.TempDir) -> Result(Error, bool) {
+    s := std.Stream.blocking();
+    failed := false;
+    for text: in built.texts, i: usize in 0.. {
+        source := try tmp.join(a, try f"own{i}.s".allocate(a));
+        try fs.write_file(s, source, text*);
+        argv: List(*str) = .{ };
+        try argv mut&.extend(a, compiler);
+        try argv mut&.extend(a, ["-c"&, source, "-o"&, try tmp.join(a, try f"own{i}.o".allocate(a))]&[..]);
+        res := try process.run(s, a, argv.elems, .{ });
+        if res.term == .{ .exited = 0 } {
+            continue;
+        }
+        call := built.text_calls[i]* if i < built.text_calls.len else "?"&;
+        file := built.text_files[i]* if i < built.text_files.len else ""&;
+        // the messages name the assembled file: the one read, whose lines
+        // these are, or the text itself
+        messages: *str = undefined;
+        if file.len > 0 {
+            eprintln(f"error: {file}, given to `builtin.assemble` at {call}, doesn't assemble:");
+            messages = try replaced(a, res.stderr, source, file);
+        } else {
+            eprintln(f"error: the text given to `builtin.assemble` at {call} doesn't assemble (lines of the text):");
+            messages = try replaced(a, res.stderr, source, "text"&);
+        }
+        messages = try assembler_messages(a, messages);
+        eprint(f"{messages[messages.len - std.math.min(messages.len, 4000)..]}");
+        failed = true;
+    }
+    return failed;
+};
+
+// The assembler's messages, without the C compiler's remarks on flags it
+// had no use for there (`-ffreestanding`, given for every file).
+assembler_messages := proc(a: Allocator, text: *str) -> Result(Error, *str) {
+    out: List(u8) = .{ };
+    lines := text.split("\n"&);
+    while lines mut&.next()? => line: {
+        if line.len == 0 or line.contains("argument unused during compilation"&) {
+            continue;
+        }
+        try out mut&.extend(a, line);
+        try out mut&.append(a, '\n');
+    }
+    return out.elems;
+};
+
+// With `--backend native`, the object of the C that stays (the runtime,
+// the globals' data, `main`'s start-up), compiled on its own with `flags`:
+// from the cache when the same C was compiled before and the headers it
+// read are unchanged (most edits leave that C as it was), else compiled
+// from `src` and kept. Null when the C compiler failed: the build then
+// compiles and links in one go, and says why.
+compiled_c := proc(a: Allocator, kept: *mut cache.Cache, flags: *[]*str, code: *str, src: *str, tmp: *fs.TempDir) -> Result(Error, ?*str) {
+    s := std.Stream.blocking();
+    path := try tmp.join(a, "c.o"&);
+    if (try kept.object(flags, code))? => bytes: {
+        if fs.write_file(s, path, bytes) == .ok {
+            return path;
+        }
+        return null;
+    }
+    deps := try tmp.join(a, "c.d"&);
+    argv: List(*str) = .{ };
+    try argv mut&.extend(a, flags);
+    try argv mut&.extend(a, ["-c"&, src, "-o"&, path, "-MD"&, "-MF"&, deps]&[..]);
+    res := try process.run(s, a, argv.elems, .{ });
+    if res.term != .{ .exited = 0 } {
+        return null;
+    }
+    object := fs.read_file(s, a, path).ok orelse return null;
+    listed := fs.read_file(s, a, deps).ok orelse return path;
+    try kept.keep_object(flags, code, src, listed, object);
+    return path;
+};
+
+// lib/js/nox.js, next to the compiler's lib/ (what runs a program built
+// for wasm32-freestanding under node, and loads it in a page).
+js_loader := proc(a: Allocator) -> Result(Error, ?*str) {
+    for dir: in try modules.lib_dirs(a) {
+        path := try std.path.join(a, [dir*, "js"&, "nox.js"&]&[..]);
+        if fs.exists(std.Stream.blocking(), path) {
+            return path;
+        }
+    }
+    return null;
+};
+
+// `builtin.stack_need(p)`: the program made again with what `nox stack`
+// reads (its markers), its calls read from the preprocessed C and its
+// frames from `-fstack-usage` (with `--backend native`, those of its
+// machine code from the native code generator), and the bytes each
+// procedure needs written into its table (cgen.STACK_NEEDS): that program,
+// or null to keep the first (the table empty: every answer 0) where the C
+// compiler has no `-fstack-usage`.
+fill_stack_needs := proc(a: Allocator, o: Options, r: target.Resolved, kind: *str, header_cc: *[]*str, file: *str, flags: *[]*str, tmp: *fs.TempDir, built: Built, machine_only: bool) -> Result(Error, ?Built) {
+    s := std.Stream.blocking();
+    info := try a.create(cgen.StackInfo);
+    info* = cgen.StackInfo{ };
+    again := (try compile_once(a, file, kind, o, r.target, header_cc, info, built.stack_known))? orelse return null;
+    graph := stack.CallGraph{ };         // (all in machine code: its frames only)
+    if !machine_only {
+        src := try tmp.join(a, "needs.c"&);
+        try fs.write_file(s, src, again.code);
+        if flags.len == 0 {
+            return null;
+        }
+        extra := try stack.frames_for(a, flags[0]*, target_arch(r.target.name), target_os(r.target.name));
+        graph = ((try stack.c_graph(a, s, src, flags[0]*, flags[1..], []&, extra, false))? orelse return null).graph;
+    }
+    found := try stack.needs(a, graph, again.code, info, again.stack_needs);
+    if again.native? => object: {
+        again.native = try fill_stack_table(a, object, info, found.elems);
+    }
+    if again.code.index_of(cgen.STACK_NEEDS)? => at: {
+        out: List(u8) = .{ };
+        try out mut&.extend(a, again.code[..at]);
+        for n: in found.elems {
+            try out mut&.extend(a, try f"    \{ (const void *){n*.cname}, {n*.bytes} \},\n".allocate(a));
+        }
+        try out mut&.extend(a, again.code[at + cgen.STACK_NEEDS.len..]);
+        again.code = out.elems;
+    }
+    return again;
+};
+
+// The machine code's table of `builtin.stack_need` (lower.write_stack_table:
+// 16 bytes for each procedure, its address then its bytes) filled in, in a
+// copy of its object.
+fill_stack_table := proc(a: Allocator, object: *[]u8, info: *cgen.StackInfo, found: *[]stack.Need) -> Result(Error, *[]u8) {
+    if info*.table.len == 0 {
+        return object;
+    }
+    read := link.read(a, "native.o"&, object).ok orelse return object;
+    at := link.symbol_at(read&, lower.STACK_TABLE)? orelse return object;
+    out := try a.dupe(object);
+    for name: in info*.table, k: usize in 0.. {
+        for n: in found {
+            if n*.cname.eq(name*) {
+                n*.bytes.write(out[usize.from(at) + k * 16 + 8..], .little);
+            }
+        }
+    }
+    return out;
+};
+
+// Whether command `o` may build its program for `r` without a C compiler:
+// with the native code generator, for x86-64 Linux, without the C library
+// (start_up says if it can).
+machine_only := proc(o: Options, r: target.Resolved) -> bool {
+    builds := o.command.eq("build"&) or o.command.eq("run"&) or o.command.eq("test"&);
+    return builds and o.backend.eq("native"&) and r.target.name.eq("x86_64-linux"&) and !r.target.libc and o.lib == null and o.extra.elems.len == 0;
+};
+
+// For a program in machine code only (machine_only; not `nox stack` or
+// `nox size`, `info`), std's start-up assembly and `builtin.assemble`'s
+// assembled here (asm.nox): what own_link links the machine code with.
+// Null when the C compiler builds the program: the assembler here doesn't
+// know an instruction, or NOX_LINK=cc.
+start_up := proc(a: Allocator, o: Options, r: target.Resolved, kind: *str, info: ?*mut cgen.StackInfo, built: Built) -> Result(Error, ?link.Object) {
+    if built.native == null or info != null or !machine_only(o, r) or !(kind.eq("exe"&) or kind.eq("test"&)) {
+        return null;
+    }
+    if std.os.getenv("NOX_LINK"&)? => how: and how.eq("cc"&) {
+        return null;                    // (to compare with the C compiler's link)
+    }
+    texts: List(*str) = .{ };
+    try texts mut&.extend(a, built.texts);
+    if built.gdb_script.len > 0 {
+        try texts mut&.append(a, try cgen_prog.gdb_script_assembly(a, built.gdb_script));
+    }
+    switch asm.assemble(a, texts.elems) {
+        .ok => object: do { return object }
+        .err => e: do {
+            if e.alloc => failure: {
+                return Error{ .alloc = failure };
+            }
+            return null;
+        }
+    }
+};
+
+// What own_link made: the program; or what the machine code needs that
+// neither object defines (procedures left in C: the text names them); or
+// nothing, after a message.
+Linked := union { program: *[]u8, missing: *str, failed: };
+
+// The program made of the machine code's `object` and the start-up
+// assembly's object (link.nox).
+own_link := proc(a: Allocator, object: *[]u8, started: link.Object) -> Result(AllocError, Linked) {
+    objects: List(link.Object) = .{ };
+    switch link.read(a, "native.o"&, object) {
+        .ok => code: do { try objects mut&.append(a, code) }
+        .err => e: do { return linker_error(e) }
+    }
+    try objects mut&.append(a, started);
+    switch link.link(a, objects.elems, "_start"&) {
+        .ok => program: do { return Linked{ .program = program } }
+        .err => e: do {
+            if e.missing => names: {
+                return Linked{ .missing = names };
+            }
+            return linker_error(e);
+        }
+    }
+};
+
+linker_error := proc(e: link.LinkError) -> Result(AllocError, Linked) {
+    if e.alloc => failure: {
+        return .{ .err = failure };
+    }
+    eprintln(f"error: {link.message(e)} (this is a nox bug)");
+    return .{ .ok = .failed };
+};
+
+// Lets everyone run the program at `path` (rwxr-xr-x), as a linker does;
+// Linux only (a program for Linux built elsewhere gets its mode on Linux).
+executable := proc(a: Allocator, path: *str) {
+    if builtin.target.os == .linux {
+        z := f"{path}\0".allocate(a).ok orelse return;
+        _ = linux.syscall(linux.SYS.fchmodat, (usize.bitcast(isize.from(linux.AT_FDCWD)), usize.from(z.ptr), usize.from(0o755), usize.from(0)));
+    }
+};
+
+// Whether a program for `target_name` is built with each procedure and
+// static in a section of its own and linked with what it reaches alone
+// (`--gc-sections`): on the chips (32-bit Arm and RISC-V without an OS),
+// whose flash is small, and where the arithmetic helpers come with every
+// program (std/start/compiler_rt*.nox). The vector table stays (the
+// linker script's KEEP), and so does a static of a `linksection` (C's
+// `retain`). Not for the other targets without an OS (kernels), whose
+// linker scripts often name `.text` alone and leave headers like
+// multiboot's unKEEPed.
+drops_unused := proc(target_name: *str) -> bool {
+    return chip_target(target_name);
+};
+
+// Whether programs of the target run on a microcontroller: from flash,
+// with their data in a small RAM (the size line says so).
+chip_target := proc(target_name: *str) -> bool {
+    return target_name.eq("arm-freestanding"&) or target_name.eq("riscv32-freestanding"&);
+};
+
+// The libgcc of the bare-metal GCC for `target` (`arm-none-eabi-gcc` for
+// `arm-freestanding`), for the processor the flags of `compiler` name, or null.
+runtime_library := proc(a: Allocator, target_name: *str, compiler: *[]*str) -> Result(Error, ?*str) {
+    s := std.Stream.blocking();
+    triple := ""&;
+    for entry: in g.TARGETS& {
+        if entry*.name.eq(target_name) {
+            triple = entry*.clang;
+        }
+    }
+    if triple.len == 0 {
+        return null;
+    }
+    if target_name.starts_with("wasm32-"&) {
+        // Clang's compiler-rt (128-bit arithmetic, f128); a system with only
+        // the WASI copy (Ubuntu's) has it there, and it works the same
+        for t: in [triple, "wasm32-wasi"&] {
+            ran := process.run(s, a, ["clang"&, try f"--target={t*}".allocate(a), "-print-libgcc-file-name"&]&[..], .{ }).ok orelse return null;
+            path := ran.stdout.trim(" \r\n"&);
+            if ran.term == .{ .exited = 0 } and path.len > 0 and fs.exists(s, path) {
+                return path;
+            }
+        }
+        return null;
+    }
+    gcc := try f"{triple}-gcc".allocate(a);
+    if (try process.find_program(s, a, gcc)) == null {
+        return null;
+    }
+    argv: List(*str) = .{ };
+    try argv mut&.append(a, gcc);
+    for w: in compiler {
+        if w*.starts_with("-m"&) {
+            try argv mut&.append(a, w*);           // -mcpu, -mthumb, -mfloat-abi, -mfpu, -march, -mabi
+        }
+    }
+    try argv mut&.append(a, "-print-libgcc-file-name"&);
+    ran := process.run(s, a, argv.elems, .{ }).ok orelse return null;
+    if ran.term != .{ .exited = 0 } {
+        return null;
+    }
+    path := ran.stdout.trim(" \r\n"&);
+    if path.len == 0 or !fs.exists(s, path) {
+        return null;                     // a bare name: none for these flags
+    }
+    return path;
+};
+
+add_name := proc(a: Allocator, names: *mut List(*str), name: *str) -> Result(AllocError) {
+    for n: in names*.elems {
+        if n*.eq(name) {
+            return .ok;
+        }
+    }
+    try names.append(a, name);
+    return .ok;
+};
+
+joined := proc(a: Allocator, words: *[]*str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    for w: in words, k: usize in 0.. {
+        if k > 0 {
+            try out mut&.append(a, ' ');
+        }
+        try out mut&.extend(a, w*);
+    }
+    return out.elems;
+};
+
+// What `--fuzz` adds to every C compile: the coverage std.testing.fuzz
+// reads (the callbacks are in prelude.c).
+FUZZ_FLAGS := ["-DNOX_FUZZ"&, "-fsanitize-coverage=trace-pc"&, "-fsanitize-coverage=trace-cmp"&];
+
+// Whether the C compiler is Clang (`cc` is, on macOS and the BSDs).
+is_clang := proc(a: Allocator, compiler: *[]*str) -> Result(Error, bool) {
+    argv: List(*str) = .{ };
+    try argv mut&.extend(a, compiler);
+    try argv mut&.append(a, "--version"&);
+    res := process.run(std.Stream.blocking(), a, argv.elems, .{ }).ok orelse return false;
+    return res.stdout.contains("clang"&);
+};
+
+// The seconds of `--fuzz=TIME` (`90`, `30s`, `10m`, `2h`), null if it isn't one.
+fuzz_seconds := proc(text: *str) -> ?u64 {
+    if text.len == 0 {
+        return null;
+    }
+    unit: u64 = 1;
+    digits := text[..text.len - 1];
+    switch text[text.len - 1]* {
+        's' do { }
+        'm' do { unit = 60 }
+        'h' do { unit = 3600 }
+        else { digits = text }
+    }
+    n := u64.parse(digits).ok orelse return null;
+    return n * unit if n > 0 else null;
+};
+
+// The flags of `--sanitize=LIST`.
+sanitize_flags := proc(a: Allocator, list: ?*str) -> Result(AllocError, *[]*str) {
+    l := list? orelse return std.mem.empty(*str);
+    out: List(*str) = .{ };
+    try out mut&.append(a, try f"-fsanitize={l}".allocate(a));
+    for f: in g.SANITIZE_FLAGS {
+        try out mut&.append(a, f);
+    }
+    return out.elems;
+};
+
+// The C and assembly files of the command line compiled into objects in
+// `tmp` (objects and archives are linked as they are); null after their
+// errors, which are the user's.
+compile_extra := proc(a: Allocator, compiler: *[]*str, o: Options, tmp: *fs.TempDir, sections: bool) -> Result(Error, ?*[]*str) {
+    s := std.Stream.blocking();
+    objs: List(*str) = .{ };
+    for f: in o.extra.elems, i: usize in 0.. {
+        if has_suffix(f*, OBJECT_SUFFIXES&) {
+            try objs mut&.append(a, f*);
+            continue;
+        }
+        obj := try tmp.join(a, try f"extra{i}.o".allocate(a));
+        argv: List(*str) = .{ };
+        try argv mut&.extend(a, compiler);
+        if f*.ends_with(".c"&) {
+            try argv mut&.append(a, "-std=gnu11"&);
+            for m: in g.MODES {
+                if m.name.eq(o.mode) {
+                    try argv mut&.extend(a, m.flags);
+                }
+            }
+            try argv mut&.extend(a, try sanitize_flags(a, o.sanitize));
+            if sections {
+                try argv mut&.extend(a, ["-ffunction-sections"&, "-fdata-sections"&]&[..]);
+            }
+            if o.fuzz != null {
+                try argv mut&.extend(a, FUZZ_FLAGS&);
+            }
+        }
+        try argv mut&.extend(a, ["-c"&, f*, "-o"&, obj]&[..]);
+        res := try process.run(s, a, argv.elems, .{ });
+        if res.term != .{ .exited = 0 } {
+            eprintln(f"error: cannot compile {f*}:");
+            eprintln(f"{res.stderr[res.stderr.len - std.math.min(res.stderr.len, 4000)..]}");
+            return null;
+        }
+        try objs mut&.append(a, obj);
+    }
+    return objs.elems;
+};
+
+// `builtin.assemble`'s texts, where they aren't the C file's `__asm__`
+// (WebAssembly: cgen_prog.separate_assembly), each assembled from a file
+// of its own; `objs` with their objects, or null after an error.
+assemble_apart := proc(a: Allocator, compiler: *[]*str, texts: *[]*str, objs: *[]*str, tmp: *fs.TempDir) -> Result(Error, ?*[]*str) {
+    if texts.len == 0 {
+        return objs;
+    }
+    s := std.Stream.blocking();
+    out: List(*str) = .{ };
+    try out mut&.extend(a, objs);
+    for text: in texts, i: usize in 0.. {
+        source := try tmp.join(a, try f"assembly{i}.s".allocate(a));
+        try fs.write_file(s, source, text*);
+        obj := try tmp.join(a, try f"assembly{i}.o".allocate(a));
+        argv: List(*str) = .{ };
+        try argv mut&.extend(a, compiler);
+        try argv mut&.extend(a, ["-c"&, source, "-o"&, obj]&[..]);
+        res := try process.run(s, a, argv.elems, .{ });
+        if res.term != .{ .exited = 0 } {
+            eprintln(f"error: cannot assemble the text of builtin.assemble:");
+            eprintln(f"{res.stderr[res.stderr.len - std.math.min(res.stderr.len, 4000)..]}");
+            return null;
+        }
+        try out mut&.append(a, obj);
+    }
+    return out.elems;
+};
+
+// The names of "undefined reference to `name'" in the linker's messages,
+// sorted, joined with commas (empty: none).
+undefined_names := proc(a: Allocator, text: *str) -> Result(AllocError, *str) {
+    names: List(*str) = .{ };
+    marker := "undefined reference to "&;
+    at: usize = 0;
+    while text[at..].index_of(marker)? => found: {
+        start := at + found + marker.len;
+        at = start;
+        if start >= text.len or !(text[start]* == '`' or text[start]* == '\'') {
+            continue;
+        }
+        end := text[start + 1..].index_of_scalar('\'')? orelse continue;
+        try add_name(a, names mut&, text[start + 1..start + 1 + end]);
+    }
+    // lld's (wasm-ld): `error: x.o: undefined symbol: __multi3`
+    lld := "undefined symbol: "&;
+    at = 0;
+    while text[at..].index_of(lld)? => found: {
+        start := at + found + lld.len;
+        at = start;
+        end := start;
+        while end < text.len and text[end]* != '\n' and text[end]* != '\r' and text[end]* != ' ' {
+            end += 1;
+        }
+        if end > start {
+            try add_name(a, names mut&, text[start..end]);
+        }
+    }
+    try std.sort.stable_sort_by(a, names.elems, proc(x:, y:) -> { return x.order(y) == .less });
+    return joined_by(a, names.elems, ", "&);
+};
+
+joined_by := proc(a: Allocator, words: *[]*str, separator: *str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    for w: in words, k: usize in 0.. {
+        if k > 0 {
+            try out mut&.extend(a, separator);
+        }
+        try out mut&.extend(a, w*);
+    }
+    return out.elems;
+};
+
+// The header in "X.h: No such file" or "'X.h' file not found", or null.
+missing_header := proc(text: *str) -> ?*str {
+    for marker: in [": No such file"&, " file not found"&] {
+        end := text.index_of(marker)? orelse continue;
+        head := text[..end].trim_end("'`\":"&);
+        start := head.len;
+        while start > 0 {
+            ch := head[start - 1]*;
+            if !(std.ascii.is_alnum(ch) or ch == '_' or ch == '.' or ch == '/') {
+                break;
+            }
+            start -= 1;
+        }
+        name := head[start..];
+        if name.ends_with(".h"&) {
+            return name;
+        }
+    }
+    return null;
+};
+
+mentions_sanitizer := proc(text: *str) -> bool {
+    for word: in ["asan"&, "ubsan"&, "tsan"&, "sanitize"&, "ASan"&, "UBSan"&, "TSan"&, "Sanitize"&, "SANITIZE"&] {
+        if text.contains(word) {
+            return true;
+        }
+    }
+    return false;
+};
+
+report := proc(e: check.CheckError, path: *str) -> Result(Error) {
+    switch e {
+        .alloc => failure: do { return Error{ .alloc = failure } }
+        .unsupported, .elsewhere => at: do { eprintln(f"{path}:{at.line}:{at.col}: error: not supported yet") }
+        .failed => dg: do {
+            file := dg.file? orelse path;
+            eprintln(f"{file}:{dg.pos.line}:{dg.pos.col}: error: {dg&.message()}");
+        }
+        .load => le: do {
+            switch le {
+                .alloc => failure: do { return Error{ .alloc = failure } }
+                .failed => dg: do {
+                    file := dg.file? orelse path;
+                    eprintln(f"{file}:{dg.pos.line}:{dg.pos.col}: error: {dg&.message()}");
+                }
+            }
+        }
+        .cascade => at: do { eprintln(f"error: after an earlier one, at {at.line}:{at.col}") }
+    }
+    return .ok;
+};
+
+// The C of a program and the libraries its `extern "lib"` procedures need.
+Built := struct {
+    code: *[]u8,
+    libs: *[]*str,
+    linker_script: ?*str = null,
+    flash_size: u64 = 0,                 // the chip's memory, when known (0: not)
+    ram_size: u64 = 0,
+    stack_needs: *[]*str = []&,          // `builtin.stack_need(p)`: the C types of the pointers asked about
+    native: ?*[]u8 = null,               // `--backend native`: the object file of the machine code (linked with the C)
+    cache: ?*mut cache.Cache = null,     // the compiler's cache (none: NOX_CACHE=off)
+    assembly: *[]*str = []&,             // `builtin.assemble`'s texts, assembled apart (cgen_prog.separate_assembly)
+    texts: *[]*str = []&,                // `builtin.assemble`'s texts, all (for the assembler here, asm.nox)
+    text_files: *[]*str = []&,           // the file each text is, "" for others (Checker.assembly_from)
+    text_calls: *[]*str = []&,           // where each is given to `builtin.assemble`, "file:line:col"
+    gdb_script: *str = ""&,              // lib/gdb/nox-gdb.py for a `.debug_gdb_scripts` section ("": none)
+    stack_asked: bool = false,           // `builtin.stack_need(f&)` asked at compile time, not answered yet
+    stack_known: ?*std.HashMap(*str, u64) = null,   // ... and the answers it was made with
+};
+
+// The C file of a program (`kind`: "exe", "test", "lib"), or null after
+// its errors went to stderr.
+// The CPU of `--cpu NAME`, or of the last `--cflag -mcpu=NAME`: what
+// `builtin.target.cpu` says ("" if neither).
+cpu_named := proc(o: Options) -> *str {
+    if o.cpu? => cpu: {
+        return cpu;
+    }
+    found := ""&;
+    for f: in o.cflags.elems {
+        if f*.starts_with("-mcpu="&) {
+            found = f*["-mcpu=".len..];
+        }
+    }
+    return found;
+};
+
+// Whether the program is linked with the C library (`builtin.target.libc`)
+// whatever it is: never without an OS; always but on x86_64-linux, the
+// one target std can run on without it (std/start/linux.nox), and there
+// for C written for another compiler (`nox c`), a library, C files or -l
+// libraries, the sanitizers, and NOX_LIBC=1. Otherwise false, and the
+// check decides: the C library only for a program that uses C
+// (diagnose.uses_c).
+links_libc := proc(o: Options, name: *str) -> bool {
+    if name.ends_with("-freestanding"&) {
+        return false;
+    }
+    if !name.eq("x86_64-linux"&) or o.command.eq("c"&) {
+        return true;
+    }
+    if o.lib != null or o.sanitize != null or o.fuzz != null or o.coverage != null or o.extra.elems.len > 0 or o.links.elems.len > 0 {
+        return true;
+    }
+    if std.os.getenv("NOX_LIBC"&)? => setting: and setting.eq("1"&) {
+        return true;                    // (to test std's ways with the C library there)
+    }
+    return false;
+};
+
+// A number a start-up module declares (`ram_size`), or null.
+start_number := proc(d: *mut decls.Decls, m: *mut modules.Module, name: *str) -> Result(Error, ?u64) {
+    sym := m*.scope*.syms&.get(name)? orelse return null;
+    v := d.resolve(sym).ok orelse return null;
+    if v.int => n: {
+        return n.to(u64);
+    }
+    if v.typed_int => ti: {
+        return ti.value.to(u64);
+    }
+    return null;
+};
+
+// NOX_NATIVE_ONLY=FROM-TO: only procedures FROM to TO - 1, in the order
+// they are tried, in machine code (to find one that goes wrong by halves).
+native_range := proc(text: *str) -> ?[2]usize {
+    dash := text.index_of("-"&)? orelse return null;
+    from := usize.parse(text[..dash]).ok orelse return null;
+    to := usize.parse(text[dash + 1..]).ok orelse return null;
+    return [from, to];
+};
+
+compile_to_c := proc(a: Allocator, path: *str, kind: *str, o: Options, tgt: target.Target, header_cc: *[]*str, info: ?*mut cgen.StackInfo) -> Result(Error, ?Built) {
+    first := (try compile_once(a, path, kind, o, tgt, header_cc, info, null))? orelse return null;
+    if !first.stack_asked {
+        return first;
+    }
+    // `builtin.stack_need(f&)` at compile time: measured in the C of the
+    // program as it is (each answer a guess), then in the program made with
+    // those answers, which an optimizing C compiler may inline differently,
+    // until no answer grows (each the largest seen)
+    known: ?*std.HashMap(*str, u64) = null;
+    for _ in 0..4 {
+        measured := (try measure_stack_needs(a, path, kind, o, tgt, header_cc, known))? orelse return null;
+        if known? => before: and within(measured, before) {
+            break;
+        }
+        if known? => before: {
+            with it := before.iterator() while it mut&.next()? => e: {
+                if measured.get(e.key*)? => now: and e.value* > now {
+                    try measured.put(a, e.key*, e.value*);
+                }
+            }
+        }
+        known = measured;
+    }
+    if info? => i: {
+        i* = .{ };
+    }
+    return compile_once(a, path, kind, o, tgt, header_cc, info, known);
+};
+
+// The bytes each procedure that `builtin.stack_need(f&)` asks about at
+// compile time can use, by where it is declared (decls.StackAsk.key):
+// what `nox stack` would say, from the C compiler's frames
+// (`-fstack-usage`) and, with `--backend native`, the machine code's.
+// Null after a message when they can't be measured.
+measure_stack_needs := proc(a: Allocator, path: *str, kind: *str, o: Options, tgt: target.Target, header_cc: *[]*str, known: ?*std.HashMap(*str, u64)) -> Result(Error, ?*mut std.HashMap(*str, u64)) {
+    s := std.Stream.blocking();
+    info := try a.create(cgen.StackInfo);
+    info* = .{ };
+    built := (try compile_once(a, path, kind, o, tgt, header_cc, info, known))? orelse return null;
+    graph := stack.CallGraph{ };
+    tmp := try fs.TempDir.create(s, a, "nox-needs-"&);
+    defer tmp mut&.drop(s, a);
+    extra := try stack.frames_for(a, header_cc[0]*, target_arch(tgt.name), target_os(tgt.name));
+    compiler := try measuring_compiler(a, header_cc, tgt);
+    if (try stack.measured_graph(a, s, tmp&, built.code, o.mode, compiler, extra))? => measured: {
+        graph = measured;
+    } else if built.native == null {
+        if process.run(s, a, [compiler[0]*, "--version"&]&[..], .{ }).err => _ {
+            // (what the test suite skips where there is no C compiler)
+            eprintln(f"error: no C compiler to measure stacks with ('{compiler[0]*}' can't be run): `builtin.stack_need` uses its `-fstack-usage`, or the machine code's frames with `--backend native`");
+            return null;
+        }
+        eprintln("error: `builtin.stack_need` needs the C compiler's `-fstack-usage` (gcc or Clang) to measure stacks");
+        return null;
+    }
+    ctypes: List(*str) = .{ };
+    for ask: in info*.asked.elems {
+        seen := false;
+        for t: in ctypes.elems {
+            seen = seen or t*.eq(ask*.ctype);
+        }
+        if !seen {
+            try ctypes mut&.append(a, ask*.ctype);
+        }
+    }
+    found := try stack.needs(a, graph, built.code, info, ctypes.elems);
+    known := try a.create(std.HashMap(*str, u64));
+    known* = .{ };
+    for ask: in info*.asked.elems {
+        for n: in found.elems {
+            if n*.cname.eq(ask*.cname) {
+                try known.put(a, ask*.key, n*.bytes);
+            }
+        }
+    }
+    return known;
+};
+
+// Whether no answer of `now` is larger than in `before`.
+within := proc(now: *std.HashMap(*str, u64), before: *std.HashMap(*str, u64)) -> bool {
+    with it := now.iterator() while it mut&.next()? => e: {
+        old := before.get(e.key*)? orelse return false;
+        if e.value* > old {
+            return false;
+        }
+    }
+    return true;
+};
+
+// The C compiler as the build runs it, to measure frames (`nox stack`,
+// `builtin.stack_need`): `compiler` with what the build adds for target
+// `tgt` that changes them.
+measuring_compiler := proc(a: Allocator, compiler: *[]*str, tgt: target.Target) -> Result(AllocError, *[]*str) {
+    if tgt.libc or tgt.name.ends_with("-freestanding"&) {
+        return compiler;
+    }
+    words: List(*str) = .{ };
+    try words mut&.extend(a, compiler);
+    try words mut&.append(a, "-fno-stack-protector"&);     // (as build: no C library)
+    return words.elems;
+};
+
+// compile_to_c once, with the answers of `builtin.stack_need(f&)` at
+// compile time (null: not known yet, each a guess).
+compile_once := proc(a: Allocator, path: *str, kind: *str, o: Options, tgt: target.Target, header_cc: *[]*str, info: ?*mut cgen.StackInfo, known: ?*std.HashMap(*str, u64)) -> Result(Error, ?Built) {
+    mode := o.mode;
+    table := try types.Types.new(a, tgt);
+    ty := table mut&;
+    program: *mut modules.Program = undefined;
+    reused: ?*mut check.Checker = null;
+    if o.checked? => found: and info == null and known == null and found.c*.mode.eq(mode) and found.c*.is_test == kind.eq("test"&) and found.c*.is_fuzz == (kind.eq("test"&) and o.fuzz != null) and found.program*.types*.target.name.eq(tgt.name) {
+        // loaded and checked already, by the check before the build
+        program = found.program;
+        ty = program*.types;
+        try found.c.reuse();
+        reused = found.c;
+    } else {
+        program = try a.create(modules.Program);
+        program* = modules.Program{ .a = a, .types = ty, .lib_dirs = try modules.lib_dirs(a), .cc = header_cc, .cache = try cache.open(a) };
+        switch program.load_file(path) {
+            .ok do { }
+            .err => e: do {
+                if e.alloc => failure: {
+                    return Error{ .alloc = failure };
+                }
+                eprintln(f"error: cannot load {path}");
+                return null;
+            }
+        }
+    }
+    starts: List(*mut modules.Module) = .{ };
+    loads: List(*str) = .{ };
+    if tgt.name.ends_with("-freestanding"&) and kind.eq("exe"&) {
+        // the start-up std builds without an OS (the Cortex-M vector table),
+        // in every program, with std or without; and without the target's
+        // libgcc, the arithmetic helpers the C compiler calls
+        // (std/start/compiler_rt.nox)
+        try loads mut&.append(a, "std/start/cortex_m.nox"&);
+        if tgt.name.starts_with("arm-"&) {
+            // the half-float conversions Clang calls, which libgcc lacks
+            try loads mut&.append(a, "std/start/compiler_rt_arm_half.nox"&);
+        }
+        if (try runtime_library(a, tgt.name, header_cc)) == null {
+            if tgt.name.starts_with("arm-"&) {
+                try loads mut&.append(a, "std/start/compiler_rt_arm.nox"&);
+            } else if tgt.name.starts_with("riscv32-"&) {
+                try loads mut&.append(a, "std/start/compiler_rt_riscv.nox"&);
+            }
+        }
+    } else if !tgt.libc and !kind.eq("lib"&) {
+        // a Linux program without the C library: std's own start-up
+        // (`_start`, the environment, thread-local data, the crash
+        // handler, `exit`)
+        try loads mut&.append(a, "std/start/linux.nox"&);
+        if o.backend.eq("native"&) and tgt.name.eq("x86_64-linux"&) {
+            // and for machine code without a C file, the C functions std
+            // calls (`memmove`...)
+            try loads mut&.append(a, "std/start/without_c.nox"&);
+        }
+    }
+    for start: in loads.elems {
+        switch program.import_module(start*, path, .{ .line = 0, .col = 0 }) {
+            .ok => found: do {
+                if found? => m: {
+                    try starts mut&.append(a, m);
+                }
+            }
+            .err => e: do {
+                if e.alloc => failure: {
+                    return Error{ .alloc = failure };
+                }
+                eprintln(f"error: cannot load {start*}: {e#?}");
+                return null;
+            }
+        }
+    }
+    // what native code leaves to procedures: arithmetic, failed checks...
+    // (Lower.helper)
+    runtime: List(*mut modules.Module) = .{ };
+    if o.backend.eq("native"&) and tgt.name.eq("x86_64-linux"&) {
+        for start: in ["std/start/compiler_rt_64.nox"&, "std/start/runtime.nox"&] {
+            switch program.import_module(start, path, .{ .line = 0, .col = 0 }) {
+                .ok => found: do {
+                    if found? => m: {
+                        try runtime mut&.append(a, m);
+                    }
+                }
+                .err => e: do {
+                    if e.alloc => failure: {
+                        return Error{ .alloc = failure };
+                    }
+                    eprintln(f"error: cannot load {start}: {e#?}");
+                    return null;
+                }
+            }
+        }
+    }
+    program*.stack_known = known;
+    d: *mut decls.Decls = undefined;
+    c: *mut check.Checker = undefined;
+    if reused? => checker: {
+        c = checker;
+        d = checker*.d;
+    } else {
+        d = try a.create(decls.Decls);
+        d* = decls.Decls{ .program = program };
+        c = try a.create(check.Checker);
+        c* = check.Checker.new(a, d);
+        c*.mode = mode;
+        c*.is_test = kind.eq("test"&);
+        c*.is_fuzz = kind.eq("test"&) and o.fuzz != null;
+        d*.runner = c.runner();
+    }
+    home := program*.modules.elems[0]*;
+    // top-level statements of every file, run while compiling
+    for r: in program*.runs.elems {
+        if r*.done {
+            continue;                    // (by the check before)
+        }
+        switch c.check_run(r*.expr, r*.scope) {
+            .ok do { }
+            .err => e: do {
+                try report(e, path);
+                return null;
+            }
+        }
+    }
+    safe := mode.eq("debug"&) or mode.eq("safe"&);
+    gen := cgen.Gen{ .a = a, .c = c, .d = d, .ty = ty, .safe = safe, .traces = safe, .mode = mode, .stack = info, .lines = mode.eq("debug"&) and info == null, .coverage = o.coverage != null and info == null };
+    native: ?*mut lower.Native = null;
+    if o.backend.eq("native"&) {
+        if !tgt.name.eq("x86_64-linux"&) {
+            eprintln(f"error: the native code generator makes code for x86_64-linux only so far, not {tgt.name}: build with --backend c");
+            return null;
+        }
+        n := try a.create(lower.Native);
+        n* = lower.Native.new(a);
+        n*.dump = std.os.getenv("NOX_DUMP_IR"&) != null;
+        n*.runtime = runtime;
+        if std.os.getenv("NOX_NATIVE_ONLY"&)? => range: {
+            n*.only = native_range(range);
+        }
+        if std.os.getenv("NOX_NATIVE_DATA"&)? => setting: {
+            n*.data_in_c = setting.eq("0"&);     // (finding data the object writes wrong)
+        }
+        native = n;
+        gen.native = n;
+    }
+    // `options.checks = .trap` (lib/std/options.nox)
+    for m: in program*.modules.elems {
+        if safe and modules.in_lib(m**.path)? => lib: and lib.eq("std/options.nox"&) {
+            sym := m**.scope*.syms&.get("trap_checks"&)? orelse continue;
+            switch d.resolve(sym) {
+                .ok => v: do {
+                    if v.bool => trap: {
+                        gen.trap_checks = trap;
+                    }
+                }
+                .err => e: do {
+                    try report(e, m**.path);
+                    return null;
+                }
+            }
+        }
+    }
+    // `extern f := proc ...`: compiled even if unused, as the C symbol `f`
+    for m: in program*.modules.elems {
+        if m**.header != null {
+            continue;
+        }
+        for st: in m**.tree {
+            decl := st*.kind.decl orelse continue;
+            if !decl*.is_extern or decl*.value == null {
+                continue;
+            }
+            n := decl*.target.kind.name orelse continue;
+            sym := m**.scope*.syms&.get(n.name)? orelse continue;
+            v := d.resolve(sym).ok orelse continue;
+            def := v.@"proc" orelse continue;
+            try gen.exports mut&.append(a, .{ .name = n.name, .def = def });
+        }
+    }
+    for e: in gen.exports.elems {
+        if gen mut&.proc_name(e*.def).err => failure: {
+            try report(failure, path);
+            return null;
+        }
+    }
+    // `static buf: linksection(".dma") [512]u8`: compiled even if unused, for the linker
+    for m: in program*.modules.elems {
+        if m**.header != null {
+            continue;
+        }
+        for st: in m**.tree {
+            decl := st*.kind.decl orelse continue;
+            te := decl*.type_expr? orelse continue;
+            where := decls.placed(te).section? orelse continue;
+            n := decl*.target.kind.name orelse continue;
+            sym := m**.scope*.syms&.get(n.name)? orelse continue;
+            named := d.section_name(where, sym*.scope);
+            if named.err => e: {
+                try report(e, m**.path);
+                return null;
+            }
+            if (named.ok orelse continue) == null {
+                continue;                        // `linksection("")`: none
+            }
+            placed := c.placed_global(sym, decl);
+            if placed.err => e: {
+                try report(e, m**.path);
+                return null;
+            }
+            if gen mut&.global_name(placed.ok, decl*.target.pos).err => failure: {
+                try report(failure, gen.failed_in? orelse m**.path);
+                return null;
+            }
+        }
+    }
+    entries: List(cgen_prog.Entry) = .{ };
+    if !kind.eq("lib"&) {
+        for s: in home*.tree {
+            decl := s*.kind.decl orelse continue;
+            n := decl*.target.kind.name orelse continue;
+            wanted := n.name.eq("main"&) if kind.eq("exe"&) else n.name.starts_with("test"&) and n.name.contains(o.filter);
+            if !wanted {
+                continue;
+            }
+            sym := home*.scope*.syms&.get(n.name)? orelse continue;
+            v := d.resolve(sym).ok orelse continue;
+            def := v.@"proc" orelse continue;
+            if kind.eq("test"&) and def*.lit*.params.len > 0 {
+                continue;
+            }
+            try entries mut&.append(a, .{ .name = n.name, .def = def });
+        }
+    }
+    if kind.eq("exe"&) and entries.elems.len == 0 {
+        eprintln(f"error: no 'main' procedure in {path}");
+        return null;
+    }
+    switch gen mut&.program(entries.elems, kind) {
+        .ok => text: do {
+            // hand-written `extern` procedures against the C headers loaded
+            if c.check_externs().err => e: {
+                try report(e, path);
+                return null;
+            }
+            if c*.errors.elems.len > 0 {
+                for dg: in c*.errors.elems {
+                    eprintln(f"{dg*.file? orelse path}:{dg*.pos.line}:{dg*.pos.col}: error: {dg.message()}");
+                    if dg*.notes? => notes: {
+                        for n: in notes {
+                            eprintln(f"note: {n*}");
+                        }
+                    }
+                }
+                return null;
+            }
+            // the linker script a start-up module writes from the chip's
+            // memory, for a build that names none
+            script: ?*str = null;
+            flash_size: u64 = 0;
+            ram_size: u64 = 0;
+            for m: in starts.elems {
+                flash_size = (try start_number(d, m*, "flash_size"&))? orelse flash_size;
+                ram_size = (try start_number(d, m*, "ram_size"&))? orelse ram_size;
+                sym := m**.scope*.syms&.get("linker_script"&)? orelse continue;
+                switch d.resolve(sym) {
+                    .ok => v: do {
+                        if v.str => ld: and ld.len > 0 {
+                            script = ld;
+                        }
+                    }
+                    .err => e: do {
+                        try report(e, m**.path);
+                        return null;
+                    }
+                }
+            }
+            if o.js? => js_path: {
+                if !tgt.name.eq("wasm32-freestanding"&) {
+                    eprintln(f"error: --js writes the JavaScript glue of a program for wasm32-freestanding, not {tgt.name}");
+                    return null;
+                }
+                switch jsglue.write_glue(gen mut&, std.path.basename(path), "./nox.js"&) {
+                    .ok => glue: do { try fs.write_file(std.Stream.blocking(), js_path, glue) }
+                    .err => e: do {
+                        try report(e, gen.failed_in? orelse path);
+                        return null;
+                    }
+                }
+            }
+            object: ?*[]u8 = null;
+            if native? => n: {
+                unit: ?dwarf.Unit = null;
+                if gen.lines {
+                    // debug information: the program's file, where the build runs
+                    buffer: [std.os.path_max + 1]u8;
+                    dir := (std.os.current_dir(buffer mut&)).ok orelse "."&;
+                    unit = .{ .name = try n.debug_path(path), .dir = try a.dupe(dir), .producer = "nox (native code generator)"& };
+                }
+                object = try n.object(unit);
+                if std.os.getenv("NOX_NATIVE_REPORT"&) != null {
+                    n.report();
+                }
+            }
+            return Built{ .code = text, .libs = gen.link_libs.elems, .linker_script = script, .flash_size = flash_size, .ram_size = ram_size, .stack_needs = gen.stack_needs.elems, .native = object, .cache = program*.cache, .assembly = c*.assembly.elems if cgen_prog.separate_assembly(tgt.name) else []&, .texts = c*.assembly.elems, .text_files = c*.assembly_from.elems, .text_calls = try assembly_calls(a, c), .gdb_script = try gen mut&.gdb_script_path(), .stack_asked = known == null and d*.stack_asked.elems.len > 0, .stack_known = known };
+        }
+        .err => e: do {
+            try report(e, gen.failed_in? orelse path);
+        }
+    }
+    return null;
+};
+
+// `x86_64-linux`: `x86_64` and `linux`.
+target_arch := proc(name: *str) -> *str {
+    return name[..name.index_of_scalar('-')? orelse name.len];
+};
+
+target_os := proc(name: *str) -> *str {
+    return name[(name.index_of_scalar('-')? orelse name.len - 1) + 1..];
+};

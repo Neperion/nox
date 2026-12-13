@@ -1,0 +1,453 @@
+// ELF relocatable objects for the native code generator: the code a
+// target made (in `.text`, or a section a procedure names), the data of
+// the module (ir.Data) in
+// `.rodata`, `.data.rel.ro` (constants holding addresses), `.data`,
+// `.bss` or a section a global names, the symbols and the relocations.
+// A linker (the C compiler's, for now) makes the program from it.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+x64_asm := import("x64_asm.nox");
+dwarf := import("dwarf.nox");
+
+export { write, Place, Code }
+
+// Where a procedure's code is in its section; for the debug information
+// (dwarf.Proc), where it is written (`file`, `line`: 0 none), its line
+// table, the type of its result and its parameters and locals.
+Place := struct {
+    sym: u32,
+    offset: u64,
+    size: u64,
+    file: *str = ""&,
+    line: u32 = 0,
+    lines: *[]x64_asm.Line = []&,
+    stops: bool = true,
+    ret: u32 = dwarf.NO_TYPE,
+    vars: *[]dwarf.Var = []&,
+};
+
+// The machine code of one section (`.text`, or one a procedure names:
+// `proc.linksection(".ramfunc")`): its bytes, their relocations (against
+// the module's symbols) and where each procedure is.
+Code := struct {
+    name: *str,
+    text: List(u8) = .{ },
+    relocs: List(x64_asm.Reloc) = .{ },
+    places: List(Place) = .{ },
+};
+
+SHT_PROGBITS: u32 = 1;
+SHT_SYMTAB: u32 = 2;
+SHT_STRTAB: u32 = 3;
+SHT_RELA: u32 = 4;
+SHT_NOBITS: u32 = 8;
+SHT_X86_64_UNWIND: u32 = 0x7000_0001;
+
+SHF_WRITE: u64 = 1;
+SHF_ALLOC: u64 = 2;
+SHF_EXECINSTR: u64 = 4;
+SHF_INFO_LINK: u64 = 0x40;
+
+R_X86_64_64: u32 = 1;
+R_X86_64_PC32: u32 = 2;
+R_X86_64_32: u32 = 10;
+R_X86_64_PLT32: u32 = 4;
+R_X86_64_TPOFF32: u32 = 23;
+R_X86_64_GOTTPOFF: u32 = 22;
+R_X86_64_REX_GOTPCRELX: u32 = 42;
+
+// A section being written: its bytes (none for `.bss`, only a size) and
+// relocations (offset, symbol index of the module, type, addend).
+Section := struct {
+    name: *str,
+    kind: u32,
+    flags: u64,
+    bytes: List(u8) = .{ },
+    size: u64 = 0,           // `.bss`
+    alignment: u64 = 1,
+    relocs: List(Rela) = .{ },
+};
+
+// (`section` not 0: against the start of that section, not a symbol of
+// the module)
+Rela := struct { offset: u64, sym: u32, kind: u32, addend: i64, section: usize = 0 };
+
+// Where each symbol of the module is defined: its section (0: none,
+// undefined) and offset.
+Def := struct { section: usize = 0, offset: u64 = 0, size: u64 = 0 };
+
+Out := struct {
+    a: Allocator,
+    bytes: List(u8) = .{ },
+};
+
+Out.u8 := proc(this: *mut Self, v: u8) -> Result(AllocError) {
+    return this*.bytes mut&.append(this*.a, v);
+};
+
+Out.u16 := proc(this: *mut Self, v: u16) -> Result(AllocError) {
+    try this.u8(u8.truncate(v));
+    return this.u8(u8.truncate(v >> 8));
+};
+
+Out.u32 := proc(this: *mut Self, v: u32) -> Result(AllocError) {
+    try this.u16(u16.truncate(v));
+    return this.u16(u16.truncate(v >> 16));
+};
+
+Out.u64 := proc(this: *mut Self, v: u64) -> Result(AllocError) {
+    try this.u32(u32.truncate(v));
+    return this.u32(u32.truncate(v >> 32));
+};
+
+Out.pad_to := proc(this: *mut Self, alignment: u64) -> Result(AllocError) {
+    while u64.from(this*.bytes.elems.len) % alignment != 0 {
+        try this.u8(0);
+    }
+    return .ok;
+};
+
+// A name in a string table (it starts with a 0 byte): its offset.
+add_name := proc(a: Allocator, table: *mut List(u8), name: *str) -> Result(AllocError, u32) {
+    at := u32.truncate(table*.elems.len);
+    try table.extend(a, name);
+    try table.append(a, 0);
+    return at;
+};
+
+reloc_kind := proc(k: x64_asm.RelocKind) -> u32 {
+    switch k {
+        .pc32 do { return R_X86_64_PC32 }
+        .plt32 do { return R_X86_64_PLT32 }
+        .gotpcrel do { return R_X86_64_REX_GOTPCRELX }
+        .abs64 do { return R_X86_64_64 }
+        .tpoff32 do { return R_X86_64_TPOFF32 }
+        .gottpoff do { return R_X86_64_GOTTPOFF }
+    }
+};
+
+// The section index (in `sections`) for data `d`, made when first needed.
+section_for := proc(a: Allocator, sections: *mut List(Section), d: *ir.Data, tls: bool) -> Result(AllocError, usize) {
+    name := ".rodata"&;
+    kind := SHT_PROGBITS;
+    flags := SHF_ALLOC;
+    zero := true;
+    for b: in d*.bytes {
+        zero = zero and b* == 0;
+    }
+    if tls {
+        flags |= SHF_WRITE | 0x400;          // SHF_TLS
+        name = ".tbss"& if zero and d*.relocs.len == 0 else ".tdata"&;
+        if zero and d*.relocs.len == 0 {
+            kind = SHT_NOBITS;
+        }
+    } else if d*.section? => s: {
+        name = s;
+        flags |= SHF_WRITE;
+    } else if d*.writable and zero and d*.relocs.len == 0 {
+        name = ".bss"&;
+        kind = SHT_NOBITS;
+        flags |= SHF_WRITE;
+    } else if d*.writable {
+        name = ".data"&;
+        flags |= SHF_WRITE;
+    } else if d*.relocs.len > 0 {
+        name = ".data.rel.ro"&;              // addresses the dynamic linker writes, then read-only
+        flags |= SHF_WRITE;
+    }
+    for s: in sections*.elems, k: usize in 0.. {
+        if s*.name.eq(name) {
+            return k;
+        }
+    }
+    try sections.append(a, .{ .name = name, .kind = kind, .flags = flags });
+    return sections*.elems.len - 1;
+};
+
+// The object file of module `m`, its code in `codes`, with the debug
+// information `debug` (dwarf.make; none: empty).
+write := proc(a: Allocator, m: *ir.Module, codes: *[]Code, debug: *[]dwarf.Piece) -> Result(AllocError, *[]u8) {
+    sections: List(Section) = .{ };
+    try sections mut&.append(a, .{ .name = ""&, .kind = 0, .flags = 0 });   // the null section
+    defs := try a.alloc(Def, m*.syms.elems.len);
+    for d: in defs {
+        d* = .{ };
+    }
+    frames: List(Frame) = .{ };
+    for c: in codes {
+        k := sections.elems.len;
+        try sections mut&.append(a, .{ .name = c*.name, .kind = SHT_PROGBITS, .flags = SHF_ALLOC | SHF_EXECINSTR, .alignment = 16 });
+        s := sections.elems[k];
+        try s*.bytes mut&.extend(a, c*.text.elems);
+        for r: in c*.relocs.elems {
+            try s*.relocs mut&.append(a, .{ .offset = r*.offset, .sym = r*.sym, .kind = reloc_kind(r*.kind), .addend = r*.addend });
+        }
+        for p: in c*.places.elems {
+            defs[usize.from(p*.sym)]* = .{ .section = k, .offset = p*.offset, .size = p*.size };
+            try frames mut&.append(a, .{ .section = k, .offset = p*.offset, .size = p*.size });
+        }
+    }
+    if frames.elems.len > 0 {
+        try sections mut&.append(a, try unwind_table(a, frames.elems));
+    }
+    // the data, each in its section, aligned
+    for d: in m*.datas.elems {
+        tls := m*.syms.elems[usize.from(d*.sym)]*.kind == .tls;
+        k := try section_for(a, sections mut&, d, tls);
+        s := sections.elems[k];
+        alignment := u64.from(d*.alignment) if d*.alignment > 0 else 1;
+        if alignment > s*.alignment {
+            s*.alignment = alignment;
+        }
+        if s*.kind == SHT_NOBITS {
+            s*.size = (s*.size + alignment - 1) / alignment * alignment;
+            defs[usize.from(d*.sym)]* = .{ .section = k, .offset = s*.size, .size = d*.size };
+            s*.size += d*.size;
+            continue;
+        }
+        while u64.from(s*.bytes.elems.len) % alignment != 0 {
+            try s*.bytes mut&.append(a, 0);
+        }
+        at := u64.from(s*.bytes.elems.len);
+        defs[usize.from(d*.sym)]* = .{ .section = k, .offset = at, .size = d*.size };
+        try s*.bytes mut&.extend(a, d*.bytes);
+        if u64.from(d*.bytes.len) < d*.size {
+            try s*.bytes mut&.append_n(a, 0, usize.from(d*.size) - d*.bytes.len);
+        }
+        for r: in d*.relocs {
+            try s*.relocs mut&.append(a, .{ .offset = at + r*.offset, .sym = r*.sym, .kind = R_X86_64_64, .addend = r*.addend });
+        }
+    }
+    // the debug information, its offsets into its own sections relocated
+    // against those sections
+    first_debug := sections.elems.len;
+    for p: in debug {
+        try sections mut&.append(a, .{ .name = p*.name, .kind = SHT_PROGBITS, .flags = 0 });
+        try sections.elems[sections.elems.len - 1]*.bytes mut&.extend(a, p*.bytes);
+    }
+    for p: in debug, k: usize in first_debug.. {
+        for r: in p*.relocs {
+            switch r*.target {
+                .sym => sym: do {
+                    try sections.elems[k]*.relocs mut&.append(a, .{ .offset = r*.offset, .sym = sym, .kind = R_X86_64_64 if r*.wide else R_X86_64_32, .addend = r*.addend });
+                }
+                .section => name: do {
+                    at := first_debug;
+                    while !sections.elems[at]*.name.eq(name) {
+                        at += 1;
+                    }
+                    try sections.elems[k]*.relocs mut&.append(a, .{ .offset = r*.offset, .sym = 0, .kind = R_X86_64_64 if r*.wide else R_X86_64_32, .addend = r*.addend, .section = at });
+                }
+            }
+        }
+    }
+    // the symbol table: the sections relocations point into, the other
+    // locals, then the others
+    section_index := try a.alloc(u32, sections.elems.len);  // section -> its symbol's table index (0: none)
+    for s: in section_index {
+        s* = 0;
+    }
+    section_syms: List(usize) = .{ };
+    for s: in sections.elems {
+        for r: in s*.relocs.elems {
+            if r*.section != 0 and section_index[r*.section]* == 0 {
+                try section_syms mut&.append(a, r*.section);
+                section_index[r*.section]* = u32.truncate(section_syms.elems.len);
+            }
+        }
+    }
+    strtab: List(u8) = .{ };
+    try strtab mut&.append(a, 0);
+    order: List(u32) = .{ };                     // module symbol indexes in table order
+    for s: in m*.syms.elems, k: usize in 0.. {
+        if s*.local {
+            try order mut&.append(a, u32.truncate(k));
+        }
+    }
+    first_global := section_syms.elems.len + order.elems.len + 1;
+    for s: in m*.syms.elems, k: usize in 0.. {
+        if !s*.local {
+            try order mut&.append(a, u32.truncate(k));
+        }
+    }
+    table_index := try a.alloc(u32, m*.syms.elems.len);   // module symbol -> table index
+    for k: in order.elems, n: usize in 0.. {
+        table_index[usize.from(k*)]* = u32.truncate(section_syms.elems.len + n + 1);
+    }
+    symtab := Out{ .a = a };
+    for _ in 0..24 {
+        try symtab mut&.u8(0);                   // the null symbol
+    }
+    for k: in section_syms.elems {
+        try symtab mut&.u32(0);
+        try symtab mut&.u8(3);                   // STB_LOCAL, STT_SECTION
+        try symtab mut&.u8(0);
+        try symtab mut&.u16(u16.truncate(k*));
+        try symtab mut&.u64(0);
+        try symtab mut&.u64(0);
+    }
+    for k: in order.elems {
+        s := m*.syms.elems[usize.from(k*)];
+        d := defs[usize.from(k*)]*;
+        bind: u8 = 0 if s*.local else 1;         // STB_LOCAL, STB_GLOBAL
+        kind: u8 = 0;                            // STT_NOTYPE (undefined)
+        if d.section != 0 {
+            switch s*.kind {
+                .func do { kind = 2 }
+                .data do { kind = 1 }
+                .tls do { kind = 6 }
+            }
+        } else if s*.kind == .tls {
+            kind = 6;
+        }
+        other: u8 = 0;
+        if s*.hidden and !s*.local and d.section != 0 {
+            other = 2;                           // STV_HIDDEN
+        }
+        try symtab mut&.u32(try add_name(a, strtab mut&, s*.name));
+        try symtab mut&.u8((bind << 4) | kind);
+        try symtab mut&.u8(other);
+        try symtab mut&.u16(u16.truncate(d.section));
+        try symtab mut&.u64(d.offset);
+        try symtab mut&.u64(d.size);
+    }
+    // section names and the file
+    shstrtab: List(u8) = .{ };
+    try shstrtab mut&.append(a, 0);
+    data_count := sections.elems.len;
+    out := Out{ .a = a };
+    for _ in 0..64 {
+        try out mut&.u8(0);                      // the header, written at the end
+    }
+    Header := struct { name: u32, kind: u32, flags: u64, offset: u64, size: u64, link: u32, info: u32, alignment: u64, entsize: u64 };
+    headers: List(Header) = .{ };
+    try headers mut&.append(a, .{ .name = 0, .kind = 0, .flags = 0, .offset = 0, .size = 0, .link = 0, .info = 0, .alignment = 0, .entsize = 0 });
+    for s: in sections.elems[1..] {
+        try out mut&.pad_to(s*.alignment);
+        size := s*.size if s*.kind == SHT_NOBITS else u64.from(s*.bytes.elems.len);
+        try headers mut&.append(a, .{ .name = try add_name(a, shstrtab mut&, s*.name), .kind = s*.kind, .flags = s*.flags, .offset = u64.from(out.bytes.elems.len), .size = size, .link = 0, .info = 0, .alignment = s*.alignment, .entsize = 0 });
+        if s*.kind != SHT_NOBITS {
+            try out.bytes mut&.extend(a, s*.bytes.elems);
+        }
+    }
+    symtab_index := u32.truncate(data_count + count_relocated(sections.elems));
+    for s: in sections.elems[1..], k: usize in 1.. {
+        if s*.relocs.elems.len == 0 {
+            continue;
+        }
+        try out mut&.pad_to(8);
+        at := u64.from(out.bytes.elems.len);
+        for r: in s*.relocs.elems {
+            index := section_index[r*.section]* if r*.section != 0 else table_index[usize.from(r*.sym)]*;
+            try out mut&.u64(r*.offset);
+            try out mut&.u64((u64.from(index) << 32) | u64.from(r*.kind));
+            try out mut&.u64(u64.bitcast(r*.addend));
+        }
+        name := try f".rela{s*.name}".allocate(a);
+        try headers mut&.append(a, .{ .name = try add_name(a, shstrtab mut&, name), .kind = SHT_RELA, .flags = SHF_INFO_LINK, .offset = at, .size = u64.from(out.bytes.elems.len) - at, .link = symtab_index, .info = u32.truncate(k), .alignment = 8, .entsize = 24 });
+    }
+    // the symbol table, its strings, an empty .note.GNU-stack (no
+    // executable stack), the section names
+    try out mut&.pad_to(8);
+    at := u64.from(out.bytes.elems.len);
+    try out.bytes mut&.extend(a, symtab.bytes.elems);
+    try headers mut&.append(a, .{ .name = try add_name(a, shstrtab mut&, ".symtab"&), .kind = SHT_SYMTAB, .flags = 0, .offset = at, .size = u64.from(symtab.bytes.elems.len), .link = symtab_index + 1, .info = u32.truncate(first_global), .alignment = 8, .entsize = 24 });
+    at = u64.from(out.bytes.elems.len);
+    try out.bytes mut&.extend(a, strtab.elems);
+    try headers mut&.append(a, .{ .name = try add_name(a, shstrtab mut&, ".strtab"&), .kind = SHT_STRTAB, .flags = 0, .offset = at, .size = u64.from(strtab.elems.len), .link = 0, .info = 0, .alignment = 1, .entsize = 0 });
+    try headers mut&.append(a, .{ .name = try add_name(a, shstrtab mut&, ".note.GNU-stack"&), .kind = SHT_PROGBITS, .flags = 0, .offset = u64.from(out.bytes.elems.len), .size = 0, .link = 0, .info = 0, .alignment = 1, .entsize = 0 });
+    names_name := try add_name(a, shstrtab mut&, ".shstrtab"&);
+    at = u64.from(out.bytes.elems.len);
+    try out.bytes mut&.extend(a, shstrtab.elems);
+    try headers mut&.append(a, .{ .name = names_name, .kind = SHT_STRTAB, .flags = 0, .offset = at, .size = u64.from(shstrtab.elems.len), .link = 0, .info = 0, .alignment = 1, .entsize = 0 });
+    try out mut&.pad_to(8);
+    shoff := u64.from(out.bytes.elems.len);
+    for h: in headers.elems {
+        try out mut&.u32(h*.name);
+        try out mut&.u32(h*.kind);
+        try out mut&.u64(h*.flags);
+        try out mut&.u64(0);                     // address
+        try out mut&.u64(h*.offset);
+        try out mut&.u64(h*.size);
+        try out mut&.u32(h*.link);
+        try out mut&.u32(h*.info);
+        try out mut&.u64(h*.alignment);
+        try out mut&.u64(h*.entsize);
+    }
+    // the file header
+    head := Out{ .a = a };
+    try head.bytes mut&.extend(a, "\x7fELF"&);
+    try head mut&.u8(2);                         // 64-bit
+    try head mut&.u8(1);                         // little-endian
+    try head mut&.u8(1);                         // version
+    for _ in 0..9 {
+        try head mut&.u8(0);
+    }
+    try head mut&.u16(1);                        // ET_REL
+    try head mut&.u16(62);                       // EM_X86_64
+    try head mut&.u32(1);
+    try head mut&.u64(0);                        // entry
+    try head mut&.u64(0);                        // program headers
+    try head mut&.u64(shoff);
+    try head mut&.u32(0);                        // flags
+    try head mut&.u16(64);
+    try head mut&.u16(0);
+    try head mut&.u16(0);
+    try head mut&.u16(64);
+    try head mut&.u16(u16.truncate(headers.elems.len));
+    try head mut&.u16(u16.truncate(headers.elems.len - 1));    // .shstrtab is last
+    for b: in head.bytes.elems, k: usize in 0.. {
+        out.bytes.elems[k]* = b*;
+    }
+    return out.bytes.elems;
+};
+
+// `.eh_frame`: how to find the caller's frame from anywhere in each
+// procedure, for the unwinder (call stacks, DebugAllocator traces) and
+// debuggers. Every procedure starts `push rbp; mov rbp, rsp` (x64.nox),
+// so one CIE and the same few rules for each: after the push the frame
+// is at rsp + 16 with rbp saved at -16, after the move at rbp + 16.
+// (The `leave; ret` at the end isn't described: no call returns there.)
+CIE_BODY: [16]u8 = [0x01, 0x7a, 0x52, 0x00, 0x01, 0x78, 0x10, 0x01, 0x1b, 0x0c, 0x07, 0x08, 0x90, 0x01, 0x00, 0x00];
+FDE_RULES: [16]u8 = [0x00, 0x41, 0x0e, 0x10, 0x86, 0x02, 0x43, 0x0d, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+// Where a procedure's machine code is: its section and offset there.
+Frame := struct { section: usize, offset: u64, size: u64 };
+
+unwind_table := proc(a: Allocator, frames: *[]Frame) -> Result(AllocError, Section) {
+    out := Section{ .name = ".eh_frame"&, .kind = SHT_X86_64_UNWIND, .flags = SHF_ALLOC, .alignment = 8 };
+    b := Out{ .a = a };
+    // the CIE: version 1, "zR", code alignment 1, data alignment -8,
+    // return address in r16 (rip), FDE addresses pc-relative 4 bytes;
+    // at entry the frame is rsp + 8 and the return address at -8
+    try b mut&.u32(20);
+    try b mut&.u32(0);
+    try b.bytes mut&.extend(a, CIE_BODY&);
+    for p: in frames {
+        at := u64.from(b.bytes.elems.len);
+        try b mut&.u32(28);                      // the length after this field
+        try b mut&.u32(u32.truncate(at + 4));    // back to the CIE
+        // the procedure's address, from its section's (as gcc does): one an
+        // `extern` procedure's own symbol can't give in a shared library,
+        // where another library's procedure of that name may take its place
+        try out.relocs mut&.append(a, .{ .offset = at + 8, .sym = 0, .kind = R_X86_64_PC32, .addend = i64.from(p*.offset), .section = p*.section });
+        try b mut&.u32(0);                       // (the relocation)
+        try b mut&.u32(u32.truncate(p*.size));
+        // no augmentation data; advance 1, frame rsp + 16, rbp at -16;
+        // advance 3, frame rbp + 16
+        try b.bytes mut&.extend(a, FDE_RULES&);
+    }
+    out.bytes = b.bytes;
+    return out;
+};
+
+count_relocated := proc(sections: *[]Section) -> usize {
+    n: usize = 0;
+    for s: in sections {
+        if s*.relocs.elems.len > 0 {
+            n += 1;
+        }
+    }
+    return n;
+};

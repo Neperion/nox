@@ -1,0 +1,1134 @@
+// The code generator (compiler/cgen.nox): statements. Locals are declared
+// at the top of the C function (cgen_prog.nox `local_name`); blocks, loops
+// and `switch` become C blocks, and `break`, `continue` and `return` run
+// the `defer`s of the blocks they leave, then jump.
+std := import("std.nox");
+using std.prelude;
+cgen := import("cgen.nox");
+using cgen;
+T := import("typed.nox");
+types := import("types.nox");
+cases := import("cases.nox");
+modules := import("modules.nox");
+
+Gen := cgen.Gen;
+
+export { }
+
+Gen.stmts := proc(this: *mut Self, list: *[]Stmt) -> Result(GenError) {
+    for s: in list {
+        try this.stmt(s*);
+    }
+    return .ok;
+};
+
+// `#line`: the C that follows comes from line `line` of the file of the
+// procedure being written (debug builds, Gen.lines); on a line of its own
+// even inside a statement expression.
+Gen.line_mark := proc(this: *mut Self, out: *mut List(u8), line: u32) -> Result(AllocError) {
+    if !this*.lines or !this*.has_fn or this*.fn*.def == null or line == 0 {
+        return .ok;
+    }
+    a := this*.a;
+    path := this*.fn*.file;
+    file := this*.line_files&.get(path)? orelse ""&;
+    if file.len == 0 {
+        full := path;
+        if !std.path.is_absolute(path) {
+            buffer: [std.os.path_max + 1]u8;
+            if std.os.current_dir(buffer mut&).ok => cwd: {
+                full = try std.path.join(a, [cwd, path]&[..]);
+            }
+        }
+        name: List(u8) = .{ };
+        for c: in full {
+            if c* == '\\' or c* == '"' {
+                try name mut&.append(a, '\\');
+            }
+            try name mut&.append(a, c*);
+        }
+        file = name.elems;
+        try this*.line_files mut&.put(a, path, file);
+    }
+    try out.extend(a, try f"\n#line {line} \"{file}\"\n".allocate(a));
+    return .ok;
+};
+
+// `--coverage`: counts the runs of the statement that starts on `line`, in
+// a procedure of the program's own files (the library's aren't counted).
+Gen.count_line := proc(this: *mut Self, line: u32) -> Result(AllocError) {
+    if !this*.has_fn or this*.fn*.def == null or line == 0 {
+        return .ok;
+    }
+    file := this*.fn*.file;
+    if modules.in_lib(file) != null {
+        return .ok;
+    }
+    k := this*.covered.elems.len;
+    try this*.covered mut&.append(this*.a, .{ .file = file, .line = line });
+    try this.line(f"nox_cov_hits[{k}]++;");
+    return .ok;
+};
+
+// A name for a C label or variable of the procedure being written.
+Gen.fresh := proc(this: *mut Self, base: *str) -> Result(AllocError, *str) {
+    fn := this*.fn;
+    name := try f"{base}_{fn*.temps}".allocate(this*.a);
+    fn*.temps += 1;
+    return name;
+};
+
+// A block in a scope of its own: its statements, then its `defer`s.
+Gen.block := proc(this: *mut Self, list: *[]Stmt, scope: Scope) -> Result(GenError) {
+    fn := this*.fn;
+    safe := fn*.safe;                   // `set_runtime_safety` lasts until the block ends
+    try fn*.scopes mut&.append(this*.a, scope);
+    try this.line(f"\{");
+    fn*.depth += 1;
+    try this.stmts(list);
+    try this.run_defers(fn*.scopes.elems.len - 1);
+    fn*.safe = safe;
+    fn*.depth -= 1;
+    try this.line(f"\}");
+    _ = fn*.scopes mut&.pop();
+    return .ok;
+};
+
+// The `defer`s of scope `k` met so far, last first.
+Gen.run_defers := proc(this: *mut Self, k: usize) -> Result(GenError) {
+    fn := this*.fn;
+    n := fn*.scopes.elems[k]*.defers.elems.len;
+    while n > 0 {
+        n -= 1;
+        dd := fn*.scopes.elems[k]*.defers.elems[n]*;
+        if dd.flag? => flag: {
+            try this.line(f"if ({flag}) \{");
+        } else {
+            try this.line(f"\{");
+        }
+        fn*.depth += 1;
+        try fn*.scopes mut&.append(this*.a, .{ });
+        try this.stmts(dd.d*.body);
+        try this.run_defers(fn*.scopes.elems.len - 1);
+        _ = fn*.scopes mut&.pop();
+        fn*.depth -= 1;
+        try this.line(f"\}");
+    }
+    return .ok;
+};
+
+// Leaving scopes down to `k` (included): their `defer`s, innermost first.
+Gen.leave_to := proc(this: *mut Self, k: usize) -> Result(GenError) {
+    n := this*.fn*.scopes.elems.len;
+    while n > k {
+        n -= 1;
+        try this.run_defers(n);
+    }
+    return .ok;
+};
+
+// `return code;` after the `defer`s of every block (the value is
+// already computed: a variable, or one that defers can't change).
+Gen.return_code := proc(this: *mut Self, code: ?*str, pos: Pos) -> Result(GenError) {
+    _ = pos;
+    try this.leave_to(0);
+    if code? => c: {
+        try this.line(f"return {c};");
+    } else {
+        try this.line(f"return;");
+    }
+    return .ok;
+};
+
+// Whether a `defer` waits in any block (a returned value is kept first).
+Gen.defers_pending := proc(this: *mut Self) -> bool {
+    for s: in this*.fn*.scopes.elems {
+        if s*.defers.elems.len > 0 {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The scope `break` or `continue` (with this label, or the innermost loop)
+// goes to.
+Gen.target_scope := proc(this: *mut Self, label: ?*str, pos: Pos) -> Result(GenError, usize) {
+    n := this*.fn*.scopes.elems.len;
+    while n > 0 {
+        n -= 1;
+        s := this*.fn*.scopes.elems[n];
+        if label? => l: {
+            if s*.label? => own: and own.eq(l) {
+                return n;
+            }
+        } else if s*.is_loop {
+            return n;
+        }
+    }
+    return unsupported(pos);
+};
+
+// The value of an expression statement: kept only for what it does.
+Gen.discard := proc(this: *mut Self, e: *Expr) -> Result(GenError) {
+    t := try this.settle(e*.type_of);
+    if e*.value != null and !(e*.kind.call => _) and !(e*.kind.local => _) and !(e*.kind.global => _) {
+        return .ok;          // a constant: nothing to do
+    }
+    code := try this.expr(e);
+    if code.eq("((void)0)"&) {
+        return .ok;
+    }
+    if t == this*.ty*.void_type or t*.kind == .never {
+        try this.line(f"{code};");
+    } else {
+        try this.line(f"(void)({code});");
+    }
+    return .ok;
+};
+
+Gen.stmt := proc(this: *mut Self, s: Stmt) -> Result(GenError) {
+    a := this*.a;
+    fn := this*.fn;
+    if this*.lines {
+        if stmt_line(s)? => line: {
+            try this.line_mark(fn*.body mut&, line);
+        }
+    }
+    if this*.coverage {
+        if stmt_line(s)? => line: {
+            try this.count_line(line);
+        }
+    }
+    switch s {
+        .local => d: do {
+            name := try this.local_name(d.local);
+            t := try this.settle(d.local*.type_of);
+            value := d.value? orelse return .ok;
+            if value*.kind == .@"undefined" {
+                if t != this*.ty*.void_type and fn*.safe {
+                    try this.line(f"memset(&{name}, 0xAA, sizeof {name});");
+                }
+                return .ok;
+            }
+            if t == this*.ty*.void_type or t*.kind == .never {
+                return this.discard(value);
+            }
+            if value*.value == null and value*.kind.literal => items: and try this.leaves_undefined(items, t, value*.pos) {
+                // built in place, field by field: nothing written for the
+                // fields left undefined (Gen.fields_in_steps)
+                return this.literal_into(items, t, name, false, value*.pos);
+            }
+            if (try this.repeated(value))? => r: {
+                // filled in place: no temporary as large as the array
+                try this.line(f"for (size_t i_ = 0; i_ < {r.count}; i_++) {name}.a[i_] = {r.code};");
+                return .ok;
+            }
+            try this.line(f"{name} = {try this.expr(value)};");
+        }
+        .assign => asg: do { try this.assign(asg) }
+        .expr => e: do { try this.discard(e) }
+        .block => b: do { try this.block(b, .{ }) }
+        .labeled => l: do {
+            done := try this.fresh("brk"&);
+            try this.block(l*.body, .{ .label = l*.label, .break_to = done });
+            try this.line(f"{done}: ;");
+        }
+        .@"if" => i: do { try this.if_stmt(i) }
+        .@"while" => w: do { try this.while_stmt(w) }
+        .loop => l: do { try this.loop(l) }
+        .unrolled => u: do {
+            done := try this.fresh("brk"&);
+            try this.line(f"\{");
+            fn*.depth += 1;
+            for step: in u*.steps {
+                next := try this.fresh("cont"&);
+                try this.block(step*, .{ .is_loop = true, .label = u*.label, .break_to = done, .continue_to = next });
+                try this.line(f"{next}: ;");
+            }
+            fn*.depth -= 1;
+            try this.line(f"\}");
+            try this.line(f"{done}: ;");
+        }
+        .@"switch" => sw: do { try this.switch_stmt(sw) }
+        .destructure => d: do {
+            vt := try this.settle(d*.value*.type_of);
+            code := try this.expr(d*.value);
+            tmp := try this.temp(vt, "ds"&);
+            try this.line(f"{tmp} = {code};");
+            unpacked := try this.unpack_code(d, tmp, d*.value*.pos);
+            if unpacked.len > 0 {
+                try this.line(f"{unpacked}");
+            }
+        }
+        .@"return" => r: do { try this.return_stmt(r.value, r.pos) }
+        .@"break" => label: do {
+            k := try this.target_scope(label, Pos{ .line = 0, .col = 0 });
+            to := fn*.scopes.elems[k]*.break_to? orelse return unsupported(Pos{ .line = 0, .col = 0 });
+            try this.leave_to(k);
+            try this.line(f"goto {to};");
+        }
+        .@"continue" => label: do {
+            k := try this.target_scope(label, Pos{ .line = 0, .col = 0 });
+            to := fn*.scopes.elems[k]*.continue_to? orelse return unsupported(Pos{ .line = 0, .col = 0 });
+            try this.leave_to(k);
+            try this.line(f"goto {to};");
+        }
+        .@"defer" => d: do {
+            flag: ?*str = null;
+            if d*.label != null {
+                name := try this.fresh("df"&);
+                try this.emit(fn*.decls mut&, f"    bool {name};");
+                try this.line(f"{name} = true;");
+                flag = name;
+            }
+            k := fn*.scopes.elems.len - 1;
+            try fn*.scopes.elems[k]*.defers mut&.append(a, .{ .d = d, .flag = flag });
+        }
+        .cancel => label: do {
+            // `break @label` of labeled defers: none of those met so far
+            // with that label runs (several may share it)
+            n := fn*.scopes.elems.len;
+            found := false;
+            while n > 0 {
+                n -= 1;
+                for dd: in fn*.scopes.elems[n]*.defers.elems {
+                    if dd*.d*.label? => l: and l.eq(label) and dd*.flag? => flag: {
+                        try this.line(f"{flag} = false;");
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                return unsupported(Pos{ .line = 0, .col = 0 });
+            }
+        }
+        .again => ag: do {
+            // `continue @sw v`: the labeled switch again, on `v`
+            k := try this.target_scope(ag*.label, ag*.value*.pos);
+            subject := fn*.scopes.elems[k]*.again? orelse return unsupported(ag*.value*.pos);
+            top := fn*.scopes.elems[k]*.again_label? orelse return unsupported(ag*.value*.pos);
+            vt := try this.settle(ag*.value*.type_of);
+            code := try this.expr(ag*.value);
+            tmp := try this.temp(vt, "nx"&);
+            try this.line(f"{tmp} = {code};");
+            try this.leave_to(k);
+            try this.line(f"{subject} = {tmp};");
+            try this.line(f"goto {top};");
+        }
+    }
+    return .ok;
+};
+
+Gen.return_stmt := proc(this: *mut Self, r: ?*Expr, at: Pos) -> Result(GenError) {
+    fn := this*.fn;
+    e := r? orelse return this.return_code(null, Pos{ .line = 0, .col = 0 });
+    t := try this.settle(e*.type_of);
+    code := try this.expr(e);
+    if t*.kind == .never {
+        try this.line(f"{code};");
+        return .ok;
+    }
+    if fn*.ret == this*.ty*.void_type or fn*.ret*.kind == .never {
+        if !code.eq("((void)0)"&) {
+            try this.line(f"{code};");
+        }
+        return this.return_code(null, e*.pos);
+    }
+    traced := this*.traces and is_error_union(fn*.ret);
+    if traced or this.defers_pending() {
+        tmp := try this.temp(fn*.ret, "rv"&);
+        try this.line(f"{tmp} = {code};");
+        if traced {
+            // returning an error: where it starts
+            ok := this.variant_of(fn*.ret, "ok"&)?;
+            tag := try this.union_tag(fn*.ret, tmp);
+            try this.line(f"if ({tag} != {ok*.tag}) nox_trace_push({try this.loc(at)});");
+        }
+        code = tmp;
+    }
+    return this.return_code(code, e*.pos);
+};
+
+// ------------------------------------------------------------ assignments
+
+// Struct literal `items` built in `place` (Gen.fields_in_steps), its items
+// evaluated as written first.
+Gen.literal_into := proc(this: *mut Self, items: *[]T.Item, t: Type, place: *str, temps: bool, pos: Pos) -> Result(GenError) {
+    a := this*.a;
+    values: List(*Expr) = .{ };
+    for item: in items {
+        if (try this.settle(item*.value*.type_of)) != this*.ty*.void_type {
+            try values mut&.append(a, item*.value);
+        }
+    }
+    prefix := try this.in_order(values.elems);
+    if prefix.len > 0 {
+        try this.line(f"{prefix};");
+    }
+    steps := try this.fields_in_steps(items, t, place, temps, pos);
+    this.unhoist(values.elems);
+    try this.line(steps*);
+    return .ok;
+};
+
+Gen.assign := proc(this: *mut Self, asg: T.Assign) -> Result(GenError) {
+    a := this*.a;
+    if asg.target == asg.value {
+        return this.discard(asg.value);          // `_ = x;`
+    }
+    t := try this.settle(asg.target*.type_of);
+    if asg.value*.kind != .@"undefined" and t != this*.ty*.void_type and (try this.register_of(asg.target))? => r: {
+        return this.register_assign(asg, r, t);
+    }
+    if (try this.packed_place(asg.target)) == null and (try this.held_member(asg.target))? => m: {
+        return this.assign_held(asg, m);
+    }
+    if asg.op.eq("="&) {
+        if asg.target*.kind.slice => _ and (is_slice(t) or t*.kind.unsized => _) {
+            // `out[8..24] = src`: a copy, of the same length
+            dst := try this.expr(asg.target);
+            src := try this.expr(asg.value);
+            mismatch := try this.fail("slice copy with mismatched lengths"&, asg.target*.pos);
+            try this.line(f"\{ __auto_type d_ = {dst}; __auto_type s_ = {src}; if (d_.len != s_.len) {mismatch}; if (d_.len) memmove(d_.ptr, s_.ptr, d_.len * sizeof(*d_.ptr)); \}");
+            return .ok;
+        }
+        if t == this*.ty*.void_type or try this.zero_sized(t) {
+            // no bits to write (and behind a pointer to a zero-sized type
+            // the place isn't a C lvalue): each side for what it does,
+            // the place first
+            if !(asg.target*.kind.local => _) and !(asg.target*.kind.global => _) {
+                try this.discard(asg.target);
+            }
+            if asg.value*.kind == .@"undefined" {
+                return .ok;
+            }
+            return this.discard(asg.value);
+        }
+        if (try this.packed_place(asg.target))? => pp: {
+            // a field C holds as bits on the way, which has no address
+            // (cgen.nox, BitsField): its struct's is taken, the place
+            // first, then the value
+            at := try this.packed_open(pp);
+            given := ""&;
+            if asg.value*.kind == .@"undefined" {
+                if !this*.fn*.safe {
+                    return .ok;
+                }
+                given = try f"(\{ {try this.ctype(t)} u_; memset(&u_, 0xAA, sizeof u_); u_; \})".allocate(a);
+            } else {
+                given = try this.expr(asg.value);
+            }
+            try this.line(f"\{ {at} __auto_type v0_ = {given}; {try this.chain_write("(*p_)"&, pp.st, pp.names, "v0_"&)} \}");
+            return .ok;
+        }
+        if asg.value*.kind == .@"undefined" {
+            if !this*.fn*.safe {
+                return .ok;
+            }
+            target := try this.expr(asg.target);
+            try this.line(f"memset(&{target}, 0xAA, sizeof {target});");
+            return .ok;
+        }
+        if asg.value*.value == null and asg.value*.kind.literal => items: and !T.volatile_place(asg.target) and try this.leaves_undefined(items, t, asg.value*.pos) {
+            // `req* = Request{ ... }`: the place first, then every value,
+            // then the stores, none for the fields left undefined
+            target := try this.expr(asg.target);
+            try this.line(f"\{ __auto_type p_ = &({target});");
+            try this.literal_into(items, t, "(*p_)"&, true, asg.value*.pos);
+            try this.line("}");
+            return .ok;
+        }
+        if (try this.repeated(asg.value))? => r: {
+            target := try this.expr(asg.target);
+            try this.line(f"\{ __auto_type p_ = &({target}); for (size_t i_ = 0; i_ < {r.count}; i_++) p_->a[i_] = {r.code}; \}");
+            return .ok;
+        }
+        target := try this.expr(asg.target);
+        value := try this.expr(asg.value);
+        if !this.known_value(asg.value) and !(try this.pure(asg.value)) and !(try this.fixed_place(asg.target)) and !(try this.in_packed(asg.target)) {
+            // the place first, then the value (language.md, "Order of evaluation")
+            if (try this.vec_place(asg.target))? => vi: {
+                try this.line(f"\{ {vi.open}{vi.place} = {value}; \}");
+                return .ok;
+            }
+            try this.line(f"\{ __auto_type p_ = &({target}); *p_ = {value}; \}");
+            return .ok;
+        }
+        try this.line(f"{target} = {value};");
+        return .ok;
+    }
+    // `x op= y`: the place once
+    if (try this.packed_place(asg.target))? => pp: {
+        // a field C holds as bits on the way: read, then the value, then written
+        at := try this.packed_open(pp);
+        was := try this.chain_read("(*p_)"&, pp.st, pp.names);
+        ct := try this.ctype(t);
+        given := try this.expr(asg.value);
+        changed := try this.op_assign(asg, t, "o_"&, "x_"&);
+        try this.line(f"\{ {at} {ct} o_ = {was}; __auto_type x_ = {given}; {ct} v0_ = {changed}; {try this.chain_write("(*p_)"&, pp.st, pp.names, "v0_"&)} \}");
+        return .ok;
+    }
+    simple := asg.target*.kind.local => _ or asg.target*.kind.global => _;
+    open := ""&;
+    place := ""&;
+    if simple {
+        place = try this.expr(asg.target);
+    } else if asg.target*.kind.member => m: and try this.in_packed(asg.target) {
+        // a field of a packed struct may be a C bitfield, which has no
+        // address: its struct's is taken
+        base := try this.expr(m.value);
+        if (try this.settle(m.value*.type_of))*.kind.ptr => _ {
+            open = try f"__auto_type p_ = {base}; ".allocate(a);
+        } else {
+            open = try f"__auto_type p_ = &({base}); ".allocate(a);
+        }
+        place = try f"p_->{try this.field(m.name)}".allocate(a);
+    } else if (try this.vec_place(asg.target))? => vi: {
+        open = vi.open;
+        place = vi.place;
+    } else {
+        open = try f"__auto_type p_ = &({try this.expr(asg.target)}); ".allocate(a);
+        place = "(*p_)"&;
+    }
+    value := try this.expr(asg.value);
+    reads := place;
+    old := ""&;
+    if !this.known_value(asg.value) and !(try this.pure(asg.value)) {
+        // `x += f()` reads `x` before `f` runs (language.md, "Order of evaluation")
+        tmp := try this.temp(t, "o"&);
+        old = try f"{tmp} = {place}, ".allocate(a);
+        reads = tmp;
+    }
+    result := try this.op_assign(asg, t, reads, value);
+    if old.len > 0 {
+        result = try f"({old}{result})".allocate(a);
+    }
+    if simple {
+        try this.line(f"{place} = {result};");
+    } else {
+        try this.line(f"\{ {open}{place} = {result}; \}");
+    }
+    return .ok;
+};
+
+// `p_` (or `name`), the address of a PackedPlace's outermost struct.
+Gen.packed_open := proc(this: *mut Self, pp: PackedPlace, name: *str = "p_"&) -> Result(GenError, *str) {
+    base := try this.expr(pp.outer);
+    if pp.via_ptr {
+        return try f"__auto_type {name} = {base};".allocate(this*.a);
+    }
+    return try f"__auto_type {name} = &({base});".allocate(this*.a);
+};
+
+// An assignment to a place inside field `m`, which C holds as bits
+// (Gen.held_member): the field copied to a temporary, the assignment made
+// there, and the field written back.
+Gen.assign_held := proc(this: *mut Self, asg: T.Assign, m: *Expr) -> Result(GenError) {
+    a := this*.a;
+    pp := (try this.packed_place(m))? orelse return unsupported(m*.pos);
+    q := try this.unique("q_"&);
+    w := try this.unique("w_"&);
+    base := try f"(*{q})".allocate(a);
+    try this.line(f"\{ {try this.packed_open(pp, q)} {try this.ctype(m*.type_of)} {w} = {try this.chain_read(base, pp.st, pp.names)};");
+    try this*.hoisted mut&.put(a, m, w);
+    try this.assign(asg);
+    _ = this*.hoisted mut&.remove(m);
+    try this.line(f"{try this.chain_write(base, pp.st, pp.names, w)} \}");
+    return .ok;
+};
+
+// `x op= y`: the new value of `place`.
+Gen.op_assign := proc(this: *mut Self, asg: T.Assign, t: Type, place: *str, value: *str) -> Result(GenError, *str) {
+    a := this*.a;
+    op := asg.op[..asg.op.len - 1];
+    switch t*.kind {
+        .int => i: do {
+            if op.eq("&"&) or op.eq("|"&) or op.eq("^"&) {
+                if is_wide(i) {
+                    name := "and"& if op.eq("&"&) else "or"& if op.eq("|"&) else "xor"&;
+                    return try f"{try this.wide_op(i, name)}({place}, {value})".allocate(a);
+                }
+                return try f"({place} {op} ({value}))".allocate(a);
+            }
+            known: ?BigInt = null;
+            if asg.value*.value? => v: {
+                switch v {
+                    .int => n: do { known = n }
+                    .typed_int => n: do { known = n.value }
+                    else { }
+                }
+            }
+            return this.int_arith(op, t, i, place, value, asg.target*.pos, known, asg.value*.type_of);
+        }
+        .float do {
+            if is_f16(t) {
+                return try f16_arith(a, op, place, value);
+            }
+            if op.eq("%"&) {
+                return try this.float_rem(t, place, value);
+            }
+            return try f"({place} {op} ({value}))".allocate(a);
+        }
+        .vec do { return this.vec_binary(op, t, t, place, value, asg.target*.pos) }    // (checked as `x = x op y`)
+        else { return try f"({place} {op} ({value}))".allocate(a) }
+    }
+};
+
+// `regs*.ctrl.enable = true`: the register read whole (unless all of it
+// is written), changed, and written whole (cgen_expr.nox, Register).
+Gen.register_assign := proc(this: *mut Self, asg: T.Assign, r: Register, t: Type) -> Result(GenError) {
+    a := this*.a;
+    this*.raw_place = true;
+    at := try this.expr(r.outer);
+    st := try this.ctype(try this.settle(r.outer*.type_of));
+    value := try this.expr(asg.value);
+    open := try f"volatile {r.int} *ra_ = (volatile {r.int} *)&({at}); {st} rv_; {r.int} rr_;".allocate(a);
+    if r.names.len == 0 and asg.op.eq("="&) {
+        try this.line(f"\{ {open} rv_ = {value}; __builtin_memcpy(&rr_, &rv_, sizeof rr_); *ra_ = rr_; \}");
+        return .ok;
+    }
+    outer_t := try this.settle(r.outer*.type_of);
+    result := "rx_"&;
+    if !asg.op.eq("="&) {
+        result = try this.op_assign(asg, t, try this.chain_read("rv_"&, outer_t, r.names), "rx_"&);
+    }
+    write := try this.chain_write("rv_"&, outer_t, r.names, "rn_"&);
+    if r.ones_clear != 0 {
+        // the bits a write of 1 clears (`struct.packed.ones_clear(m)`) go
+        // back as 0, so writing one field clears no flag it read as set;
+        // the field's new value comes first (`+=` reads it)
+        try this.line(f"\{ {open} __auto_type rx_ = {value}; rr_ = *ra_; __builtin_memcpy(&rv_, &rr_, sizeof rr_); __auto_type rn_ = {result}; rr_ &= ({r.int})~({r.int})0x{r.ones_clear#x}ull; __builtin_memcpy(&rv_, &rr_, sizeof rr_); {write} __builtin_memcpy(&rr_, &rv_, sizeof rr_); *ra_ = rr_; \}");
+        return .ok;
+    }
+    try this.line(f"\{ {open} __auto_type rx_ = {value}; rr_ = *ra_; __builtin_memcpy(&rv_, &rr_, sizeof rr_); __auto_type rn_ = {result}; {write} __builtin_memcpy(&rr_, &rv_, sizeof rr_); *ra_ = rr_; \}");
+    return .ok;
+};
+
+BigInt := std.math.big.BigInt;
+
+// ------------------------------------------------------------ if, while
+
+// Opens the C blocks testing the conditions in order (a `=>` binds before
+// the next test); `fail`: what a test that fails does. Returns how many
+// blocks to close.
+Gen.open_conds := proc(this: *mut Self, conds: *[]T.Cond, fail: ?*str) -> Result(GenError, usize) {
+    fn := this*.fn;
+    opened: usize = 0;
+    for c: in conds {
+        switch c* {
+            .expr => e: do {
+                code := try this.expr(e);
+                if fail? => f: {
+                    try this.line(f"if (!({code})) {f};");
+                } else {
+                    try this.line(f"if ({code}) \{");
+                    fn*.depth += 1;
+                    opened += 1;
+                }
+            }
+            .bind => b: do {
+                parts := try this.fallible(b);
+                try this.line(f"\{");
+                fn*.depth += 1;
+                opened += 1;
+                if parts.setup.len > 0 {
+                    try this.line(f"{parts.setup}");
+                }
+                if fail? => f: {
+                    try this.line(f"if (!{parts.cond}) {f};");
+                } else {
+                    try this.line(f"if ({parts.cond}) \{");
+                    fn*.depth += 1;
+                    opened += 1;
+                }
+                if parts.bind.len > 0 {
+                    try this.line(f"{parts.bind}");
+                }
+            }
+        }
+    }
+    return opened;
+};
+
+Gen.close := proc(this: *mut Self, n: usize) -> Result(GenError) {
+    for _ in 0..n {
+        this*.fn*.depth -= 1;
+        try this.line(f"\}");
+    }
+    return .ok;
+};
+
+Gen.if_stmt := proc(this: *mut Self, i: *T.If) -> Result(GenError) {
+    fn := this*.fn;
+    simple := true;
+    for c: in i*.conds {
+        if c*.bind => _ {
+            simple = false;
+        }
+    }
+    if simple {
+        conds: List(u8) = .{ };
+        for c: in i*.conds {
+            if conds.elems.len > 0 {
+                try conds mut&.extend(this*.a, " && "&);
+            }
+            try conds mut&.extend(this*.a, try f"({try this.expr(c*.expr)})".allocate(this*.a));
+        }
+        if conds.elems.len == 0 {
+            try conds mut&.extend(this*.a, "1"&);
+        }
+        try this.line(f"if ({conds.elems})");
+        try this.block(i*.then, .{ });
+        if i*.else_.len > 0 {
+            try this.line(f"else");
+            try this.block(i*.else_, .{ });
+        }
+        return .ok;
+    }
+    // `if a and x => v: { }`: nested tests; a flag says whether all held
+    ok := try this.fresh("ok"&);
+    try this.emit(fn*.decls mut&, f"    bool {ok};");
+    try this.line(f"{ok} = false;");
+    opened := try this.open_conds(i*.conds, null);
+    try this.line(f"{ok} = true;");
+    try this.block(i*.then, .{ });
+    try this.close(opened);
+    if i*.else_.len > 0 {
+        try this.line(f"if (!{ok})");
+        try this.block(i*.else_, .{ });
+    }
+    return .ok;
+};
+
+Gen.while_stmt := proc(this: *mut Self, w: *T.While) -> Result(GenError) {
+    fn := this*.fn;
+    done := try this.fresh("brk"&);
+    next := try this.fresh("cont"&);
+    try this.line(f"for (;;) \{");
+    fn*.depth += 1;
+    exit := try f"goto {done}".allocate(this*.a);
+    opened := try this.open_conds(w*.conds, exit);
+    try this.block(w*.body, .{ .is_loop = true, .label = w*.label, .break_to = done, .continue_to = next });
+    try this.close(opened);
+    try this.line(f"{next}: ;");
+    fn*.depth -= 1;
+    try this.line(f"\}");
+    try this.line(f"{done}: ;");
+    return .ok;
+};
+
+// ------------------------------------------------------------ for
+
+// A range of integers kept in 128 bits in a `for`: declares its end and
+// its count (added to `counts`), and returns the value at index `idx`.
+Gen.wide_range := proc(this: *mut Self, i: types.Int, t: Type, lo: *str, end0: ?*Expr, inclusive: bool, step: i64, idx: *str, counts: *mut List(*str)) -> Result(GenError, *str) {
+    a := this*.a;
+    ct := try this.ctype(t);
+    stride := step if step > 0 else -step;
+    step_code := try this.int_code(try BigInt.from(a, stride), t);
+    add := try this.wide_op(i, "add"&);
+    sub := try this.wide_op(i, "sub"&);
+    mul := try this.wide_op(i, "mul"&);
+    offset := try f"{mul}({try this.wide_op(i, "from_u64"&)}({idx}), {step_code})".allocate(a);
+    value := try f"{add}({lo}, {offset})".allocate(a);
+    end := end0? orelse return value;
+    hi := try this.fresh("hi"&);
+    try this.line(f"{ct} {hi} = {try this.expr(end)};");
+    // (last - lo) / stride + 1 values, the last being hi (`..=`) or
+    // hi - 1; the distance as unsigned, which holds it whatever the signs
+    last := hi;
+    if !inclusive {
+        last = try f"{sub}({hi}, {try this.int_code(try BigInt.from(a, 1), t)})".allocate(a);
+    }
+    span := try f"{sub}({last}, {lo})".allocate(a);
+    if i.signed {
+        span = try f"nox_u128_from_i128({span})".allocate(a);
+    }
+    n := try this.fresh("n"&);
+    whole := try f"nox_u128_add(nox_u128_div({span}, nox_u128_c(0ULL, {stride}ULL)), nox_u128_c(0ULL, 1ULL))".allocate(a);
+    cmp := try this.wide_op(i, "ge"& if inclusive else "gt"&);
+    try this.line(f"size_t {n} = {cmp}({hi}, {lo}) ? (size_t)nox_u128_lo({whole}) : 0;");
+    try counts.append(a, n);
+    if step < 0 {
+        return try f"{sub}({last}, {offset})".allocate(a);
+    }
+    return value;
+};
+
+// `for x: in a, i: in 0.. { }`: in lockstep, as many times as the
+// shortest says.
+Gen.loop := proc(this: *mut Self, l: *T.Loop) -> Result(GenError) {
+    a := this*.a;
+    fn := this*.fn;
+    done := try this.fresh("brk"&);
+    next := try this.fresh("cont"&);
+    idx := try this.fresh("i"&);
+    try this.line(f"\{");
+    fn*.depth += 1;
+    counts: List(*str) = .{ };
+    binds: List(u8) = .{ };
+    for item: in l*.items {
+        step := item*.step;
+        stride := step if step > 0 else -step;
+        if item*.is_range {
+            t := try this.settle(item*.over*.type_of);
+            ct := try this.ctype(t);
+            lo := try this.fresh("lo"&);
+            try this.line(f"{ct} {lo} = {try this.expr(item*.over)};");
+            if (try this.wide_of(t))? => i: {
+                if item*.local? => local: {
+                    value := try this.wide_range(i, t, lo, item*.end, item*.inclusive, step, idx, counts mut&);
+                    try binds mut&.extend(a, try f"{try this.local_ref(local, item*.over*.pos)} = {value}; ".allocate(a));
+                } else {
+                    _ = try this.wide_range(i, t, lo, item*.end, item*.inclusive, step, idx, counts mut&);
+                }
+                continue;
+            }
+            value := try f"(({ct})({lo} + ({ct}){idx} * {stride}))".allocate(a);
+            if item*.end? => end: {
+                hi := try this.fresh("hi"&);
+                try this.line(f"{ct} {hi} = {try this.expr(end)};");
+                // (last - lo) / stride + 1 values, the last being hi
+                // (`..=`) or hi - 1, the distance as unsigned
+                n := try this.fresh("n"&);
+                cmp := ">="& if item*.inclusive else ">"&;
+                before := ""& if item*.inclusive else " - 1"&;
+                try this.line(f"size_t {n} = {hi} {cmp} {lo} ? (size_t)(((uint64_t){hi} - (uint64_t){lo}{before}) / {stride} + 1) : 0;");
+                try counts mut&.append(a, n);
+                if step < 0 {
+                    value = try f"(({ct})({hi}{before} - ({ct}){idx} * {stride}))".allocate(a);
+                }
+            }
+            if item*.local? => local: {
+                try binds mut&.extend(a, try f"{try this.local_ref(local, item*.over*.pos)} = {value}; ".allocate(a));
+            }
+            continue;
+        }
+        t := try this.settle(item*.over*.type_of);
+        code := try this.expr(item*.over);
+        it := try this.fresh("it"&);
+        n := try this.fresh("n"&);
+        got := ""&;
+        switch t*.kind {
+            .array => arr: do {
+                base := it;
+                if item*.over*.place {
+                    try this.line(f"__auto_type {it} = &({code});");
+                    base = try f"(*{it})".allocate(a);
+                } else {
+                    try this.complete(t);
+                    try this.line(f"{try this.ctype(t)} {it} = {code};");
+                }
+                try this.line(f"size_t {n} = ({arr.len} + {stride} - 1) / {stride};");
+                got = try f"{base}.a[{idx} * {stride}]".allocate(a);
+            }
+            .unsized do {
+                try this.line(f"__auto_type {it} = {code};");
+                try this.line(f"size_t {n} = ({it}.len + {stride} - 1) / {stride};");
+                got = try f"{it}.ptr[{idx} * {stride}]".allocate(a);
+            }
+            .ptr => p: do {
+                if is_slice(t) {
+                    try this.complete(t);
+                    try this.line(f"{try this.ctype(t)} {it} = {code};");
+                    try this.line(f"size_t {n} = ({it}.len + {stride} - 1) / {stride};");
+                    got = try f"(&{it}.ptr[{idx} * {stride}])".allocate(a);
+                } else {
+                    arr := (try this.settle(p.elem))*.kind.array orelse return unsupported(item*.over*.pos);
+                    try this.line(f"{try this.ctype(t)} {it} = {code};");
+                    try this.line(f"size_t {n} = ({arr.len} + {stride} - 1) / {stride};");
+                    got = try f"(&(*{it}).a[{idx} * {stride}])".allocate(a);
+                }
+            }
+            else { return unsupported(item*.over*.pos) }
+        }
+        try counts mut&.append(a, n);
+        if item*.local? => local: {
+            lt := try this.settle(local*.type_of);
+            if lt != this*.ty*.void_type {
+                try binds mut&.extend(a, try f"{try this.local_ref(local, item*.over*.pos)} = {got}; ".allocate(a));
+            }
+        }
+    }
+    if counts.elems.len == 0 {
+        return unsupported(Pos{ .line = 0, .col = 0 });
+    }
+    total := counts.elems[0]*;
+    if counts.elems.len > 1 {
+        total = try this.fresh("n"&);
+        try this.line(f"size_t {total} = {counts.elems[0]*};");
+        for c: in counts.elems[1..] {
+            try this.line(f"if ({c*} < {total}) {total} = {c*};");
+        }
+    }
+    try this.line(f"for (size_t {idx} = 0; {idx} < {total}; {idx}++) \{");
+    fn*.depth += 1;
+    if binds.elems.len > 0 {
+        try this.line(f"{binds.elems}");
+    }
+    try this.block(l*.body, .{ .is_loop = true, .label = l*.label, .break_to = done, .continue_to = next });
+    try this.line(f"{next}: ;");
+    fn*.depth -= 1;
+    try this.line(f"\}");
+    fn*.depth -= 1;
+    try this.line(f"\}");
+    try this.line(f"{done}: ;");
+    return .ok;
+};
+
+// ------------------------------------------------------------ switch
+
+// `switch x { ... }`: a C `switch` when the patterns are numbers known
+// while compiling (Gen.switch_cases); else the arms' patterns tested in
+// order, as `if`s.
+Gen.switch_stmt := proc(this: *mut Self, sw: *T.Switch) -> Result(GenError) {
+    a := this*.a;
+    fn := this*.fn;
+    t := try this.settle(sw*.subject*.type_of);
+    code := try this.expr(sw*.subject);
+    access := ""&;
+    if sw*.by_ref {
+        ptr := try this.fresh("swp"&);
+        try this.complete(t);
+        try this.emit(fn*.decls mut&, f"    {try this.ctype(t)} *{ptr};");
+        try this.line(f"{ptr} = &({code});");
+        access = try f"(*{ptr})".allocate(a);
+    } else {
+        access = try this.temp(t, "sw"&);
+        try this.line(f"{access} = {code};");
+    }
+    scope := Scope{ };
+    done := try this.fresh("brk"&);
+    if sw*.label? => label: {
+        top := try this.fresh("swtop"&);
+        try this.line(f"{top}: ;");
+        scope = Scope{ .label = label, .break_to = done, .again = access, .again_label = top };
+    }
+    if !try this.switch_cases(sw, t, access, scope) {
+        try this.switch_tests(sw, t, access, scope);
+    }
+    if sw*.label != null {
+        try this.line(f"{done}: ;");
+    }
+    return .ok;
+};
+
+// The arms as a C `switch` on the subject's value (a union's tag), when
+// every pattern is a number known while compiling (cases.nox) and they
+// make 4 spans or more: gcc then branches at once (by a jump table where
+// the values are close together, else by a tree of tests). False:
+// nothing written.
+Gen.switch_cases := proc(this: *mut Self, sw: *T.Switch, t: Type, access: *str, scope: Scope) -> Result(GenError, bool) {
+    a := this*.a;
+    fn := this*.fn;
+    subject := access;
+    u: ?*types.Union = null;
+    lo: i128 = 0;
+    hi: i128 = 0;
+    if t*.kind.@"union" => un: {
+        if un*.raw {
+            return false;
+        }
+        u = un;
+        subject = try this.union_tag(t, access);
+    } else if t*.kind.int => i: {
+        bits := types.storage(i);
+        if bits > 64 or i.sign_varies {
+            return false;
+        }
+        if i.signed {
+            lo = -(i128.from(1) << u7.truncate(bits - 1));
+            hi = (i128.from(1) << u7.truncate(bits - 1)) - 1;
+        } else {
+            hi = (i128.from(1) << u7.truncate(bits)) - 1;
+        }
+    } else {
+        return false;
+    }
+    p := (try cases.plan(a, sw, u, lo, hi))? orelse return false;
+    if p.spans.len < 4 {
+        return false;                    // (a few tests are as quick)
+    }
+    try this.line(f"switch ({subject}) \{");
+    // the arms that take values first (C warns of code before the first
+    // `case`), then any whose values the arms before them took
+    for labeled: in [true, false] {
+        for arm: in sw*.arms, k: usize in 0.. {
+            labels: List(u8) = .{ };
+            for s: in p.spans {
+                if s*.arm == k {
+                    if s*.lo == s*.hi {
+                        try labels mut&.extend(a, try f"case {try case_value(a, s*.lo)}: ".allocate(a));
+                    } else {
+                        try labels mut&.extend(a, try f"case {try case_value(a, s*.lo)} ... {try case_value(a, s*.hi)}: ".allocate(a));
+                    }
+                }
+            }
+            if p.other? => o: and o == k {
+                try labels mut&.extend(a, "default: "&);
+            }
+            if (labels.elems.len > 0) != labeled {
+                continue;
+            }
+            try this.line(f"{labels.elems}\{");
+            fn*.depth += 1;
+            try this.capture(sw, arm, t, access);
+            try this.block(arm*.body, scope);
+            try this.line("break;");
+            fn*.depth -= 1;
+            try this.line("\}");
+        }
+    }
+    if p.other == null {
+        try this.line(f"default: {try this.fail("switch reached an impossible value"&, sw*.subject*.pos)};");
+    }
+    try this.line("\}");
+    return true;
+};
+
+// A `case` value: C converts it to the subject's type.
+case_value := proc(a: std.mem.Allocator, v: i128) -> Result(AllocError, *str) {
+    if v == -(i128.from(1) << 63) {
+        return "(-9223372036854775807 - 1)"&;
+    }
+    if v > i128.from(i64.max) {
+        return try f"{v}ULL".allocate(a);
+    }
+    return try f"{v}".allocate(a);
+};
+
+// The arms as `if`s, their patterns tested in order.
+Gen.switch_tests := proc(this: *mut Self, sw: *T.Switch, t: Type, access: *str, scope: Scope) -> Result(GenError) {
+    a := this*.a;
+    fn := this*.fn;
+    first := true;
+    has_else := false;
+    is_union := t*.kind.@"union" => _;
+    for arm: in sw*.arms {
+        if arm*.patterns.len == 0 {
+            has_else = true;
+            if first {
+                try this.line(f"\{");
+            } else {
+                try this.line(f"else \{");
+            }
+        } else {
+            conds: List(u8) = .{ };
+            for p: in arm*.patterns {
+                if conds.elems.len > 0 {
+                    try conds mut&.extend(a, " || "&);
+                }
+                switch p* {
+                    .variant => name: do {
+                        var := this.variant_of(t, name)? orelse return unsupported(sw*.subject*.pos);
+                        tag := try this.union_tag(t, access);
+                        try conds mut&.extend(a, try f"({tag} == {var*.tag})".allocate(a));
+                    }
+                    .range => r: do {
+                        parts: List(u8) = .{ };
+                        wide := try this.wide_of(t);
+                        if r.lo? => lo: {
+                            if wide? => wi: {
+                                try parts mut&.extend(a, try f"{try this.wide_op(wi, "ge"&)}({access}, {try this.expr(lo)})".allocate(a));
+                            } else {
+                                try parts mut&.extend(a, try f"{access} >= {try this.expr(lo)}".allocate(a));
+                            }
+                        }
+                        if r.hi? => hi: {
+                            if parts.elems.len > 0 {
+                                try parts mut&.extend(a, " && "&);
+                            }
+                            if wide? => wi: {
+                                cmp := "le"& if r.inclusive else "lt"&;
+                                try parts mut&.extend(a, try f"{try this.wide_op(wi, cmp)}({access}, {try this.expr(hi)})".allocate(a));
+                            } else {
+                                cmp := "<="& if r.inclusive else "<"&;
+                                try parts mut&.extend(a, try f"{access} {cmp} {try this.expr(hi)}".allocate(a));
+                            }
+                        }
+                        if parts.elems.len == 0 {
+                            try parts mut&.extend(a, "1"&);
+                        }
+                        try conds mut&.extend(a, try f"({parts.elems})".allocate(a));
+                    }
+                    .value => v: do {
+                        if v*.value? => known: and known.enum_lit => name: and is_union {
+                            var := this.variant_of(t, name)? orelse return unsupported(v*.pos);
+                            tag := try this.union_tag(t, access);
+                            try conds mut&.extend(a, try f"({tag} == {var*.tag})".allocate(a));
+                        } else if is_slice(t) {
+                            try conds mut&.extend(a, try f"nox_str_eq({access}, {try this.expr(v)})".allocate(a));
+                        } else {
+                            try conds mut&.extend(a, try this.eq_code(access, try this.expr(v), t));
+                        }
+                    }
+                }
+            }
+            kw := "if"& if first else "else if"&;
+            try this.line(f"{kw} ({conds.elems}) \{");
+            fn*.depth += 1;
+            try this.capture(sw, arm, t, access);
+            fn*.depth -= 1;
+        }
+        first = false;
+        fn*.depth += 1;
+        try this.block(arm*.body, scope);
+        fn*.depth -= 1;
+        try this.line(f"\}");
+    }
+    if !has_else and !first {
+        impossible := try this.fail("switch reached an impossible value"&, sw*.subject*.pos);
+        try this.line(f"else {impossible};");
+    }
+    return .ok;
+};
+
+// Sets the capture of `arm`, if it has one: the subject (`access`), or
+// the payload of the first variant the arm names that has one.
+Gen.capture := proc(this: *mut Self, sw: *T.Switch, arm: *T.SwitchArm, t: Type, access: *str) -> Result(GenError) {
+    local := arm*.capture? orelse return .ok;
+    lt := try this.settle(local*.type_of);
+    got := access;
+    if t*.kind.@"union" => _ {
+        payload: ?*types.Variant = null;
+        for p: in arm*.patterns {
+            if p*.variant => name: and payload == null {
+                var := this.variant_of(t, name)? orelse return unsupported(sw*.subject*.pos);
+                if this*.ty.payload(var*) != null {
+                    payload = var;
+                }
+            }
+        }
+        var := payload? orelse return unsupported(sw*.subject*.pos);
+        got = try this.union_payload(t, var*.name, access);
+    }
+    if arm*.by_ref {
+        got = try f"(&{got})".allocate(this*.a);    // (a by-value arm copies, even when another points)
+    }
+    if lt != this*.ty*.void_type {
+        try this.line(f"{try this.local_ref(local, sw*.subject*.pos)} = {got};");
+    }
+    return .ok;
+};
+
+// An item of a vector in memory as a place evaluated once: C has no
+// address for it (`&v[i]`, which GCC takes and clang refuses), so the
+// vector's address and the index go first (`open`), then `place` names
+// the item. Null for any other place.
+VecPlace := struct { open: *str, place: *str };
+
+Gen.vec_place := proc(this: *mut Self, target: *Expr) -> Result(GenError, ?VecPlace) {
+    a := this*.a;
+    ix := target*.kind.index orelse return null;
+    xt := try this.settle(ix.target*.type_of);
+    if !(xt*.kind.vec => _) or !ix.target*.place or try this.is_mask(xt) {
+        return null;
+    }
+    open := try f"__auto_type vp_ = &({try this.expr(ix.target)}); __auto_type vi_ = {try this.expr(ix.index)}; ".allocate(a);
+    try this*.hoisted mut&.put(a, ix.target, "(*vp_)"&);
+    try this*.hoisted mut&.put(a, ix.index, "vi_"&);
+    place := try this.index_ops(ix, target*.type_of, target*.pos);
+    _ = this*.hoisted mut&.remove(ix.target);
+    _ = this*.hoisted mut&.remove(ix.index);
+    return VecPlace{ .open = open, .place = place };
+};

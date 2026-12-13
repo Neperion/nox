@@ -1,0 +1,3024 @@
+// An x86-64 assembler for a program's global assembly (`builtin.assemble`)
+// in a build that needs no C compiler: GNU as's AT&T syntax, the
+// instructions and directives start-up code and small routines use, into
+// an object for the linker (link.nox): its sections, symbols,
+// relocations, and the unwind tables the `.cfi_` directives describe. An
+// instruction or directive it doesn't know is an error (the build then
+// needs a C compiler, whose assembler knows them all).
+//
+// It makes the bytes GNU as makes (tests/compiler/asm.nox): jumps to
+// labels of their own section as short as they can be (one byte of
+// distance when it fits), calls and other jumps with 32-bit distances,
+// which the linker fills in when the label is global or in another
+// section.
+std := import("std.nox");
+using std.prelude;
+link := import("link.nox");
+
+export { assemble, AsmError }
+
+AsmError := union { alloc: AllocError, bad: *str };
+
+NONE := usize.max;
+JMP: u8 = 0x10;                  // a Jump's `cc` for `jmp` (not a condition)
+
+// ------------------------------------------------------------ what is kept
+
+// An expression: a number, plus a symbol's address (`sym`), minus another's
+// (`minus`), plus or minus the address where it is (`dot` 1 or -1), with a
+// relocation's operator (`sym@GOTPCREL`...).
+Expr := struct {
+    value: i64 = 0,
+    sym: ?*str = null,
+    minus: ?*str = null,
+    dot: i8 = 0,
+    op: Op = .none,
+};
+
+Op := union { none:, gotpcrel:, plt:, tpoff:, gottpoff: };
+
+// A piece of a section: bytes, then maybe a jump to a label whose size
+// depends on the distance, or padding to an alignment. `start` is where
+// it is in the section once the jumps are sized.
+Frag := struct {
+    bytes: List(u8) = .{ },
+    jump: ?Jump = null,
+    alignment: u64 = 0,
+    fill: u8 = 0,
+    code: bool = false,          // padding of code: `nop`s
+    start: u64 = 0,
+};
+
+// The `nop`s of 1 to 10 bytes (Intel's), padding code as GNU as pads it.
+NOPS: [11]*[]u8 = [
+    []&,
+    [0x90]&,
+    [0x66, 0x90]&,
+    [0x0F, 0x1F, 0x00]&,
+    [0x0F, 0x1F, 0x40, 0x00]&,
+    [0x0F, 0x1F, 0x44, 0x00, 0x00]&,
+    [0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00]&,
+    [0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00]&,
+    [0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]&,
+    [0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]&,
+    [0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]&,
+];
+
+Jump := struct { cc: u8, target: *str, long: bool = false, line: u32 };
+
+// A place in a section: a piece and an offset in its bytes.
+Pos := struct { frag: usize, offset: u64 };
+
+// An expression to write at a place (`size` bytes) once every symbol is
+// known: a number, or a relocation (`kind`: 0 for data, chosen by size).
+Fix := struct { at: Pos, size: u8, expr: Expr, kind: u32 = 0, signed: bool = false, line: u32 };
+
+ASection := struct {
+    name: *str,
+    kind: u32,
+    flags: u64,
+    frags: List(Frag) = .{ },
+    fixes: List(Fix) = .{ },
+    alignment: u64 = 1,
+};
+
+ASym := struct {
+    name: *str,
+    section: usize = NONE,      // NONE: not defined here
+    at: Pos = .{ .frag = 0, .offset = 0 },
+    value: i64 = 0,             // a constant (`.set`): section ABS
+    constant: bool = false,
+    global: bool = false,
+    weak: bool = false,
+    hidden: bool = false,
+    kind: u8 = 0,               // STT_FUNC, STT_OBJECT...
+    size: ?Expr = null,
+    size_at: Pos = .{ .frag = 0, .offset = 0 },
+    size_section: usize = NONE,
+    used: bool = false,
+};
+
+// The unwind rules of one procedure (`.cfi_startproc` to `.cfi_endproc`):
+// its section, start and end, and the rules with where each starts.
+// (`cfa`: the CFA's offset from its register so far, for
+// `.cfi_adjust_cfa_offset`; `saved`: those of `.cfi_remember_state`)
+Fde := struct { section: usize, start: Pos, end: Pos = .{ .frag = 0, .offset = 0 }, rules: List(Rule) = .{ }, signal: bool = false, cfa: i64 = 8, saved: List(i64) = .{ } };
+
+Rule := struct { at: Pos, bytes: List(u8) = .{ } };
+
+Assembler := struct {
+    a: Allocator,
+    sections: List(ASection) = .{ },
+    cur: usize = NONE,
+    stack: List(usize) = .{ },
+    previous: usize = NONE,
+    syms: List(ASym) = .{ },
+    by_name: std.HashMap(*str, usize) = .{ },
+    numbered: std.HashMap(u64, u32) = .{ },     // numeric label -> how many defined so far
+    fdes: List(Fde) = .{ },
+    open: ?usize = null,                        // the FDE being written
+    line: u32 = 0,
+    prefixes: List(u8) = .{ },                  // `lock`, `rep` for the next instruction
+};
+
+// ------------------------------------------------------------ errors
+
+Assembler.fail := proc(this: *Self, what: *str) -> AsmError {
+    text := f"assembly line {this*.line}: {what}".allocate(this*.a).ok orelse what;
+    return AsmError{ .bad = text };
+};
+
+// ------------------------------------------------------------ the entry
+
+// The object made from the global assembly `texts` (in order, as one
+// file).
+assemble := proc(a: Allocator, texts: *[]*str) -> Result(AsmError, link.Object) {
+    asm := Assembler{ .a = a };
+    as := asm mut&;
+    _ = try as.section(".text"&, ""&, false);
+    for text: in texts {
+        try as.text(text*);
+    }
+    if as*.open != null {
+        return as.fail("a `.cfi_startproc` without its `.cfi_endproc`"&);
+    }
+    try as.layout();
+    return as.object();
+};
+
+// ------------------------------------------------------------ statements
+
+Assembler.text := proc(this: *mut Self, text: *str) -> Result(AsmError) {
+    k: usize = 0;
+    start: usize = 0;
+    in_string := false;
+    in_comment := false;
+    statement: List(u8) = .{ };
+    this*.line = 1;
+    while k <= text.len {
+        ch: u8 = '\n' if k == text.len else text[k]*;
+        if in_comment {
+            if ch == '*' and k + 1 < text.len and text[k + 1]* == '/' {
+                in_comment = false;
+                k += 2;
+                continue;
+            }
+            if ch == '\n' {
+                this*.line += 1;
+            }
+            k += 1;
+            continue;
+        }
+        if in_string {
+            try statement mut&.append(this*.a, ch);
+            if ch == '\\' and k + 1 < text.len {
+                try statement mut&.append(this*.a, text[k + 1]*);
+                k += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+            }
+            k += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            try statement mut&.append(this*.a, ch);
+            k += 1;
+            continue;
+        }
+        if ch == '/' and k + 1 < text.len and text[k + 1]* == '*' {
+            in_comment = true;
+            k += 2;
+            continue;
+        }
+        if ch == '#' {
+            // a comment to the end of the line
+            while k < text.len and text[k]* != '\n' {
+                k += 1;
+            }
+            continue;
+        }
+        if ch == '\n' or ch == ';' {
+            // (its own copy: symbols and labels keep names from it)
+            try this.statement(try this*.a.dupe(statement.elems));
+            statement.elems = statement.elems[0..0];
+            if ch == '\n' {
+                this*.line += 1;
+            }
+            k += 1;
+            continue;
+        }
+        try statement mut&.append(this*.a, ch);
+        k += 1;
+    }
+    _ = start;
+    return .ok;
+};
+
+is_space := proc(ch: u8) -> bool {
+    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\x0b' or ch == '\x0c';
+};
+
+is_name_char := proc(ch: u8) -> bool {
+    return ch == '_' or ch == '.' or ch == '$' or (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9');
+};
+
+trim := proc(s: *str) -> *str {
+    lo: usize = 0;
+    hi := s.len;
+    while lo < hi and is_space(s[lo]*) {
+        lo += 1;
+    }
+    while hi > lo and is_space(s[hi - 1]*) {
+        hi -= 1;
+    }
+    return s[lo..hi];
+};
+
+// One statement: labels, then a directive or an instruction.
+Assembler.statement := proc(this: *mut Self, raw: *str) -> Result(AsmError) {
+    s := trim(raw);
+    // labels: `name:` (or `1:`)
+    while true {
+        k: usize = 0;
+        while k < s.len and is_name_char(s[k]*) {
+            k += 1;
+        }
+        if k == 0 or k >= s.len or s[k]* != ':' {
+            break;
+        }
+        try this.define_label(s[0..k]);
+        s = trim(s[k + 1..]);
+    }
+    if s.len == 0 {
+        return .ok;
+    }
+    k: usize = 0;
+    while k < s.len and !is_space(s[k]*) {
+        k += 1;
+    }
+    word := try this.lower(s[0..k]);
+    rest := trim(s[k..]);
+    if word.len > 0 and word[0]* == '.' {
+        return this.directive(word, rest);
+    }
+    // `sym = expr`: a constant
+    if rest.len > 0 and rest[0]* == '=' {
+        return this.set_constant(s[0..k], trim(rest[1..]));
+    }
+    return this.instruction(word, rest);
+};
+
+Assembler.lower := proc(this: *mut Self, s: *str) -> Result(AsmError, *str) {
+    out := try this*.a.alloc(u8, s.len);
+    for ch: in s, k: usize in 0.. {
+        out[k]* = ch* | 0x20 if ch* >= 'A' and ch* <= 'Z' else ch*;
+    }
+    return out;
+};
+
+// ------------------------------------------------------------ sections
+
+// Switches to section `name` (made if new, with `flags` letters "awx..."
+// or the usual ones for its name).
+Assembler.section := proc(this: *mut Self, name: *str, flags: *str, nobits: bool) -> Result(AsmError, usize) {
+    for s: in this*.sections.elems, k: usize in 0.. {
+        if s*.name.eq(name) {
+            this*.previous = this*.cur;
+            this*.cur = k;
+            return k;
+        }
+    }
+    f: u64 = 0;
+    kind := link.SHT_PROGBITS;
+    if flags.len > 0 {
+        for ch: in flags {
+            switch ch* {
+                'a' do { f |= link.SHF_ALLOC }
+                'w' do { f |= link.SHF_WRITE }
+                'x' do { f |= link.SHF_EXECINSTR }
+                'm', 'M' do { f |= link.SHF_MERGE }
+                's', 'S' do { f |= link.SHF_STRINGS }
+                't', 'T' do { f |= link.SHF_TLS }
+                else { return this.fail(try f"section flag '{ch*#c}', which nox's assembler doesn't take".allocate(this*.a)) }
+            }
+        }
+    } else if starts(name, ".text"&) {
+        f = link.SHF_ALLOC | link.SHF_EXECINSTR;
+    } else if starts(name, ".rodata"&) {
+        f = link.SHF_ALLOC;
+    } else if starts(name, ".data"&) or starts(name, ".bss"&) or name.eq(".init_array"&) or name.eq(".fini_array"&) {
+        f = link.SHF_ALLOC | link.SHF_WRITE;
+    } else if starts(name, ".tdata"&) or starts(name, ".tbss"&) {
+        f = link.SHF_ALLOC | link.SHF_WRITE | link.SHF_TLS;
+    }
+    if nobits or starts(name, ".bss"&) or starts(name, ".tbss"&) {
+        kind = link.SHT_NOBITS;
+    } else if starts(name, ".init_array"&) {
+        kind = link.SHT_INIT_ARRAY;
+    } else if starts(name, ".fini_array"&) {
+        kind = link.SHT_FINI_ARRAY;
+    } else if starts(name, ".preinit_array"&) {
+        kind = link.SHT_PREINIT_ARRAY;
+    }
+    try this*.sections mut&.append(this*.a, .{ .name = name, .kind = kind, .flags = f });
+    k := this*.sections.elems.len - 1;
+    try this*.sections.elems[k]*.frags mut&.append(this*.a, .{ });
+    this*.previous = this*.cur;
+    this*.cur = k;
+    return k;
+};
+
+// `name` or `name.anything`.
+starts := proc(name: *str, base: *str) -> bool {
+    return name.eq(base) or (name.starts_with(base) and name.len > base.len and name[base.len]* == '.');
+};
+
+Assembler.sect := proc(this: *mut Self) -> *mut ASection {
+    return this*.sections.elems[this*.cur];
+};
+
+Assembler.frag := proc(this: *mut Self) -> *mut Frag {
+    s := this.sect();
+    return s*.frags.elems[s*.frags.elems.len - 1];
+};
+
+// Where the next byte goes.
+Assembler.here := proc(this: *mut Self) -> Pos {
+    s := this.sect();
+    return .{ .frag = s*.frags.elems.len - 1, .offset = u64.from(this.frag()*.bytes.elems.len) };
+};
+
+Assembler.emit := proc(this: *mut Self, b: u8) -> Result(AsmError) {
+    if this.sect()*.kind == link.SHT_NOBITS and b != 0 {
+        return this.fail("bytes other than zeros in a section of zeros"&);
+    }
+    try this.frag()*.bytes mut&.append(this*.a, b);
+    return .ok;
+};
+
+Assembler.emit_le := proc(this: *mut Self, v: u64, size: u8) -> Result(AsmError) {
+    for k: u8 in 0..size {
+        try this.emit(u8.truncate(v >> (8 * u64.from(k))));
+    }
+    return .ok;
+};
+
+// A new piece after a jump or an alignment.
+Assembler.new_frag := proc(this: *mut Self) -> Result(AsmError) {
+    try this.sect()*.frags mut&.append(this*.a, .{ });
+    return .ok;
+};
+
+// ------------------------------------------------------------ symbols
+
+Assembler.sym := proc(this: *mut Self, name: *str) -> Result(AsmError, *mut ASym) {
+    if this*.by_name&.get(name)? => k: {
+        return this*.syms.elems[k];
+    }
+    try this*.syms mut&.append(this*.a, .{ .name = name });
+    k := this*.syms.elems.len - 1;
+    try this*.by_name mut&.put(this*.a, name, k);
+    return this*.syms.elems[k];
+};
+
+is_number_label := proc(name: *str) -> bool {
+    if name.len == 0 {
+        return false;
+    }
+    for ch: in name {
+        if ch* < '0' or ch* > '9' {
+            return false;
+        }
+    }
+    return true;
+};
+
+Assembler.define_label := proc(this: *mut Self, name0: *str) -> Result(AsmError) {
+    name := name0;
+    if is_number_label(name0) {
+        // `1:` (one of many): the next of its kind
+        n := parse_unsigned(name0)? orelse return this.fail("a label number too big"&);
+        count := (this*.numbered&.get(n)? orelse 0) + 1;
+        try this*.numbered mut&.put(this*.a, n, count);
+        name = try f".Lnox{n}^{count}".allocate(this*.a);
+    }
+    s := try this.sym(name);
+    if s*.section != NONE or s*.constant {
+        return this.fail(try f"'{name}' is defined twice".allocate(this*.a));
+    }
+    s*.section = this*.cur;
+    s*.at = this.here();
+    return .ok;
+};
+
+// The symbol a name in an expression means: `1b` and `1f` the numbered
+// label before or after.
+Assembler.ref_name := proc(this: *mut Self, name: *str) -> Result(AsmError, *str) {
+    if name.len >= 2 and (name[name.len - 1]* == 'b' or name[name.len - 1]* == 'f') and is_number_label(name[0..name.len - 1]) {
+        n := parse_unsigned(name[0..name.len - 1])? orelse return this.fail("a label number too big"&);
+        count := this*.numbered&.get(n)? orelse 0;
+        if name[name.len - 1]* == 'b' {
+            if count == 0 {
+                return this.fail(try f"no label {n} before `{name}`".allocate(this*.a));
+            }
+            return try f".Lnox{n}^{count}".allocate(this*.a);
+        }
+        return try f".Lnox{n}^{count + 1}".allocate(this*.a);
+    }
+    return name;
+};
+
+Assembler.set_constant := proc(this: *mut Self, name: *str, text: *str) -> Result(AsmError) {
+    e := try this.expr(text);
+    if e.sym != null or e.minus != null or e.dot != 0 {
+        return this.fail(try f"`{name}` set to an address, which nox's assembler only takes as a number".allocate(this*.a));
+    }
+    s := try this.sym(name);
+    s*.constant = true;
+    s*.value = e.value;
+    return .ok;
+};
+
+// ------------------------------------------------------------ numbers and expressions
+
+parse_unsigned := proc(text: *str) -> ?u64 {
+    if text.len == 0 {
+        return null;
+    }
+    base: u64 = 10;
+    digits := text;
+    if text.len > 2 and text[0]* == '0' and (text[1]* == 'x' or text[1]* == 'X') {
+        base = 16;
+        digits = text[2..];
+    } else if text.len > 2 and text[0]* == '0' and (text[1]* == 'b' or text[1]* == 'B') {
+        base = 2;
+        digits = text[2..];
+    } else if text.len > 1 and text[0]* == '0' {
+        base = 8;
+        digits = text[1..];
+    }
+    v: u64 = 0;
+    for ch: in digits {
+        d: u64 = 99;
+        if ch* >= '0' and ch* <= '9' {
+            d = u64.from(ch* - '0');
+        } else if ch* >= 'a' and ch* <= 'f' {
+            d = u64.from(ch* - 'a') + 10;
+        } else if ch* >= 'A' and ch* <= 'F' {
+            d = u64.from(ch* - 'A') + 10;
+        }
+        if d >= base {
+            return null;
+        }
+        if v > (0xFFFF_FFFF_FFFF_FFFF - d) / base {
+            return null;
+        }
+        v = v * base + d;
+    }
+    return v;
+};
+
+// Reads an expression: terms added and subtracted, a term a number, a
+// symbol (with `@GOTPCREL`...), `.`, a character, or one in parentheses.
+Assembler.expr := proc(this: *mut Self, text: *str) -> Result(AsmError, Expr) {
+    out := Expr{ };
+    k: usize = 0;
+    sign: i64 = 1;
+    first := true;
+    while true {
+        while k < text.len and is_space(text[k]*) {
+            k += 1;
+        }
+        if k >= text.len {
+            if first {
+                return this.fail("an expression missing"&);
+            }
+            return this.fail(try f"an expression that ends in an operator: `{text}`".allocate(this*.a));
+        }
+        // unary minus and plus
+        while k < text.len and (text[k]* == '-' or text[k]* == '+' or is_space(text[k]*)) {
+            if text[k]* == '-' {
+                sign = -sign;
+            }
+            k += 1;
+        }
+        if k >= text.len {
+            return this.fail(try f"an expression that ends in an operator: `{text}`".allocate(this*.a));
+        }
+        ch := text[k]*;
+        if ch == '(' {
+            depth: usize = 0;
+            j := k;
+            while j < text.len {
+                if text[j]* == '(' {
+                    depth += 1;
+                } else if text[j]* == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if j >= text.len {
+                return this.fail(try f"a `(` without its `)`: `{text}`".allocate(this*.a));
+            }
+            inner := try this.expr(text[k + 1..j]);
+            if inner.sym != null or inner.minus != null or inner.dot != 0 {
+                if sign < 0 or out.sym != null or out.minus != null or out.dot != 0 {
+                    return this.fail(try f"an expression nox's assembler can't take: `{text}`".allocate(this*.a));
+                }
+                inner.value += out.value;
+                out = inner;
+            } else {
+                out.value += sign * inner.value;
+            }
+            k = j + 1;
+        } else if ch == '\'' {
+            if k + 1 >= text.len {
+                return this.fail("a character missing"&);
+            }
+            out.value += sign * i64.from(text[k + 1]*);
+            k += 2;
+            if k < text.len and text[k]* == '\'' {
+                k += 1;
+            }
+        } else if ch == '~' {
+            j := k + 1;
+            while j < text.len and is_name_char(text[j]*) {
+                j += 1;
+            }
+            v := parse_unsigned(text[k + 1..j])? orelse return this.fail(try f"`~` of something other than a number: `{text}`".allocate(this*.a));
+            out.value += sign * ~i64.bitcast(v);
+            k = j;
+        } else if ch >= '0' and ch <= '9' {
+            j := k;
+            while j < text.len and is_name_char(text[j]*) {
+                j += 1;
+            }
+            word := text[k..j];
+            if (word[word.len - 1]* == 'b' or word[word.len - 1]* == 'f') and is_number_label(word[0..word.len - 1]) {
+                name := try this.ref_name(word);
+                try this.add_sym(out mut&, name, sign, text);
+            } else {
+                v := parse_unsigned(word)? orelse return this.fail(try f"`{word}` is not a number".allocate(this*.a));
+                out.value += sign * i64.bitcast(v);
+            }
+            k = j;
+        } else if ch == '.' and (k + 1 >= text.len or !is_name_char(text[k + 1]*)) {
+            if out.dot != 0 {
+                return this.fail(try f"`.` twice in an expression: `{text}`".allocate(this*.a));
+            }
+            out.dot = i8.truncate(sign);
+            k += 1;
+        } else if is_name_char(ch) {
+            j := k;
+            while j < text.len and is_name_char(text[j]*) {
+                j += 1;
+            }
+            name := text[k..j];
+            k = j;
+            op: Op = .none;
+            if k < text.len and text[k]* == '@' {
+                m := k + 1;
+                while m < text.len and is_name_char(text[m]*) {
+                    m += 1;
+                }
+                which := try this.lower(text[k + 1..m]);
+                if which.eq("gotpcrel"&) {
+                    op = .gotpcrel;
+                } else if which.eq("plt"&) {
+                    op = .plt;
+                } else if which.eq("tpoff"&) {
+                    op = .tpoff;
+                } else if which.eq("gottpoff"&) {
+                    op = .gottpoff;
+                } else {
+                    return this.fail(try f"`@{text[k + 1..m]}`, which nox's assembler doesn't take".allocate(this*.a));
+                }
+                k = m;
+            }
+            if this*.by_name&.get(name)? => known: and this*.syms.elems[known]*.constant {
+                out.value += sign * this*.syms.elems[known]*.value;
+            } else {
+                try this.add_sym(out mut&, name, sign, text);
+                if op != .none {
+                    out.op = op;
+                }
+            }
+        } else {
+            return this.fail(try f"an expression nox's assembler can't read: `{text}`".allocate(this*.a));
+        }
+        first = false;
+        while k < text.len and is_space(text[k]*) {
+            k += 1;
+        }
+        if k >= text.len {
+            break;
+        }
+        if text[k]* == '+' {
+            sign = 1;
+        } else if text[k]* == '-' {
+            sign = -1;
+        } else if text[k]* == '*' and k + 1 < text.len {
+            // a product of numbers
+            rest := try this.expr(text[k + 1..]);
+            if rest.sym != null or rest.minus != null or rest.dot != 0 or out.sym != null or out.minus != null or out.dot != 0 {
+                return this.fail(try f"a product of addresses: `{text}`".allocate(this*.a));
+            }
+            out.value *= rest.value;
+            return out;
+        } else {
+            return this.fail(try f"an expression nox's assembler can't read: `{text}`".allocate(this*.a));
+        }
+        k += 1;
+    }
+    return out;
+};
+
+Assembler.add_sym := proc(this: *mut Self, out: *mut Expr, name: *str, sign: i64, text: *str) -> Result(AsmError) {
+    if sign > 0 {
+        if out*.sym != null {
+            return this.fail(try f"a sum of two addresses: `{text}`".allocate(this*.a));
+        }
+        out*.sym = name;
+    } else {
+        if out*.minus != null {
+            return this.fail(try f"two addresses subtracted: `{text}`".allocate(this*.a));
+        }
+        out*.minus = name;
+    }
+    (try this.sym(name))*.used = true;
+    return .ok;
+};
+
+// ------------------------------------------------------------ directives
+
+// The comma-separated parts of `text` (none inside parentheses or quotes).
+Assembler.split := proc(this: *mut Self, text: *str) -> Result(AsmError, *[]*str) {
+    parts: List(*str) = .{ };
+    depth: usize = 0;
+    quoted := false;
+    start: usize = 0;
+    for ch: in text, k: usize in 0.. {
+        if quoted {
+            if ch* == '"' and (k == 0 or text[k - 1]* != '\\') {
+                quoted = false;
+            }
+            continue;
+        }
+        if ch* == '"' {
+            quoted = true;
+        } else if ch* == '(' {
+            depth += 1;
+        } else if ch* == ')' and depth > 0 {
+            depth -= 1;
+        } else if ch* == ',' and depth == 0 {
+            try parts mut&.append(this*.a, trim(text[start..k]));
+            start = k + 1;
+        }
+    }
+    if trim(text).len > 0 or parts.elems.len > 0 {
+        try parts mut&.append(this*.a, trim(text[start..]));
+    }
+    return parts.elems;
+};
+
+Assembler.directive := proc(this: *mut Self, word: *str, rest: *str) -> Result(AsmError) {
+    a := this*.a;
+    args := try this.split(rest);
+    if word.eq(".text"&) or word.eq(".data"&) or word.eq(".bss"&) {
+        _ = try this.section(word, ""&, false);
+        return .ok;
+    }
+    if word.eq(".section"&) or word.eq(".pushsection"&) {
+        if args.len == 0 {
+            return this.fail("a section without a name"&);
+        }
+        if word.eq(".pushsection"&) {
+            try this*.stack mut&.append(a, this*.cur);
+        }
+        name := unquote(args[0]*);
+        flags := ""&;
+        nobits := false;
+        if args.len > 1 {
+            flags = unquote(args[1]*);
+        }
+        if args.len > 2 {
+            t := args[2]*;
+            nobits = t.eq("@nobits"&) or t.eq("%nobits"&);
+        }
+        if name.eq(".note.GNU-stack"&) {
+            flags = ""&;
+        }
+        _ = try this.section(name, flags, nobits);
+        return .ok;
+    }
+    if word.eq(".popsection"&) {
+        if this*.stack.elems.len == 0 {
+            return this.fail("`.popsection` without a `.pushsection`"&);
+        }
+        k := this*.stack.elems[this*.stack.elems.len - 1]*;
+        this*.stack mut&.truncate(this*.stack.elems.len - 1);
+        this*.cur = k;
+        return .ok;
+    }
+    if word.eq(".previous"&) {
+        if this*.previous == NONE {
+            return this.fail("`.previous` with no section before"&);
+        }
+        k := this*.previous;
+        this*.previous = this*.cur;
+        this*.cur = k;
+        return .ok;
+    }
+    if word.eq(".globl"&) or word.eq(".global"&) or word.eq(".weak"&) or word.eq(".hidden"&) or word.eq(".local"&) or word.eq(".internal"&) or word.eq(".protected"&) {
+        for name: in args {
+            s := try this.sym(name*);
+            if word.eq(".weak"&) {
+                s*.weak = true;
+                s*.global = true;
+            } else if word.eq(".hidden"&) or word.eq(".internal"&) {
+                s*.hidden = true;
+            } else if word.eq(".local"&) {
+                s*.global = false;
+            } else if !word.eq(".protected"&) {
+                s*.global = true;
+            }
+        }
+        return .ok;
+    }
+    if word.eq(".type"&) {
+        if args.len != 2 {
+            return this.fail("`.type` takes a symbol and a type"&);
+        }
+        s := try this.sym(args[0]*);
+        t := args[1]*;
+        if t.eq("@function"&) or t.eq("%function"&) or t.eq("@gnu_indirect_function"&) {
+            s*.kind = link.STT_FUNC;
+        } else if t.eq("@object"&) or t.eq("%object"&) {
+            s*.kind = 1;
+        } else if t.eq("@tls_object"&) {
+            s*.kind = link.STT_TLS;
+        } else if !t.eq("@notype"&) {
+            return this.fail(try f"symbol type `{t}`, which nox's assembler doesn't take".allocate(a));
+        }
+        return .ok;
+    }
+    if word.eq(".size"&) {
+        if args.len != 2 {
+            return this.fail("`.size` takes a symbol and a size"&);
+        }
+        s := try this.sym(args[0]*);
+        s*.size = try this.expr(args[1]*);
+        s*.size_at = this.here();
+        s*.size_section = this*.cur;
+        return .ok;
+    }
+    if word.eq(".set"&) or word.eq(".equ"&) {
+        if args.len != 2 {
+            return this.fail(try f"`{word}` takes a symbol and a value".allocate(a));
+        }
+        return this.set_constant(args[0]*, args[1]*);
+    }
+    if word.eq(".byte"&) or word.eq(".short"&) or word.eq(".value"&) or word.eq(".2byte"&) or word.eq(".hword"&) or word.eq(".word"&) or word.eq(".long"&) or word.eq(".int"&) or word.eq(".4byte"&) or word.eq(".quad"&) or word.eq(".8byte"&) {
+        size: u8 = 1;
+        if word.eq(".short"&) or word.eq(".value"&) or word.eq(".2byte"&) or word.eq(".hword"&) or word.eq(".word"&) {
+            size = 2;
+        } else if word.eq(".long"&) or word.eq(".int"&) or word.eq(".4byte"&) {
+            size = 4;
+        } else if word.eq(".quad"&) or word.eq(".8byte"&) {
+            size = 8;
+        }
+        for arg: in args {
+            try this.data(try this.expr(arg*), size);
+        }
+        return .ok;
+    }
+    if word.eq(".ascii"&) or word.eq(".asciz"&) or word.eq(".string"&) {
+        for arg: in args {
+            try this.string(arg*);
+            if !word.eq(".ascii"&) {
+                try this.emit(0);
+            }
+        }
+        return .ok;
+    }
+    if word.eq(".zero"&) or word.eq(".skip"&) or word.eq(".space"&) {
+        if args.len == 0 or args.len > 2 {
+            return this.fail(try f"`{word}` takes a size (and a byte)".allocate(a));
+        }
+        n := try this.number(args[0]*);
+        fill: u8 = 0;
+        if args.len == 2 {
+            fill = u8.truncate(u64.bitcast(try this.number(args[1]*)));
+        }
+        for _ in 0..n {
+            try this.emit(fill);
+        }
+        return .ok;
+    }
+    if word.eq(".align"&) or word.eq(".balign"&) or word.eq(".p2align"&) {
+        if args.len == 0 {
+            return this.fail(try f"`{word}` takes an alignment".allocate(a));
+        }
+        n := u64.bitcast(try this.number(args[0]*));
+        if word.eq(".p2align"&) {
+            if n > 16 {
+                return this.fail("an alignment too big"&);
+            }
+            n = u64.from(1) << n;
+        }
+        if n == 0 or n & (n - 1) != 0 {
+            return this.fail("an alignment that is not a power of two"&);
+        }
+        s := this.sect();
+        if n > s*.alignment {
+            s*.alignment = n;
+        }
+        f := this.frag();
+        f*.alignment = n;
+        f*.fill = 0;
+        f*.code = s*.flags & link.SHF_EXECINSTR != 0;
+        if args.len > 1 and args[1]*.len > 0 {
+            f*.fill = u8.truncate(u64.bitcast(try this.number(args[1]*)));
+            f*.code = false;
+        }
+        return this.new_frag();
+    }
+    if word.starts_with(".cfi_"&) {
+        return this.cfi(word, args);
+    }
+    if word.eq(".file"&) or word.eq(".loc"&) or word.eq(".ident"&) or word.eq(".code64"&) or word.eq(".att_syntax"&) or word.eq(".addrsig"&) or word.eq(".addrsig_sym"&) {
+        return .ok;                       // (nothing to keep)
+    }
+    return this.fail(try f"directive `{word}`, which nox's assembler doesn't take".allocate(a));
+};
+
+unquote := proc(s: *str) -> *str {
+    if s.len >= 2 and s[0]* == '"' and s[s.len - 1]* == '"' {
+        return s[1..s.len - 1];
+    }
+    return s;
+};
+
+Assembler.number := proc(this: *mut Self, text: *str) -> Result(AsmError, i64) {
+    e := try this.expr(text);
+    if e.sym != null or e.minus != null or e.dot != 0 {
+        return this.fail(try f"`{text}` must be a number here".allocate(this*.a));
+    }
+    return e.value;
+};
+
+// `size` bytes of expression `e`: a number now, or later.
+Assembler.data := proc(this: *mut Self, e: Expr, size: u8) -> Result(AsmError) {
+    if e.sym == null and e.minus == null and e.dot == 0 {
+        return this.emit_le(u64.bitcast(e.value), size);
+    }
+    if size == 1 or size == 2 {
+        return this.fail("an address in fewer than 4 bytes"&);
+    }
+    try this.fix(e, size, 0, false);
+    return this.emit_le(0, size);
+};
+
+// Expression `e` written at the next byte once symbols are known.
+Assembler.fix := proc(this: *mut Self, e: Expr, size: u8, kind: u32, signed: bool) -> Result(AsmError) {
+    try this.sect()*.fixes mut&.append(this*.a, .{ .at = this.here(), .size = size, .expr = e, .kind = kind, .signed = signed, .line = this*.line });
+    return .ok;
+};
+
+Assembler.string := proc(this: *mut Self, text: *str) -> Result(AsmError) {
+    if text.len < 2 or text[0]* != '"' or text[text.len - 1]* != '"' {
+        return this.fail(try f"a string in quotes, not `{text}`".allocate(this*.a));
+    }
+    body := text[1..text.len - 1];
+    k: usize = 0;
+    while k < body.len {
+        ch := body[k]*;
+        if ch != '\\' or k + 1 >= body.len {
+            try this.emit(ch);
+            k += 1;
+            continue;
+        }
+        e := body[k + 1]*;
+        k += 2;
+        switch e {
+            'n' do { try this.emit('\n') }
+            't' do { try this.emit('\t') }
+            'r' do { try this.emit('\r') }
+            'b' do { try this.emit(8) }
+            'f' do { try this.emit(12) }
+            '\\' do { try this.emit('\\') }
+            '"' do { try this.emit('"') }
+            'x' do {
+                v: u8 = 0;
+                while k < body.len and std.ascii.is_hex_digit(body[k]*) {
+                    d := body[k]*;
+                    v = u8.wrapping.add(u8.wrapping.mul(v, 16), d - '0' if d <= '9' else (d | 0x20) - 'a' + 10);
+                    k += 1;
+                }
+                try this.emit(v);
+            }
+            else {
+                if e >= '0' and e <= '7' {
+                    v: u8 = e - '0';
+                    n := 1;
+                    while n < 3 and k < body.len and body[k]* >= '0' and body[k]* <= '7' {
+                        v = u8.wrapping.add(u8.wrapping.mul(v, 8), body[k]* - '0');
+                        k += 1;
+                        n += 1;
+                    }
+                    try this.emit(v);
+                } else {
+                    try this.emit(e);
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ unwind rules
+
+DW_CFA_advance_loc: u8 = 0x40;
+DW_CFA_offset: u8 = 0x80;
+DW_CFA_restore: u8 = 0xC0;
+DW_CFA_undefined: u8 = 0x07;
+DW_CFA_same_value: u8 = 0x08;
+DW_CFA_register: u8 = 0x09;
+DW_CFA_remember_state: u8 = 0x0A;
+DW_CFA_restore_state: u8 = 0x0B;
+DW_CFA_def_cfa: u8 = 0x0C;
+DW_CFA_def_cfa_register: u8 = 0x0D;
+DW_CFA_def_cfa_offset: u8 = 0x0E;
+DW_CFA_offset_extended_sf: u8 = 0x11;
+
+// The DWARF number of a register (`rip` 16).
+dwarf_reg := proc(name0: *str) -> ?u8 {
+    name := name0;
+    if name.len > 0 and name[0]* == '%' {
+        name = name[1..];
+    }
+    for n: in ["rax"&, "rdx"&, "rcx"&, "rbx"&, "rsi"&, "rdi"&, "rbp"&, "rsp"&, "r8"&, "r9"&, "r10"&, "r11"&, "r12"&, "r13"&, "r14"&, "r15"&, "rip"&], k: u8 in 0.. {
+        if name.eq(n) {
+            return k;
+        }
+    }
+    if is_number_label(name) {
+        v := parse_unsigned(name)? orelse return null;
+        if v < 64 {
+            return u8.truncate(v);
+        }
+    }
+    return null;
+};
+
+Assembler.cfi := proc(this: *mut Self, word: *str, args: *[]*str) -> Result(AsmError) {
+    a := this*.a;
+    if word.eq(".cfi_sections"&) {
+        return .ok;
+    }
+    if word.eq(".cfi_startproc"&) {
+        if this*.open != null {
+            return this.fail("`.cfi_startproc` inside another"&);
+        }
+        try this*.fdes mut&.append(a, .{ .section = this*.cur, .start = this.here() });
+        this*.open = this*.fdes.elems.len - 1;
+        return .ok;
+    }
+    k := this*.open? orelse return this.fail(try f"`{word}` outside `.cfi_startproc`".allocate(a));
+    fde := this*.fdes.elems[k];
+    if word.eq(".cfi_endproc"&) {
+        fde*.end = this.here();
+        this*.open = null;
+        return .ok;
+    }
+    if word.eq(".cfi_signal_frame"&) {
+        fde*.signal = true;
+        return .ok;
+    }
+    rule := Rule{ .at = this.here() };
+    b := rule.bytes mut&;
+    if word.eq(".cfi_def_cfa"&) {
+        try this.want(args, 2, word);
+        try b.append(a, DW_CFA_def_cfa);
+        try b.append(a, try this.reg_arg(args[0]*));
+        fde*.cfa = try this.number(args[1]*);
+        try uleb(a, b, u64.bitcast(fde*.cfa));
+    } else if word.eq(".cfi_def_cfa_offset"&) or word.eq(".cfi_adjust_cfa_offset"&) {
+        try this.want(args, 1, word);
+        n := try this.number(args[0]*);
+        fde*.cfa = fde*.cfa + n if word.eq(".cfi_adjust_cfa_offset"&) else n;
+        try b.append(a, DW_CFA_def_cfa_offset);
+        try uleb(a, b, u64.bitcast(fde*.cfa));
+    } else if word.eq(".cfi_def_cfa_register"&) {
+        try this.want(args, 1, word);
+        try b.append(a, DW_CFA_def_cfa_register);
+        try b.append(a, try this.reg_arg(args[0]*));
+    } else if word.eq(".cfi_offset"&) {
+        try this.want(args, 2, word);
+        reg := try this.reg_arg(args[0]*);
+        off := try this.number(args[1]*);
+        if off % 8 != 0 {
+            return this.fail("a register saved at an offset that is not a multiple of 8"&);
+        }
+        factored := off / -8;
+        if factored >= 0 and reg < 64 {
+            try b.append(a, DW_CFA_offset | reg);
+            try uleb(a, b, u64.bitcast(factored));
+        } else {
+            try b.append(a, DW_CFA_offset_extended_sf);
+            try b.append(a, reg);
+            try sleb(a, b, factored);
+        }
+    } else if word.eq(".cfi_restore"&) {
+        try this.want(args, 1, word);
+        try b.append(a, DW_CFA_restore | try this.reg_arg(args[0]*));
+    } else if word.eq(".cfi_undefined"&) {
+        try this.want(args, 1, word);
+        try b.append(a, DW_CFA_undefined);
+        try b.append(a, try this.reg_arg(args[0]*));
+    } else if word.eq(".cfi_same_value"&) {
+        try this.want(args, 1, word);
+        try b.append(a, DW_CFA_same_value);
+        try b.append(a, try this.reg_arg(args[0]*));
+    } else if word.eq(".cfi_register"&) {
+        try this.want(args, 2, word);
+        try b.append(a, DW_CFA_register);
+        try b.append(a, try this.reg_arg(args[0]*));
+        try b.append(a, try this.reg_arg(args[1]*));
+    } else if word.eq(".cfi_remember_state"&) {
+        try fde*.saved mut&.append(a, fde*.cfa);
+        try b.append(a, DW_CFA_remember_state);
+    } else if word.eq(".cfi_restore_state"&) {
+        if fde*.saved.elems.len > 0 {
+            fde*.cfa = fde*.saved.elems[fde*.saved.elems.len - 1]*;
+            fde*.saved.elems = fde*.saved.elems[..fde*.saved.elems.len - 1];
+        }
+        try b.append(a, DW_CFA_restore_state);
+    } else if word.eq(".cfi_escape"&) {
+        for arg: in args {
+            try b.append(a, u8.truncate(u64.bitcast(try this.number(arg*))));
+        }
+    } else {
+        return this.fail(try f"`{word}`, which nox's assembler doesn't take".allocate(a));
+    }
+    try fde*.rules mut&.append(a, rule);
+    return .ok;
+};
+
+Assembler.want := proc(this: *mut Self, args: *[]*str, n: usize, word: *str) -> Result(AsmError) {
+    if args.len != n {
+        return this.fail(try f"`{word}` takes {n} operands".allocate(this*.a));
+    }
+    return .ok;
+};
+
+Assembler.reg_arg := proc(this: *mut Self, text: *str) -> Result(AsmError, u8) {
+    return dwarf_reg(text)? orelse this.fail(try f"`{text}` is not a register the unwind rules know".allocate(this*.a));
+};
+
+uleb := proc(a: Allocator, out: *mut List(u8), v0: u64) -> Result(AllocError) {
+    v := v0;
+    while true {
+        b := u8.truncate(v & 0x7F);
+        v >>= 7;
+        if v != 0 {
+            try out.append(a, b | 0x80);
+        } else {
+            try out.append(a, b);
+            return .ok;
+        }
+    }
+    return .ok;
+};
+
+sleb := proc(a: Allocator, out: *mut List(u8), v0: i64) -> Result(AllocError) {
+    v := v0;
+    while true {
+        b := u8.truncate(u64.bitcast(v) & 0x7F);
+        v >>= 7;
+        done := (v == 0 and b & 0x40 == 0) or (v == -1 and b & 0x40 != 0);
+        if done {
+            try out.append(a, b);
+            return .ok;
+        }
+        try out.append(a, b | 0x80);
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ operands
+
+// A register: its number in the encoding, size in bytes, and kind.
+Reg := struct { num: u8, size: u8, kind: RegKind = .gp, high: bool = false };
+
+RegKind := union { gp:, xmm:, rip:, seg:, cr:, dr: };
+
+// A memory operand: `seg:disp(base, index, scale)`.
+Mem := struct { seg: u8 = 0, base: ?u8 = null, index: ?u8 = null, scale: u8 = 1, disp: Expr = .{ }, rip: bool = false, addr32: bool = false };
+
+// the prefix bytes of es, cs, ss, ds, fs, gs
+SEGMENT_PREFIXES: [6]u8 = [0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65];
+
+Operand := union { reg: Reg, imm: Expr, mem: Mem, star_reg: Reg, star_mem: Mem };
+
+reg_named := proc(name: *str) -> ?Reg {
+    for n: in ["rax"&, "rcx"&, "rdx"&, "rbx"&, "rsp"&, "rbp"&, "rsi"&, "rdi"&, "r8"&, "r9"&, "r10"&, "r11"&, "r12"&, "r13"&, "r14"&, "r15"&], k: u8 in 0.. {
+        if name.eq(n) {
+            return Reg{ .num = k, .size = 8 };
+        }
+    }
+    for n: in ["eax"&, "ecx"&, "edx"&, "ebx"&, "esp"&, "ebp"&, "esi"&, "edi"&, "r8d"&, "r9d"&, "r10d"&, "r11d"&, "r12d"&, "r13d"&, "r14d"&, "r15d"&], k: u8 in 0.. {
+        if name.eq(n) {
+            return Reg{ .num = k, .size = 4 };
+        }
+    }
+    for n: in ["ax"&, "cx"&, "dx"&, "bx"&, "sp"&, "bp"&, "si"&, "di"&, "r8w"&, "r9w"&, "r10w"&, "r11w"&, "r12w"&, "r13w"&, "r14w"&, "r15w"&], k: u8 in 0.. {
+        if name.eq(n) {
+            return Reg{ .num = k, .size = 2 };
+        }
+    }
+    for n: in ["al"&, "cl"&, "dl"&, "bl"&, "spl"&, "bpl"&, "sil"&, "dil"&, "r8b"&, "r9b"&, "r10b"&, "r11b"&, "r12b"&, "r13b"&, "r14b"&, "r15b"&], k: u8 in 0.. {
+        if name.eq(n) {
+            return Reg{ .num = k, .size = 1 };
+        }
+    }
+    for n: in ["ah"&, "ch"&, "dh"&, "bh"&], k: u8 in 4.. {
+        if name.eq(n) {
+            return Reg{ .num = k, .size = 1, .high = true };
+        }
+    }
+    if name.len >= 4 and name.starts_with("xmm"&) and is_number_label(name[3..]) {
+        v := parse_unsigned(name[3..])? orelse return null;
+        if v < 16 {
+            return Reg{ .num = u8.truncate(v), .size = 16, .kind = .xmm };
+        }
+    }
+    if name.eq("rip"&) {
+        return Reg{ .num = 0, .size = 8, .kind = .rip };
+    }
+    // control and debug registers (`%cr3`, `%db7` or `%dr7`)
+    for prefix: in ["cr"&, "db"&, "dr"&] {
+        if name.len >= 3 and name.starts_with(prefix) and is_number_label(name[2..]) {
+            v := parse_unsigned(name[2..])? orelse return null;
+            if v < 16 and (prefix.eq("cr"&) or v < 8) {
+                return Reg{ .num = u8.truncate(v), .size = 8, .kind = .cr if prefix.eq("cr"&) else .dr };
+            }
+        }
+    }
+    for n: in ["es"&, "cs"&, "ss"&, "ds"&, "fs"&, "gs"&], k: u8 in 0.. {
+        if name.eq(n) {
+            return Reg{ .num = SEGMENT_PREFIXES[usize.from(k)], .size = 2, .kind = .seg };
+        }
+    }
+    return null;
+};
+
+Assembler.reg := proc(this: *mut Self, text: *str) -> Result(AsmError, Reg) {
+    if text.len < 2 or text[0]* != '%' {
+        return this.fail(try f"a register, not `{text}`".allocate(this*.a));
+    }
+    name := try this.lower(text[1..]);
+    return reg_named(name)? orelse this.fail(try f"`{text}` is not a register".allocate(this*.a));
+};
+
+Assembler.operand := proc(this: *mut Self, text0: *str) -> Result(AsmError, Operand) {
+    text := text0;
+    star := false;
+    if text.len > 0 and text[0]* == '*' {
+        star = true;
+        text = trim(text[1..]);
+    }
+    if text.len > 0 and text[0]* == '$' {
+        if star {
+            return this.fail(try f"`*` before an immediate: `{text0}`".allocate(this*.a));
+        }
+        return Operand{ .imm = try this.expr(text[1..]) };
+    }
+    if text.len > 0 and text[0]* == '%' and text.index_of_scalar(':') == null and text.index_of_scalar('(') == null {
+        r := try this.reg(text);
+        return Operand{ .star_reg = r } if star else Operand{ .reg = r };
+    }
+    m := try this.memory(text);
+    return Operand{ .star_mem = m } if star else Operand{ .mem = m };
+};
+
+Assembler.memory := proc(this: *mut Self, text0: *str) -> Result(AsmError, Mem) {
+    m := Mem{ };
+    text := text0;
+    if text.len > 3 and text[0]* == '%' and text[3]* == ':' {
+        seg := try this.reg(text[0..3]);
+        if seg.kind != .seg {
+            return this.fail(try f"`{text[0..3]}` is not a segment register".allocate(this*.a));
+        }
+        m.seg = seg.num;
+        text = trim(text[4..]);
+    }
+    open := text.index_of_scalar('(');
+    if open? => at: {
+        if text[text.len - 1]* != ')' {
+            return this.fail(try f"a memory operand nox's assembler can't read: `{text0}`".allocate(this*.a));
+        }
+        if trim(text[0..at]).len > 0 {
+            m.disp = try this.expr(text[0..at]);
+        }
+        parts := try this.split(text[at + 1..text.len - 1]);
+        if parts.len >= 1 and parts[0]*.len > 0 {
+            r := try this.reg(parts[0]*);
+            if r.kind == .rip {
+                m.rip = true;
+            } else if r.kind != .gp or r.size != 8 and r.size != 4 {
+                return this.fail(try f"`{parts[0]*}` as an address (nox's assembler takes 64-bit and 32-bit registers there)".allocate(this*.a));
+            } else {
+                m.base = r.num;
+                m.addr32 = r.size == 4;     // (a 0x67 prefix)
+            }
+        }
+        if parts.len >= 2 {
+            r := try this.reg(parts[1]*);
+            if r.kind != .gp or r.size != 8 and r.size != 4 or r.num == 4 {
+                return this.fail(try f"`{parts[1]*}` as an index".allocate(this*.a));
+            }
+            if m.base != null and m.addr32 != (r.size == 4) {
+                return this.fail(try f"an address of 64-bit and 32-bit registers: `{text0}`".allocate(this*.a));
+            }
+            m.addr32 = r.size == 4;
+            m.index = r.num;
+            if m.rip {
+                return this.fail("an index with `%rip`"&);
+            }
+        }
+        if parts.len >= 3 {
+            n := try this.number(parts[2]*);
+            if n != 1 and n != 2 and n != 4 and n != 8 {
+                return this.fail("a scale other than 1, 2, 4 or 8"&);
+            }
+            m.scale = u8.truncate(u64.bitcast(n));
+        }
+        if parts.len > 3 {
+            return this.fail(try f"a memory operand nox's assembler can't read: `{text0}`".allocate(this*.a));
+        }
+        return m;
+    }
+    m.disp = try this.expr(text);
+    return m;
+};
+
+// ------------------------------------------------------------ encoding
+
+// One instruction to encode: its operand size (2: a 0x66 prefix, 8:
+// REX.W), opcode bytes, ModRM reg field (a register or a digit), the
+// register or memory of the rm field, an immediate.
+Enc := struct {
+    size: u8 = 4,
+    w: bool = false,
+    opcode: [3]u8 = [0, 0, 0],
+    opcode_len: u8 = 1,
+    reg: u8 = 0,
+    rm_reg: ?u8 = null,
+    rm_mem: ?Mem = null,
+    plus: ?u8 = null,            // a register in the opcode's low bits (`push %r12`)
+    imm: ?Expr = null,
+    imm_size: u8 = 0,
+    imm_signed: bool = true,     // (a 32-bit immediate of a 64-bit operation: sign-extended)
+    byte_regs: bool = false,     // spl, bpl, sil or dil: needs a REX
+    mandatory: u8 = 0,           // a prefix before REX (0x66, 0xF3, 0xF2: SSE and others)
+    no_size_prefix: bool = false,
+};
+
+op1 := proc(b: u8) -> [3]u8 {
+    return [b, 0, 0];
+};
+
+Assembler.encode := proc(this: *mut Self, e: Enc) -> Result(AsmError) {
+    for p: in this*.prefixes.elems {
+        try this.emit(p*);
+    }
+    this*.prefixes.elems = this*.prefixes.elems[0..0];
+    if e.rm_mem? => m: and m.seg != 0 {
+        try this.emit(m.seg);
+    }
+    if e.rm_mem? => m: and m.addr32 {
+        try this.emit(0x67);
+    }
+    if e.size == 2 and !e.no_size_prefix {
+        try this.emit(0x66);
+    }
+    if e.mandatory != 0 {
+        try this.emit(e.mandatory);
+    }
+    rex: u8 = 0x40;
+    if e.w or (e.size == 8 and !e.no_size_prefix) {
+        rex |= 8;
+    }
+    if e.reg & 8 != 0 {
+        rex |= 4;
+    }
+    if e.rm_reg? => r: {
+        if r & 8 != 0 {
+            rex |= 1;
+        }
+    }
+    if e.plus? => r: {
+        if r & 8 != 0 {
+            rex |= 1;
+        }
+    }
+    if e.rm_mem? => m: {
+        if m.base? => b: and b & 8 != 0 {
+            rex |= 1;
+        }
+        if m.index? => i: and i & 8 != 0 {
+            rex |= 2;
+        }
+    }
+    if rex != 0x40 or e.byte_regs {
+        try this.emit(rex);
+    }
+    for k: u8 in 0..e.opcode_len {
+        b := e.opcode[usize.from(k)];
+        if k == e.opcode_len - 1 {
+            if e.plus? => r: {
+                b |= r & 7;
+            }
+        }
+        try this.emit(b);
+    }
+    if e.rm_reg? => r: {
+        try this.emit(0xC0 | ((e.reg & 7) << 3) | (r & 7));
+    } else if e.rm_mem? => m: {
+        try this.modrm_mem(e.reg, m, e.imm_size, rex != 0x40 or e.byte_regs);
+    }
+    if e.imm? => v: {
+        try this.immediate(v, e.imm_size, e.imm_signed);
+    }
+    return .ok;
+};
+
+// ModRM, SIB and displacement for memory operand `m` (`after`: the bytes
+// of an immediate that follow, for a distance from `%rip`).
+Assembler.modrm_mem := proc(this: *mut Self, reg: u8, m: Mem, after: u8, has_rex: bool) -> Result(AsmError) {
+    r := (reg & 7) << 3;
+    d := m.disp;
+    constant := d.sym == null and d.minus == null and d.dot == 0;
+    if m.rip {
+        try this.emit(0x05 | r);
+        if constant {
+            return this.emit_le(u64.bitcast(d.value), 4);
+        }
+        kind := link.R_X86_64_PC32;
+        if d.op == .gotpcrel {
+            kind = link.R_X86_64_REX_GOTPCRELX if has_rex else link.R_X86_64_GOTPCRELX;
+        } else if d.op == .gottpoff {
+            kind = link.R_X86_64_GOTTPOFF;
+        } else if d.op != .none {
+            return this.fail("a relocation operator nox's assembler doesn't take there"&);
+        }
+        fixed := d;
+        fixed.value -= 4 + i64.from(after);
+        fixed.op = .none;
+        try this.fix(fixed, 4, kind, true);
+        return this.emit_le(0, 4);
+    }
+    if m.base == null and m.index == null {
+        // an absolute address: SIB with no base and no index
+        try this.emit(0x04 | r);
+        try this.emit(0x25);
+        return this.disp32(d);
+    }
+    small := constant and d.value >= -128 and d.value <= 127;
+    zero := constant and d.value == 0;
+    if m.index == null and m.base? & 7 != 4 {
+        base := m.base?;
+        if zero and base & 7 != 5 {
+            return this.emit(r | (base & 7));
+        }
+        if small {
+            try this.emit(0x40 | r | (base & 7));
+            return this.emit(u8.truncate(u64.bitcast(d.value)));
+        }
+        try this.emit(0x80 | r | (base & 7));
+        return this.disp32(d);
+    }
+    scale: u8 = 0;
+    switch m.scale {
+        2 do { scale = 1 }
+        4 do { scale = 2 }
+        8 do { scale = 3 }
+        else { }
+    }
+    index: u8 = 4;
+    if m.index? => i: {
+        index = i & 7;
+    }
+    if m.base? => base: {
+        sib := (scale << 6) | (index << 3) | (base & 7);
+        if zero and base & 7 != 5 {
+            try this.emit(0x04 | r);
+            return this.emit(sib);
+        }
+        if small {
+            try this.emit(0x44 | r);
+            try this.emit(sib);
+            return this.emit(u8.truncate(u64.bitcast(d.value)));
+        }
+        try this.emit(0x84 | r);
+        try this.emit(sib);
+        return this.disp32(d);
+    }
+    // an index and no base: a 32-bit displacement
+    try this.emit(0x04 | r);
+    try this.emit((scale << 6) | (index << 3) | 5);
+    return this.disp32(d);
+};
+
+Assembler.disp32 := proc(this: *mut Self, d: Expr) -> Result(AsmError) {
+    if d.sym == null and d.minus == null and d.dot == 0 {
+        if d.value < -0x8000_0000 or d.value > 0x7FFF_FFFF {
+            return this.fail("a displacement that doesn't fit in 32 bits"&);
+        }
+        return this.emit_le(u64.bitcast(d.value), 4);
+    }
+    kind := link.R_X86_64_32S;
+    if d.op == .tpoff {
+        kind = link.R_X86_64_TPOFF32;
+    } else if d.op != .none {
+        return this.fail("a relocation operator nox's assembler doesn't take there"&);
+    }
+    fixed := d;
+    fixed.op = .none;
+    try this.fix(fixed, 4, kind, true);
+    return this.emit_le(0, 4);
+};
+
+Assembler.immediate := proc(this: *mut Self, v: Expr, size: u8, signed: bool) -> Result(AsmError) {
+    if v.sym == null and v.minus == null and v.dot == 0 {
+        return this.emit_le(u64.bitcast(v.value), size);
+    }
+    if size == 8 {
+        try this.fix(v, 8, link.R_X86_64_64, false);
+        return this.emit_le(0, 8);
+    }
+    if size != 4 {
+        return this.fail("an address in an immediate of fewer than 4 bytes"&);
+    }
+    kind := link.R_X86_64_32S if signed else link.R_X86_64_32;
+    if v.op == .tpoff {
+        kind = link.R_X86_64_TPOFF32;
+    } else if v.op != .none {
+        return this.fail("a relocation operator nox's assembler doesn't take there"&);
+    }
+    fixed := v;
+    fixed.op = .none;
+    try this.fix(fixed, 4, kind, signed);
+    return this.emit_le(0, 4);
+};
+
+// ------------------------------------------------------------ instructions
+
+ALU := ["add"&, "or"&, "adc"&, "sbb"&, "and"&, "sub"&, "xor"&, "cmp"&];
+SHIFTS := ["rol"&, "ror"&, "rcl"&, "rcr"&, "shl"&, "shr"&, "sal"&, "sar"&];
+SHIFT_DIGITS: [8]u8 = [0, 1, 2, 3, 4, 5, 4, 7];
+UNARY := ["not"&, "neg"&, "mul"&, "imul"&, "div"&, "idiv"&];
+CONDITIONS := ["o"&, "no"&, "b"&, "c"&, "nae"&, "ae"&, "nb"&, "nc"&, "e"&, "z"&, "ne"&, "nz"&, "be"&, "na"&, "a"&, "nbe"&, "s"&, "ns"&, "p"&, "pe"&, "np"&, "po"&, "l"&, "nge"&, "ge"&, "nl"&, "le"&, "ng"&, "g"&, "nle"&];
+CONDITION_CODES: [30]u8 = [0, 1, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15];
+
+condition := proc(name: *str) -> ?u8 {
+    for n: in CONDITIONS, k: usize in 0.. {
+        if name.eq(n) {
+            return CONDITION_CODES[k];
+        }
+    }
+    return null;
+};
+
+// Instructions without operands: their bytes.
+Plain := struct { name: *str, bytes: *[]u8 };
+
+PLAIN := [
+    Plain{ .name = "ret"&, .bytes = [0xC3]& },
+    Plain{ .name = "retq"&, .bytes = [0xC3]& },
+    Plain{ .name = "hlt"&, .bytes = [0xF4]& },
+    Plain{ .name = "syscall"&, .bytes = [0x0F, 0x05]& },
+    Plain{ .name = "nop"&, .bytes = [0x90]& },
+    Plain{ .name = "int3"&, .bytes = [0xCC]& },
+    Plain{ .name = "ud2"&, .bytes = [0x0F, 0x0B]& },
+    Plain{ .name = "leave"&, .bytes = [0xC9]& },
+    Plain{ .name = "leaveq"&, .bytes = [0xC9]& },
+    Plain{ .name = "cpuid"&, .bytes = [0x0F, 0xA2]& },
+    Plain{ .name = "rdtsc"&, .bytes = [0x0F, 0x31]& },
+    Plain{ .name = "pause"&, .bytes = [0xF3, 0x90]& },
+    Plain{ .name = "mfence"&, .bytes = [0x0F, 0xAE, 0xF0]& },
+    Plain{ .name = "lfence"&, .bytes = [0x0F, 0xAE, 0xE8]& },
+    Plain{ .name = "sfence"&, .bytes = [0x0F, 0xAE, 0xF8]& },
+    Plain{ .name = "cltq"&, .bytes = [0x48, 0x98]& },
+    Plain{ .name = "cdqe"&, .bytes = [0x48, 0x98]& },
+    Plain{ .name = "cqto"&, .bytes = [0x48, 0x99]& },
+    Plain{ .name = "cqo"&, .bytes = [0x48, 0x99]& },
+    Plain{ .name = "cltd"&, .bytes = [0x99]& },
+    Plain{ .name = "cdq"&, .bytes = [0x99]& },
+    Plain{ .name = "cwtl"&, .bytes = [0x98]& },
+    Plain{ .name = "cwde"&, .bytes = [0x98]& },
+    Plain{ .name = "clc"&, .bytes = [0xF8]& },
+    Plain{ .name = "stc"&, .bytes = [0xF9]& },
+    Plain{ .name = "cld"&, .bytes = [0xFC]& },
+    Plain{ .name = "std"&, .bytes = [0xFD]& },
+    Plain{ .name = "fninit"&, .bytes = [0xDB, 0xE3]& },
+    Plain{ .name = "fwait"&, .bytes = [0x9B]& },
+    Plain{ .name = "movsb"&, .bytes = [0xA4]& },
+    Plain{ .name = "movsw"&, .bytes = [0x66, 0xA5]& },
+    Plain{ .name = "movsl"&, .bytes = [0xA5]& },
+    Plain{ .name = "movsq"&, .bytes = [0x48, 0xA5]& },
+    Plain{ .name = "stosb"&, .bytes = [0xAA]& },
+    Plain{ .name = "stosw"&, .bytes = [0x66, 0xAB]& },
+    Plain{ .name = "stosl"&, .bytes = [0xAB]& },
+    Plain{ .name = "stosq"&, .bytes = [0x48, 0xAB]& },
+    Plain{ .name = "lodsb"&, .bytes = [0xAC]& },
+    Plain{ .name = "lodsq"&, .bytes = [0x48, 0xAD]& },
+    Plain{ .name = "cmpsb"&, .bytes = [0xA6]& },
+    Plain{ .name = "scasb"&, .bytes = [0xAE]& },
+    Plain{ .name = "endbr64"&, .bytes = [0xF3, 0x0F, 0x1E, 0xFA]& },
+    // a kernel's
+    Plain{ .name = "cli"&, .bytes = [0xFA]& },
+    Plain{ .name = "sti"&, .bytes = [0xFB]& },
+    Plain{ .name = "rdmsr"&, .bytes = [0x0F, 0x32]& },
+    Plain{ .name = "wrmsr"&, .bytes = [0x0F, 0x30]& },
+    Plain{ .name = "rdpmc"&, .bytes = [0x0F, 0x33]& },
+    Plain{ .name = "rdtscp"&, .bytes = [0x0F, 0x01, 0xF9]& },
+    Plain{ .name = "pushfq"&, .bytes = [0x9C]& },
+    Plain{ .name = "popfq"&, .bytes = [0x9D]& },
+    Plain{ .name = "lretq"&, .bytes = [0x48, 0xCB]& },
+    Plain{ .name = "iretq"&, .bytes = [0x48, 0xCF]& },
+    Plain{ .name = "sysretq"&, .bytes = [0x48, 0x0F, 0x07]& },
+    Plain{ .name = "swapgs"&, .bytes = [0x0F, 0x01, 0xF8]& },
+    Plain{ .name = "wbinvd"&, .bytes = [0x0F, 0x09]& },
+    Plain{ .name = "invd"&, .bytes = [0x0F, 0x08]& },
+    Plain{ .name = "clts"&, .bytes = [0x0F, 0x06]& },
+    Plain{ .name = "xgetbv"&, .bytes = [0x0F, 0x01, 0xD0]& },
+    Plain{ .name = "xsetbv"&, .bytes = [0x0F, 0x01, 0xD1]& },
+    Plain{ .name = "monitor"&, .bytes = [0x0F, 0x01, 0xC8]& },
+    Plain{ .name = "mwait"&, .bytes = [0x0F, 0x01, 0xC9]& },
+    Plain{ .name = "clac"&, .bytes = [0x0F, 0x01, 0xCA]& },
+    Plain{ .name = "stac"&, .bytes = [0x0F, 0x01, 0xCB]& },
+];
+
+Assembler.instruction := proc(this: *mut Self, word: *str, rest: *str) -> Result(AsmError) {
+    a := this*.a;
+    // prefixes, alone or before the instruction
+    if word.eq("lock"&) or word.eq("rep"&) or word.eq("repe"&) or word.eq("repz"&) or word.eq("repne"&) or word.eq("repnz"&) {
+        b: u8 = 0xF0;
+        if word.eq("rep"&) or word.eq("repe"&) or word.eq("repz"&) {
+            b = 0xF3;
+        } else if word.eq("repne"&) or word.eq("repnz"&) {
+            b = 0xF2;
+        }
+        try this*.prefixes mut&.append(a, b);
+        if rest.len == 0 {
+            return .ok;
+        }
+        k: usize = 0;
+        while k < rest.len and !is_space(rest[k]*) {
+            k += 1;
+        }
+        return this.instruction(try this.lower(rest[0..k]), trim(rest[k..]));
+    }
+    texts := try this.split(rest);
+    ops := try a.alloc(Operand, texts.len);
+    for t: in texts, k: usize in 0.. {
+        ops[k]* = try this.operand(t*);
+    }
+    for p: in PLAIN& {
+        if word.eq(p*.name) {
+            if ops.len == 1 and (word.eq("ret"&) or word.eq("retq"&)) {
+                // `ret $n`
+                v := ops[0]*.imm orelse return this.fail("`ret` takes a number of bytes"&);
+                try this.encode(.{ .opcode = op1(0xC2), .imm = v, .imm_size = 2, .size = 4 });
+                return .ok;
+            }
+            if ops.len != 0 {
+                return this.fail(try f"`{word}` takes no operands".allocate(a));
+            }
+            if this*.prefixes.elems.len > 0 {
+                try this.encode(.{ .opcode = op1(p*.bytes[0]*), .size = 4 });
+                for b: in p*.bytes[1..] {
+                    try this.emit(b*);
+                }
+                return .ok;
+            }
+            for b: in p*.bytes {
+                try this.emit(b*);
+            }
+            return .ok;
+        }
+    }
+    if word.eq("call"&) or word.eq("callq"&) or word.eq("jmp"&) or word.eq("jmpq"&) {
+        call := word.starts_with("call"&);
+        if ops.len != 1 {
+            return this.fail(try f"`{word}` takes one operand".allocate(a));
+        }
+        switch ops[0]* {
+            .star_reg => r: do {
+                try this.encode(.{ .opcode = op1(0xFF), .reg = 2 if call else 4, .rm_reg = r.num, .size = 4 });
+            }
+            .star_mem => m: do {
+                try this.encode(.{ .opcode = op1(0xFF), .reg = 2 if call else 4, .rm_mem = m, .size = 4 });
+            }
+            .mem => m: do {
+                if m.base != null or m.index != null or m.rip or m.seg != 0 {
+                    return this.fail(try f"`{word}` through memory needs a `*`".allocate(a));
+                }
+                d := m.disp;
+                target := d.sym? orelse return this.fail(try f"`{word}` to a number".allocate(a));
+                if d.minus != null or d.dot != 0 {
+                    return this.fail(try f"`{word}` to an expression nox's assembler doesn't take".allocate(a));
+                }
+                if call {
+                    try this.emit(0xE8);
+                    try this.fix(.{ .sym = target, .value = d.value - 4 }, 4, link.R_X86_64_PLT32, true);
+                    try this.emit_le(0, 4);
+                } else {
+                    try this.jump(JMP, target, d.value);
+                }
+            }
+            else {
+                return this.fail(try f"`{word}` with an operand nox's assembler doesn't take".allocate(a));
+            }
+        }
+        return .ok;
+    }
+    if word.len >= 2 and word[0]* == 'j' {
+        if condition(word[1..])? => cc: {
+            if ops.len != 1 {
+                return this.fail(try f"`{word}` takes one operand".allocate(a));
+            }
+            m := ops[0]*.mem orelse return this.fail(try f"`{word}` to a label".allocate(a));
+            target := m.disp.sym? orelse return this.fail(try f"`{word}` to a label".allocate(a));
+            if m.base != null or m.index != null or m.rip or m.disp.minus != null or m.disp.dot != 0 {
+                return this.fail(try f"`{word}` to a label".allocate(a));
+            }
+            return this.jump(cc, target, m.disp.value);
+        }
+    }
+    if word.len >= 4 and word.starts_with("set"&) {
+        if condition(word[3..])? => cc: {
+            if ops.len != 1 {
+                return this.fail(try f"`{word}` takes one operand".allocate(a));
+            }
+            e := Enc{ .opcode = [0x0F, 0x90 | cc, 0], .opcode_len = 2, .size = 1 };
+            try this.rm_operand(e mut&, ops[0]*, 1);
+            return this.encode(e);
+        }
+    }
+    if word.len >= 5 and word.starts_with("cmov"&) {
+        cc := condition(word[4..]);
+        size: u8 = 0;
+        if cc == null and word.len >= 6 {
+            cc = condition(word[4..word.len - 1]);
+            size = suffix_size(word[word.len - 1]*);
+        }
+        if cc? => c: {
+            return this.reg_rm(word, ops, [0x0F, 0x40 | c, 0], 2, size, false);
+        }
+    }
+    if try this.system(word, ops) {
+        return .ok;
+    }
+    if try this.sse(word, ops) {
+        return .ok;
+    }
+    // the instructions with sizes: the name, maybe with a size suffix
+    base := word;
+    size: u8 = 0;
+    if !known(word) and word.len > 1 {
+        s := suffix_size(word[word.len - 1]*);
+        if s != 0 and known(word[0..word.len - 1]) {
+            base = word[0..word.len - 1];
+            size = s;
+        }
+    }
+    for n: in ALU, k: usize in 0.. {
+        if base.eq(n) {
+            return this.alu(base, u8.truncate(k), ops, size);
+        }
+    }
+    for n: in SHIFTS, k: usize in 0.. {
+        if base.eq(n) {
+            return this.shift(base, SHIFT_DIGITS[k], ops, size);
+        }
+    }
+    for n: in UNARY, k: usize in 0.. {
+        if base.eq(n) {
+            if base.eq("imul"&) and ops.len >= 2 {
+                return this.imul(ops, size);
+            }
+            return this.unary(base, u8.truncate(k) + 2, ops, size);
+        }
+    }
+    if base.eq("inc"&) or base.eq("dec"&) {
+        return this.unary(base, 0 if base.eq("inc"&) else 1, ops, size, true);
+    }
+    if base.eq("mov"&) or base.eq("movabs"&) {
+        return this.mov(base, ops, size);
+    }
+    if base.eq("lea"&) {
+        if ops.len != 2 {
+            return this.fail("`lea` takes two operands"&);
+        }
+        m := ops[0]*.mem orelse return this.fail("`lea` of something other than memory"&);
+        r := ops[1]*.reg orelse return this.fail("`lea` into something other than a register"&);
+        return this.encode(.{ .opcode = op1(0x8D), .reg = r.num, .rm_mem = m, .size = r.size });
+    }
+    if base.eq("test"&) {
+        return this.test(ops, size);
+    }
+    if base.eq("xchg"&) {
+        // with the accumulator: one byte, 0x90 + the other register, as GNU as
+        // writes it (but `xchg %eax, %eax`, which clears the top half of %rax)
+        if ops.len == 2 and ops[0]*.reg => x: and ops[1]*.reg => y: and x.kind == .gp and y.kind == .gp and x.size >= 2 and x.size == y.size and (x.num == 0 or y.num == 0) and !(x.size == 4 and x.num == 0 and y.num == 0) {
+            return this.encode(Enc{ .size = x.size, .opcode = op1(0x90), .plus = y.num if x.num == 0 else x.num });
+        }
+        return this.reg_rm_store(base, ops, 0x86, 0x87, size);
+    }
+    if base.eq("xadd"&) {
+        return this.reg_rm_store2(base, ops, [0x0F, 0xC0, 0], [0x0F, 0xC1, 0], size);
+    }
+    if base.eq("cmpxchg"&) {
+        return this.reg_rm_store2(base, ops, [0x0F, 0xB0, 0], [0x0F, 0xB1, 0], size);
+    }
+    if base.eq("push"&) or base.eq("pop"&) {
+        return this.push_pop(base.eq("push"&), ops, size);
+    }
+    if base.eq("bswap"&) {
+        if ops.len != 1 {
+            return this.fail("`bswap` takes one operand"&);
+        }
+        r := ops[0]*.reg orelse return this.fail("`bswap` of something other than a register"&);
+        return this.encode(.{ .opcode = [0x0F, 0xC8, 0], .opcode_len = 2, .plus = r.num, .size = r.size });
+    }
+    if base.eq("bsf"&) or base.eq("bsr"&) {
+        return this.reg_rm(base, ops, [0x0F, 0xBC if base.eq("bsf"&) else 0xBD, 0], 2, size, false);
+    }
+    if base.eq("popcnt"&) or base.eq("tzcnt"&) or base.eq("lzcnt"&) {
+        second: u8 = 0xB8;
+        if base.eq("tzcnt"&) {
+            second = 0xBC;
+        } else if base.eq("lzcnt"&) {
+            second = 0xBD;
+        }
+        try this*.prefixes mut&.append(a, 0xF3);
+        return this.reg_rm(base, ops, [0x0F, second, 0], 2, size, false);
+    }
+    if word.eq("movzx"&) or word.eq("movsx"&) or word.eq("movsxd"&) or extend_form(word) {
+        return this.extend(word, ops);
+    }
+    if base.eq("stmxcsr"&) or base.eq("ldmxcsr"&) or base.eq("fnstcw"&) or base.eq("fldcw"&) or base.eq("fnstsw"&) or base.eq("fstcw"&) {
+        if ops.len != 1 {
+            return this.fail(try f"`{base}` takes one operand".allocate(a));
+        }
+        if base.eq("fnstsw"&) {
+            if ops[0]*.reg => r: and r.num == 0 and r.size == 2 {
+                try this.emit(0xDF);
+                return this.emit(0xE0);
+            }
+        }
+        m := ops[0]*.mem orelse return this.fail(try f"`{base}` of something other than memory".allocate(a));
+        if base.eq("stmxcsr"&) or base.eq("ldmxcsr"&) {
+            return this.encode(.{ .opcode = [0x0F, 0xAE, 0], .opcode_len = 2, .reg = 3 if base.eq("stmxcsr"&) else 2, .rm_mem = m, .size = 4 });
+        }
+        if base.eq("fstcw"&) {
+            try this.emit(0x9B);
+        }
+        digit: u8 = 7;
+        first: u8 = 0xD9;
+        if base.eq("fldcw"&) {
+            digit = 5;
+        } else if base.eq("fnstsw"&) {
+            first = 0xDD;
+        }
+        return this.encode(.{ .opcode = op1(first), .reg = digit, .rm_mem = m, .size = 4 });
+    }
+    return this.fail(try f"instruction `{word}`, which nox's assembler doesn't know".allocate(a));
+};
+
+// ------------------------------------------------------------ a kernel's instructions
+
+// `lgdt`, `lidt`, `sgdt`, `sidt`, `invlpg`: 0x0F 0x01 and a digit, of memory.
+TABLES := ["sgdt"&, "sidt"&, "lgdt"&, "lidt"&, ""&, ""&, ""&, "invlpg"&];
+// `sldt`, `str`, `lldt`, `ltr`, `verr`, `verw`: 0x0F 0x00 and a digit.
+SELECTORS := ["sldt"&, "str"&, "lldt"&, "ltr"&, "verr"&, "verw"&];
+
+// The system instructions with operands (a kernel's): `in`, `out`, the
+// descriptor tables, `invlpg`, `ltr`, moves of control, debug and segment
+// registers, `int $n`. Whether `word` is one (then written).
+Assembler.system := proc(this: *mut Self, word: *str, ops: *[]Operand) -> Result(AsmError, bool) {
+    a := this*.a;
+    if word.eq("int"&) and ops.len == 1 {
+        v := ops[0]*.imm orelse return this.fail("`int` takes a number"&);
+        if v.sym == null and v.minus == null and v.dot == 0 and v.value == 3 {
+            try this.emit(0xCC);             // (as GNU as writes it: `int3`)
+            return true;
+        }
+        try this.encode(.{ .opcode = op1(0xCD), .imm = v, .imm_size = 1, .imm_signed = false });
+        return true;
+    }
+    for n: in ["in"&, "inb"&, "inw"&, "inl"&, "out"&, "outb"&, "outw"&, "outl"&], k: usize in 0.. {
+        if word.eq(n) {
+            try this.in_out(word, k < 4, ops);
+            return true;
+        }
+    }
+    // (with or without a size suffix: `lgdtq`, `ltrw`)
+    plain := word;
+    if word.len > 3 and (word.ends_with("q"&) or word.ends_with("l"&) or word.ends_with("w"&)) {
+        plain = word[..word.len - 1];
+    }
+    for n: in TABLES, digit: u8 in 0.. {
+        if n.len > 0 and (word.eq(n) or plain.eq(n)) {
+            if ops.len != 1 {
+                return this.fail(try f"`{word}` takes one operand".allocate(a));
+            }
+            m := ops[0]*.mem orelse return this.fail(try f"`{word}` of something other than memory".allocate(a));
+            try this.encode(.{ .opcode = [0x0F, 0x01, 0], .opcode_len = 2, .reg = digit, .rm_mem = m });
+            return true;
+        }
+    }
+    for n: in SELECTORS, digit: u8 in 0.. {
+        if word.eq(n) or plain.eq(n) {
+            if ops.len != 1 {
+                return this.fail(try f"`{word}` takes one operand".allocate(a));
+            }
+            e := Enc{ .opcode = [0x0F, 0x00, 0], .opcode_len = 2, .reg = digit };
+            if digit < 2 and ops[0]*.reg => r: {
+                e.size = r.size;                // (`str %ax`: a 0x66 prefix, as GNU as writes it)
+            }
+            try this.rm_operand(e mut&, ops[0]*, 2);
+            try this.encode(e);
+            return true;
+        }
+    }
+    if (word.eq("mov"&) or word.eq("movq"&) or word.eq("movl"&) or word.eq("movw"&)) and ops.len == 2 and (special_reg(ops[0]*) or special_reg(ops[1]*)) {
+        try this.special_mov(word, ops[0]*, ops[1]*);
+        return true;
+    }
+    return false;
+};
+
+// Whether `o` is a control, debug or segment register.
+special_reg := proc(o: Operand) -> bool {
+    if o.reg => r: {
+        return r.kind == .cr or r.kind == .dr or r.kind == .seg;
+    }
+    return false;
+};
+
+// `in` (`is_in`) or `out`: through %al, %ax or %eax, the port %dx or a number.
+Assembler.in_out := proc(this: *mut Self, word: *str, is_in: bool, ops: *[]Operand) -> Result(AsmError) {
+    a := this*.a;
+    if ops.len != 2 {
+        return this.fail(try f"`{word}` takes two operands".allocate(a));
+    }
+    port := ops[0]* if is_in else ops[1]*;
+    acc := (ops[1]* if is_in else ops[0]*).reg orelse return this.fail(try f"`{word}` moves a value through %al, %ax or %eax".allocate(a));
+    if acc.kind != .gp or acc.num != 0 or acc.high or acc.size == 8 {
+        return this.fail(try f"`{word}` moves a value through %al, %ax or %eax".allocate(a));
+    }
+    wide: u8 = 0 if acc.size == 1 else 1;
+    if port.reg => p: {
+        if p.kind != .gp or p.num != 2 or p.size != 2 {
+            return this.fail(try f"the port of `{word}` is %dx or a number".allocate(a));
+        }
+        first: u8 = 0xEC if is_in else 0xEE;
+        return this.encode(.{ .opcode = op1(first | wide), .size = acc.size });
+    }
+    v := port.imm orelse return this.fail(try f"the port of `{word}` is %dx or a number".allocate(a));
+    first: u8 = 0xE4 if is_in else 0xE6;
+    return this.encode(.{ .opcode = op1(first | wide), .size = acc.size, .imm = v, .imm_size = 1, .imm_signed = false });
+};
+
+// A move from or to a control register (0x0F 0x20, 0x22), a debug
+// register (0x21, 0x23) or a segment register (0x8C, 0x8E).
+Assembler.special_mov := proc(this: *mut Self, word: *str, src: Operand, dst: Operand) -> Result(AsmError) {
+    a := this*.a;
+    if src.reg => s: and (s.kind == .cr or s.kind == .dr) {
+        d := dst.reg orelse return this.fail(try f"`{word}` of a control register into something other than a register".allocate(a));
+        if d.kind != .gp or d.size != 8 {
+            return this.fail(try f"`{word}` of a control register: into a 64-bit register".allocate(a));
+        }
+        return this.encode(.{ .opcode = [0x0F, 0x20 if s.kind == .cr else 0x21, 0], .opcode_len = 2, .reg = s.num, .rm_reg = d.num });
+    }
+    if dst.reg => d: and (d.kind == .cr or d.kind == .dr) {
+        s := src.reg orelse return this.fail(try f"`{word}` into a control register of something other than a register".allocate(a));
+        if s.kind != .gp or s.size != 8 {
+            return this.fail(try f"`{word}` into a control register: from a 64-bit register".allocate(a));
+        }
+        return this.encode(.{ .opcode = [0x0F, 0x22 if d.kind == .cr else 0x23, 0], .opcode_len = 2, .reg = d.num, .rm_reg = s.num });
+    }
+    if dst.reg => d: and d.kind == .seg {
+        e := Enc{ .opcode = op1(0x8E), .reg = segment_number(d) };
+        try this.rm_operand(e mut&, src, 2);
+        return this.encode(e);
+    }
+    s := src.reg orelse return this.fail(try f"`{word}` with operands nox's assembler doesn't take".allocate(a));
+    e := Enc{ .opcode = op1(0x8C), .reg = segment_number(s) };
+    if dst.reg => d: and d.size == 2 {
+        e.size = 2;
+    }
+    try this.rm_operand(e mut&, dst, 2);
+    return this.encode(e);
+};
+
+// A segment register's number in the encoding (Reg.num holds its prefix).
+segment_number := proc(r: Reg) -> u8 {
+    for p: in SEGMENT_PREFIXES, k: u8 in 0.. {
+        if p == r.num {
+            return k;
+        }
+    }
+    return 0;
+};
+
+// ------------------------------------------------------------ SSE
+
+// An SSE instruction of an xmm register and an xmm register or memory:
+// its mandatory prefix (0: none), its byte after 0x0F, and (`store`, not
+// 0) its byte when the destination is memory.
+SseOp := struct { name: *str, prefix: u8, op: u8, store: u8 = 0 };
+
+SSE_OPS := [
+    SseOp{ .name = "addsd"&, .prefix = 0xF2, .op = 0x58 },
+    SseOp{ .name = "addss"&, .prefix = 0xF3, .op = 0x58 },
+    SseOp{ .name = "addpd"&, .prefix = 0x66, .op = 0x58 },
+    SseOp{ .name = "addps"&, .prefix = 0, .op = 0x58 },
+    SseOp{ .name = "mulsd"&, .prefix = 0xF2, .op = 0x59 },
+    SseOp{ .name = "mulss"&, .prefix = 0xF3, .op = 0x59 },
+    SseOp{ .name = "mulpd"&, .prefix = 0x66, .op = 0x59 },
+    SseOp{ .name = "mulps"&, .prefix = 0, .op = 0x59 },
+    SseOp{ .name = "subsd"&, .prefix = 0xF2, .op = 0x5C },
+    SseOp{ .name = "subss"&, .prefix = 0xF3, .op = 0x5C },
+    SseOp{ .name = "subpd"&, .prefix = 0x66, .op = 0x5C },
+    SseOp{ .name = "subps"&, .prefix = 0, .op = 0x5C },
+    SseOp{ .name = "minsd"&, .prefix = 0xF2, .op = 0x5D },
+    SseOp{ .name = "minss"&, .prefix = 0xF3, .op = 0x5D },
+    SseOp{ .name = "minpd"&, .prefix = 0x66, .op = 0x5D },
+    SseOp{ .name = "minps"&, .prefix = 0, .op = 0x5D },
+    SseOp{ .name = "divsd"&, .prefix = 0xF2, .op = 0x5E },
+    SseOp{ .name = "divss"&, .prefix = 0xF3, .op = 0x5E },
+    SseOp{ .name = "divpd"&, .prefix = 0x66, .op = 0x5E },
+    SseOp{ .name = "divps"&, .prefix = 0, .op = 0x5E },
+    SseOp{ .name = "maxsd"&, .prefix = 0xF2, .op = 0x5F },
+    SseOp{ .name = "maxss"&, .prefix = 0xF3, .op = 0x5F },
+    SseOp{ .name = "maxpd"&, .prefix = 0x66, .op = 0x5F },
+    SseOp{ .name = "maxps"&, .prefix = 0, .op = 0x5F },
+    SseOp{ .name = "sqrtsd"&, .prefix = 0xF2, .op = 0x51 },
+    SseOp{ .name = "sqrtss"&, .prefix = 0xF3, .op = 0x51 },
+    SseOp{ .name = "sqrtpd"&, .prefix = 0x66, .op = 0x51 },
+    SseOp{ .name = "sqrtps"&, .prefix = 0, .op = 0x51 },
+    SseOp{ .name = "rsqrtss"&, .prefix = 0xF3, .op = 0x52 },
+    SseOp{ .name = "rsqrtps"&, .prefix = 0, .op = 0x52 },
+    SseOp{ .name = "rcpss"&, .prefix = 0xF3, .op = 0x53 },
+    SseOp{ .name = "rcpps"&, .prefix = 0, .op = 0x53 },
+    SseOp{ .name = "andps"&, .prefix = 0, .op = 0x54 },
+    SseOp{ .name = "andpd"&, .prefix = 0x66, .op = 0x54 },
+    SseOp{ .name = "andnps"&, .prefix = 0, .op = 0x55 },
+    SseOp{ .name = "andnpd"&, .prefix = 0x66, .op = 0x55 },
+    SseOp{ .name = "orps"&, .prefix = 0, .op = 0x56 },
+    SseOp{ .name = "orpd"&, .prefix = 0x66, .op = 0x56 },
+    SseOp{ .name = "xorps"&, .prefix = 0, .op = 0x57 },
+    SseOp{ .name = "xorpd"&, .prefix = 0x66, .op = 0x57 },
+    SseOp{ .name = "ucomisd"&, .prefix = 0x66, .op = 0x2E },
+    SseOp{ .name = "ucomiss"&, .prefix = 0, .op = 0x2E },
+    SseOp{ .name = "comisd"&, .prefix = 0x66, .op = 0x2F },
+    SseOp{ .name = "comiss"&, .prefix = 0, .op = 0x2F },
+    SseOp{ .name = "cvtss2sd"&, .prefix = 0xF3, .op = 0x5A },
+    SseOp{ .name = "cvtsd2ss"&, .prefix = 0xF2, .op = 0x5A },
+    SseOp{ .name = "cvtps2pd"&, .prefix = 0, .op = 0x5A },
+    SseOp{ .name = "cvtpd2ps"&, .prefix = 0x66, .op = 0x5A },
+    SseOp{ .name = "cvtdq2ps"&, .prefix = 0, .op = 0x5B },
+    SseOp{ .name = "cvtps2dq"&, .prefix = 0x66, .op = 0x5B },
+    SseOp{ .name = "cvttps2dq"&, .prefix = 0xF3, .op = 0x5B },
+    SseOp{ .name = "cvtdq2pd"&, .prefix = 0xF3, .op = 0xE6 },
+    SseOp{ .name = "cvttpd2dq"&, .prefix = 0x66, .op = 0xE6 },
+    SseOp{ .name = "cvtpd2dq"&, .prefix = 0xF2, .op = 0xE6 },
+    SseOp{ .name = "unpcklps"&, .prefix = 0, .op = 0x14 },
+    SseOp{ .name = "unpcklpd"&, .prefix = 0x66, .op = 0x14 },
+    SseOp{ .name = "unpckhps"&, .prefix = 0, .op = 0x15 },
+    SseOp{ .name = "unpckhpd"&, .prefix = 0x66, .op = 0x15 },
+    SseOp{ .name = "movhlps"&, .prefix = 0, .op = 0x12 },
+    SseOp{ .name = "movlhps"&, .prefix = 0, .op = 0x16 },
+    SseOp{ .name = "movaps"&, .prefix = 0, .op = 0x28, .store = 0x29 },
+    SseOp{ .name = "movapd"&, .prefix = 0x66, .op = 0x28, .store = 0x29 },
+    SseOp{ .name = "movups"&, .prefix = 0, .op = 0x10, .store = 0x11 },
+    SseOp{ .name = "movupd"&, .prefix = 0x66, .op = 0x10, .store = 0x11 },
+    SseOp{ .name = "movsd"&, .prefix = 0xF2, .op = 0x10, .store = 0x11 },
+    SseOp{ .name = "movss"&, .prefix = 0xF3, .op = 0x10, .store = 0x11 },
+    SseOp{ .name = "movdqa"&, .prefix = 0x66, .op = 0x6F, .store = 0x7F },
+    SseOp{ .name = "movdqu"&, .prefix = 0xF3, .op = 0x6F, .store = 0x7F },
+    SseOp{ .name = "pxor"&, .prefix = 0x66, .op = 0xEF },
+    SseOp{ .name = "pand"&, .prefix = 0x66, .op = 0xDB },
+    SseOp{ .name = "pandn"&, .prefix = 0x66, .op = 0xDF },
+    SseOp{ .name = "por"&, .prefix = 0x66, .op = 0xEB },
+    SseOp{ .name = "paddb"&, .prefix = 0x66, .op = 0xFC },
+    SseOp{ .name = "paddw"&, .prefix = 0x66, .op = 0xFD },
+    SseOp{ .name = "paddd"&, .prefix = 0x66, .op = 0xFE },
+    SseOp{ .name = "paddq"&, .prefix = 0x66, .op = 0xD4 },
+    SseOp{ .name = "psubb"&, .prefix = 0x66, .op = 0xF8 },
+    SseOp{ .name = "psubw"&, .prefix = 0x66, .op = 0xF9 },
+    SseOp{ .name = "psubd"&, .prefix = 0x66, .op = 0xFA },
+    SseOp{ .name = "psubq"&, .prefix = 0x66, .op = 0xFB },
+    SseOp{ .name = "pcmpeqb"&, .prefix = 0x66, .op = 0x74 },
+    SseOp{ .name = "pcmpeqw"&, .prefix = 0x66, .op = 0x75 },
+    SseOp{ .name = "pcmpeqd"&, .prefix = 0x66, .op = 0x76 },
+    SseOp{ .name = "pcmpgtb"&, .prefix = 0x66, .op = 0x64 },
+    SseOp{ .name = "pcmpgtw"&, .prefix = 0x66, .op = 0x65 },
+    SseOp{ .name = "pcmpgtd"&, .prefix = 0x66, .op = 0x66 },
+    SseOp{ .name = "pmullw"&, .prefix = 0x66, .op = 0xD5 },
+    SseOp{ .name = "pmuludq"&, .prefix = 0x66, .op = 0xF4 },
+    SseOp{ .name = "pmaddwd"&, .prefix = 0x66, .op = 0xF5 },
+    SseOp{ .name = "psadbw"&, .prefix = 0x66, .op = 0xF6 },
+    SseOp{ .name = "pminub"&, .prefix = 0x66, .op = 0xDA },
+    SseOp{ .name = "pmaxub"&, .prefix = 0x66, .op = 0xDE },
+    SseOp{ .name = "pminsw"&, .prefix = 0x66, .op = 0xEA },
+    SseOp{ .name = "pmaxsw"&, .prefix = 0x66, .op = 0xEE },
+    SseOp{ .name = "pavgb"&, .prefix = 0x66, .op = 0xE0 },
+    SseOp{ .name = "pavgw"&, .prefix = 0x66, .op = 0xE3 },
+    SseOp{ .name = "punpcklbw"&, .prefix = 0x66, .op = 0x60 },
+    SseOp{ .name = "punpcklwd"&, .prefix = 0x66, .op = 0x61 },
+    SseOp{ .name = "punpckldq"&, .prefix = 0x66, .op = 0x62 },
+    SseOp{ .name = "punpcklqdq"&, .prefix = 0x66, .op = 0x6C },
+    SseOp{ .name = "punpckhbw"&, .prefix = 0x66, .op = 0x68 },
+    SseOp{ .name = "punpckhwd"&, .prefix = 0x66, .op = 0x69 },
+    SseOp{ .name = "punpckhdq"&, .prefix = 0x66, .op = 0x6A },
+    SseOp{ .name = "punpckhqdq"&, .prefix = 0x66, .op = 0x6D },
+    SseOp{ .name = "packsswb"&, .prefix = 0x66, .op = 0x63 },
+    SseOp{ .name = "packuswb"&, .prefix = 0x66, .op = 0x67 },
+    SseOp{ .name = "packssdw"&, .prefix = 0x66, .op = 0x6B },
+    SseOp{ .name = "psllw"&, .prefix = 0x66, .op = 0xF1 },
+    SseOp{ .name = "pslld"&, .prefix = 0x66, .op = 0xF2 },
+    SseOp{ .name = "psllq"&, .prefix = 0x66, .op = 0xF3 },
+    SseOp{ .name = "psrlw"&, .prefix = 0x66, .op = 0xD1 },
+    SseOp{ .name = "psrld"&, .prefix = 0x66, .op = 0xD2 },
+    SseOp{ .name = "psrlq"&, .prefix = 0x66, .op = 0xD3 },
+    SseOp{ .name = "psraw"&, .prefix = 0x66, .op = 0xE1 },
+    SseOp{ .name = "psrad"&, .prefix = 0x66, .op = 0xE2 },
+];
+
+// Conversions between an integer (a general register or memory) and an
+// SSE register: `cvtsi2sd %rax, %xmm0` (`to_sse`) or `cvttsd2si %xmm0, %eax`.
+Cvt := struct { name: *str, prefix: u8, op: u8, to_sse: bool };
+
+SSE_CVTS := [
+    Cvt{ .name = "cvtsi2sd"&, .prefix = 0xF2, .op = 0x2A, .to_sse = true },
+    Cvt{ .name = "cvtsi2ss"&, .prefix = 0xF3, .op = 0x2A, .to_sse = true },
+    Cvt{ .name = "cvttsd2si"&, .prefix = 0xF2, .op = 0x2C, .to_sse = false },
+    Cvt{ .name = "cvttss2si"&, .prefix = 0xF3, .op = 0x2C, .to_sse = false },
+    Cvt{ .name = "cvtsd2si"&, .prefix = 0xF2, .op = 0x2D, .to_sse = false },
+    Cvt{ .name = "cvtss2si"&, .prefix = 0xF3, .op = 0x2D, .to_sse = false },
+    Cvt{ .name = "pmovmskb"&, .prefix = 0x66, .op = 0xD7, .to_sse = false },
+    Cvt{ .name = "movmskps"&, .prefix = 0, .op = 0x50, .to_sse = false },
+    Cvt{ .name = "movmskpd"&, .prefix = 0x66, .op = 0x50, .to_sse = false },
+];
+
+// Shuffles: an immediate, then the operands of an SseOp.
+SSE_SHUFFLES := [
+    SseOp{ .name = "pshufd"&, .prefix = 0x66, .op = 0x70 },
+    SseOp{ .name = "pshuflw"&, .prefix = 0xF2, .op = 0x70 },
+    SseOp{ .name = "pshufhw"&, .prefix = 0xF3, .op = 0x70 },
+    SseOp{ .name = "shufps"&, .prefix = 0, .op = 0xC6 },
+    SseOp{ .name = "shufpd"&, .prefix = 0x66, .op = 0xC6 },
+];
+
+is_xmm := proc(o: Operand) -> bool {
+    if o.reg => r: {
+        return r.kind == .xmm;
+    }
+    return false;
+};
+
+is_mem := proc(o: Operand) -> bool {
+    if o.mem => _ {
+        return true;
+    }
+    return false;
+};
+
+// The SSE instructions (SSE2's, which every x86-64 has) and `movq`/`movd`
+// with an xmm register. Whether `word` is one (then written).
+Assembler.sse := proc(this: *mut Self, word: *str, ops: *[]Operand) -> Result(AsmError, bool) {
+    a := this*.a;
+    if word.eq("movq"&) or word.eq("movd"&) {
+        if ops.len != 2 or !is_xmm(ops[0]*) and !is_xmm(ops[1]*) {
+            return false;                       // (the general `mov`)
+        }
+        wide := word.eq("movq"&);
+        src := ops[0]*;
+        dst := ops[1]*;
+        if dst.reg => x: and x.kind == .xmm {
+            if is_xmm(src) or is_mem(src) and wide {
+                // between xmm registers, or 8 bytes of memory: 0xF3 0x0F 0x7E
+                e := Enc{ .mandatory = 0xF3, .opcode = [0x0F, 0x7E, 0], .opcode_len = 2, .reg = x.num };
+                try this.sse_rm(e mut&, word, src);
+                try this.encode(e);
+                return true;
+            }
+            e := Enc{ .mandatory = 0x66, .opcode = [0x0F, 0x6E, 0], .opcode_len = 2, .reg = x.num, .w = wide };
+            try this.rm_operand(e mut&, src, 8);
+            try this.encode(e);
+            return true;
+        }
+        x := src.reg orelse return this.fail(try f"`{word}` with operands nox's assembler doesn't take".allocate(a));
+        if dst.mem => m: and wide {
+            try this.encode(.{ .mandatory = 0x66, .opcode = [0x0F, 0xD6, 0], .opcode_len = 2, .reg = x.num, .rm_mem = m });
+            return true;
+        }
+        e := Enc{ .mandatory = 0x66, .opcode = [0x0F, 0x7E, 0], .opcode_len = 2, .reg = x.num, .w = wide };
+        try this.rm_operand(e mut&, dst, 8);
+        try this.encode(e);
+        return true;
+    }
+    for t: in SSE_OPS& {
+        if word.eq(t*.name) {
+            if ops.len != 2 {
+                return this.fail(try f"`{word}` takes two operands".allocate(a));
+            }
+            if ops[1]*.reg => d: and d.kind == .xmm {
+                e := Enc{ .mandatory = t*.prefix, .opcode = [0x0F, t*.op, 0], .opcode_len = 2, .reg = d.num };
+                try this.sse_rm(e mut&, word, ops[0]*);
+                try this.encode(e);
+                return true;
+            }
+            if ops[1]*.mem => m: and t*.store != 0 and is_xmm(ops[0]*) {
+                x := ops[0]*.reg orelse return false;
+                try this.encode(.{ .mandatory = t*.prefix, .opcode = [0x0F, t*.store, 0], .opcode_len = 2, .reg = x.num, .rm_mem = m });
+                return true;
+            }
+            return this.fail(try f"`{word}` with operands nox's assembler doesn't take".allocate(a));
+        }
+    }
+    for t: in SSE_SHUFFLES& {
+        if word.eq(t*.name) {
+            if ops.len != 3 {
+                return this.fail(try f"`{word}` takes three operands".allocate(a));
+            }
+            v := ops[0]*.imm orelse return this.fail(try f"`{word}` takes a number first".allocate(a));
+            d := ops[2]*.reg orelse return this.fail(try f"`{word}` into something other than an xmm register".allocate(a));
+            if d.kind != .xmm {
+                return this.fail(try f"`{word}` into something other than an xmm register".allocate(a));
+            }
+            e := Enc{ .mandatory = t*.prefix, .opcode = [0x0F, t*.op, 0], .opcode_len = 2, .reg = d.num, .imm = v, .imm_size = 1, .imm_signed = false };
+            try this.sse_rm(e mut&, word, ops[1]*);
+            try this.encode(e);
+            return true;
+        }
+    }
+    for t: in SSE_CVTS& {
+        // (`cvtsi2sdq`, `cvtsi2sdl`: the integer's size)
+        suffix: u8 = 0;
+        if word.len == t*.name.len + 1 and word.starts_with(t*.name) {
+            suffix = suffix_size(word[word.len - 1]*);
+        }
+        if word.eq(t*.name) or suffix == 4 or suffix == 8 {
+            if ops.len != 2 {
+                return this.fail(try f"`{word}` takes two operands".allocate(a));
+            }
+            sse_side := ops[1]* if t*.to_sse else ops[0]*;
+            int_side := ops[0]* if t*.to_sse else ops[1]*;
+            if t*.to_sse {
+                x := sse_side.reg orelse return this.fail(try f"`{word}` into something other than an xmm register".allocate(a));
+                if x.kind != .xmm {
+                    return this.fail(try f"`{word}` into something other than an xmm register".allocate(a));
+                }
+                // the integer: a general register or memory (its size: the register's or the suffix)
+                wide := suffix == 8;
+                if int_side.reg => r: {
+                    wide = r.size == 8;
+                }
+                e := Enc{ .mandatory = t*.prefix, .opcode = [0x0F, t*.op, 0], .opcode_len = 2, .reg = x.num, .w = wide };
+                try this.rm_operand(e mut&, int_side, 8);
+                try this.encode(e);
+                return true;
+            }
+            r := int_side.reg orelse return this.fail(try f"`{word}` into something other than a register".allocate(a));
+            if r.kind != .gp {
+                return this.fail(try f"`{word}` into something other than a general register".allocate(a));
+            }
+            e := Enc{ .mandatory = t*.prefix, .opcode = [0x0F, t*.op, 0], .opcode_len = 2, .reg = r.num, .w = r.size == 8 };
+            try this.sse_rm(e mut&, word, sse_side);
+            try this.encode(e);
+            return true;
+        }
+    }
+    return false;
+};
+
+// An xmm register or memory in the ModRM rm field of an SSE instruction.
+Assembler.sse_rm := proc(this: *mut Self, e: *mut Enc, word: *str, o: Operand) -> Result(AsmError) {
+    switch o {
+        .reg => r: do {
+            if r.kind != .xmm {
+                return this.fail(try f"`{word}` with a register that isn't an xmm one".allocate(this*.a));
+            }
+            e*.rm_reg = r.num;
+        }
+        .mem => m: do { e*.rm_mem = m }
+        else { return this.fail(try f"`{word}` with operands nox's assembler doesn't take".allocate(this*.a)) }
+    }
+    return .ok;
+};
+
+// Whether `name` is an instruction of the table without its size suffix.
+known := proc(name: *str) -> bool {
+    for n: in ALU {
+        if name.eq(n) {
+            return true;
+        }
+    }
+    for n: in SHIFTS {
+        if name.eq(n) {
+            return true;
+        }
+    }
+    for n: in UNARY {
+        if name.eq(n) {
+            return true;
+        }
+    }
+    for n: in ["inc"&, "dec"&, "mov"&, "movabs"&, "lea"&, "test"&, "xchg"&, "xadd"&, "cmpxchg"&, "push"&, "pop"&, "bswap"&, "bsf"&, "bsr"&, "popcnt"&, "tzcnt"&, "lzcnt"&, "stmxcsr"&, "ldmxcsr"&, "fnstcw"&, "fldcw"&, "fnstsw"&, "fstcw"&] {
+        if name.eq(n) {
+            return true;
+        }
+    }
+    return false;
+};
+
+suffix_size := proc(ch: u8) -> u8 {
+    switch ch {
+        'b' do { return 1 }
+        'w' do { return 2 }
+        'l' do { return 4 }
+        'q' do { return 8 }
+        else { return 0 }
+    }
+};
+
+// The operand size: the suffix's, else the registers'.
+Assembler.size_of := proc(this: *mut Self, word: *str, ops: *[]Operand, suffix: u8) -> Result(AsmError, u8) {
+    size := suffix;
+    for o: in ops {
+        if o*.reg => r: and r.kind == .gp {
+            if size == 0 {
+                size = r.size;
+            } else if size != r.size {
+                return this.fail(try f"`{word}` with operands of different sizes".allocate(this*.a));
+            }
+        }
+    }
+    if size == 0 {
+        return this.fail(try f"`{word}` of unknown size: add a suffix (`{word}q`, `{word}l`...)".allocate(this*.a));
+    }
+    return size;
+};
+
+// The rm field: a register or memory.
+Assembler.rm_operand := proc(this: *mut Self, e: *mut Enc, o: Operand, size: u8) -> Result(AsmError) {
+    switch o {
+        .reg => r: do {
+            if r.kind != .gp {
+                return this.fail("a register of another kind"&);
+            }
+            e*.rm_reg = r.num;
+            if r.size == 1 and r.num >= 4 and r.num < 8 and !r.high {
+                e*.byte_regs = true;
+            }
+        }
+        .mem => m: do { e*.rm_mem = m }
+        else { return this.fail("an operand nox's assembler doesn't take there"&) }
+    }
+    _ = size;
+    return .ok;
+};
+
+// `reg` in the ModRM reg field.
+Assembler.reg_field := proc(this: *mut Self, e: *mut Enc, r: Reg) -> Result(AsmError) {
+    if r.kind != .gp {
+        return this.fail("a register of another kind"&);
+    }
+    e*.reg = r.num;
+    if r.size == 1 and r.num >= 4 and r.num < 8 and !r.high {
+        e*.byte_regs = true;
+    }
+    return .ok;
+};
+
+// `add`, `or`, `adc`, `sbb`, `and`, `sub`, `xor`, `cmp` (digit `d`).
+Assembler.alu := proc(this: *mut Self, word: *str, d: u8, ops: *[]Operand, suffix: u8) -> Result(AsmError) {
+    if ops.len != 2 {
+        return this.fail(try f"`{word}` takes two operands".allocate(this*.a));
+    }
+    size := try this.size_of(word, ops, suffix);
+    src := ops[0]*;
+    dst := ops[1]*;
+    if src.imm => v: {
+        e := Enc{ .size = size, .reg = d };
+        try this.rm_operand(e mut&, dst, size);
+        small := v.sym == null and v.minus == null and v.dot == 0 and v.value >= -128 and v.value <= 127;
+        if size == 1 {
+            if dst.reg => r: and r.num == 0 and !r.high {
+                return this.encode(.{ .opcode = op1(d * 8 + 4), .imm = v, .imm_size = 1, .size = 1 });
+            }
+            e.opcode = op1(0x80);
+            e.imm = v;
+            e.imm_size = 1;
+            return this.encode(e);
+        }
+        if small {
+            e.opcode = op1(0x83);
+            e.imm = v;
+            e.imm_size = 1;
+            return this.encode(e);
+        }
+        imm_size: u8 = 2 if size == 2 else 4;
+        if dst.reg => r: and r.num == 0 {
+            return this.encode(.{ .opcode = op1(d * 8 + 5), .imm = v, .imm_size = imm_size, .size = size });
+        }
+        e.opcode = op1(0x81);
+        e.imm = v;
+        e.imm_size = imm_size;
+        return this.encode(e);
+    }
+    if src.reg => r: {
+        e := Enc{ .size = size, .opcode = op1(d * 8 + (0 if size == 1 else 1)) };
+        try this.reg_field(e mut&, r);
+        try this.rm_operand(e mut&, dst, size);
+        return this.encode(e);
+    }
+    if src.mem => m: {
+        r := dst.reg orelse return this.fail(try f"`{word}` of memory into memory".allocate(this*.a));
+        e := Enc{ .size = size, .opcode = op1(d * 8 + (2 if size == 1 else 3)), .rm_mem = m };
+        try this.reg_field(e mut&, r);
+        return this.encode(e);
+    }
+    return this.fail(try f"`{word}` with operands nox's assembler doesn't take".allocate(this*.a));
+};
+
+Assembler.mov := proc(this: *mut Self, word: *str, ops: *[]Operand, suffix: u8) -> Result(AsmError) {
+    if ops.len != 2 {
+        return this.fail(try f"`{word}` takes two operands".allocate(this*.a));
+    }
+    size := try this.size_of(word, ops, suffix);
+    src := ops[0]*;
+    dst := ops[1]*;
+    if src.imm => v: {
+        if dst.reg => r: {
+            constant := v.sym == null and v.minus == null and v.dot == 0;
+            if size == 8 {
+                if word.eq("movabs"&) or (constant and (v.value < -0x8000_0000 or v.value > 0x7FFF_FFFF)) {
+                    return this.encode(.{ .opcode = op1(0xB8), .plus = r.num, .imm = v, .imm_size = 8, .size = 8 });
+                }
+                return this.encode(.{ .opcode = op1(0xC7), .reg = 0, .rm_reg = r.num, .imm = v, .imm_size = 4, .size = 8 });
+            }
+            if size == 1 {
+                e := Enc{ .opcode = op1(0xB0), .plus = r.num, .imm = v, .imm_size = 1, .size = 1 };
+                if r.num >= 4 and r.num < 8 and !r.high {
+                    e.byte_regs = true;
+                }
+                return this.encode(e);
+            }
+            return this.encode(.{ .opcode = op1(0xB8), .plus = r.num, .imm = v, .imm_size = size, .size = size, .imm_signed = false });
+        }
+        if dst.mem => m: {
+            imm_size: u8 = 4 if size == 8 else size;
+            return this.encode(.{ .opcode = op1(0xC6 if size == 1 else 0xC7), .reg = 0, .rm_mem = m, .imm = v, .imm_size = imm_size, .size = size });
+        }
+    }
+    if src.reg => r: {
+        e := Enc{ .size = size, .opcode = op1(0x88 if size == 1 else 0x89) };
+        try this.reg_field(e mut&, r);
+        try this.rm_operand(e mut&, dst, size);
+        return this.encode(e);
+    }
+    if src.mem => m: {
+        r := dst.reg orelse return this.fail("`mov` of memory into memory"&);
+        e := Enc{ .size = size, .opcode = op1(0x8A if size == 1 else 0x8B), .rm_mem = m };
+        try this.reg_field(e mut&, r);
+        return this.encode(e);
+    }
+    return this.fail(try f"`{word}` with operands nox's assembler doesn't take".allocate(this*.a));
+};
+
+Assembler.test := proc(this: *mut Self, ops: *[]Operand, suffix: u8) -> Result(AsmError) {
+    if ops.len != 2 {
+        return this.fail("`test` takes two operands"&);
+    }
+    size := try this.size_of("test"&, ops, suffix);
+    src := ops[0]*;
+    dst := ops[1]*;
+    if src.imm => v: {
+        imm_size: u8 = 4 if size == 8 else size;
+        if dst.reg => r: and r.num == 0 and !r.high {
+            return this.encode(.{ .opcode = op1(0xA8 if size == 1 else 0xA9), .imm = v, .imm_size = imm_size, .size = size });
+        }
+        e := Enc{ .size = size, .opcode = op1(0xF6 if size == 1 else 0xF7), .reg = 0, .imm = v, .imm_size = imm_size };
+        try this.rm_operand(e mut&, dst, size);
+        return this.encode(e);
+    }
+    r := src.reg orelse return this.fail("`test` with operands nox's assembler doesn't take"&);
+    e := Enc{ .size = size, .opcode = op1(0x84 if size == 1 else 0x85) };
+    try this.reg_field(e mut&, r);
+    try this.rm_operand(e mut&, dst, size);
+    return this.encode(e);
+};
+
+// `op reg, rm` (`xchg`): opcode `op8` or `op` by size, the register in reg.
+Assembler.reg_rm_store := proc(this: *mut Self, word: *str, ops: *[]Operand, op8: u8, op: u8, suffix: u8) -> Result(AsmError) {
+    if ops.len != 2 {
+        return this.fail(try f"`{word}` takes two operands".allocate(this*.a));
+    }
+    size := try this.size_of(word, ops, suffix);
+    r := ops[0]*.reg orelse return this.fail(try f"`{word}` needs a register first".allocate(this*.a));
+    e := Enc{ .size = size, .opcode = op1(op8 if size == 1 else op) };
+    try this.reg_field(e mut&, r);
+    try this.rm_operand(e mut&, ops[1]*, size);
+    return this.encode(e);
+};
+
+Assembler.reg_rm_store2 := proc(this: *mut Self, word: *str, ops: *[]Operand, op8: [3]u8, op: [3]u8, suffix: u8) -> Result(AsmError) {
+    if ops.len != 2 {
+        return this.fail(try f"`{word}` takes two operands".allocate(this*.a));
+    }
+    size := try this.size_of(word, ops, suffix);
+    r := ops[0]*.reg orelse return this.fail(try f"`{word}` needs a register first".allocate(this*.a));
+    e := Enc{ .size = size, .opcode = op8 if size == 1 else op, .opcode_len = 2 };
+    try this.reg_field(e mut&, r);
+    try this.rm_operand(e mut&, ops[1]*, size);
+    return this.encode(e);
+};
+
+// `op rm, reg`: the destination a register, the source a register or memory.
+Assembler.reg_rm := proc(this: *mut Self, word: *str, ops: *[]Operand, opcode: [3]u8, len: u8, suffix: u8, bytes_too: bool) -> Result(AsmError) {
+    if ops.len != 2 {
+        return this.fail(try f"`{word}` takes two operands".allocate(this*.a));
+    }
+    size := try this.size_of(word, ops, suffix);
+    if size == 1 and !bytes_too {
+        return this.fail(try f"`{word}` of bytes".allocate(this*.a));
+    }
+    r := ops[1]*.reg orelse return this.fail(try f"`{word}` into something other than a register".allocate(this*.a));
+    e := Enc{ .size = size, .opcode = opcode, .opcode_len = len };
+    try this.reg_field(e mut&, r);
+    try this.rm_operand(e mut&, ops[0]*, size);
+    return this.encode(e);
+};
+
+// `not`, `neg`, `mul`, `imul`, `div`, `idiv` (one operand), `inc`, `dec`
+// (`inc_dec`: opcodes FE/FF).
+Assembler.unary := proc(this: *mut Self, word: *str, digit: u8, ops: *[]Operand, suffix: u8, inc_dec: bool = false) -> Result(AsmError) {
+    if ops.len != 1 {
+        return this.fail(try f"`{word}` takes one operand".allocate(this*.a));
+    }
+    size := try this.size_of(word, ops, suffix);
+    op: u8 = 0xF6 if size == 1 else 0xF7;
+    if inc_dec {
+        op = 0xFE if size == 1 else 0xFF;
+    }
+    e := Enc{ .size = size, .opcode = op1(op), .reg = digit };
+    try this.rm_operand(e mut&, ops[0]*, size);
+    return this.encode(e);
+};
+
+Assembler.imul := proc(this: *mut Self, ops: *[]Operand, suffix: u8) -> Result(AsmError) {
+    if ops.len == 2 {
+        return this.reg_rm("imul"&, ops, [0x0F, 0xAF, 0], 2, suffix, false);
+    }
+    if ops.len != 3 {
+        return this.fail("`imul` takes one to three operands"&);
+    }
+    v := ops[0]*.imm orelse return this.fail("`imul` of three operands takes a number first"&);
+    size := try this.size_of("imul"&, ops, suffix);
+    r := ops[2]*.reg orelse return this.fail("`imul` into something other than a register"&);
+    small := v.sym == null and v.minus == null and v.dot == 0 and v.value >= -128 and v.value <= 127;
+    e := Enc{ .size = size, .opcode = op1(0x6B if small else 0x69), .imm = v, .imm_size = 1 if small else (2 if size == 2 else 4) };
+    try this.reg_field(e mut&, r);
+    try this.rm_operand(e mut&, ops[1]*, size);
+    return this.encode(e);
+};
+
+Assembler.shift := proc(this: *mut Self, word: *str, digit: u8, ops: *[]Operand, suffix: u8) -> Result(AsmError) {
+    if ops.len == 1 {
+        size := try this.size_of(word, ops, suffix);
+        e := Enc{ .size = size, .opcode = op1(0xD0 if size == 1 else 0xD1), .reg = digit };
+        try this.rm_operand(e mut&, ops[0]*, size);
+        return this.encode(e);
+    }
+    if ops.len != 2 {
+        return this.fail(try f"`{word}` takes one or two operands".allocate(this*.a));
+    }
+    size := try this.size_of(word, ops[1..], suffix);
+    e := Enc{ .size = size, .reg = digit };
+    try this.rm_operand(e mut&, ops[1]*, size);
+    if ops[0]*.reg => r: {
+        if r.num != 1 or r.size != 1 {
+            return this.fail(try f"`{word}` by a register other than `%cl`".allocate(this*.a));
+        }
+        e.opcode = op1(0xD2 if size == 1 else 0xD3);
+        return this.encode(e);
+    }
+    v := ops[0]*.imm orelse return this.fail(try f"`{word}` by something other than a number or `%cl`".allocate(this*.a));
+    if v.sym == null and v.minus == null and v.dot == 0 and v.value == 1 {
+        e.opcode = op1(0xD0 if size == 1 else 0xD1);
+        return this.encode(e);
+    }
+    e.opcode = op1(0xC0 if size == 1 else 0xC1);
+    e.imm = v;
+    e.imm_size = 1;
+    return this.encode(e);
+};
+
+Assembler.push_pop := proc(this: *mut Self, push: bool, ops: *[]Operand, suffix: u8) -> Result(AsmError) {
+    word := "push"& if push else "pop"&;
+    if ops.len != 1 {
+        return this.fail(try f"`{word}` takes one operand".allocate(this*.a));
+    }
+    if suffix != 0 and suffix != 8 and suffix != 2 {
+        return this.fail(try f"`{word}` of a size other than 8 or 2 bytes".allocate(this*.a));
+    }
+    switch ops[0]* {
+        .reg => r: do {
+            if r.size != 8 and r.size != 2 {
+                return this.fail(try f"`{word}` of a register other than 64 or 16 bits".allocate(this*.a));
+            }
+            return this.encode(.{ .opcode = op1(0x50 if push else 0x58), .plus = r.num, .size = r.size, .no_size_prefix = r.size == 8 });
+        }
+        .mem => m: do {
+            return this.encode(.{ .opcode = op1(0xFF if push else 0x8F), .reg = 6 if push else 0, .rm_mem = m, .size = 4 });
+        }
+        .imm => v: do {
+            if !push {
+                return this.fail("`pop` into a number"&);
+            }
+            small := v.sym == null and v.minus == null and v.dot == 0 and v.value >= -128 and v.value <= 127;
+            return this.encode(.{ .opcode = op1(0x6A if small else 0x68), .imm = v, .imm_size = 1 if small else 4, .size = 4 });
+        }
+        else {
+            return this.fail(try f"`{word}` with an operand nox's assembler doesn't take".allocate(this*.a));
+        }
+    }
+};
+
+// `movzbl`, `movswq`, `movslq`... (`movzx`, `movsx`, `movsxd`): zero or
+// sign extension.
+extend_form := proc(word: *str) -> bool {
+    if word.len != 6 or !(word.starts_with("movz"&) or word.starts_with("movs"&)) {
+        return false;
+    }
+    from := suffix_size(word[4]*);
+    to := suffix_size(word[5]*);
+    return from != 0 and to != 0 and from < to and from <= 4;
+};
+
+Assembler.extend := proc(this: *mut Self, word: *str, ops: *[]Operand) -> Result(AsmError) {
+    if ops.len != 2 {
+        return this.fail(try f"`{word}` takes two operands".allocate(this*.a));
+    }
+    r := ops[1]*.reg orelse return this.fail(try f"`{word}` into something other than a register".allocate(this*.a));
+    signed := word[3]* == 's';
+    from: u8 = 0;
+    if extend_form(word) {
+        from = suffix_size(word[4]*);
+        if suffix_size(word[5]*) != r.size {
+            return this.fail(try f"`{word}` into a register of another size".allocate(this*.a));
+        }
+    } else if ops[0]*.reg => s: {
+        from = s.size;
+    } else {
+        return this.fail(try f"`{word}` of memory: name the sizes (`movzbl`...)".allocate(this*.a));
+    }
+    if word.eq("movsxd"&) {
+        from = 4;
+    }
+    e := Enc{ .size = r.size };
+    if from == 4 {
+        if !signed {
+            return this.fail("zero extension of 32 bits: a 32-bit `mov` does it"&);
+        }
+        e.opcode = op1(0x63);
+    } else {
+        second: u8 = 0xBE if signed else 0xB6;
+        if from == 2 {
+            second += 1;
+        }
+        e.opcode = [0x0F, second, 0];
+        e.opcode_len = 2;
+    }
+    try this.reg_field(e mut&, r);
+    try this.rm_operand(e mut&, ops[0]*, from);
+    if ops[0]*.reg => s: and s.size == 1 and s.num >= 4 and s.num < 8 and !s.high {
+        e.byte_regs = true;
+    }
+    return this.encode(e);
+};
+
+// A jump to `target` (+ `addend`): short or long once the distances are
+// known (Assembler.layout).
+Assembler.jump := proc(this: *mut Self, cc: u8, target: *str, addend: i64) -> Result(AsmError) {
+    if addend != 0 {
+        return this.fail("a jump to a label plus a number"&);
+    }
+    if this*.prefixes.elems.len > 0 {
+        return this.fail("a prefix before a jump"&);
+    }
+    f := this.frag();
+    f*.jump = Jump{ .cc = cc, .target = target, .line = this*.line };
+    return this.new_frag();
+};
+
+// ------------------------------------------------------------ the object
+
+// The size of a piece's jump.
+jump_size := proc(j: Jump) -> u64 {
+    if !j.long {
+        return 2;
+    }
+    return 5 if j.cc == JMP else 6;
+};
+
+// Where each piece starts: jumps short where they reach, long where not
+// (each only grows, so this ends).
+Assembler.layout := proc(this: *mut Self) -> Result(AsmError) {
+    for s: in this*.sections.elems, k: usize in 0.. {
+        // a jump out of its section, or to a symbol not defined here, is long
+        for f: in s*.frags.elems {
+            if f*.jump? => j: {
+                local := false;
+                if this*.by_name&.get(j.target)? => n: {
+                    sym := this*.syms.elems[n];
+                    local = sym*.section == k and !sym*.global;
+                }
+                if !local {
+                    f*.jump = Jump{ .cc = j.cc, .target = j.target, .long = true, .line = j.line };
+                }
+            }
+        }
+        while true {
+            at: u64 = 0;
+            for f: in s*.frags.elems {
+                f*.start = at;
+                at += u64.from(f*.bytes.elems.len);
+                if f*.jump? => j: {
+                    at += jump_size(j);
+                }
+                if f*.alignment > 1 {
+                    at = (at + f*.alignment - 1) / f*.alignment * f*.alignment;
+                }
+            }
+            grew := false;
+            for f: in s*.frags.elems {
+                j := f*.jump? orelse continue;
+                if j.long {
+                    continue;
+                }
+                target := this.position(j.target);
+                from := f*.start + u64.from(f*.bytes.elems.len) + 2;
+                distance := i64.bitcast(target) - i64.bitcast(from);
+                if distance < -128 or distance > 127 {
+                    f*.jump = Jump{ .cc = j.cc, .target = j.target, .long = true, .line = j.line };
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+    return .ok;
+};
+
+// The offset of a label in its section (laid out).
+Assembler.position := proc(this: *mut Self, name: *str) -> u64 {
+    k := this*.by_name&.get(name)?;
+    s := this*.syms.elems[k];
+    return this.offset_of(s*.section, s*.at);
+};
+
+Assembler.offset_of := proc(this: *mut Self, section: usize, p: Pos) -> u64 {
+    return this*.sections.elems[section]*.frags.elems[p.frag]*.start + p.offset;
+};
+
+// The object: each section's bytes (pieces, jumps, padding), the symbols
+// (sections', locals, then the others), the relocations, `.eh_frame`.
+Assembler.object := proc(this: *mut Self) -> Result(AsmError, link.Object) {
+    a := this*.a;
+    obj := link.Object{ .name = "the global assembly"& };
+    // the symbols every label of a jump or a fix needs: defined here, or not
+    for s: in this*.syms.elems {
+        if s*.section == NONE and !s*.constant and s*.used {
+            // (an undefined symbol: global, for the linker)
+            s*.global = true;
+        }
+    }
+    try obj.sections mut&.append(a, .{ .name = ""&, .kind = 0, .flags = 0, .bytes = []&, .size = 0, .alignment = 1 });
+    try obj.syms mut&.append(a, .{ .name = ""&, .value = 0, .size = 0, .section = 0, .bind = 0, .kind = 0, .other = 0 });
+    first := 1;                                        // the sections' symbols
+    for s: in this*.sections.elems, k: usize in 0.. {
+        _ = s;
+        try obj.syms mut&.append(a, .{ .name = ""&, .value = 0, .size = 0, .section = u32.truncate(k + first), .bind = link.STB_LOCAL, .kind = link.STT_SECTION, .other = 0 });
+    }
+    index: std.HashMap(*str, u32) = .{ };
+    for pass: u8 in 0..2 {
+        for s: in this*.syms.elems {
+            if s*.global != (pass == 1) {
+                continue;
+            }
+            if s*.section == NONE and !s*.constant and !s*.global {
+                continue;
+            }
+            section: u32 = 0;
+            value: u64 = 0;
+            if s*.constant {
+                section = link.SHN_ABS;
+                value = u64.bitcast(s*.value);
+            } else if s*.section != NONE {
+                section = u32.truncate(s*.section + first);
+                value = this.offset_of(s*.section, s*.at);
+            }
+            size: u64 = 0;
+            if s*.size? => e: {
+                size = u64.bitcast(try this.resolve_constant(e, s*.size_section, s*.size_at));
+            }
+            bind := link.STB_LOCAL;
+            if s*.global {
+                bind = link.STB_WEAK if s*.weak else link.STB_GLOBAL;
+            }
+            kind := s*.kind;
+            if s*.section != NONE and this*.sections.elems[s*.section]*.flags & link.SHF_TLS != 0 {
+                kind = link.STT_TLS;            // (as GNU as: a label of thread-local data)
+            }
+            try index mut&.put(a, s*.name, u32.truncate(obj.syms.elems.len));
+            try obj.syms mut&.append(a, .{ .name = s*.name, .value = value, .size = size, .section = section, .bind = bind, .kind = kind, .other = 2 if s*.hidden else 0 });
+        }
+    }
+    // the sections
+    for s: in this*.sections.elems, k: usize in 0.. {
+        bytes: List(u8) = .{ };
+        relocs: List(link.Rel) = .{ };
+        for f: in s*.frags.elems {
+            while u64.from(bytes.elems.len) < f*.start {
+                try bytes mut&.append(a, 0);
+            }
+            try bytes mut&.extend(a, f*.bytes.elems);
+            if f*.jump? => j: {
+                this*.line = j.line;
+                end := f*.start + u64.from(f*.bytes.elems.len) + jump_size(j);
+                if !j.long {
+                    distance := i64.bitcast(this.position(j.target)) - i64.bitcast(end);
+                    try bytes mut&.append(a, 0xEB if j.cc == JMP else 0x70 | j.cc);
+                    try bytes mut&.append(a, u8.truncate(u64.bitcast(distance)));
+                } else {
+                    if j.cc == JMP {
+                        try bytes mut&.append(a, 0xE9);
+                    } else {
+                        try bytes mut&.append(a, 0x0F);
+                        try bytes mut&.append(a, 0x80 | j.cc);
+                    }
+                    at := u64.from(bytes.elems.len);
+                    local := false;
+                    if this*.by_name&.get(j.target)? => n: {
+                        sym := this*.syms.elems[n];
+                        local = sym*.section == k and !sym*.global;
+                    }
+                    if local {
+                        distance := i64.bitcast(this.position(j.target)) - i64.bitcast(end);
+                        for b: u64 in 0..4 {
+                            try bytes mut&.append(a, u8.truncate(u64.bitcast(distance) >> (8 * b)));
+                        }
+                    } else {
+                        sym := index&.get(j.target)? orelse return this.fail(try f"a jump to `{j.target}`, which nothing defines".allocate(a));
+                        try relocs mut&.append(a, .{ .offset = at, .sym = sym, .kind = link.R_X86_64_PLT32, .addend = -4 });
+                        try bytes mut&.append_n(a, 0, 4);
+                    }
+                }
+            }
+            if f*.alignment > 1 {
+                pad := (f*.alignment - u64.from(bytes.elems.len) % f*.alignment) % f*.alignment;
+                if f*.code {
+                    // as few instructions as can be: the long `nop`s
+                    while pad > 0 {
+                        n := std.math.min(pad, 10);
+                        try bytes mut&.extend(a, NOPS[usize.from(n)]);
+                        pad -= n;
+                    }
+                }
+                while pad > 0 {
+                    try bytes mut&.append(a, f*.fill);
+                    pad -= 1;
+                }
+            }
+        }
+        // the fixes: numbers now, or relocations
+        for fx: in s*.fixes.elems {
+            this*.line = fx*.line;
+            at := this.offset_of(k, fx*.at);
+            e := fx*.expr;
+            place := bytes.elems[usize.from(at)..usize.from(at) + usize.from(fx*.size)];
+            kind := fx*.kind;
+            value := e.value;
+            // `x - y` with both in one section, `. - y` here: numbers;
+            // `x - y` with `y` here: a distance from here, as `x - .`
+            if e.minus? => m: {
+                mk := this*.by_name&.get(m)? orelse return this.fail(try f"`{m}` subtracted, which nothing defines".allocate(a));
+                ms := this*.syms.elems[mk];
+                if ms*.constant {
+                    value -= ms*.value;
+                } else if ms*.section == NONE {
+                    return this.fail(try f"`{m}` subtracted, which is not defined here".allocate(a));
+                } else {
+                    if e.dot < 0 {
+                        return this.fail("`.` subtracted with another address"&);
+                    }
+                    value -= i64.bitcast(this.offset_of(ms*.section, ms*.at));
+                    same := false;
+                    if e.sym? => p: and this*.by_name&.get(p)? => pk: {
+                        ps := this*.syms.elems[pk];
+                        if ps*.section == ms*.section {
+                            value += i64.bitcast(this.offset_of(ps*.section, ps*.at));
+                            same = true;
+                        }
+                    } else if e.dot > 0 and ms*.section == k {
+                        value += i64.bitcast(at);
+                        same = true;
+                    }
+                    if same {
+                        write_le(place, u64.bitcast(value));
+                        continue;
+                    }
+                    if ms*.section != k or e.sym == null or e.dot != 0 or kind != 0 {
+                        return this.fail(try f"`{m}` subtracted from an address in another section".allocate(a));
+                    }
+                    // x - y = (x - .) + (. - y)
+                    name := e.sym?;
+                    sym := index&.get(name)? orelse return this.fail(try f"`{name}`, which nox's assembler can't find".allocate(a));
+                    try relocs mut&.append(a, .{ .offset = at, .sym = sym, .kind = link.R_X86_64_PC64 if fx*.size == 8 else link.R_X86_64_PC32, .addend = value + i64.bitcast(at) });
+                    continue;
+                }
+            }
+            if e.sym == null {
+                if e.dot != 0 {
+                    return this.fail("`.` alone in an expression nox's assembler can't make a number of"&);
+                }
+                write_le(place, u64.bitcast(value));
+                continue;
+            }
+            name := e.sym?;
+            if e.dot < 0 {
+                // `x - .`: a distance from here
+                if kind == 0 {
+                    kind = link.R_X86_64_PC64 if fx*.size == 8 else link.R_X86_64_PC32;
+                } else {
+                    return this.fail("a distance where nox's assembler can't take one"&);
+                }
+            } else if e.dot > 0 {
+                return this.fail("`.` added to an address"&);
+            } else if kind == 0 {
+                kind = link.R_X86_64_64 if fx*.size == 8 else link.R_X86_64_32;
+            }
+            if kind == link.R_X86_64_PC32 or kind == link.R_X86_64_PLT32 {
+                // a call or distance to a label of this section: a number
+                if this*.by_name&.get(name)? => n: {
+                    target := this*.syms.elems[n];
+                    if target*.section == k and !target*.global and !target*.weak {
+                        write_le(place, u64.bitcast(value + i64.bitcast(this.offset_of(k, target*.at)) - i64.bitcast(at)));
+                        continue;
+                    }
+                }
+            }
+            sym := index&.get(name)? orelse return this.fail(try f"`{name}`, which nox's assembler can't find".allocate(a));
+            try relocs mut&.append(a, .{ .offset = at, .sym = sym, .kind = kind, .addend = value });
+        }
+        flags := s*.flags;
+        try obj.sections mut&.append(a, .{ .name = s*.name, .kind = s*.kind, .flags = flags, .bytes = bytes.elems[0..0] if s*.kind == link.SHT_NOBITS else bytes.elems, .size = u64.from(bytes.elems.len), .alignment = s*.alignment if s*.flags & link.SHF_EXECINSTR == 0 else std.math.max(s*.alignment, 1), .relocs = relocs });
+    }
+    try this.unwind_tables(obj mut&, first);
+    return obj;
+};
+
+write_le := proc(place: *mut []u8, v: u64) {
+    for b: in place, k: usize in 0.. {
+        b* = u8.truncate(v >> (8 * u64.from(k)));
+    }
+};
+
+// A size (`.size f, . - f`): a number.
+Assembler.resolve_constant := proc(this: *mut Self, e: Expr, section: usize, at: Pos) -> Result(AsmError, i64) {
+    value := e.value;
+    if e.dot != 0 {
+        value += i64.from(e.dot) * i64.bitcast(this.offset_of(section, at));
+    }
+    for name: in [e.sym, e.minus], k: usize in 0.. {
+        n := name? orelse continue;
+        sk := this*.by_name&.get(n)? orelse return this.fail(try f"`{n}` in a size, which nothing defines".allocate(this*.a));
+        s := this*.syms.elems[sk];
+        if s*.constant {
+            v := s*.value;
+            value += v if k == 0 else -v;
+            continue;
+        }
+        if s*.section != section {
+            return this.fail(try f"a size from `{n}`, in another section".allocate(this*.a));
+        }
+        off := i64.bitcast(this.offset_of(section, s*.at));
+        value += off if k == 0 else -off;
+    }
+    return value;
+};
+
+// `.eh_frame`: a CIE (two with signal frames), then an FDE for each
+// `.cfi_startproc`, its rules at their places.
+Assembler.unwind_tables := proc(this: *mut Self, obj: *mut link.Object, first: usize) -> Result(AsmError) {
+    if this*.fdes.elems.len == 0 {
+        return .ok;
+    }
+    a := this*.a;
+    out: List(u8) = .{ };
+    relocs: List(link.Rel) = .{ };
+    cies := [NONE, NONE];
+    for f: in this*.fdes.elems {
+        which: usize = 1 if f*.signal else 0;
+        if cies[which] == NONE {
+            cies[which] = out.elems.len;
+            body: List(u8) = .{ };
+            try body mut&.append(a, 1);                       // version
+            try body mut&.extend(a, "zRS\x00"& if f*.signal else "zR\x00"&);
+            try body mut&.append(a, 1);                       // code alignment
+            try body mut&.append(a, 0x78);                    // data alignment -8
+            try body mut&.append(a, 16);                      // the return address: rip
+            try body mut&.append(a, 1);                       // augmentation data: 1 byte
+            try body mut&.append(a, 0x1B);                    // FDE addresses: pc-relative, 4 bytes
+            try body mut&.extend(a, [DW_CFA_def_cfa, 7, 8, DW_CFA_offset | 16, 1]&);   // at entry: cfa rsp + 8, rip at cfa - 8
+            while (body.elems.len + 8) % 8 != 0 {
+                try body mut&.append(a, 0);
+            }
+            try le32(a, out mut&, u32.truncate(body.elems.len + 4));
+            try le32(a, out mut&, 0);
+            try out mut&.extend(a, body.elems);
+        }
+        start := out.elems.len;
+        body: List(u8) = .{ };
+        // pc_begin (relocated), pc_range, no augmentation data
+        begin := this.offset_of(f*.section, f*.start);
+        end := this.offset_of(f*.section, f*.end);
+        try body mut&.append_n(a, 0, 8);
+        try body mut&.append(a, 0);
+        last := begin;
+        for r: in f*.rules.elems {
+            at := this.offset_of(f*.section, r*.at);
+            if at > last {
+                try advance(a, body mut&, at - last);
+                last = at;
+            }
+            try body mut&.extend(a, r*.bytes.elems);
+        }
+        while (body.elems.len + 8) % 8 != 0 {
+            try body mut&.append(a, 0);
+        }
+        try le32(a, out mut&, u32.truncate(body.elems.len + 4));
+        try le32(a, out mut&, u32.truncate(out.elems.len - cies[which]));     // back to the CIE
+        try relocs mut&.append(a, .{ .offset = u64.from(out.elems.len), .sym = u32.truncate(f*.section + first), .kind = link.R_X86_64_PC32, .addend = i64.bitcast(begin) });
+        u32.truncate(end - begin).write(body.elems[4..], .little);
+        try out mut&.extend(a, body.elems);
+        _ = start;
+    }
+    try obj*.sections mut&.append(a, .{ .name = ".eh_frame"&, .kind = link.SHT_X86_64_UNWIND, .flags = link.SHF_ALLOC, .bytes = out.elems, .size = u64.from(out.elems.len), .alignment = 8, .relocs = relocs });
+    return .ok;
+};
+
+le32 := proc(a: Allocator, out: *mut List(u8), v: u32) -> Result(AllocError) {
+    for k: u32 in 0..4 {
+        try out.append(a, u8.truncate(v >> (8 * k)));
+    }
+    return .ok;
+};
+
+// DW_CFA_advance_loc by `n` bytes.
+advance := proc(a: Allocator, out: *mut List(u8), n: u64) -> Result(AllocError) {
+    if n < 64 {
+        return out.append(a, DW_CFA_advance_loc | u8.truncate(n));
+    }
+    if n < 256 {
+        try out.append(a, 0x02);
+        return out.append(a, u8.truncate(n));
+    }
+    if n < 65536 {
+        try out.append(a, 0x03);
+        try out.append(a, u8.truncate(n));
+        return out.append(a, u8.truncate(n >> 8));
+    }
+    try out.append(a, 0x04);
+    for k: u64 in 0..4 {
+        try out.append(a, u8.truncate(n >> (8 * k)));
+    }
+    return .ok;
+};

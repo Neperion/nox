@@ -1,0 +1,2342 @@
+// `nox lsp`: the Nox language server (the port of stage 0's
+// bootstrap/noxc/lsp.py).
+//
+// Speaks the Language Server Protocol over stdin and stdout, so any editor
+// with an LSP client can use it (VS Code through editors/vscode, Kate,
+// Neovim, Helix, Zed, ...). One process lives as long as the editor: it
+// keeps the open documents and, per version of a document, one analysis
+// that answers every query about it (compiler/ide.nox).
+//
+// What it offers: errors as you type (after a pause), semantic tokens, go
+// to definition, references, highlights, hover, outline, completion,
+// rename, formatting, signature help, quick fixes (the explicit `&`,
+// `mut&` and `*` Nox asks for, `_` for unused names), workspace symbols
+// (Ctrl+T), call hierarchy and Run/Test code lenses.
+//
+// Requests are answered one at a time, in order, on one thread: while a
+// document's check is due (`DIAGNOSTICS_DELAY` after its last edit), the
+// server waits for input at most until then.
+std := import("std.nox");
+ascii := std.ascii;
+using std.prelude;
+A := import("ast.nox");
+c := import("c");
+builtin := import("builtin");
+parser := import("parser.nox");
+fmt := import("fmt.nox");
+names := import("names.nox");
+ide_mod := import("ide.nox");
+json := std.json;
+
+export {
+    serve,
+    TOKEN_TYPES,
+}
+
+Ide := ide_mod.Ide;
+Loc := ide_mod.Loc;
+Value := json.Value;
+utf16_len := names.utf16_len;
+
+DIAGNOSTICS_DELAY: i64 = 400_000_000;      // nanoseconds of quiet typing before a document is checked
+
+TOKEN_TYPES: [13]*str = [
+    "namespace"&,
+    "type"&,
+    "struct"&,
+    "enum"&,
+    "typeParameter"&,
+    "function"&,
+    "method"&,
+    "property"&,
+    "enumMember"&,
+    "variable"&,
+    "parameter"&,
+    "selfParameter"&,
+    "modifier"&,
+];
+TOKEN_MODIFIERS: [3]*str = ["declaration"&, "defaultLibrary"&, "readonly"&];
+
+// LSP SymbolKind / CompletionItemKind numbers, by the kinds compiler/ide.nox uses
+symbol_kind := proc(kind: *str) -> i64 {
+    table := [
+        ("namespace"&, 3),
+        ("type"&, 5),
+        ("struct"&, 23),
+        ("enum"&, 10),
+        ("typeParameter"&, 26),
+        ("function"&, 12),
+        ("method"&, 6),
+        ("property"&, 8),
+        ("enumMember"&, 22),
+        ("variable"&, 13),
+        ("constant"&, 14),
+        ("parameter"&, 13),
+    ];
+    for pair: in table {
+        if pair.0.eq(kind) {
+            return pair.1;
+        }
+    }
+    return 13;
+};
+
+completion_kind := proc(kind: *str) -> i64 {
+    table := [
+        ("namespace"&, 9),
+        ("type"&, 7),
+        ("struct"&, 22),
+        ("enum"&, 13),
+        ("typeParameter"&, 25),
+        ("function"&, 3),
+        ("method"&, 2),
+        ("property"&, 5),
+        ("enumMember"&, 20),
+        ("variable"&, 6),
+        ("constant"&, 21),
+        ("parameter"&, 6),
+        ("keyword"&, 14),
+    ];
+    for pair: in table {
+        if pair.0.eq(kind) {
+            return pair.1;
+        }
+    }
+    return 1;
+};
+
+// ------------------------------------------------------------------ JSON out
+
+// JSON text being written: values, and objects and arrays around them.
+Json := struct {
+    a: Allocator,
+    out: List(u8) = .{ },
+    comma: bool = false,            // a value came last: the next one needs a `,`
+};
+
+Json.raw := proc(this: *mut Self, text: *str) -> Result(AllocError) {
+    try this*.out mut&.extend(this*.a, text);
+    return .ok;
+};
+
+Json.before := proc(this: *mut Self) -> Result(AllocError) {
+    if this*.comma {
+        try this*.out mut&.append(this*.a, ',');
+    }
+    this*.comma = false;
+    return .ok;
+};
+
+Json.open := proc(this: *mut Self, bracket: u8) -> Result(AllocError) {
+    try this.before();
+    try this*.out mut&.append(this*.a, bracket);
+    return .ok;
+};
+
+Json.close := proc(this: *mut Self, bracket: u8) -> Result(AllocError) {
+    try this*.out mut&.append(this*.a, bracket);
+    this*.comma = true;
+    return .ok;
+};
+
+Json.key := proc(this: *mut Self, k: *str) -> Result(AllocError) {
+    try this.before();
+    try this.quoted(k);
+    try this*.out mut&.append(this*.a, ':');
+    return .ok;
+};
+
+Json.quoted := proc(this: *mut Self, s: *str) -> Result(AllocError) {
+    a := this*.a;
+    out := this*.out mut&;
+    try out.append(a, '"');
+    for b: in s {
+        x := b*;
+        if x == '"' {
+            try out.extend(a, "\\\""&);
+        } else if x == '\\' {
+            try out.extend(a, "\\\\"&);
+        } else if x == '\n' {
+            try out.extend(a, "\\n"&);
+        } else if x == '\r' {
+            try out.extend(a, "\\r"&);
+        } else if x == '\t' {
+            try out.extend(a, "\\t"&);
+        } else if x < 0x20 {
+            try out.extend(a, try f"\\u{x#04x}".allocate(a));
+        } else {
+            try out.append(a, x);
+        }
+    }
+    try out.append(a, '"');
+    return .ok;
+};
+
+Json.str := proc(this: *mut Self, s: *str) -> Result(AllocError) {
+    try this.before();
+    try this.quoted(s);
+    this*.comma = true;
+    return .ok;
+};
+
+Json.int := proc(this: *mut Self, n: i64) -> Result(AllocError) {
+    try this.before();
+    try this.raw(try f"{n}".allocate(this*.a));
+    this*.comma = true;
+    return .ok;
+};
+
+Json.word := proc(this: *mut Self, w: *str) -> Result(AllocError) {
+    try this.before();
+    try this.raw(w);
+    this*.comma = true;
+    return .ok;
+};
+
+Json.boolean := proc(this: *mut Self, b: bool) -> Result(AllocError) {
+    return this.word("true"& if b else "false"&);
+};
+
+// A value read from a message, written back (an `id`).
+Json.value := proc(this: *mut Self, v: Value) -> Result(AllocError) {
+    switch v {
+        .@"null" do { try this.word("null"&) }
+        .@"bool" => b: do { try this.boolean(b) }
+        .integer => n: do { try this.int(n) }
+        .float => x: do { try this.word(try f"{x}".allocate(this*.a)) }
+        .string => s: do { try this.str(s) }
+        .array => items: do {
+            try this.open('[');
+            for item: in items {
+                try this.value(item*);
+            }
+            try this.close(']');
+        }
+        .object => members: do {
+            try this.open('{');
+            for m: in members {
+                try this.key(m*.key);
+                try this.value(m*.value);
+            }
+            try this.close('}');
+        }
+    }
+    return .ok;
+};
+
+Json.field_str := proc(this: *mut Self, k: *str, v: *str) -> Result(AllocError) {
+    try this.key(k);
+    try this.str(v);
+    return .ok;
+};
+
+Json.field_int := proc(this: *mut Self, k: *str, v: i64) -> Result(AllocError) {
+    try this.key(k);
+    try this.int(v);
+    return .ok;
+};
+
+// `{"start": {"line": l, "character": c}, "end": {...}}`
+Json.range := proc(this: *mut Self, line: u32, col: u32, end_line: u32, end_col: u32) -> Result(AllocError) {
+    try this.open('{');
+    try this.key("start"&);
+    try this.position(line, col);
+    try this.key("end"&);
+    try this.position(end_line, end_col);
+    try this.close('}');
+    return .ok;
+};
+
+Json.position := proc(this: *mut Self, line: u32, col: u32) -> Result(AllocError) {
+    try this.open('{');
+    try this.field_int("line"&, i64.from(line));
+    try this.field_int("character"&, i64.from(col));
+    try this.close('}');
+    return .ok;
+};
+
+// `{"uri": ..., "range": ...}`
+Json.location := proc(this: *mut Self, l: Loc) -> Result(AllocError) {
+    try this.open('{');
+    try this.field_str("uri"&, try path_to_uri(this*.a, l.file));
+    try this.key("range"&);
+    try this.range(l.line, l.col, l.line, l.col + l.len);
+    try this.close('}');
+    return .ok;
+};
+
+// ------------------------------------------------------------------ JSON in
+
+member := proc(v: ?Value, key: *str) -> ?Value {
+    x := v? orelse return null;
+    return x.get(key);
+};
+
+text_of := proc(v: ?Value) -> ?*str {
+    if v? => x: and x.string => s: {
+        return s;
+    }
+    return null;
+};
+
+int_of := proc(v: ?Value) -> ?i64 {
+    if v? => x: {
+        if x.integer => n: {
+            return n;
+        }
+    }
+    return null;
+};
+
+u32_of := proc(v: ?Value) -> u32 {
+    n := int_of(v)? orelse return 0;
+    return u32.truncate(n) if n >= 0 else 0;
+};
+
+// ------------------------------------------------------------------ paths
+
+uri_to_path := proc(a: Allocator, uri: *str) -> Result(AllocError, *str) {
+    rest := uri;
+    if rest.starts_with("file://"&) {
+        rest = rest["file://".len..];
+        if rest.index_of_scalar('/')? => slash: {
+            rest = rest[slash..];               // past a host (`file://server/share`: not supported)
+        }
+    }
+    out: List(u8) = .{ };
+    i: usize = 0;
+    while i < rest.len {
+        b := rest[i]*;
+        if b == '%' and i + 2 < rest.len and hex(rest[i + 1]*) != null and hex(rest[i + 2]*) != null {
+            try out mut&.append(a, hex(rest[i + 1]*)? * 16 + hex(rest[i + 2]*)?);
+            i += 3;
+            continue;
+        }
+        try out mut&.append(a, b);
+        i += 1;
+    }
+    path := out.elems;
+    if builtin.target.os == .windows {
+        if path.len >= 3 and path[0]* == '/' and path[2]* == ':' {
+            path = path[1..];
+        }
+        for b: in path {
+            if b* == '/' {
+                b* = '\\';
+            }
+        }
+    }
+    return try std.path.normalize(a, path);
+};
+
+hex := proc(b: u8) -> ?u8 {
+    if b >= '0' and b <= '9' { return b - '0' }
+    if b >= 'a' and b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' and b <= 'F' { return b - 'A' + 10 }
+    return null;
+};
+
+path_to_uri := proc(a: Allocator, given: *str) -> Result(AllocError, *str) {
+    path := given;
+    if !std.path.is_absolute(given) {
+        // (the compiler's paths are relative to the current folder when below it)
+        buffer: [std.os.path_max + 1]u8;
+        if std.os.current_dir(buffer mut&).ok => cwd: {
+            path = try std.path.join(a, [cwd, given]&[..]);
+        }
+    }
+    out: List(u8) = .{ };
+    try out mut&.extend(a, "file://"&);
+    if path.len == 0 or !(path[0]* == '/' or path[0]* == '\\') {
+        try out mut&.append(a, '/');
+    }
+    for b: in path {
+        x := b*;
+        if x == '\\' {
+            x = '/';
+        }
+        if (x >= 'a' and x <= 'z') or (x >= 'A' and x <= 'Z') or (x >= '0' and x <= '9') or x == '/' or x == ':' or x == '-' or x == '.' or x == '_' or x == '~' {
+            try out mut&.append(a, x);
+        } else {
+            try out mut&.extend(a, try f"%{x#02X}".allocate(a));
+        }
+    }
+    return out.elems;
+};
+
+same_file := proc(x: *str, y: *str) -> bool {
+    if x.len != y.len {
+        return false;
+    }
+    if builtin.target.os != .windows {
+        return x.eq(y);
+    }
+    for b: in x, k: usize in 0.. {
+        if lower(b*) != lower(y[k]*) and !(std.path.is_separator(b*) and std.path.is_separator(y[k]*)) {
+            return false;
+        }
+    }
+    return true;
+};
+
+lower := proc(b: u8) -> u8 {
+    return b + 32 if b >= 'A' and b <= 'Z' else b;
+};
+
+// ------------------------------------------------------------------ text positions
+
+// The index in `text` of a 0-based line and UTF-16 column.
+offset_of := proc(text: *str, line: u32, col16: u32) -> usize {
+    start: usize = 0;
+    n: u32 = 0;
+    while n < line {
+        nl := text[start..].index_of_scalar('\n')? orelse return text.len;
+        start += nl + 1;
+        n += 1;
+    }
+    i := start;
+    units: u32 = 0;
+    while i < text.len and text[i]* != '\n' and units < col16 {
+        units += 2 if text[i]* >= 0xF0 else 1;
+        i += 1;
+        while i < text.len and text[i]* & 0xC0 == 0x80 {
+            i += 1;
+        }
+    }
+    return i;
+};
+
+// The 0-based line and UTF-16 column of an index in `text`.
+position_of := proc(text: *str, index: usize) -> (u32, u32) {
+    line: u32 = 0;
+    start: usize = 0;
+    for b: in text[..index], k: usize in 0.. {
+        if b* == '\n' {
+            line += 1;
+            start = k + 1;
+        }
+    }
+    return (line, utf16_len(text[start..index]));
+};
+
+is_space := proc(b: u8) -> bool {
+    return b == ' ' or b == '\t' or b == '\r' or b == '\n';
+};
+
+trim_end := proc(s: *str) -> *str {
+    return s.trim_end(" \t\r\n"&);
+};
+
+// The identifier at the end of `s` (after trailing spaces are removed), as
+// its start index, or null.
+word_before := proc(s: *str) -> ?usize {
+    i := s.len;
+    while i > 0 and ascii.is_ident(s[i - 1]*) {
+        i -= 1;
+    }
+    if i == s.len or !ascii.is_ident_start(s[i]*) {
+        return null;
+    }
+    return i;
+};
+
+// ------------------------------------------------------------------ text scanning
+
+// Skips a string, character or comment starting at `i` (one of `"`, `'`,
+// `//`, a backtick), returning the index after it; null if none starts there.
+skip_literal := proc(text: *str, i: usize, end: usize) -> ?usize {
+    b := text[i]*;
+    if b == '/' and i + 1 < end and text[i + 1]* == '/' {
+        nl := text[i..end].index_of_scalar('\n')? orelse return end;
+        return i + nl;
+    }
+    if b == '"' or b == '\'' {
+        j := i + 1;
+        while j < end and text[j]* != b and text[j]* != '\n' {
+            j += 2 if text[j]* == '\\' else 1;
+        }
+        return std.math.min(j + 1, end);
+    }
+    if b == '`' {
+        close := text[i + 1..end].index_of_scalar('`')? orelse return end;
+        return i + 1 + close + 1;
+    }
+    return null;
+};
+
+// An open bracket: which, where, and the commas seen at its level.
+Open := struct { bracket: u8, at: usize, commas: u32 };
+
+// Scans text[start..end] as code, skipping strings, characters and
+// comments; the brackets left open at `end`.
+scan_brackets := proc(a: Allocator, text: *str, start: usize, end: usize) -> Result(AllocError, *[]Open) {
+    stack: List(Open) = .{ };
+    i := start;
+    while i < end {
+        if skip_literal(text, i, end)? => next: {
+            i = next;
+            continue;
+        }
+        b := text[i]*;
+        if b == '(' or b == '[' or b == '{' {
+            try stack mut&.append(a, .{ .bracket = b, .at = i, .commas = 0 });
+        } else if b == ')' or b == ']' or b == '}' {
+            _ = stack mut&.pop();
+        } else if b == ',' and stack.elems.len > 0 {
+            stack.elems[stack.elems.len - 1]*.commas += 1;
+        }
+        i += 1;
+    }
+    return stack.elems;
+};
+
+// The index of the bracket closing the one at `open` (null if none).
+matching_close := proc(text: *str, open: usize) -> ?usize {
+    depth: i32 = 0;
+    i := open;
+    while i < text.len {
+        if skip_literal(text, i, text.len)? => next: {
+            i = next;
+            continue;
+        }
+        b := text[i]*;
+        if b == '(' or b == '[' or b == '{' {
+            depth += 1;
+        } else if b == ')' or b == ']' or b == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return null;
+};
+
+// `a, b(c, d), e` -> ["a", "b(c, d)", "e"] (commas at the top level),
+// each with runs of white space made one space.
+split_top := proc(a: Allocator, text: *str) -> Result(AllocError, *[]*str) {
+    parts: List(*str) = .{ };
+    cur: List(u8) = .{ };
+    depth: i32 = 0;
+    i: usize = 0;
+    while i < text.len {
+        b := text[i]*;
+        if b == '"' or b == '\'' {
+            j := i + 1;
+            while j < text.len and text[j]* != b {
+                j += 2 if text[j]* == '\\' else 1;
+            }
+            j = std.math.min(j + 1, text.len);
+            try cur mut&.extend(a, text[i..j]);
+            i = j;
+            continue;
+        }
+        if b == '(' or b == '[' or b == '{' {
+            depth += 1;
+        } else if b == ')' or b == ']' or b == '}' {
+            depth -= 1;
+        }
+        if b == ',' and depth == 0 {
+            try parts mut&.append(a, try squeeze(a, cur.elems));
+            cur = .{ };
+        } else {
+            try cur mut&.append(a, b);
+        }
+        i += 1;
+    }
+    last := try squeeze(a, cur.elems);
+    if last.len > 0 {
+        try parts mut&.append(a, last);
+    }
+    return parts.elems;
+};
+
+// `text` trimmed, each run of white space inside made one space.
+squeeze := proc(a: Allocator, text: *str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    space := false;
+    for b: in text.trim(" \t\r\n"&) {
+        if is_space(b*) {
+            space = true;
+            continue;
+        }
+        if space {
+            try out mut&.append(a, ' ');
+            space = false;
+        }
+        try out mut&.append(a, b*);
+    }
+    return out.elems;
+};
+
+// The end of the postfix expression starting at index i (`a.b[c](d)*`,
+// `x&`, `f(y)?`), or null when what follows isn't one.
+postfix_end := proc(text: *str, start: usize) -> ?usize {
+    i := start;
+    if i >= text.len {
+        return null;
+    }
+    b := text[i]*;
+    if ascii.is_ident(b) {
+        while i < text.len and (ascii.is_ident(text[i]*) or (ascii.is_digit(b) and text[i]* == '.')) {
+            i += 1;
+        }
+    } else if b == '"' or b == '\'' {
+        i = skip_literal(text, i, text.len)?;
+    } else if b == '(' or b == '[' {
+        i = (matching_close(text, i)? orelse return null) + 1;
+    } else {
+        return null;
+    }
+    while i < text.len {
+        x := text[i]*;
+        if x == '.' and i + 1 < text.len and ascii.is_ident_start(text[i + 1]*) {
+            i += 1;
+            while i < text.len and ascii.is_ident(text[i]*) {
+                i += 1;
+            }
+        } else if x == '(' or x == '[' {
+            i = (matching_close(text, i)? orelse return null) + 1;
+        } else if (x == '*' or x == '?' or x == '&') and !text[i..].starts_with("&&"&) and !text[i..].starts_with("*="&) and !operator_follows(text, i) {
+            i += 1;
+        } else if text[i..].starts_with(" mut&"&) {
+            i += 5;
+        } else if text[i..].starts_with("mut&"&) {
+            i += 4;
+        } else {
+            break;
+        }
+    }
+    return i;
+};
+
+// `*` or `&` followed by an operand (`a * b`, `a & mask`): an operator.
+operator_follows := proc(text: *str, i: usize) -> bool {
+    if text[i]* == '?' {
+        return false;
+    }
+    j := i + 1;
+    while j < text.len and j <= i + 2 and is_space(text[j]*) {
+        j += 1;
+    }
+    return j < text.len and j <= i + 2 and (ascii.is_ident(text[j]*) or text[j]* == '(');
+};
+
+// ------------------------------------------------------------------ AST helpers
+
+// The procedure a declaration declares (its value, or its type for a
+// declaration without one, as in lib/builtin.nox).
+decl_proc := proc(d: *A.Decl) -> ?*A.ProcLit {
+    if d*.value? => v: and v.kind.proc_lit => p: {
+        return p;
+    }
+    if d*.type_expr? => t: and t.kind.proc_lit => p: {
+        return p;
+    }
+    return null;
+};
+
+// The 1-based line and column of the declared name, and the name.
+decl_name_pos := proc(d: *A.Decl, pos: A.Pos) -> (u32, u32, *str) {
+    t := d*.target;
+    if t.kind.name => n: {
+        return (t.pos.line, t.pos.col, n.name);
+    }
+    if t.kind.member => m: and m*.name.name => n: {
+        return (t.pos.line, t.pos.col + 1, n);
+    }
+    return (pos.line, pos.col, ""&);
+};
+
+// `Type.method` or `name` as written.
+decl_title := proc(a: Allocator, d: *A.Decl) -> Result(AllocError, *str) {
+    parts: List(*str) = .{ };
+    t := d*.target;
+    while t.kind.member => m: {
+        if m*.name.name => n: {
+            try parts mut&.insert(a, 0, n);
+        }
+        t = m*.target;
+    }
+    if t.kind.name => n: {
+        try parts mut&.insert(a, 0, n.name);
+    }
+    out: List(u8) = .{ };
+    for p: in parts.elems, k: usize in 0.. {
+        if k > 0 {
+            try out mut&.append(a, '.');
+        }
+        try out mut&.extend(a, p*);
+    }
+    return out.elems;
+};
+
+// A procedure's signature read from its source text: the label, and where
+// each parameter is in it (UTF-16 offsets).
+Signature := struct { label: *str, params: *[]*str, spans: *[](u32, u32) };
+
+// The signature of the procedure declared at 1-based (line, col).
+proc_signature := proc(a: Allocator, lines: *[]*str, line: u32, col: u32) -> Result(AllocError, ?Signature) {
+    if line == 0 or line > lines.len {
+        return null;
+    }
+    text := try join_lines(a, lines);
+    start := offset_of(text, line - 1, utf16_len(lines[line - 1]*[..names.col_byte(lines[line - 1]*, col)]));
+    name: *str = ""&;
+    i := start;
+    // `name := proc`, `T.name := proc`, `name: proc`, `name: extern "lib" proc`
+    while i < text.len and (ascii.is_ident(text[i]*) or text[i]* == '.') {
+        i += 1;
+    }
+    found := false;
+    if i > start {
+        name = text[start..i];
+        if name.last_index_of_scalar('.')? => dot: {
+            name = name[dot + 1..];
+        }
+        j := skip_spaces(text, i);
+        if j < text.len and text[j]* == ':' {
+            j = skip_spaces(text, j + 1);
+            if j < text.len and text[j]* == '=' {
+                j = skip_spaces(text, j + 1);
+            }
+            if text[j..].starts_with("extern"&) {
+                j = skip_spaces(text, j + 6);
+                if j < text.len and text[j]* == '"' {
+                    j = skip_spaces(text, skip_literal(text, j, text.len)?);
+                }
+            }
+            if text[j..].starts_with("proc"&) and (j + 4 >= text.len or !ascii.is_ident(text[j + 4]*)) {
+                i = j + 4;
+                found = true;
+            }
+        }
+    }
+    if !found {
+        // a `proc` soon after (a declaration over several lines)
+        window := text[start..std.math.min(start + 300, text.len)];
+        k := window.index_of("proc"&)? orelse return null;
+        own := lines[line - 1]*[names.col_byte(lines[line - 1]*, col)..];
+        colon := own.index_of_scalar(':')? orelse own.len;
+        name = own[..colon].trim(" \t"&);
+        i = start + k + 4;
+    }
+    while i < text.len and text[i]* == '.' {
+        // proc.inline, proc.callconv(.C)
+        i += 1;
+        while i < text.len and ascii.is_ident(text[i]*) {
+            i += 1;
+        }
+        if i < text.len and text[i]* == '(' and text[i + 1..].trim_start(" "&).starts_with("."&) {
+            i = (matching_close(text, i)? orelse return null) + 1;
+        }
+    }
+    while i < text.len and (text[i]* == ' ' or text[i]* == '\t') {
+        i += 1;
+    }
+    if i >= text.len or text[i]* != '(' {
+        return null;
+    }
+    close := matching_close(text, i)? orelse return null;
+    params := try split_top(a, text[i + 1..close]);
+    ret: *str = ""&;
+    j := skip_spaces(text, close + 1);
+    if text[j..].starts_with("->"&) {
+        j = skip_spaces(text, j + 2);
+        k := j;
+        while k < text.len and text[k]* != '{' and text[k]* != ';' and text[k]* != '=' {
+            k += 1;
+        }
+        ret = text[j..k].trim(" \t\r\n"&);
+    }
+    return try signature(a, name, params, ret);
+};
+
+skip_spaces := proc(text: *str, at: usize) -> usize {
+    i := at;
+    while i < text.len and is_space(text[i]*) {
+        i += 1;
+    }
+    return i;
+};
+
+join_lines := proc(a: Allocator, lines: *[]*str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    for l: in lines, k: usize in 0.. {
+        if k > 0 {
+            try out mut&.append(a, '\n');
+        }
+        try out mut&.extend(a, l*);
+    }
+    return out.elems;
+};
+
+// `name(p1, p2) -> ret`, and where each parameter is in it.
+signature := proc(a: Allocator, name: *str, params: *[]*str, ret: *str) -> Result(AllocError, Signature) {
+    label: List(u8) = .{ };
+    spans: List((u32, u32)) = .{ };
+    try label mut&.extend(a, name);
+    try label mut&.append(a, '(');
+    for p: in params, k: usize in 0.. {
+        if k > 0 {
+            try label mut&.extend(a, ", "&);
+        }
+        at := utf16_len(label.elems);
+        try spans mut&.append(a, (at, at + utf16_len(p*)));
+        try label mut&.extend(a, p*);
+    }
+    try label mut&.append(a, ')');
+    if ret.len > 0 {
+        try label mut&.extend(a, " -> "&);
+        try label mut&.extend(a, ret);
+    }
+    return Signature{ .label = label.elems, .params = params, .spans = spans.elems };
+};
+
+// ------------------------------------------------------------------ quick fixes
+
+// An edit fixing an error: its title, and the text replacing [start, end).
+Fix := struct { title: *str, start: usize, end: usize, text: *str };
+
+// `'name' ...` at the start of a message: the name.
+quoted_name := proc(message: *str) -> ?*str {
+    if !message.starts_with("'"&) {
+        return null;
+    }
+    end := message[1..].index_of_scalar('\'')? orelse return null;
+    name := message[1..1 + end];
+    for b: in name {
+        if !ascii.is_ident(b*) {
+            return null;
+        }
+    }
+    return name if name.len > 0 else null;
+};
+
+// Edits fixing an error the compiler reported at `at` (an index in
+// `text`). Nox asks for addresses and dereferences to be written (`x&`,
+// `x mut&`, `p*`); these write them.
+quick_fixes := proc(a: Allocator, text: *str, message: *str, start: usize) -> Result(AllocError, *[]Fix) {
+    out: List(Fix) = .{ };
+    at := start;
+    msg := message;
+    if msg.index_of_scalar('\n')? => nl: {
+        msg = msg[..nl];
+    }
+    name := quoted_name(msg);
+    // 'x' is reached through a pointer ('*P'): dereference it first, `p*.x`
+    if name? => n: and msg[n.len + 2..].starts_with(" is reached through a pointer"&) {
+        // one `*` per pointer of the type: `('**P')` takes `**`
+        stars: List(u8) = .{ };
+        after := msg[n.len + 2 + " is reached through a pointer ('".len..];
+        while after.starts_with("*"&) {
+            try stars mut&.append(a, '*');
+            after = after[1..];
+            if after.starts_with("mut "&) {
+                after = after[4..];
+            }
+        }
+        dotted := try f".{n}".allocate(a);
+        limit := std.math.min(at + n.len + 2, text.len);
+        if text[..limit].last_index_of(dotted)? => dot: and dot + 2 >= at and stars.elems.len > 0 {
+            try out mut&.append(a, .{ .title = try f"Dereference: `{stars.elems}.{n}`".allocate(a), .start = dot, .end = dot, .text = stars.elems });
+        }
+        return out.elems;
+    }
+    // 'bump' takes a mutable pointer receiver; call it as `x mut&.bump(...)`
+    if name? => n: and msg[n.len + 2..].starts_with(" takes a "&) and msg.index_of("pointer receiver"&) != null {
+        mutable := msg[n.len + 2..].starts_with(" takes a mutable pointer receiver"&);
+        dotted := try f".{n}".allocate(a);
+        limit := std.math.min(at + n.len + 2, text.len);
+        if text[..limit].last_index_of(dotted)? => dot: {
+            if dot > 0 and text[dot - 1]* == '&' and mutable {
+                // `x&.bump()` -> `x mut&.bump()`
+                try out mut&.append(a, .{ .title = "Take a mutable address: `mut&`"&, .start = dot - 1, .end = dot - 1, .text = " mut"& });
+            } else if mutable {
+                try out mut&.append(a, .{ .title = "Take a mutable address: `mut&`"&, .start = dot, .end = dot, .text = " mut&"& });
+            } else {
+                try out mut&.append(a, .{ .title = "Take the address: `&`"&, .start = dot, .end = dot, .text = "&"& });
+            }
+        }
+        return out.elems;
+    }
+    // cannot convert value of type 'P' to '*P' (and '*mut P', '*P' to 'P', '*P' to '*mut P')
+    prefix := "cannot convert value of type '"&;
+    if msg.starts_with(prefix) and msg.ends_with("'"&) {
+        middle := msg[prefix.len..msg.len - 1];
+        split := middle.index_of("' to '"&)? orelse return out.elems;
+        have := middle[..split];
+        want := middle[split + "' to '".len..];
+        end: usize = 0;
+        if text[at..].starts_with("&"&) or text[at..].starts_with("mut&"&) {
+            // an address: reported at its `&`
+            end = at + text[at..].index_of_scalar('&')? + 1;
+            at = end - 5 if text[at]* == 'm' else end - 1;
+        } else {
+            end = postfix_end(text, at)? orelse return out.elems;
+        }
+        after := text[end..std.math.min(end + 40, text.len)].trim_start(" \t"&);
+        if after.len > 0 and ",);]}"&.index_of_scalar(after[0]*) == null and !after.starts_with("=>"&) and !after.starts_with(".."&) and !after.starts_with("//"&) {
+            return out.elems;                   // part of a larger expression: unclear where it goes
+        }
+        expr := text[at..end];
+        if want.eq(try f"*{have}".allocate(a)) {
+            try out mut&.append(a, .{ .title = try f"Take the address: `{expr}&`".allocate(a), .start = end, .end = end, .text = "&"& });
+        } else if want.eq(try f"*mut {have}".allocate(a)) {
+            try out mut&.append(a, .{ .title = try f"Take a mutable address: `{expr} mut&`".allocate(a), .start = end, .end = end, .text = " mut&"& });
+        } else if have.eq(try f"*{want}".allocate(a)) or have.eq(try f"*mut {want}".allocate(a)) {
+            if expr.ends_with(" mut&"&) {
+                try out mut&.append(a, .{ .title = "Remove the `mut&`"&, .start = end - 5, .end = end, .text = ""& });
+            } else if expr.ends_with("&"&) {
+                try out mut&.append(a, .{ .title = "Remove the `&`"&, .start = end - 1, .end = end, .text = ""& });
+            } else {
+                try out mut&.append(a, .{ .title = try f"Dereference: `{expr}*`".allocate(a), .start = end, .end = end, .text = "*"& });
+            }
+        } else if have.starts_with("*"&) and want.starts_with("*mut "&) and have[1..].eq(want[5..]) {
+            if expr.ends_with("&"&) and !expr.ends_with("mut&"&) {
+                try out mut&.append(a, .{ .title = "Take a mutable address: `mut&`"&, .start = end - 1, .end = end - 1, .text = " mut"& });
+            }
+        }
+        return out.elems;
+    }
+    // 'n' is declared but never used
+    if name? => n: and msg[n.len + 2..].starts_with(" is declared but never used"&) {
+        title := try f"Rename to `_{n}`".allocate(a);
+        if text[at..].starts_with(n) {
+            try out mut&.append(a, .{ .title = title, .start = at, .end = at, .text = "_"& });
+            return out.elems;
+        }
+        line_start := (text[..at].last_index_of_scalar('\n')? orelse return out.elems) + 1;
+        // the name just before the reported position (a declaration reported at its `:`)
+        before := trim_end(text[line_start..std.math.min(at + 1, text.len)]);
+        if before.ends_with(":"&) {
+            before = trim_end(before[..before.len - 1]);
+        }
+        if before.ends_with(n) and (before.len == n.len or !ascii.is_ident(before[before.len - n.len - 1]*)) {
+            k := line_start + before.len - n.len;
+            try out mut&.append(a, .{ .title = title, .start = k, .end = k, .text = "_"& });
+        }
+    }
+    return out.elems;
+};
+
+// ------------------------------------------------------------------ diagnostics
+
+// An error or warning of a document: 0-based line, UTF-16 column.
+Diag := struct { line: u32, col: u32, message: *str, notes: *[]*str, warning: bool };
+
+// The errors and warnings of a document, from the check of its text
+// (compiler/diagnose.nox, as `nox check`). An error of a file it imports
+// is shown on the first line, with its place; a warning there belongs to
+// that file.
+Document.diagnostics := proc(this: *mut Self, a: Allocator) -> Result(AllocError, *[]Diag) {
+    ide := try this.ide();
+    found := try ide.compiled();
+    lines := try names.split_lines(a, this*.text);
+    out: List(Diag) = .{ };
+    for pass: in 0..2 {
+        warning := pass == 0;
+        for d: in (found*.warnings if warning else found*.errors) {
+            if same_file(d*.file, ide*.an*.path) {
+                try out mut&.append(a, .{ .line = d*.pos.line - 1 if d*.pos.line > 0 else 0, .col = column(lines, d*.pos.line, d*.pos.col), .message = d*.text, .notes = d*.notes, .warning = warning });
+            } else if !warning {
+                try out mut&.append(a, .{ .line = 0, .col = 0, .message = try f"{d*.file}:{d*.pos.line}:{d*.pos.col}: {d*.text}".allocate(a), .notes = d*.notes, .warning = false });
+            }
+        }
+    }
+    return out.elems;
+};
+
+// The UTF-16 column of a 1-based (line, code point column).
+column := proc(lines: *[]*str, line: u32, col: u32) -> u32 {
+    if line == 0 or line > lines.len {
+        return 0;
+    }
+    text := lines[line - 1]*;
+    return utf16_len(text[..names.col_byte(text, col)]);
+};
+
+// ------------------------------------------------------------------ the server
+
+Document := struct {
+    uri: *str,
+    path: *str,
+    text: *str,
+    version: i64,
+    arena: *mut std.heap.ArenaAllocator,    // holds all of the above and the analysis
+    queries: ?*mut Ide = null,
+    due: ?i64 = null,                       // when to check it (monotonic nanoseconds)
+    checked: bool = false,                  // its diagnostics are published
+};
+
+Document.ide := proc(this: *mut Self) -> Result(AllocError, *mut Ide) {
+    if this*.queries? => q: {
+        return q;
+    }
+    q := try Ide.new(this*.arena.allocator(), this*.text, this*.path);
+    this*.queries = q;
+    return q;
+};
+
+Server := struct {
+    c: Allocator,                           // what lives as long as the server
+    docs: List(*mut Document) = .{ },
+    roots: List(*str) = .{ },
+    input: List(u8) = .{ },
+    ended: bool = false,                    // stdin is closed
+    running: bool = true,
+};
+
+// A request's answer: a result (JSON text), an error, or nothing (a notification).
+Reply := union { result: *str, error: (i64, *str), none: };
+
+// Serves until the editor says `exit` or closes stdin; the exit code.
+serve := proc() -> Result(AllocError, u8) {
+    if builtin.target.os == .windows {
+        _ = _setmode(0, 0x8000);            // _O_BINARY: `Content-Length` counts bytes
+        _ = _setmode(1, 0x8000);
+    }
+    server := Server{ .c = std.heap.allocator };
+    while server.running {
+        if (try server mut&.take())? => body: {
+            arena := std.heap.ArenaAllocator.new(server.c);
+            try server mut&.handle(arena mut&.allocator(), body);
+            arena mut&.drop();
+            server.c.free(body);
+            continue;
+        }
+        if server.ended {
+            break;
+        }
+        if server&.next_due()? => wait: {
+            if wait <= 0 or !input_ready(wait) {
+                try server mut&.check_due();
+                continue;
+            }
+        }
+        try server mut&.fill();
+    }
+    return 0;
+};
+
+extern _setmode: proc(fd: c.int, mode: c.int) -> c.int;            // Windows (the C runtime)
+
+// ---- transport
+
+// A whole message at the start of the input: its body (in `c`), taken out.
+Server.take := proc(this: *mut Self) -> Result(AllocError, ?*mut []u8) {
+    buf := this*.input.elems;
+    head_end := buf.index_of("\r\n\r\n"&)? orelse return null;
+    length: usize = 0;
+    lines := buf[..head_end].split("\r\n"&);
+    while lines mut&.next()? => line: {
+        colon := line.index_of_scalar(':')? orelse continue;
+        k := line[..colon].trim(" "&);
+        if k.len == "content-length".len and same_lower(k, "content-length"&) {
+            length = usize.parse(line[colon + 1..].trim(" \t"&)).ok orelse 0;
+        }
+    }
+    start := head_end + 4;
+    if buf.len < start + length {
+        return null;
+    }
+    body := try this*.c.dupe(buf[start..start + length]);
+    rest := buf.len - start - length;
+    std.mem.copy(this*.input.elems[..rest], buf[start + length..]);
+    this*.input mut&.truncate(rest);
+    return body;
+};
+
+same_lower := proc(x: *str, y: *str) -> bool {
+    for b: in x, k: usize in 0.. {
+        if lower(b*) != y[k]* {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Reads what stdin has (waiting for it); at its end, `ended`.
+Server.fill := proc(this: *mut Self) -> Result(AllocError) {
+    buffer: [65536]u8 = undefined;
+    switch std.os.read(0, buffer mut&[..]) {
+        .ok => n: do {
+            if n == 0 {
+                this*.ended = true;
+            }
+            try this*.input mut&.extend(this*.c, buffer&[..n]);
+        }
+        .err do { this*.ended = true }
+    }
+    return .ok;
+};
+
+// Sends a message (`{"jsonrpc": "2.0", ...}` around `inner`).
+Server.send := proc(this: *mut Self, a: Allocator, inner: *str) -> Result(AllocError) {
+    body := try f"\{\"jsonrpc\":\"2.0\",{inner}\}".allocate(a);
+    head := try f"Content-Length: {body.len}\r\n\r\n".allocate(a);
+    s := std.Stream.blocking();
+    _ = std.io.stdout.write_all(s, head);
+    _ = std.io.stdout.write_all(s, body);
+    return .ok;
+};
+
+Server.notify := proc(this: *mut Self, a: Allocator, method: *str, params: *str) -> Result(AllocError) {
+    j := Json{ .a = a };
+    try j mut&.field_str("method"&, method);
+    try j mut&.key("params"&);
+    try j mut&.raw(params);
+    return this.send(a, j.out.elems);
+};
+
+// Whether stdin has something to read within `ns` nanoseconds.
+input_ready := proc(ns: i64) -> bool {
+    ms := c.int.truncate(std.math.min(ns / 1_000_000 + 1, 60_000));
+    if builtin.target.os == .windows {
+        h := _get_osfhandle(0);
+        waited: c.int = 0;
+        while true {
+            avail: u32 = 0;
+            if PeekNamedPipe(h, null, 0, null, avail mut&, null) == 0 {
+                return true;                // not a pipe: a read will tell
+            }
+            if avail > 0 {
+                return true;
+            }
+            if waited >= ms {
+                return false;
+            }
+            Sleep(10);
+            waited += 10;
+        }
+        return false;
+    } else {
+        fds := [PollFd{ .fd = 0, .events = 1, .revents = 0 }];
+        return poll(fds mut&[0], 1, ms) != 0;
+    }
+};
+
+PollFd := struct.ordered { fd: c.int, events: i16, revents: i16 };
+extern poll: proc(fds: *mut PollFd, count: c.ulong, timeout: c.int) -> c.int;     // POSIX
+extern _get_osfhandle: proc(fd: c.int) -> isize;                                 // Windows
+extern "kernel32" PeekNamedPipe: proc.callconv(.winapi)(pipe: isize, buffer: ?[*mut]u8, size: u32, read: ?*mut u32, avail: ?*mut u32, left: ?*mut u32) -> i32;
+extern "kernel32" Sleep: proc.callconv(.winapi)(ms: u32);
+
+now := proc() -> i64 {
+    return std.Stream.blocking().now(.monotonic);
+};
+
+// ---- the main loop
+
+// Nanoseconds until the next document check is due.
+Server.next_due := proc(this: *Self) -> ?i64 {
+    first: ?i64 = null;
+    for d: in this*.docs.elems {
+        if d**.due? => when: and (first == null or when < first?) {
+            first = when;
+        }
+    }
+    t := first? orelse return null;
+    return t - now();
+};
+
+Server.handle := proc(this: *mut Self, a: Allocator, body: *str) -> Result(AllocError) {
+    parsed := json.parse_value(a, body).ok orelse return .ok;
+    msg := parsed.value;
+    method := text_of(msg.get("method"&))? orelse return .ok;     // a response to us: nothing asked for one
+    params := msg.get("params"&);
+    id := msg.get("id"&);
+    if method.eq("$/cancelRequest"&) {
+        return .ok;                         // answered in order: it has been answered already
+    }
+    reply := try this.dispatch(a, method, params);
+    mid := id? orelse return .ok;
+    j := Json{ .a = a };
+    try j mut&.key("id"&);
+    try j mut&.value(mid);
+    switch reply {
+        .result => text: do {
+            try j mut&.key("result"&);
+            try j mut&.raw(text);
+        }
+        .error => e: do {
+            try j mut&.key("error"&);
+            try j mut&.open('{');
+            try j mut&.field_int("code"&, e.0);
+            try j mut&.field_str("message"&, e.1);
+            try j mut&.close('}');
+        }
+        .none do {
+            try j mut&.key("result"&);
+            try j mut&.raw("null"&);
+        }
+    }
+    try this.send(a, j.out.elems);
+    return .ok;
+};
+
+Server.dispatch := proc(this: *mut Self, a: Allocator, method: *str, params: ?Value) -> Result(AllocError, Reply) {
+    if method.eq("initialize"&) { return try this.on_initialize(a, params) }
+    if method.eq("initialized"&) or method.eq("workspace/didChangeConfiguration"&) or method.eq("workspace/didChangeWatchedFiles"&) {
+        return .none;
+    }
+    if method.eq("shutdown"&) { return .{ .result = "null"& } }
+    if method.eq("exit"&) {
+        this*.running = false;
+        return .none;
+    }
+    if method.eq("textDocument/didOpen"&) { return try this.on_did_open(a, params) }
+    if method.eq("textDocument/didChange"&) { return try this.on_did_change(a, params) }
+    if method.eq("textDocument/didSave"&) { return try this.on_did_save(params) }
+    if method.eq("textDocument/didClose"&) { return try this.on_did_close(a, params) }
+    if method.eq("textDocument/semanticTokens/full"&) { return try this.on_semantic_tokens(a, params) }
+    if method.eq("textDocument/definition"&) { return try this.on_definition(a, params) }
+    if method.eq("textDocument/references"&) { return try this.on_references(a, params, false) }
+    if method.eq("textDocument/documentHighlight"&) { return try this.on_references(a, params, true) }
+    if method.eq("textDocument/hover"&) { return try this.on_hover(a, params) }
+    if method.eq("textDocument/documentSymbol"&) { return try this.on_document_symbol(a, params) }
+    if method.eq("textDocument/completion"&) { return try this.on_completion(a, params) }
+    if method.eq("textDocument/prepareRename"&) { return try this.on_rename(a, params, true) }
+    if method.eq("textDocument/rename"&) { return try this.on_rename(a, params, false) }
+    if method.eq("textDocument/formatting"&) { return try this.on_formatting(a, params) }
+    if method.eq("textDocument/signatureHelp"&) { return try this.on_signature_help(a, params) }
+    if method.eq("textDocument/codeAction"&) { return try this.on_code_action(a, params) }
+    if method.eq("workspace/symbol"&) { return try this.on_workspace_symbol(a, params) }
+    if method.eq("textDocument/prepareCallHierarchy"&) { return try this.on_prepare_call_hierarchy(a, params) }
+    if method.eq("callHierarchy/incomingCalls"&) { return try this.on_incoming_calls(a, params) }
+    if method.eq("callHierarchy/outgoingCalls"&) { return try this.on_outgoing_calls(a, params) }
+    if method.eq("textDocument/codeLens"&) { return try this.on_code_lens(a, params) }
+    return Reply{ .error = (-32601, try f"unsupported: {method}".allocate(a)) };
+};
+
+// ---- lifecycle
+
+Server.on_initialize := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    if member(params, "workspaceFolders"&)? => folders: and folders.array => list: {
+        for f: in list {
+            if text_of(f*.get("uri"&))? => uri: {
+                try this*.roots mut&.append(this*.c, try uri_to_path(this*.c, uri));
+            }
+        }
+    }
+    if this*.roots.elems.len == 0 {
+        if text_of(member(params, "rootUri"&))? => uri: {
+            try this*.roots mut&.append(this*.c, try uri_to_path(this*.c, uri));
+        }
+    }
+    j := Json{ .a = a };
+    try j mut&.open('{');
+    try j mut&.key("capabilities"&);
+    try j mut&.open('{');
+    try j mut&.key("textDocumentSync"&);
+    try j mut&.raw("{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":false}}"&);
+    j.comma = true;
+    try j mut&.key("semanticTokensProvider"&);
+    try j mut&.open('{');
+    try j mut&.key("legend"&);
+    try j mut&.open('{');
+    try j mut&.key("tokenTypes"&);
+    try j mut&.open('[');
+    for t: in TOKEN_TYPES& {
+        try j mut&.str(t*);
+    }
+    try j mut&.close(']');
+    try j mut&.key("tokenModifiers"&);
+    try j mut&.open('[');
+    for t: in TOKEN_MODIFIERS& {
+        try j mut&.str(t*);
+    }
+    try j mut&.close(']');
+    try j mut&.close('}');
+    try j mut&.key("full"&);
+    try j mut&.boolean(true);
+    try j mut&.close('}');
+    for p: in ["definitionProvider"&, "referencesProvider"&, "documentHighlightProvider"&, "hoverProvider"&, "documentSymbolProvider"&, "documentFormattingProvider"&, "workspaceSymbolProvider"&, "callHierarchyProvider"&] {
+        try j mut&.key(p);
+        try j mut&.boolean(true);
+    }
+    try j mut&.key("completionProvider"&);
+    try j mut&.raw("{\"triggerCharacters\":[\".\"]}"&);
+    j.comma = true;
+    try j mut&.key("renameProvider"&);
+    try j mut&.raw("{\"prepareProvider\":true}"&);
+    j.comma = true;
+    try j mut&.key("signatureHelpProvider"&);
+    try j mut&.raw("{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\",\"]}"&);
+    j.comma = true;
+    try j mut&.key("codeActionProvider"&);
+    try j mut&.raw("{\"codeActionKinds\":[\"quickfix\"]}"&);
+    j.comma = true;
+    try j mut&.key("codeLensProvider"&);
+    try j mut&.raw("{\"resolveProvider\":false}"&);
+    j.comma = true;
+    try j mut&.close('}');
+    try j mut&.key("serverInfo"&);
+    try j mut&.raw("{\"name\":\"nox lsp\"}"&);
+    j.comma = true;
+    try j mut&.close('}');
+    return Reply{ .result = j.out.elems };
+};
+
+// ---- documents
+
+Server.find := proc(this: *Self, uri: *str) -> ?usize {
+    for d: in this*.docs.elems, k: usize in 0.. {
+        if d**.uri.eq(uri) {
+            return k;
+        }
+    }
+    return null;
+};
+
+// A new version of a document (its memory: an arena of its own).
+Server.document := proc(this: *mut Self, uri: *str, text: *str, version: i64) -> Result(AllocError, *mut Document) {
+    c := this*.c;
+    arena := try c.create(std.heap.ArenaAllocator);
+    arena* = std.heap.ArenaAllocator.new(c);
+    a := arena.allocator();
+    d := try a.create(Document);
+    d* = .{ .uri = try a.dupe(uri), .path = try uri_to_path(a, uri), .text = try a.dupe(text), .version = version, .arena = arena };
+    return d;
+};
+
+Server.drop_document := proc(this: *mut Self, d: *mut Document) {
+    arena := d*.arena;
+    arena.drop();
+    this*.c.destroy(arena);
+};
+
+// Puts a document in place of the one with its URI.
+Server.replace := proc(this: *mut Self, d: *mut Document) -> Result(AllocError) {
+    if this.find(d*.uri)? => k: {
+        old := this*.docs.elems[k]*;
+        this*.docs.elems[k]* = d;
+        this.drop_document(old);
+    } else {
+        try this*.docs mut&.append(this*.c, d);
+    }
+    return .ok;
+};
+
+Server.on_did_open := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    td := member(params, "textDocument"&);
+    uri := text_of(member(td, "uri"&))? orelse return .none;
+    d := try this.document(uri, text_of(member(td, "text"&))? orelse ""&, int_of(member(td, "version"&))? orelse 0);
+    d*.due = now();
+    try this.replace(d);
+    return .none;
+};
+
+Server.on_did_change := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    td := member(params, "textDocument"&);
+    uri := text_of(member(td, "uri"&))? orelse return .none;
+    k := this.find(uri)? orelse return .none;
+    old := this*.docs.elems[k]*;
+    listed := member(params, "contentChanges"&)? orelse return .none;
+    changes := listed.array orelse return .none;
+    text := old*.text;
+    for ch: in changes {
+        new := text_of(ch*.get("text"&))? orelse continue;
+        if ch*.get("range"&)? => r: {
+            start := member(r, "start"&);
+            end := member(r, "end"&);
+            x := offset_of(text, u32_of(member(start, "line"&)), u32_of(member(start, "character"&)));
+            y := offset_of(text, u32_of(member(end, "line"&)), u32_of(member(end, "character"&)));
+            text = try f"{text[..x]}{new}{text[std.math.max(x, y)..]}".allocate(a);
+        } else {
+            text = new;
+        }
+    }
+    d := try this.document(uri, text, int_of(member(td, "version"&))? orelse old*.version + 1);
+    d*.due = now() + DIAGNOSTICS_DELAY;
+    try this.replace(d);
+    return .none;
+};
+
+Server.on_did_save := proc(this: *mut Self, params: ?Value) -> Result(AllocError, Reply) {
+    uri := text_of(member(member(params, "textDocument"&), "uri"&))? orelse return .none;
+    if this.find(uri)? => k: {
+        d := this*.docs.elems[k]*;
+        if !d*.checked {
+            d*.due = now();
+        }
+    }
+    return .none;
+};
+
+Server.on_did_close := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    uri := text_of(member(member(params, "textDocument"&), "uri"&))? orelse return .none;
+    if this.find(uri)? => k: {
+        d := this*.docs.elems[k]*;
+        _ = this*.docs mut&.remove(k);
+        this.drop_document(d);
+    }
+    j := Json{ .a = a };
+    try j mut&.open('{');
+    try j mut&.field_str("uri"&, uri);
+    try j mut&.key("diagnostics"&);
+    try j mut&.raw("[]"&);
+    j.comma = true;
+    try j mut&.close('}');
+    try this.notify(a, "textDocument/publishDiagnostics"&, j.out.elems);
+    return .none;
+};
+
+// Checks the documents whose check is due, publishing their diagnostics.
+Server.check_due := proc(this: *mut Self) -> Result(AllocError) {
+    t := now();
+    for d: in this*.docs.elems {
+        if d**.due? => when: and when <= t {
+            d**.due = null;
+            if !d**.checked {
+                arena := std.heap.ArenaAllocator.new(this*.c);
+                try this.publish(arena mut&.allocator(), d*);
+                arena mut&.drop();
+                d**.checked = true;
+            }
+        }
+    }
+    return .ok;
+};
+
+Server.publish := proc(this: *mut Self, a: Allocator, doc: *mut Document) -> Result(AllocError) {
+    found := try doc.diagnostics(a);
+    lines := try names.split_lines(a, doc*.text);
+    j := Json{ .a = a };
+    try j mut&.open('{');
+    try j mut&.field_str("uri"&, doc*.uri);
+    try j mut&.field_int("version"&, doc*.version);
+    try j mut&.key("diagnostics"&);
+    try j mut&.open('[');
+    for e: in found {
+        ln := std.math.min(e*.line, u32.truncate(std.math.max(lines.len, 1) - 1));
+        text := lines[ln]* if lines.len > 0 else ""&;
+        col := e*.col;
+        idx := offset_of(text, 0, col);
+        // a declaration reported at its `:`: its name
+        if idx < text.len and text[idx]* == ':' {
+            if word_before(trim_end(text[..idx]))? => w: {
+                name := trim_end(text[..idx])[w..];
+                if e*.message.index_of(try f"'{name}'".allocate(a)) != null {
+                    idx = w;
+                    col = utf16_len(text[..idx]);
+                }
+            }
+        }
+        end := col;
+        k := idx;
+        while k < text.len and ascii.is_ident(text[k]*) {
+            k += 1;
+        }
+        if k > idx {
+            end = col + utf16_len(text[idx..k]);
+        } else if idx < text.len {
+            end = col + 1;
+        } else {
+            col = 0;                        // at the end of a line: the whole line
+            end = utf16_len(text);
+        }
+        message: List(u8) = .{ };
+        try message mut&.extend(a, e*.message);
+        for n: in e*.notes {
+            try message mut&.extend(a, try f"\nnote: {n*}".allocate(a));
+        }
+        try j mut&.open('{');
+        try j mut&.key("range"&);
+        try j mut&.range(ln, col, ln, end);
+        try j mut&.field_str("message"&, message.elems);
+        try j mut&.field_str("source"&, "nox"&);
+        try j mut&.field_int("severity"&, 2 if e*.warning else 1);
+        try j mut&.close('}');
+    }
+    try j mut&.close(']');
+    try j mut&.close('}');
+    try this.notify(a, "textDocument/publishDiagnostics"&, j.out.elems);
+    return .ok;
+};
+
+// The document a request is about: the open one, else the file on disk
+// (for this request only).
+Server.doc := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, ?*mut Document) {
+    uri := text_of(member(member(params, "textDocument"&), "uri"&))? orelse return null;
+    if this.find(uri)? => k: {
+        return this*.docs.elems[k]*;
+    }
+    path := try uri_to_path(a, uri);
+    return try this.closed(a, path);
+};
+
+// A file that isn't open, read from the disk, analyzed in `a`.
+Server.closed := proc(this: *mut Self, a: Allocator, path: *str) -> Result(AllocError, *mut Document) {
+    arena := try a.create(std.heap.ArenaAllocator);
+    arena* = std.heap.ArenaAllocator.new(a);
+    d := try a.create(Document);
+    d* = .{ .uri = try path_to_uri(a, path), .path = path, .text = try this.read_file(a, path), .version = 0, .arena = arena };
+    return d;
+};
+
+// A file's text: the open document's when it is open, else the disk's.
+Server.read_file := proc(this: *mut Self, a: Allocator, path: *str) -> Result(AllocError, *str) {
+    for d: in this*.docs.elems {
+        if same_file(d**.path, path) {
+            return d**.text;
+        }
+    }
+    switch std.fs.read_file(std.Stream.blocking(), a, path) {
+        .ok => t: do { return t }
+        .err => e: do {
+            if e.alloc => failure: {
+                return failure;
+            }
+            return ""&;
+        }
+    }
+};
+
+// The queries on a file, open or not.
+Server.ide_for := proc(this: *mut Self, a: Allocator, path: *str) -> Result(AllocError, *mut Ide) {
+    for d: in this*.docs.elems {
+        if same_file(d**.path, path) {
+            return try d*.ide();
+        }
+    }
+    return try (try this.closed(a, path)).ide();
+};
+
+pos_of := proc(params: ?Value) -> (u32, u32) {
+    p := member(params, "position"&);
+    return (u32_of(member(p, "line"&)), u32_of(member(p, "character"&)));
+};
+
+// ---- the queries of compiler/ide.nox
+
+Server.on_semantic_tokens := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    doc := (try this.doc(a, params))? orelse return .{ .result = "null"& };
+    q := try doc.ide();
+    j := Json{ .a = a };
+    try j mut&.open('{');
+    try j mut&.key("data"&);
+    try j mut&.open('[');
+    pl: u32 = 0;
+    pc: u32 = 0;
+    for t: in try q*.an.semantic_tokens() {
+        kind: ?usize = null;
+        for name: in TOKEN_TYPES&, k: usize in 0.. {
+            if name*.eq(t*.kind) {
+                kind = k;
+            }
+        }
+        index := kind? orelse continue;
+        bits: i64 = 0;
+        if t*.declaration { bits |= 1 }
+        if t*.library { bits |= 2 }
+        if t*.readonly { bits |= 4 }
+        try j mut&.int(i64.from(t*.line - pl));
+        try j mut&.int(i64.from(t*.col - pc if t*.line == pl else t*.col));
+        try j mut&.int(i64.from(t*.len));
+        try j mut&.int(i64.from(index));
+        try j mut&.int(bits);
+        pl = t*.line;
+        pc = t*.col;
+    }
+    try j mut&.close(']');
+    try j mut&.close('}');
+    return Reply{ .result = j.out.elems };
+};
+
+Server.on_definition := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    doc := (try this.doc(a, params))? orelse return .{ .result = "null"& };
+    at := pos_of(params);
+    loc := (try (try doc.ide()).definition(at.0, at.1))? orelse return .{ .result = "null"& };
+    j := Json{ .a = a };
+    try j mut&.location(loc);
+    return Reply{ .result = j.out.elems };
+};
+
+Server.on_references := proc(this: *mut Self, a: Allocator, params: ?Value, highlight: bool) -> Result(AllocError, Reply) {
+    doc := (try this.doc(a, params))? orelse return .{ .result = "[]"& };
+    at := pos_of(params);
+    j := Json{ .a = a };
+    try j mut&.open('[');
+    for l: in try (try doc.ide()).references(at.0, at.1) {
+        if highlight {
+            if same_file(l*.file, doc*.path) {
+                try j mut&.open('{');
+                try j mut&.key("range"&);
+                try j mut&.range(l*.line, l*.col, l*.line, l*.col + l*.len);
+                try j mut&.close('}');
+            }
+        } else {
+            try j mut&.location(l*);
+        }
+    }
+    try j mut&.close(']');
+    return Reply{ .result = j.out.elems };
+};
+
+Server.on_hover := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    doc := (try this.doc(a, params))? orelse return .{ .result = "null"& };
+    at := pos_of(params);
+    text := (try (try doc.ide()).hover(at.0, at.1))? orelse return .{ .result = "null"& };
+    j := Json{ .a = a };
+    try j mut&.open('{');
+    try j mut&.key("contents"&);
+    try j mut&.open('{');
+    try j mut&.field_str("kind"&, "markdown"&);
+    try j mut&.field_str("value"&, text);
+    try j mut&.close('}');
+    try j mut&.close('}');
+    return Reply{ .result = j.out.elems };
+};
+
+Server.on_document_symbol := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    doc := (try this.doc(a, params))? orelse return .{ .result = "[]"& };
+    q := try doc.ide();
+    j := Json{ .a = a };
+    try j mut&.open('[');
+    for s: in try q.symbols() {
+        try write_symbol(j mut&, q*.lines, s);
+    }
+    try j mut&.close(']');
+    return Reply{ .result = j.out.elems };
+};
+
+write_symbol := proc(j: *mut Json, lines: *[]*str, s: *ide_mod.Symbol) -> Result(AllocError) {
+    end := std.math.min(s*.end, u32.truncate(std.math.max(lines.len, 1) - 1));
+    try j.open('{');
+    try j.field_str("name"&, s*.name);
+    try j.field_int("kind"&, symbol_kind(s*.kind));
+    try j.key("range"&);
+    try j.range(s*.line, 0, end, utf16_len(lines[end]*) if lines.len > 0 else 0);
+    try j.key("selectionRange"&);
+    try j.range(s*.line, s*.col, s*.line, s*.col + s*.len);
+    try j.key("children"&);
+    try j.open('[');
+    for child: in s*.children {
+        try write_symbol(j, lines, child);
+    }
+    try j.close(']');
+    try j.close('}');
+    return .ok;
+};
+
+Server.on_completion := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    doc := (try this.doc(a, params))? orelse return .{ .result = "[]"& };
+    at := pos_of(params);
+    j := Json{ .a = a };
+    try j mut&.open('[');
+    for item: in try (try doc.ide()).complete(at.0, at.1) {
+        try j mut&.open('{');
+        try j mut&.field_str("label"&, item*.label);
+        try j mut&.field_int("kind"&, completion_kind(item*.kind));
+        if item*.detail? => detail: and detail.len > 0 {
+            try j mut&.field_str("detail"&, detail);
+        }
+        try j mut&.close('}');
+    }
+    try j mut&.close(']');
+    return Reply{ .result = j.out.elems };
+};
+
+Server.on_rename := proc(this: *mut Self, a: Allocator, params: ?Value, prepare: bool) -> Result(AllocError, Reply) {
+    doc := (try this.doc(a, params))? orelse return .{ .result = "null"& };
+    at := pos_of(params);
+    new := "x"& if prepare else text_of(member(params, "newName"&))? orelse ""&;
+    edits: *[]Loc = []&;
+    switch try (try doc.ide()).rename(at.0, at.1, new) {
+        .error => why: do { return Reply{ .error = (-32803, why) } }
+        .edits => list: do { edits = list }
+    }
+    j := Json{ .a = a };
+    if prepare {
+        for l: in edits {
+            if same_file(l*.file, doc*.path) and l*.line == at.0 and l*.col <= at.1 and at.1 <= l*.col + l*.len {
+                try j mut&.range(at.0, l*.col, at.0, l*.col + l*.len);
+                return Reply{ .result = j.out.elems };
+            }
+        }
+        return .{ .result = "null"& };
+    }
+    // {"changes": {uri: [edits]}} (one file: renames stay in the file)
+    try j mut&.open('{');
+    try j mut&.key("changes"&);
+    try j mut&.open('{');
+    if edits.len > 0 {
+        try j mut&.key(try path_to_uri(a, edits[0]*.file));
+        try j mut&.open('[');
+        for l: in edits {
+            try j mut&.open('{');
+            try j mut&.key("range"&);
+            try j mut&.range(l*.line, l*.col, l*.line, l*.col + l*.len);
+            try j mut&.field_str("newText"&, new);
+            try j mut&.close('}');
+        }
+        try j mut&.close(']');
+    }
+    try j mut&.close('}');
+    try j mut&.close('}');
+    return Reply{ .result = j.out.elems };
+};
+
+Server.on_formatting := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    doc := (try this.doc(a, params))? orelse return .{ .result = "[]"& };
+    out: *str = ""&;
+    switch fmt.format(a, doc*.text) {
+        .ok => f: do { out = f.text }
+        .err => e: do {
+            if e.alloc => failure: {
+                return failure;
+            }
+            return .{ .result = "[]"& };    // a syntax error: left as it is
+        }
+    }
+    if out.eq(doc*.text) {
+        return .{ .result = "[]"& };
+    }
+    end := position_of(doc*.text, doc*.text.len);
+    j := Json{ .a = a };
+    try j mut&.open('[');
+    try j mut&.open('{');
+    try j mut&.key("range"&);
+    try j mut&.range(0, 0, end.0, end.1);
+    try j mut&.field_str("newText"&, out);
+    try j mut&.close('}');
+    try j mut&.close(']');
+    return Reply{ .result = j.out.elems };
+};
+
+// ---- signature help
+
+Server.on_signature_help := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    doc := (try this.doc(a, params))? orelse return .{ .result = "null"& };
+    text := doc*.text;
+    at := pos_of(params);
+    here := offset_of(text, at.0, at.1);
+    // from the top-level declaration the cursor is in
+    start := here;
+    while start > 0 {
+        if text[..start - 1].last_index_of_scalar('\n')? => nl: {
+            start = nl + 1;
+        } else {
+            start = 0;
+        }
+        if start < text.len and ascii.is_ident_start(text[start]*) {
+            break;
+        }
+    }
+    stack := try scan_brackets(a, text, start, here);
+    if stack.len == 0 or stack[stack.len - 1]*.bracket != '(' {
+        return .{ .result = "null"& };
+    }
+    open := stack[stack.len - 1]*;
+    before := trim_end(text[..open.at]);
+    w := word_before(before)? orelse return .{ .result = "null"& };
+    word := before[w..];
+    for kw: in ["if"&, "while"&, "for"&, "switch"&, "return"&, "proc"&, "callconv"&, "and"&, "or"&] {
+        if word.eq(kw) {
+            return .{ .result = "null"& };
+        }
+    }
+    q := try doc.ide();
+    name_at := position_of(text, w);
+    loc := (try q.definition(name_at.0, name_at.1))? orelse return .{ .result = "null"& };
+    lines := try q.source_lines(loc.file);
+    line := loc.line + 1;
+    col: u32 = 1;
+    if line <= lines.len {
+        col = names.byte_col(lines[line - 1]*, offset_of(lines[line - 1]*, 0, loc.col));
+    }
+    sig := (try proc_signature(a, lines, line, col))? orelse return .{ .result = "null"& };
+    shown := sig.params;
+    if w > 0 and text[w - 1]* == '.' and sig.params.len > 0 and try is_value_receiver(q, text, w - 1, sig.params[0]*) {
+        // the receiver dropped from the label
+        shown = sig.params[1..];
+        paren := sig.label.index_of_scalar('(')?;
+        rest := sig.label[sig.label.last_index_of_scalar(')')? + 1..];
+        ret := rest[" -> ".len..] if rest.starts_with(" -> "&) else ""&;
+        sig = try signature(a, sig.label[..paren], shown, ret);
+    }
+    decl := lines[line - 1]*.trim(" \t\r"&) if line > 0 and line <= lines.len else ""&;
+    docs := try ide_mod.docs_above(a, lines, line, decl);
+    j := Json{ .a = a };
+    try j mut&.open('{');
+    try j mut&.key("signatures"&);
+    try j mut&.open('[');
+    try j mut&.open('{');
+    try j mut&.field_str("label"&, sig.label);
+    try j mut&.key("parameters"&);
+    try j mut&.open('[');
+    for span: in sig.spans {
+        try j mut&.open('{');
+        try j mut&.key("label"&);
+        try j mut&.open('[');
+        try j mut&.int(i64.from(span*.0));
+        try j mut&.int(i64.from(span*.1));
+        try j mut&.close(']');
+        try j mut&.close('}');
+    }
+    try j mut&.close(']');
+    if docs.len > 0 {
+        try j mut&.key("documentation"&);
+        try j mut&.open('{');
+        try j mut&.field_str("kind"&, "markdown"&);
+        try j mut&.field_str("value"&, try join_lines(a, docs));
+        try j mut&.close('}');
+    }
+    try j mut&.close('}');
+    try j mut&.close(']');
+    try j mut&.field_int("activeSignature"&, 0);
+    last := i64.from(shown.len) - 1;
+    try j mut&.field_int("activeParameter"&, std.math.min(i64.from(open.commas), std.math.max(last, 0)));
+    try j mut&.close('}');
+    return Reply{ .result = j.out.elems };
+};
+
+// Whether what comes before `.name(` is a value (so the first parameter
+// is the receiver: `p.get()`), rather than a type or a namespace
+// (`Point.get(p)`, `std.mem.copy(...)`).
+is_value_receiver := proc(q: *mut Ide, text: *str, dot: usize, first_param: *str) -> Result(AllocError, bool) {
+    prev := trim_end(text[..dot]);
+    if prev.len == 0 {
+        return false;
+    }
+    last := prev[prev.len - 1]*;
+    if last == '&' or last == '*' or last == '?' or last == ']' {
+        return true;
+    }
+    if word_before(prev)? => w: {
+        at := position_of(text, w);
+        found := q.at(at.0, at.1);
+        if found.0? => e: {
+            return e*.kind.is_value() or e.is_constant();
+        }
+        word := prev[w..];
+        upper := true;
+        for b: in word {
+            upper = upper and !(b* >= 'a' and b* <= 'z');
+        }
+        return word[0]* >= 'a' and word[0]* <= 'z' and !upper and has_word(first_param, "Self"&);
+    }
+    return has_word(first_param, "Self"&);     // `f(x).g(`, `List(i32).init(`
+};
+
+// Whether `word` appears in `text` as a whole word.
+has_word := proc(text: *str, word: *str) -> bool {
+    k: usize = 0;
+    while k + word.len <= text.len {
+        if text[k..k + word.len].eq(word) and (k == 0 or !ascii.is_ident(text[k - 1]*)) and (k + word.len == text.len or !ascii.is_ident(text[k + word.len]*)) {
+            return true;
+        }
+        k += 1;
+    }
+    return false;
+};
+
+// ---- quick fixes
+
+Server.on_code_action := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    doc := (try this.doc(a, params))? orelse return .{ .result = "[]"& };
+    text := doc*.text;
+    j := Json{ .a = a };
+    try j mut&.open('[');
+    diagnostics := member(member(params, "context"&), "diagnostics"&);
+    if diagnostics? => list: and list.array => items: {
+        for d: in items {
+            if text_of(d*.get("source"&))? => source: and !source.eq("nox"&) and !source.eq("noxc"&) {
+                continue;
+            }
+            message := text_of(d*.get("message"&))? orelse continue;
+            start := member(member(d*, "range"&), "start"&);
+            at := offset_of(text, u32_of(member(start, "line"&)), u32_of(member(start, "character"&)));
+            for fix: in try quick_fixes(a, text, message, at) {
+                s := position_of(text, fix*.start);
+                e := position_of(text, fix*.end);
+                try j mut&.open('{');
+                try j mut&.field_str("title"&, fix*.title);
+                try j mut&.field_str("kind"&, "quickfix"&);
+                try j mut&.key("diagnostics"&);
+                try j mut&.open('[');
+                try j mut&.value(d*);
+                try j mut&.close(']');
+                try j mut&.key("isPreferred"&);
+                try j mut&.boolean(true);
+                try j mut&.key("edit"&);
+                try j mut&.open('{');
+                try j mut&.key("changes"&);
+                try j mut&.open('{');
+                try j mut&.key(doc*.uri);
+                try j mut&.open('[');
+                try j mut&.open('{');
+                try j mut&.key("range"&);
+                try j mut&.range(s.0, s.1, e.0, e.1);
+                try j mut&.field_str("newText"&, fix*.text);
+                try j mut&.close('}');
+                try j mut&.close(']');
+                try j mut&.close('}');
+                try j mut&.close('}');
+                try j mut&.close('}');
+            }
+        }
+    }
+    try j mut&.close(']');
+    return Reply{ .result = j.out.elems };
+};
+
+// ---- workspace symbols
+
+// The .nox files of the workspace folders, and the open ones.
+Server.workspace_files := proc(this: *mut Self, a: Allocator) -> Result(AllocError, *[]*str) {
+    out: List(*str) = .{ };
+    for d: in this*.docs.elems {
+        try add_file(a, out mut&, d**.path);
+    }
+    roots: List(*str) = .{ };
+    try roots mut&.extend(a, this*.roots.elems);
+    if roots.elems.len == 0 {
+        for d: in this*.docs.elems {
+            if std.path.parent(d**.path)? => dir: {
+                try roots mut&.append(a, dir);
+            }
+        }
+    }
+    for root: in roots.elems {
+        try walk_nox(a, root*, out mut&, 0);
+    }
+    return out.elems;
+};
+
+add_file := proc(a: Allocator, out: *mut List(*str), path: *str) -> Result(AllocError) {
+    for p: in out*.elems {
+        if same_file(p*, path) {
+            return .ok;
+        }
+    }
+    try out.append(a, path);
+    return .ok;
+};
+
+// The .nox files under `dir` (not in hidden folders, node_modules or
+// __pycache__), up to 5000.
+walk_nox := proc(a: Allocator, dir: *str, out: *mut List(*str), depth: u32) -> Result(AllocError) {
+    if depth > 30 or out*.elems.len > 5000 {
+        return .ok;
+    }
+    s := std.Stream.blocking();
+    d := std.fs.Dir.open(s, dir).ok orelse return .ok;
+    defer d mut&.close(s);
+    subdirs: List(*str) = .{ };
+    while (d mut&.next(s)).ok? => entry: {
+        name := entry.name;
+        if name.starts_with("."&) or name.eq("node_modules"&) or name.eq("__pycache__"&) {
+            continue;
+        }
+        path := try std.path.join(a, [dir, name]&[..]);
+        if entry.kind == .directory {
+            try subdirs mut&.append(a, path);
+        } else if name.ends_with(".nox"&) {
+            try add_file(a, out, path);
+        }
+    }
+    for sub: in subdirs.elems {
+        try walk_nox(a, sub*, out, depth + 1);
+    }
+    return .ok;
+};
+
+// The syntax tree of a text (its lines that don't parse set aside).
+tree_of := proc(a: Allocator, text: *str) -> Result(AllocError, *[]A.Node) {
+    switch parser.parse(a, text) {
+        .ok => tree: do { return tree }
+        .err => e: do {
+            if e.alloc => failure: {
+                return failure;
+            }
+            return try names.parse_leniently(a, text);
+        }
+    }
+};
+
+// A declaration of a module body, the namespaces it is in, and its kind
+// (an LSP SymbolKind).
+Declared := struct { decl: *A.Decl, pos: A.Pos, container: *str, kind: i64 };
+
+// The declarations of a module body: top level, namespace members, `with` blocks.
+declarations := proc(a: Allocator, body: *[]A.Node, container: *str, out: *mut List(Declared)) -> Result(AllocError) {
+    for s: in body {
+        if s*.kind.with => w: {
+            if w*.body.kind.block => b: {
+                try declarations(a, b*.stmts, container, out);
+            }
+            continue;
+        }
+        d := s*.kind.decl orelse continue;
+        title := try decl_title(a, d);
+        kind: i64 = 14 if title.len > 0 and title[0]* >= 'A' and title[0]* <= 'Z' else 13;
+        if decl_proc(d) != null {
+            kind = 6 if d*.target.kind == .member else 12;
+        } else if d*.value? => v: {
+            if v.kind == .struct_type {
+                kind = 23;
+            } else if v.kind == .union_type {
+                kind = 10;
+            } else if v.kind == .namespace_lit {
+                kind = 3;
+            } else if names.is_import(v) {
+                continue;
+            }
+        }
+        try out.append(a, .{ .decl = d, .pos = s*.pos, .container = container, .kind = kind });
+        if d*.value? => v: and v.kind.namespace_lit => ns: {
+            inner := try f"{container}.{title}".allocate(a) if container.len > 0 else title;
+            try declarations(a, ns*.body, inner, out);
+        }
+    }
+    return .ok;
+};
+
+// Are the characters of `query` in `name`, in order (ignoring case)?
+fuzzy := proc(query: *str, name: *str) -> bool {
+    i: usize = 0;
+    for b: in name {
+        if i < query.len and lower(b*) == lower(query[i]*) {
+            i += 1;
+        }
+    }
+    return i == query.len;
+};
+
+Server.on_workspace_symbol := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    query := text_of(member(params, "query"&))? orelse ""&;
+    j := Json{ .a = a };
+    try j mut&.open('[');
+    count: usize = 0;
+    for path: in try this.workspace_files(a) {
+        text := try this.read_file(a, path*);
+        found: List(Declared) = .{ };
+        try declarations(a, try tree_of(a, text), ""&, found mut&);
+        lines: ?*[]*str = null;
+        for d: in found.elems {
+            title := try decl_title(a, d*.decl);
+            if !fuzzy(query, title) {
+                continue;
+            }
+            if lines == null {
+                lines = try names.split_lines(a, text);
+            }
+            np := decl_name_pos(d*.decl, d*.pos);
+            c16 := column(lines?, np.0, np.1);
+            try j mut&.open('{');
+            try j mut&.field_str("name"&, title);
+            try j mut&.field_int("kind"&, d*.kind);
+            try j mut&.field_str("containerName"&, d*.container if d*.container.len > 0 else std.path.basename(path*));
+            try j mut&.key("location"&);
+            try j mut&.location(Loc{ .file = path*, .line = np.0 - 1, .col = c16, .len = utf16_len(np.2) });
+            try j mut&.close('}');
+            count += 1;
+            if count >= 500 {
+                try j mut&.close(']');
+                return Reply{ .result = j.out.elems };
+            }
+        }
+    }
+    try j mut&.close(']');
+    return Reply{ .result = j.out.elems };
+};
+
+// ---- call hierarchy
+
+// Every node of a kind under `nodes`, depth first.
+collect := proc(a: Allocator, nodes: *[]A.Node, want: *str, out: *mut List(A.Node)) -> Result(AllocError) {
+    for n: in nodes {
+        if n*.kind.tag_name().eq(want) {
+            try out.append(a, n*);
+        }
+        try collect(a, try names.children(a, n*), want, out);
+    }
+    return .ok;
+};
+
+// A procedure declaration and its node's position.
+ProcDecl := struct { decl: *A.Decl, pos: A.Pos };
+
+// The procedure declaration whose name is on 1-based `line` of `path`.
+Server.proc_at := proc(this: *mut Self, a: Allocator, path: *str, line: u32, name: ?*str) -> Result(AllocError, ?ProcDecl) {
+    tree := try tree_of(a, try this.read_file(a, path));
+    found: List(A.Node) = .{ };
+    try collect(a, tree, "decl"&, found mut&);
+    for n: in found.elems {
+        d := n*.kind.decl orelse continue;
+        if decl_proc(d) == null {
+            continue;
+        }
+        np := decl_name_pos(d, n*.pos);
+        if np.0 == line and (name == null or np.2.eq(name?)) {
+            return ProcDecl{ .decl = d, .pos = n*.pos };
+        }
+    }
+    return null;
+};
+
+// (0-based line, UTF-16 column) after the procedure's closing `}`.
+Server.proc_end := proc(this: *mut Self, a: Allocator, path: *str, p: ProcDecl) -> Result(AllocError, (u32, u32)) {
+    lit := decl_proc(p.decl)? orelse return (p.pos.line - 1, 0);
+    body := lit*.body? orelse return (p.pos.line - 1, 0);
+    lines := try names.split_lines(a, try this.read_file(a, path));
+    end := body*.end;
+    if end.line == 0 or end.line > lines.len {
+        return (p.pos.line - 1, 0);
+    }
+    text := lines[end.line - 1]*;
+    return (end.line - 1, utf16_len(text[..names.col_byte(text, end.col + 1)]));
+};
+
+Server.hierarchy_item := proc(this: *mut Self, j: *mut Json, a: Allocator, path: *str, p: ProcDecl) -> Result(AllocError) {
+    lines := try names.split_lines(a, try this.read_file(a, path));
+    np := decl_name_pos(p.decl, p.pos);
+    c16 := column(lines, np.0, np.1);
+    end := try this.proc_end(a, path, p);
+    try j.open('{');
+    try j.field_str("name"&, try decl_title(a, p.decl));
+    try j.field_int("kind"&, 6 if p.decl*.target.kind == .member else 12);
+    try j.field_str("detail"&, std.path.basename(path));
+    try j.field_str("uri"&, try path_to_uri(a, path));
+    try j.key("range"&);
+    try j.range(p.pos.line - 1, 0, end.0, end.1);
+    try j.key("selectionRange"&);
+    try j.range(np.0 - 1, c16, np.0 - 1, c16 + utf16_len(np.2));
+    try j.key("data"&);
+    try j.open('{');
+    try j.field_str("path"&, path);
+    try j.field_int("line"&, i64.from(np.0));
+    try j.field_str("name"&, np.2);
+    try j.close('}');
+    try j.close('}');
+    return .ok;
+};
+
+Server.on_prepare_call_hierarchy := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    doc := (try this.doc(a, params))? orelse return .{ .result = "null"& };
+    at := pos_of(params);
+    loc := (try (try doc.ide()).definition(at.0, at.1))? orelse return .{ .result = "null"& };
+    p := (try this.proc_at(a, loc.file, loc.line + 1, null))? orelse return .{ .result = "null"& };
+    j := Json{ .a = a };
+    try j mut&.open('[');
+    try this.hierarchy_item(j mut&, a, loc.file, p);
+    try j mut&.close(']');
+    return Reply{ .result = j.out.elems };
+};
+
+// A call in a procedure's body: where its callee is declared, and where
+// the call's name is.
+CallSite := struct { callee: Loc, line: u32, col: u32, len: u32 };
+
+// The calls in the body of `p` (in `path`), as resolved.
+Server.calls_in := proc(this: *mut Self, a: Allocator, path: *str, p: ProcDecl) -> Result(AllocError, *[]CallSite) {
+    out: List(CallSite) = .{ };
+    lit := decl_proc(p.decl)? orelse return out.elems;
+    body := lit*.body? orelse return out.elems;
+    q := try this.ide_for(a, path);
+    calls: List(A.Node) = .{ };
+    try collect(a, body*.stmts, "call"&, calls mut&);
+    for n: in calls.elems {
+        call := n*.kind.call orelse continue;
+        f := call*.func;
+        line: u32 = 0;
+        col: u32 = 0;
+        name: *str = ""&;
+        if f.kind.name => nm: {
+            line = f.pos.line;
+            col = f.pos.col;
+            name = nm.name;
+        } else if f.kind.member => m: and m*.name.name => nm: {
+            line = f.pos.line;
+            col = f.pos.col + 1;
+            name = nm;
+        } else {
+            continue;
+        }
+        c16 := column(q*.lines, line, col);
+        loc := (try q.definition(line - 1, c16))? orelse continue;
+        try out mut&.append(a, .{ .callee = loc, .line = line - 1, .col = c16, .len = utf16_len(name) });
+    }
+    return out.elems;
+};
+
+// The data of a call hierarchy item: (path, line, name).
+item_data := proc(params: ?Value) -> (*str, u32, *str) {
+    data := member(member(params, "item"&), "data"&);
+    return (text_of(member(data, "path"&))? orelse ""&, u32_of(member(data, "line"&)), text_of(member(data, "name"&))? orelse ""&);
+};
+
+Server.on_outgoing_calls := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    data := item_data(params);
+    p := (try this.proc_at(a, data.0, data.1, data.2))? orelse return .{ .result = "[]"& };
+    // grouped by callee, in the order first called
+    keys: List(Loc) = .{ };
+    groups: List(List(CallSite)) = .{ };
+    for call: in try this.calls_in(a, data.0, p) {
+        found: ?usize = null;
+        for k: in keys.elems, i: usize in 0.. {
+            if k*.line == call*.callee.line and same_file(k*.file, call*.callee.file) {
+                found = i;
+            }
+        }
+        if found == null {
+            try keys mut&.append(a, call*.callee);
+            try groups mut&.append(a, .{ });
+            found = keys.elems.len - 1;
+        }
+        try groups.elems[found?].append(a, call*);
+    }
+    j := Json{ .a = a };
+    try j mut&.open('[');
+    for k: in keys.elems, i: usize in 0.. {
+        target := (try this.proc_at(a, k*.file, k*.line + 1, null))? orelse continue;
+        try j mut&.open('{');
+        try j mut&.key("to"&);
+        try this.hierarchy_item(j mut&, a, k*.file, target);
+        try j mut&.key("fromRanges"&);
+        try j mut&.open('[');
+        for call: in groups.elems[i]*.elems {
+            try j mut&.range(call*.line, call*.col, call*.line, call*.col + call*.len);
+        }
+        try j mut&.close(']');
+        try j mut&.close('}');
+    }
+    try j mut&.close(']');
+    return Reply{ .result = j.out.elems };
+};
+
+// Whether `text` has `name` followed by `(` (spaces between allowed).
+calls_name := proc(text: *str, name: *str) -> bool {
+    k: usize = 0;
+    while text[k..].index_of(name)? => at: {
+        i := k + at;
+        j := skip_spaces(text, i + name.len);
+        if (i == 0 or !ascii.is_ident(text[i - 1]*)) and j < text.len and text[j]* == '(' {
+            return true;
+        }
+        k = i + 1;
+    }
+    return false;
+};
+
+Server.on_incoming_calls := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    data := item_data(params);
+    path := data.0;
+    line := data.1;
+    name := data.2;
+    if name.len == 0 {
+        return .{ .result = "[]"& };
+    }
+    // the files that may call it, its own first
+    files: List(*str) = .{ };
+    for f: in try this.workspace_files(a) {
+        if calls_name(try this.read_file(a, f*), name) {
+            if same_file(f*, path) {
+                try files mut&.insert(a, 0, f*);
+            } else {
+                try files mut&.append(a, f*);
+            }
+        }
+    }
+    deadline := now() + 20_000_000_000;
+    j := Json{ .a = a };
+    try j mut&.open('[');
+    for f: in files.elems[..std.math.min(files.elems.len, 60)] {
+        if now() > deadline {
+            break;
+        }
+        text := try this.read_file(a, f*);
+        lines := try names.split_lines(a, text);
+        procs: List(A.Node) = .{ };
+        try collect(a, try tree_of(a, text), "decl"&, procs mut&);
+        for n: in procs.elems {
+            d := n*.kind.decl orelse continue;
+            lit := decl_proc(d)? orelse continue;
+            if lit*.body == null {
+                continue;
+            }
+            p := ProcDecl{ .decl = d, .pos = n*.pos };
+            end := try this.proc_end(a, f*, p);
+            first := n*.pos.line - 1;
+            if first >= lines.len {
+                continue;
+            }
+            body := try join_lines(a, lines[first..std.math.min(usize.from(end.0) + 1, lines.len)]);
+            if !calls_name(body, name) {
+                continue;
+            }
+            ranges: List(CallSite) = .{ };
+            for call: in try this.calls_in(a, f*, p) {
+                if call*.callee.line + 1 == line and same_file(call*.callee.file, path) {
+                    try ranges mut&.append(a, call*);
+                }
+            }
+            if ranges.elems.len == 0 {
+                continue;
+            }
+            try j mut&.open('{');
+            try j mut&.key("from"&);
+            try this.hierarchy_item(j mut&, a, f*, p);
+            try j mut&.key("fromRanges"&);
+            try j mut&.open('[');
+            for call: in ranges.elems {
+                try j mut&.range(call*.line, call*.col, call*.line, call*.col + call*.len);
+            }
+            try j mut&.close(']');
+            try j mut&.close('}');
+        }
+    }
+    try j mut&.close(']');
+    return Reply{ .result = j.out.elems };
+};
+
+// ---- Run / Test code lenses
+
+Server.on_code_lens := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
+    doc := (try this.doc(a, params))? orelse return .{ .result = "[]"& };
+    j := Json{ .a = a };
+    try j mut&.open('[');
+    tests_seen := false;
+    for s: in try tree_of(a, doc*.text) {
+        d := s*.kind.decl orelse continue;
+        n := d*.target.kind.name orelse continue;
+        v := d*.value? orelse continue;
+        lit := v.kind.proc_lit orelse continue;
+        line := s*.pos.line - 1;
+        if n.name.eq("main"&) {
+            try lens(j mut&, line, "▶ Run"&, "nox.run"&, doc*.uri, null);
+            try lens(j mut&, line, "Debug"&, "nox.debug"&, doc*.uri, null);
+        } else if n.name.starts_with("test"&) and lit*.params.len == 0 {
+            if !tests_seen {
+                try lens(j mut&, line, "▶ Run all tests"&, "nox.test"&, doc*.uri, ""&);
+                tests_seen = true;
+            }
+            try lens(j mut&, line, "▶ Run test"&, "nox.test"&, doc*.uri, n.name);
+        }
+    }
+    try j mut&.close(']');
+    return Reply{ .result = j.out.elems };
+};
+
+lens := proc(j: *mut Json, line: u32, title: *str, command: *str, uri: *str, test: ?*str) -> Result(AllocError) {
+    try j.open('{');
+    try j.key("range"&);
+    try j.range(line, 0, line, 0);
+    try j.key("command"&);
+    try j.open('{');
+    try j.field_str("title"&, title);
+    try j.field_str("command"&, command);
+    try j.key("arguments"&);
+    try j.open('[');
+    try j.str(uri);
+    if test? => name: {
+        try j.str(name);
+    }
+    try j.close(']');
+    try j.close('}');
+    try j.close('}');
+    return .ok;
+};

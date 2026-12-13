@@ -1,0 +1,54 @@
+# Nox documentation
+
+Four shelves, kept apart on purpose: what's *true* (reference), how to
+*learn* it (the book and learn), how it *compares* (compare), and opinions about it
+(blog). For toying with your own programs, there's the playground.
+
+## Reference: the technical truth
+
+Precise, complete, no persuasion. When the docs disagree, these win.
+
+| Page | Contents |
+|---|---|
+| [Language reference](reference/language.md) | the language: syntax, types, expressions, compile time, guards, modules, runtime safety, builtins |
+| [Standard library reference](reference/stdlib.md) | the standard library, namespace by namespace |
+| [Tooling reference](reference/tooling.md) | `nox` commands, build modes and targets, tests, formatter, warnings, editors |
+| [Compiler internals](reference/internals.md) | how the compiler is organized, and how to extend it |
+| [Roadmap](reference/roadmap.md) | what's done, what's next, what's been decided against |
+| [Friction log](reference/friction.md) | what writing the compiler in Nox showed about the language |
+
+## Learn: the book, the tour, the examples
+
+Every `nox` block on these pages is compiled and run by the test suite.
+
+| Page | Contents |
+|---|---|
+| [The book](book/README.md) | **The Nox book**: 18 chapters from the first program to fibers and C headers, with the reasons behind each feature and exercises. Start here. |
+| [The tour](learn/tour.md) | the whole language through small, complete programs: the book's ground in a fifth of the words |
+| [The examples](learn/examples.md) | a guided reading of the programs in `examples/`, with exercises |
+
+## Compare: Nox and other languages
+
+| Page | Contents |
+|---|---|
+| [Nox and Zig](compare/zig.md) | the Zig language reference, feature by feature: same, different, missing |
+| [Design decisions](compare/decisions.md) | Nox's design decisions in one list, and what they differ from |
+| [Performance](compare/performance.md) | zero cost and safety against C, C++, Rust and Zig: layouts, generated code, checks, and what falls short |
+
+## Blogs: informal and opinionated
+
+[The blogs](https://noxlang.dev/blog/index.html) live on the website
+(their sources are in the website's repository, nox-www). *Counterpoint*
+argues Nox's design against posts from neighbouring languages, *Design
+notes* presents what sets Nox apart, each with its weaknesses, and the
+other columns compare, measure and teach. Opinions, with sources; the
+website's build compiles and runs their code.
+
+## Playground: try things
+
+The playground on the website runs the compiler in your browser: it
+checks a program as you type, formats it and shows its C. Every complete
+example of the tour, the book and the blogs opens there from the ▶
+button at its top right. In the repository, [playground/](../playground/README.md) has
+runnable starters with suggestions to break them, and `play.py`, which
+reruns your program every time you save it.

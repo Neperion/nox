@@ -1,0 +1,95 @@
+# Contributing to Nox
+
+Thanks for looking. Nox is a young language with one maintainer, so this
+page says what helps most and how changes get in.
+
+## What helps most
+
+1. **Miscompilations and crashes.** A program the compiler accepts but builds
+   wrong, or a compiler panic. The smallest program that shows it is worth
+   more than any fix. Use the "Miscompilation" issue template.
+2. **Bugs in the standard library, the tools or the docs.** A code block in
+   the docs that doesn't compile is a bug too.
+3. **Friction reports.** If something in Nox was harder than it should be,
+   say what you tried and what you expected. Reports like these shaped most
+   of the language (docs/reference/friction.md).
+
+## Language changes
+
+The language's design is decided by the maintainer. Proposals are welcome
+as issues ("Language proposal" template): describe the problem first, with
+real code, then the change, what other languages do, and what it costs.
+Please don't open a pull request for a language change before the proposal
+is accepted.
+
+## AI-written contributions
+
+Nox itself is written with the help of an AI model (Claude): the maintainer
+designs the language and decides every change, and much of the code and
+documentation is written with Claude. Contributions written with AI tools
+are welcome on the same terms:
+
+- **Say so** in the pull request or issue: which parts, and which tool.
+- **Understand what you send.** You should be able to explain every line
+  and answer review questions without asking the tool again.
+- **Test it like any other change.** A test that fails without the change is
+  required either way.
+
+Reports and proposals written by an AI on its own, without a person who has
+checked them, will be closed.
+
+## Building and testing
+
+Building needs a C compiler (gcc or clang) and nothing else; the test
+suite and the tools in `tools/` still need Python 3.10+, until they are
+ported to Nox.
+
+```
+sh bootstrap/build.sh            # bin/nox, from the C seed the first time
+python tests/run.py              # the whole suite (a few minutes)
+python tests/run.py tour         # only the cases whose name contains "tour"
+```
+
+The suite rebuilds `bin/nox` when `compiler/` or `lib/` changed. Some cases
+need extra tools and are skipped without them: clang and qemu-system-arm
+(bare-metal tests), wasmtime and a wasm32-wasi C library (Wasm tests), node
+(JavaScript glue). CI runs all of them.
+
+A change to the compiler must keep the compiler able to build itself: after
+`sh bootstrap/build.sh`, build once more and compare. If your change
+needs the new compiler to compile itself, regenerate the seeds with
+`python bootstrap/build.py --seeds` in a separate commit.
+
+## Where things are
+
+- `compiler/`: the compiler, in Nox (`nox.nox` is the command line).
+  docs/reference/internals.md is the map.
+- `lib/`: the standard library.
+- `grammar/`: tokens, operators and types as data; `tools/gen_grammar.py`
+  turns them into `compiler/grammar.nox`.
+- `bootstrap/`: the C seeds, `build.sh`, `build.cmd` and `build.py`
+  (bootstrap/README.md). The frozen Python compiler is archived in
+  nox-bootstrap-py; clone it as `bootstrap/noxc` when you need it.
+- `editors/`: the VS Code extension and the Kate syntax file;
+  `tools/editors.py` keeps their keyword lists in sync with `grammar/`.
+- `tests/`: `run.py` and the test programs. Error tests state the expected
+  first error in a `// error:` comment.
+- `docs/`: the book, the tour and the reference. Their `nox` code blocks are
+  tests; mark an excerpt with `<!-- fragment -->` on the line before it.
+  Lines that only make the example a whole program (the imports, a `main`
+  around it) can start with `# `: the website hides them behind an eye
+  button, and the tests and the playground get them without the mark.
+
+## Pull requests
+
+- One topic per pull request, with a test that fails without it.
+- Run `bin/nox fmt` on the files you touched.
+- Say in the description what you changed and why; link the issue.
+- The first compiler, in Python (nox-bootstrap-py), is archived and
+  frozen: changes go into `compiler/` only.
+- The website, its blogs and the playground page are in nox-www, the
+  tree-sitter grammar in tree-sitter-nox: send changes to them there.
+
+## Conduct
+
+Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).

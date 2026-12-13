@@ -1,0 +1,524 @@
+# Compiler internals
+
+The Nox compiler is written in Nox: `compiler/*.nox`, about 40,000
+lines, built into `bin/nox` (`sh bootstrap/build.sh`, see
+[Bootstrapping](#bootstrapping)). This page explains how it is organized
+and how to extend it. The language itself is described in the
+[language reference](language.md), the commands in the [tooling reference](tooling.md).
+
+The first compiler, `noxc` in Python, is frozen and archived in its own
+repository, [nox-bootstrap-py](https://github.com/Neperion/nox-bootstrap-py)
+(its own page is `INTERNALS.md` there). `compiler/` was ported from it
+module by module, and each file's header names the part of `noxc` it
+follows, as a path under `bootstrap/noxc/`, where a clone of that
+repository goes; where the two differ, `compiler/` is the language.
+
+## Pipeline
+
+```text
+source ──lexer──▶ tokens ──parser──▶ syntax tree ──modules──▶ declarations
+                                                                   │ decls, check
+C ◀──cgen── typed form ◀──────────────────────────────────────────┘
+│             │  ▲ ctrun runs it while compiling (constants, type functions)
+│             └──lower──▶ IR ──x64──▶ machine code ──elf──▶ object  (--backend native)
+│                                                                │ nothing left in C:
+└──cc──▶ executable  (driver; the linker joins the object to the C)  └──link──▶ executable
+```
+
+The checker comes first: it types each procedure body and writes it out
+as a **typed form** (`typed.nox`) with every conversion, call target and
+value known at compile time made explicit. The code generator only spells
+that form in C, and the compile-time interpreter runs the same form.
+(`noxc` did all three in one pass, generating C as it checked.) With
+`--backend native`, the code generator first offers each procedure to
+the native code generator, which makes machine code of it if it can (see
+[The native code generator](#the-native-code-generator)).
+
+Work is pulled, not pushed. The driver hands the code generator its
+entry points (`main`, the `test...` procedures, `extern` exports); each
+procedure is checked when the generator first writes it
+(`Gen.write_proc` calls `Checker.check`), and the procedures it calls
+join the queue (`Gen.drain`). So only code reachable from an entry is
+checked and compiled. `nox check` is the exception: it checks every
+procedure of the files it is given, called or not
+(`diagnose.check_module`).
+
+A build starts with that same check of its file, for the errors and
+warnings, made with the build's mode and target (`nox.nox`). When it
+finds no error, the build goes on from what the check made
+(`driver.Checked`): the same program and checker, the bodies already
+checked kept (`Checker.reuse`), the top-level statements already run
+marked `done` (`modules.Run`), so nothing is loaded, checked or run
+twice. Builds that write what `nox stack` reads (`nox stack`, `nox size`,
+the second C of `builtin.stack_need`) load the program again. A program
+that asks `builtin.stack_need(f&)` at compile time is made several times
+(`driver.compile_to_c`): once to learn which procedures it asks about
+(`Decls.stack_asked`, each answer `check_call.STACK_GUESS`), then
+measured as `nox stack` measures (`measure_stack_needs`: the C with its
+markers, the asked procedures kept and taken as pointers so that the C
+compiler keeps them, `Gen.take_asked`), then again with the answers
+(`Program.stack_known`, by "path:line:col"), measured again until no
+answer grows, and made one last time.
+
+A command runs in one arena (`std.heap.ArenaAllocator`), freed when the
+process ends; the language server keeps one arena per version of each
+open document.
+
+## Files
+
+| File | Contents |
+|---|---|
+| `nox.nox` | the command line: `build`, `run`, `test`, `c`, `check`, `fmt`, `lsp`, `audit`, `stack`, and the views that print what one stage made (`tokens`, `ast`, `typed`) |
+| `grammar.nox` | generated from `grammar/*.json` by `tools/gen_grammar.py` (don't edit): keywords, symbols, operators and their levels, builtin types and their members, the C backend's names, the known targets |
+| **Front end** | |
+| `lexer.nox` | source text to tokens, one line at a time (no token spans two lines); an f-string's `{ }` expressions are lexed in place |
+| `ast.nox` | the syntax tree: a node is a position and a union of kinds, never changed once built |
+| `parser.nox` | tokens to a syntax tree: a Pratt parser with binding powers from the grammar's levels, and three flags for the ambiguities (`no_struct`, `no_arrow`, `no_ternary`); the first error stops the parse |
+| `lint.nox` | warnings decided on the syntax tree: unused imports and locals, top-level declarations neither exported nor used, a local declared again before its value is used, a type's own name instead of `Self` |
+| `fmt.nox` | `nox fmt`: the standard layout (a group whose last item ends with its separator goes one item per line); the result must parse to the same tree |
+| **Declarations** | |
+| `modules.nox` | `Program`, `Module`, `Scope`, `Sym`: loading a file registers its top-level declarations without evaluating them and loads what it imports, depth first; `X.name := ...` waits in `pending` until `X` can be evaluated; a `with` block's declarations become `Generic`s with their parameters and guards; where `lib/` is (`lib_dirs`) |
+| `decls.nox` | `Decls`: name lookup (scopes, `using`, exports) and the evaluation of declarations on first use; type expressions; `require(...)` guards and why they fail; `Value`, the one union for everything known at compile time |
+| `types.nox` | `Types`: interned types (a `Type` is a pointer, and equal pointers mean the same type; structs, unions and integers are nominal), layouts and niches |
+| `target.nox` | the machine built for (C type sizes, `char`, `long double`, alignment), read from the C compiler's predefined macros or the table of known targets; choosing the C compiler for `--target` |
+| `cheader.nox` | `import("x.h")`: a preprocessed C header translated into Nox source |
+| `cache.nox` | the compiler's cache in the user's cache folder: preprocessed C headers, and the objects of the C that stays with `--backend native` (`driver.compiled_c`), each with the files the C compiler read (`-MD`) and where it looked (`-v`), used only while those are unchanged; an entry is a file named by the hash of what made it, written whole, then renamed |
+| **Checking** | |
+| `typed.nox` | the typed form: `Expr` (type, kind, known value, whether it is a place), `Stmt`, `Body`, `Local`, `Global` |
+| `check.nox` | `Checker`: signatures, procedure bodies, globals and constants, blocks and scopes, placeholders for untyped locals, compile-time runs, recovery for `nox check`, notes for editors |
+| `check_expr.nox` | expressions: names, operators and folding, members, indexing, slices, addresses, literals, `orelse`, f-strings |
+| `check_call.nox` | calls of procedures, methods, builtins (`Checker.intrinsic`), C functions and generic procedures, and their instances |
+| `check_convert.nox` | implicit conversions, each written out as a `convert` node, and their errors |
+| `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |
+| `check_flow.nox` | lifetimes: addresses of locals that must not outlive them (stored, returned, kept by a thread), seen through one call |
+| `cformat.nox` | printf and scanf calls checked against their format string |
+| `fstring.nox` | f-string format specifiers, and formatting values known at compile time |
+| **Compile time** | |
+| `ctrun.nox` | `Machine`: runs typed bodies while compiling (`SQUARE := square(7);`, `List(i32)`, top-level statements); every item is a cell pointers can point at, as in Zig |
+| `ctfloat.nox` | exact floats (`m * 2^e`), rounded to each type's precision as the hardware rounds; untyped float constants have `f128`'s precision |
+| **Back end** | |
+| `cgen.nox` | `Gen`: the parts of the C file, C names, C types in dependency order with a `_Static_assert` of each layout; `StackInfo` for `nox stack` |
+| `cgen_prog.nox` | constants and their C spelling, procedures (`write_proc`, the queue), globals (C static initializers only: no code runs before `main`), `extern`s, the whole program and its `main` |
+| `cgen_expr.nox` | expressions: checked arithmetic, conversions, calls, builtins (`Gen.intrinsic`), f-strings, `try` and `orelse`; what needs statements is a GNU statement expression `({ ... })` |
+| `cgen_stmt.nox` | statements: blocks, loops and `switch` as C blocks; `break`, `continue` and `return` run the `defer`s they leave, then jump |
+| `prelude.c` | the C runtime pasted at the top of every program (`builtin.read_file("prelude.c")` in `cgen_prog.nox`): slices, panics, checks, error return traces, the crash handler |
+| **Native back end** | |
+| `ir.nox` | the native code generator's intermediate form: a procedure is blocks of instructions on numbered values of a machine type (`i8` to `i128`, `f16` to `f128`, `ptr`), stack slots for locals and anything bigger, calls with the scalar parts of each aggregate (for the calling convention) |
+| `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
+| `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
+| `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
+| `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
+| `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
+| `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations |
+| `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
+| `link.nox` | the static linker of Linux programs on x86-64 that need no C library: reads ELF relocatable objects (`read`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols (`link`) |
+| `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
+| **Tools** | |
+| `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors line by line, lint warnings, the checker's errors and warnings, sorted, without duplicates |
+| `purple.nox` | the warnings for code taking a `Stream`: calls that block the thread (followed into the library, bodies checked quietly with `Checker.quiet_body`), locks held across a wait, `Stream.blocking()`; run by `diagnose.nox` on the bodies the checker kept |
+| `orders.nox` | the warning for Dekker's mistake: an atomic store, then a load of another variable without `.seq_cst` on both or a fence between, when the mirror pair is in the program too; uses `purple.calls_of` for the calls in run order |
+| `audit.nox` | `nox audit`: the sites of unchecked features ([safety catalogue](safety.md), section 3), found in the typed bodies |
+| `stack.nox` | `nox stack`: the worst-case stack from `main`: the calls read from the preprocessed C (`scan_c`), the frames from `-fstack-usage` (gcc, Clang), the calls through pointers the generator marked; with `--backend native`, the machine code's frames and calls first (`add_machine`, from `cgen.MachineProc`) |
+| `tdump.nox` | `nox typed`: the typed form of a file's procedures, one node per line (for debugging the back end) |
+| **Editors** | |
+| `names.nox` | name resolution from the syntax tree alone (`Analysis`): what each identifier refers to, its kind (a semantic token type) and members; works on code that doesn't check, and inside generics |
+| `ide.nox` | the editor queries on one version of a file: definition, references, hover, outline, completion, rename |
+| `lsp.nox` | `nox lsp`: the language server (JSON-RPC on standard input and output, one thread, diagnostics after a pause) |
+
+`lib/builtin.nox` is the Nox part of `import("builtin")`, loaded into
+every program: the declarations of the compiler's own procedures (a
+declaration without a value), the builtin members of types (`T.size`,
+`x.len`, `T.from`), the methods of numbers, and the formatting of
+f-strings (`lib/builtin/format.nox`, with Ryu for floats in
+`lib/builtin/ryu.nox`).
+
+## Key mechanisms
+
+- **Lazy declarations.** A top-level declaration is evaluated on first
+  use (`Decls.resolve`), so declaration order doesn't matter; its state
+  (`decls.State`) is `resolving` while that runs, which is how "depends on
+  itself" is found. Top-level statements (`check(...);`) are collected by
+  `modules.nox` (`Program.runs`) and always run while compiling.
+- **One value type.** Whatever the compiler knows at compile time is a
+  `decls.Value`: a type, a module, an integer (`BigInt`, or `typed_int`
+  with its type), an exact float, a string, a procedure, a reflected field
+  or variant, a union tag, and for the interpreter, cells (`aggregate`,
+  `ref`, `slice`). An `Expr` of the typed form carries its `value` when it
+  is known; the code generator then writes the constant (`value_code`).
+- **Who evaluates what.** `decls.nox` evaluates what needs no procedure:
+  imports, namespaces, `using`, type expressions, guards. Anything that
+  runs (arithmetic, calls, the body of a type function like `List(T)`)
+  goes through `Decls.runner`: the checker types it, `ctrun` runs it.
+  `decls.nox` can't import `check.nox` (that would be a cycle), so the
+  `Runner` holds procedure pointers and the checker's address as
+  `env: usize`; `ctrun.Machine` reaches the checker the same way
+  (`body_of`).
+- **Expected types.** An expression is checked with the type its context
+  expects, when there is one (`Checker.expr(n, expected)`): `.red`,
+  `.{ ... }` and literals take it, then the value is converted to it
+  (`check_convert.nox`).
+- **Placeholders.** `i := 0` gives `i` a placeholder type (`types.Flex`)
+  that the first concrete type it meets binds; placeholders that meet
+  each other are linked (`Flex.root`), and those never bound become
+  `i32` or `f64`. It is one pass: a literal that turns out not to fit is
+  reported at the end of the body (`flex_literals`). The code generator
+  reads the settled types (`Gen.settle`).
+- **Instances.** Each set of compile-time arguments of a procedure is one
+  `check.Instance` with its own `ProcDef` and typed body, so nothing in
+  the typed form is generic. A type function's results are remembered by
+  their arguments (`Decls.instances`), so `List(i32) == List(i32)`.
+  Methods declared in `with T: type { ... }` exist for a type when the
+  block's guards hold for it; when they don't, the guard's reasons are
+  kept (`Decls.guard`, `trail`) for the error message.
+- **Builtin members.** `x.len`, `T.size`, `T.from` are declarations of
+  `lib/builtin.nox` (grouped in `with` blocks guarded by kind), named in
+  `grammar/types.json` (`members`, `value_members`); a user's field or
+  declaration with such a name must be written `@"len"`
+  (`decls.builtin_member`).
+- **Ambiguous `*`.** The parser can't always tell a postfix `*` from a
+  multiplication (`x*(y)`, `x*-y`): it keeps both readings as a `Choice`,
+  and the checker checks `x` once (`Checker.probe`) and keeps the
+  dereference when it is a pointer.
+- **Flow.** `check.Flow` follows definite initialization (`uninit`,
+  `touched`, `dead` after `return` and `break`), which local's address
+  each pointer holds, and pointers that may be stale (into a container a
+  call may move, into a block that ended); branches save and join it
+  (`flow_state`, `flow_join`). Threads given a local's address must be
+  joined before the procedure returns (`Checker.joins`). The lifetime
+  rules of `check_flow.nox` see through one call (`returns_from`: which
+  arguments a returned pointer comes from).
+- **Not done here.** `decls.nox` evaluates only part of what a
+  declaration can hold, and the compile-time interpreter runs only part
+  of what a body can do. What they leave gives `.elsewhere`
+  (`decls.elsewhere`, `ctrun.cannot_run`), and the caller does it
+  another way: the checker evaluates the global (`Checker.sym`), code
+  that can't run while compiling runs at run time, a guard that failed
+  inside a type function is reported at the type function's call, an
+  argument that needs its parameter's type waits for it (`arg_types`).
+  Where nothing does, it is an error.
+- **Gaps.** Something the compiler doesn't handle yet gives
+  `.unsupported` (`check.unsupported`, `decls.gap`): a build or `nox
+  check` reports `FILE:L:C: error: not supported yet`. Nothing catches
+  it. With `NOX_GAPS=1` in the environment, each gap prints where in the
+  compiler it came from (`gap L:C at compiler/FILE:LINE`), and so does
+  each stop of the interpreter (`ct L:C at ...`). Over the repository's
+  Nox files there are no gaps.
+- **Recovery** (`nox check`, the editor). With `Checker.recover` set, an
+  error ends its statement, not the procedure (`Checker.kept` records
+  it). A local whose declaration failed is a `poison` binding, and a
+  failed top-level declaration is `poisoned`: their uses give `.cascade`,
+  which is never shown. No warning is given on a line that failed. A
+  line that doesn't parse is set aside and the file parsed again, one
+  syntax error per line (`diagnose.repair`).
+- **Notes for editors.** With `Checker.names` set, the checker records
+  what each name of the file stands for (`check.NameNote`: the
+  declaration, past aliases, inside generic instances, with its value).
+  Hover and definition use these notes (`ide.nox`), and fall back on
+  `names.nox` where the checker didn't go.
+- **The C file.** In order: `prelude.c`, the types (forward typedefs,
+  then definitions in dependency order, each followed by a
+  `_Static_assert` of the size and alignment `types.nox` computed), the C
+  functions and variables used, global assembly, string literals,
+  prototypes, globals, the procedures, `main`. Locals are declared at the
+  top of their C function. The address of a literal known whole at
+  compile time is a `static const` object (`Gen.static_literal`; the
+  checker decides which, `Checker.constant_literal`). An f-string with
+  run-time values becomes a static formatting function (`nox_fsN`) and a
+  struct of its values (`struct nox_fenvN`); the formatting itself is the
+  Nox code of `lib/builtin/format.nox`.
+- **Numbers C may lack.** An integer stored in 128 bits (`u128`, `i128`,
+  `u100`...) never meets a C operator: the generated C calls the
+  prelude's `nox_u128_add`, `nox_i128_lt`, `nox_u128_from_f64`...
+  (`Gen.wide_of`, `Gen.wide_arith`, `Gen.number_to`), which are C's
+  operators where the C compiler has `__int128` or `_BitInt(128)`, and
+  functions over two 64-bit halves where it hasn't (GCC on 32-bit
+  processors; `-DNOX_SOFT_128` forces them). The halves are a struct, so
+  a place that forgets the prelude doesn't compile with them;
+  tests/lang/wide_integers.nox runs both ways (`// also:`). `f16` is
+  `nox_f16` (C's `_Float16`, or its 16 bits), computed in `float`.
+- **Run-time checks and traces.** In `debug` and `safe` builds
+  (`Gen.safe`, `Gen.traces`), arithmetic, indexing, unwrapping and
+  conversions are checked, and `try` and the return of an error push
+  their location on the error return trace (`nox_trace_push`); a call
+  whose error isn't `try`'d restores the trace's length.
+- **Layouts.** Plain structs are laid out by alignment (fields sorted),
+  `struct.ordered` and `struct.packed` in declaration order; optionals
+  and unions use a niche (a bit pattern their payload never has) when
+  there is one. Literals and reflection always use declaration order.
+
+## The native code generator
+
+The native code generator (`--backend native`: `build`, `run`, `test`
+and `stack`, for x86-64 Linux so far, and the default there for `-O
+debug`, `driver.backend_for`) makes machine code itself, without the C
+compiler. It is built in stages
+(roadmap, "After self-hosting"). Stage 2 made every procedure of the
+suite and of the compiler machine code; stage 3 made that code as fast
+as gcc's `-O0` build of it and the build quick (the compiler builds in
+1.5 s, 26 s through C at `-O0`); stage 4 gave it debug information;
+stage 5 builds a Linux program that uses no C without the C library and
+without the C compiler, with std's start-up code, its own assembler and
+its own linker.
+
+- **Hybrid.** `Gen.write_proc` offers each procedure to `lower.try_proc`
+  first. When the lowering handles everything in it, the procedure
+  becomes machine code in one object file (`lower.Native`, written by
+  `elf.nox`); otherwise it is written in C as before, and the reason is
+  counted. Both sides use C's calling convention, so each calls the
+  other, and the C compiler's linker joins the C and the object. The C
+  file keeps the rest of the runtime (`prelude.c`: the crash handler,
+  `main`'s start-up), and declares only the procedures of the object
+  that this C names (`Gen.declare_native`). A program that needs no C
+  at all is linked without it (see "Linking it itself" below).
+  An f-string's procedure is machine code too (`Lower.format_runner`,
+  from the pieces `Gen.format_run` lists), written after the procedure
+  that uses it. With `--backend native` the C file's procedures are
+  `NOX_HIDDEN` (hidden visibility) instead of `static`, so that the
+  object reaches them.
+- **Data.** The object holds the globals too, and every object a
+  constant needs (what a pointer known while compiling points to, a
+  slice's items, a literal whose address is taken): `lower.write_data`
+  lays out the value as C does (`Lower.data_into`, the bytes
+  `Lower.constant_into` would store, and the addresses in them as
+  relocations), into `.data`, `.rodata`, `.data.rel.ro`, `.bss`, a
+  thread's `.tdata` or `.tbss`, or the section a `linksection` names.
+  The C file only declares them (`extern NOX_HIDDEN`, `Gen.global_name`,
+  `Gen.static_object`, `Gen.literal_object`), and defines one itself
+  only if the writer can't (`NOX_NATIVE_REPORT` says why;
+  `NOX_NATIVE_DATA=0` keeps them all in C). Their symbols are named, and
+  become the module's only when the object is written
+  (`Native.place_globals`), so a procedure that goes back to C takes
+  none of them with it. Likewise the procedures the lowering asks for
+  rather than calling the C file's helpers (`==` of values in memory:
+  `Native.equal_proc`; a `Format` of a string or of a value:
+  `run_str_name`, `format_value_name`) are written at the end
+  (`lower.finish`).
+- **Lowering.** `lower.nox` walks the typed form as the C generator
+  does. Each local has a stack slot; numbers and pointers are values
+  (`ir.Val`), and structs, arrays, slices and unions stay in memory,
+  moved by `copy`. Operands are evaluated left to right, and each
+  run-time check is the C backend's: the same condition, message and
+  location, so a program panics the same way built either way. A field
+  of a packed struct that doesn't fill whole bytes is read and written
+  through the bytes it spans (`BitField`), and a volatile register (a
+  packed struct of 1, 2, 4 or 8 bytes) in one access; a large
+  `[x].repeat(n)` is a loop. A procedure goes to C whole: what its
+  lowering added to the object (symbols, data) is taken back
+  (`Native.mark`, `Native.undo`).
+- **Registers.** `regalloc.nox` decides where each value lives. A
+  constant, or the address of a slot or a symbol plus a constant
+  offset, is kept nowhere: it is made where it is used, and folded into
+  the instruction (`[rbp-24]`, `[rip+x]`, `[rbx+16]`, an immediate). The
+  other numbers and pointers get a register by linear scan over their
+  live ranges (a value used in other blocks than its own lives through
+  every block it is live in, from a liveness pass), in the registers a
+  call keeps (`rbx`, `r12` to `r15`), so nothing is saved around calls;
+  when none is free, the range that ends last goes to the frame. Locals
+  stay in their slots for now.
+- **x86-64.** `x64.nox` saves the registers it gives values in the
+  prologue and computes in the others (`rax`, `rcx`, `rdx`...). A compare, or an
+  overflow check, that ends its block's work sets the flags the branch
+  jumps on; `and`, `or` and `!` in a condition are jumps (`Lower.jump_if`);
+  a jump to an empty block goes straight to where that one jumps; copies
+  of up to 64 bytes are moves; a multiply by a power of two is a shift. Calls
+  follow System V: the scalar parts of an aggregate (`ir.Agg`) decide
+  whether it goes in registers or in memory (`x64.classify`, which
+  follows gcc for packed structs and vectors). `f80` is computed on the
+  x87; `f128`, 128-bit division, `%` of floats and the conversions the
+  processor lacks call `lib/std/start/compiler_rt_64.nox`, Nox procedures
+  a native build loads and compiles the first time one is needed
+  (`Lower.helper`), where the C compiler calls libgcc's and the C
+  library's: they give the same bits (NaNs included), and native code
+  needs neither library. A failed check that says which values failed
+  calls `lib/std/start/runtime.nox` (`fail_index`, `fail_slice`,
+  `fail_vec_len`: the prelude's messages, word for word), which panics
+  through std's `nox_std_panic`, or `panic_without_std` in a program
+  without std (`Lower.fail_with`, `Lower.panic`); a `switch` on strings
+  compares with its `equal`, and a copy between parts that may overlap
+  is the `move` instruction (`rep movsb`, backwards when it must be), not
+  `memmove`. The error return trace is runtime.nox's too (the C file's
+  `main` and test runner reach it through macros, `Gen.trace_macros`),
+  and `builtin.call_stack` follows the frame pointers (the `frame`
+  instruction) where the C file has libgcc's unwinder, with
+  `builtin.proc_name`, from a table of the program's procedures that the
+  object holds (`write_proc_map`: their starts, sizes and names). A
+  `linksection` procedure gets its own section of the object
+  (`elf.Code`). Linux system calls are library code,
+  `std.os.linux.syscall`: inline assembly for each CPU (the prelude
+  keeps `nox_syscall` for its own calls, without the C library). Inline
+  assembly of Nox's own (`builtin.assemble` in a procedure) is the IR's
+  `assembly` instruction (`Lower.assembly`: the inputs evaluated in
+  order, the outputs stored in a temporary of the result's type).
+  `x64.nox`'s `Gen.assembly` gives each `%[name]` operand a register no
+  other operand has (those calls change first, then those they keep),
+  saves the registers calls keep that the text takes or changes in a
+  slot of the frame, loads the inputs (one whose value is kept in such a
+  register from that slot), assembles the text with `asm.nox` into the
+  procedure's code, keeping its relocations to other symbols, then stores
+  the outputs and restores the saved registers. Text `asm.nox` doesn't
+  take, with data, or that takes the address of its own labels sends the
+  procedure to C (`Gen.inline_assembly`: GCC's extended `asm`, inputs
+  evaluated in order into temporaries, then copied into local register
+  variables).
+  `builtin.sqrt` is the IR's `fsqrt`, `sqrtsd` or `sqrtss`; in C the
+  prelude's `nox_sqrt` and `nox_sqrtf`, the instruction in inline
+  assembly on each CPU that has one (C's `sqrt` would set `errno` through
+  the C library), and the checker folds it with `ctfloat`'s exact
+  `Float.sqrt`.
+- **Seeing what it does.** `NOX_NATIVE_REPORT=1` prints how many
+  procedures became machine code and why any others didn't;
+  `NOX_DUMP_IR=1` prints the intermediate form of each one that did.
+  `python tests/run.py --backend native` runs the suite with it (by
+  default the suite builds through C, the backend every target has), and
+  `NOX_NATIVE_REPORT=1` also prints the time spent lowering and making
+  machine code.
+- **Stack sizes.** For `nox stack --backend native`, and the second
+  build of a native program that asks `builtin.stack_need`, each
+  procedure in machine code gives its frame (`x64.compile` returns the
+  return address, the saved `rbp`, the frame and the most it passes on
+  the stack to a call) and its calls: the procedures its relocations
+  call, and the pointer type of each call through a pointer
+  (`ir.Call.key`), kept by `Native.keep_frame`. The C that stays is
+  still measured from `-fstack-usage`.
+- **Debug information.** In a debug build each statement's line is
+  an instruction of the intermediate form (`ir.Op.line`, the line the C
+  backend's `#line` names), and the procedure's own line and the `}` it
+  falls off at are rows too; the assembler keeps a row per line where
+  the code changes line (`Asm.line`). `dwarf.nox` writes them with each
+  procedure, its parameters and locals (`ir.Func.vars`: their slots,
+  located from the frame base, the caller's stack pointer) and their
+  types. A type is the C backend's, described as the C defines it
+  (`Native.debug_type`, `Native.debug_compound`), so that gdb and
+  lib/gdb/nox-gdb.py show the values of a program with no C file as
+  they show the C's: a struct's fields at their offsets, a packed
+  struct's fields that don't fill whole bytes as bit fields, a tagged
+  union as its tag (an enumeration of the variants' names) and a union
+  of the payloads, an optional as its value and `has`, an array as a
+  struct of one C array, `str` the `nox_str` typedef. An f-string's procedure
+  has its f-string's line, not a statement (`ir.Func.stops`): a
+  breakpoint on that line stops only where it is written. The
+  `.eh_frame` rules were there from stage 1.
+- **Without the C library (Linux on x86-64).** The check decides, once
+  the files are loaded (`diagnose.uses_c`): a program whose own files
+  import no C header and declare no C function or variable (`extern
+  name: T`, no value), built without C files, `-l` libraries or the
+  sanitizers (`driver.links_libc`), is built with `builtin.target.libc`
+  false (NOX_LIBC=1 keeps the C library, and `nox c` writes C for one).
+  Its C starts with `#define NOX_NO_LIBC 1` (`cgen_prog.nox`): the
+  prelude then defines `memcpy` and its kin and `strlen` (weak symbols:
+  gcc calls them), a few `printf`-like helpers, and takes its memory
+  with `mmap`. The driver adds `lib/std/start/linux.nox` (`_start`,
+  the signal return, `clone`'s and the fiber switch's few instructions,
+  in assembly; `_start` and a new thread's first frame mark the
+  outermost frame for unwinders) and links with `-nostdlib -static
+  --eh-frame-hdr -lgcc -lgcc_eh`. A C build that uses
+  `builtin.call_stack` also gets `#define NOX_CALL_STACK 1`: libgcc's
+  unwinder walks the stack, and the prelude gives it what it asks the C
+  library for (`_dl_find_object` of glibc 2.35 on and the older
+  `dl_iterate_phdr`, both from the program's own ELF header,
+  `__ehdr_start`; `malloc`, `free`, `abort`).
+  `lib/std/os/linux_process.nox` keeps the process's state: the
+  arguments, environment and auxiliary vector from the stack `_start`
+  is given, the thread-local data (the program's `PT_TLS` segment copied
+  below the thread pointer, x86-64's variant II), `exit` and its
+  handlers, and each thread's crash handler on its own signal stack
+  (stack overflows and bad addresses become panics). Threads are
+  `clone` with futexes: one mapping each (a guard page, the stack, the
+  signal stack, the thread-local data, then the thread's record), a
+  detached thread unmapping itself after `set_tid_address(0)`; `Mutex`
+  is Drepper's three-state futex lock and `Condition` a sequence number.
+  Fibers switch registers themselves (`nox_linux_switch`). There,
+  `std.libc`'s names are compile errors that say so (`missing`).
+- **Linking it itself.** A `build`, `run` or `test` of such a program
+  (an executable or a test runner, no `--lib`, no C or assembly files,
+  not `nox stack`) leaves nothing in C: the machine code has `main`
+  (`Lower.main_body`, calling `runtime.nox`'s `start_args`, the test
+  runner's `test_start`...), its data and the stack table
+  `builtin.stack_need` reads (`lower.write_stack_table`, filled in the
+  object by `driver.fill_stack_table` from the machine frames). The
+  driver (`driver.start_up`, `driver.own_link`) assembles the program's
+  global assembly with `asm.nox` (std's start-up code, and in a debug
+  build the `.debug_gdb_scripts` section that names nox-gdb.py,
+  `cgen_prog.gdb_script_assembly`), links it with the object by
+  `link.nox` (entry `_start`) and makes the file executable
+  (`fchmodat`): no C compiler or linker runs. A procedure that stayed C
+  (`LinkError.missing`), or assembly `asm.nox` doesn't know, sends the
+  build to the C compiler as before; with no C compiler, the error names
+  the procedures. `NOX_LINK=cc` always links with the C compiler.
+
+## Bootstrapping
+
+`bin/nox` is built by a Nox compiler from the sources of the checkout:
+by the previous `bin/nox`, or on a fresh checkout by a first compiler
+made from the C seed (`bootstrap/seed/x86_64-{linux,windows}.c`) or from
+the Python compiler. [`bootstrap/README.md`](../../bootstrap/README.md) has the commands. Two things
+to know:
+
+- `bin/nox` builds its successor, so a bug in it that stops it compiling
+  the compiler (a new check that wrongly rejects code of `compiler/`, a
+  miscompilation) can't be fixed by rebuilding: fix the source, then
+  `sh bootstrap/build.sh --from seed`.
+- A seed only has to build today's `compiler/nox.nox`. When the compiler
+  starts using something the seeded compiler doesn't know, write the
+  seeds again (`python bootstrap/build.py --seeds`) once the new `bin/nox` passes the tests. The
+  compiler built by itself writes the same C as the compiler that built
+  it (the fixpoint), so a first compiler made from a seed must lead to a
+  byte-identical `nox c compiler/nox.nox`.
+
+## Extending the language
+
+| To add... | Edit |
+|---|---|
+| a keyword or symbol | `grammar/lexicon.json` (plus a `highlight` group), then `compiler/lexer.nox` or `parser.nox`, and `fmt.nox` if it changes a layout |
+| a token or literal format | `grammar/lexicon.json` (`tokens`, `escapes`) and `compiler/lexer.nox` |
+| a binary operator | `grammar/operators.json` (`binary` plus a `classes` entry), then its typing in `check_expr.nox` (`Checker.binary`, `fold`), its C in `cgen_expr.nox` (`Gen.binary`) and its compile-time meaning in `ctrun.nox` |
+| a precedence level | `grammar/operators.json` `levels` (the order is the binding power) |
+| a `struct.x` / `union.x` / `proc.x` modifier | `grammar/lexicon.json` `modifiers`, then its meaning in `decls.nox` and `types.nox` |
+| a builtin numeric type | `grammar/types.json` (floats also give their `precision`) |
+| a builtin member (`T.name`, `x.name`) | `grammar/types.json` `members` or `value_members` (by kind), and its declaration in `lib/builtin.nox` |
+| a builtin procedure | a declaration without a value in `lib/builtin.nox` (its type and documentation), its typing in `Checker.intrinsic` (`check_call.nox`), its C in `Gen.intrinsic` (`cgen_expr.nox`), and in `ctrun.nox` if it runs at compile time |
+| a method on numbers, or anything else Nox can express | `lib/builtin.nox` (every program) or `lib/std/` |
+| a C type in `import("c")`, a calling convention, C compiler flags | `grammar/backend.json` (`c_types`, `callconv`, `cc`) |
+| anything in `grammar/*.json` | then `python tools/gen_grammar.py`, which writes `compiler/grammar.nox`, and `python tools/editors.py` for the editor files (the tests check both are up to date) |
+| a syntax node | `compiler/ast.nox` and `parser.nox`; its typed form in `typed.nox` if it needs one; `check_expr.nox` or `check_stmt.nox`; `cgen_expr.nox` or `cgen_stmt.nox`; `ctrun.nox`; and the walkers that must know every node: `lint.nox`, `fmt.nox`, `names.nox`, `tdump.nox`, `audit.nox`, `purple.nox`, `cgen_prog.nox` (`collect_*`) |
+| an error or warning | where it is decided (`check_*.nox`, `lint.nox`, `purple.nox`), plus a test in `tests/errors/` or `tests/warnings/` |
+| a safety rule | usually `check_flow.nox`; then the [safety catalogue](safety.md) |
+| runtime support code | `compiler/prelude.c` (keep everything `static`) |
+| library code | the file of its namespace in `lib/std/` (prefer Nox plus `extern` over compiler changes; C functions are declared in `std/libc.nox`; on Linux, a system call goes through `std/os/linux.nox`, in an `if linux { } else { }` whose `else` keeps the C library's way, so Linux code reaches no C header) |
+| a Linux system call std doesn't make yet | `lib/std/os/linux.nox` (its numbers are in `linux_syscalls.nox` for every CPU: `python tools/gen_linux_syscalls.py` writes it from the cross compilers' `<asm/unistd.h>`), a test in `tests/std/linux.nox` |
+
+The Python compiler (nox-bootstrap-py, cloned as `bootstrap/noxc`) keeps
+its own copy of the grammar and is not changed: new features go into
+`compiler/` only.
+
+## Testing
+
+`python tests/run.py [filter]` builds `bin/nox` if `compiler/` or `lib/`
+changed, then runs everything (its docstring has the full list):
+
+- the `nox` blocks of `docs/learn/` and `docs/book/` (an
+  `output` block right after a program must match what it prints);
+- the programs of `examples/`, `playground/starters/` and `tests/lang/`
+  (`test...` procedures, an `X.out` file next to `X.nox`);
+- `tests/errors/` (the message of a `// error: ...` first line, and each
+  `// note: ...`), `tests/warnings/`, `tests/panics/`, `tests/audit/`,
+  `tests/stack/`, and `tests/std/`, the library's own tests;
+- the generated files (`compiler/grammar.nox`, the editor files,
+  `lib/builtin/ryu_tables.nox`) up to date, and `lib/`, `compiler/`,
+  `examples/` and `tests/` in the standard format;
+- the language server (`tests/ide/check.py`, which speaks JSON-RPC to
+  `bin/nox lsp`);
+- `tests/std/` compiled for Windows and its C checked by clang;
+- every file of `lib/` and `compiler/` checked, every procedure in it,
+  whether something calls it or not.
+
+A test file's first comment lines can set `// mode: fast`,
+`// link: x.c y.s`, and for a `main` ending in an error, `// exit: 1` and
+`// stderr: ...` lines. `--compiler CMD` runs the suite with another
+compiler taking the same commands; `--timeout SECONDS` (default 300)
+fails a case still running after that long; `--backend native` builds
+the programs made for this computer with the native code generator
+(default: `--backend c`, whatever the compiler would pick).
+
+To see what a stage made of a file: `bin/nox tokens`, `ast` and `typed`
+(the typed form the code generator reads), and `bin/nox c FILE` for the C.

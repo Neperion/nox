@@ -1,0 +1,412 @@
+// needs: sockets threads
+// std.os.resolver, std's own resolver of host names on Linux: settings in
+// resolv.conf's words, a hosts file, and DNS questions to a small server
+// on a thread that answers from a table (A, AAAA, a CNAME, names that
+// don't exist or have no address, an answer cut short that comes whole
+// over TCP, a server that stays silent, one that fails). On other systems
+// the tests do nothing.
+std := import("std.nox");
+using std.prelude;
+using std.testing;
+builtin := import("builtin");
+c := import("c");
+os := std.os;
+net := std.net;
+linux := std.os.linux;
+thread := std.thread;
+atomic := std.atomic;
+resolver := std.os.resolver;
+
+on_linux := builtin.target.os == .linux;
+
+A: u16 = 1;
+AAAA: u16 = 28;
+
+test_config := proc() -> Result(Error) {
+    text := "# a comment\nnameserver 10.0.0.1\nnameserver bad\nnameserver ::1   # this machine\n".cat("nameserver 10.0.0.2\nnameserver 10.0.0.3\ndomain old.test\nsearch a.test  b.test\n").cat("options ndots:20 attempts:0 timeout:3 rotate\n");
+    config := resolver.Config.parse(text&);
+    try expect_equal(config.nameserver_count, 3);                 // at most 3, the bad one skipped
+    try expect(config.nameservers[0] == net.Address.ipv4(10, 0, 0, 1, 53));
+    try expect(config.nameservers[1].ipv6 and config.nameservers[1].bytes[15] == 1);
+    try expect(config.nameservers[2] == net.Address.ipv4(10, 0, 0, 2, 53));
+    try expect_equal_strings("a.test b.test"&, config.search&[0..config.search_len]);   // the last line wins
+    try expect_equal(config.ndots, 15);
+    try expect_equal(config.attempts, 1);
+    try expect_equal(config.timeout_ms, 3000);
+    none := resolver.Config.parse(""&);
+    try expect(none.nameserver_count == 1 and none.nameservers[0] == net.Address.localhost(53));
+    try expect(none.ndots == 1 and none.timeout_ms == 5000 and none.attempts == 2 and none.search_len == 0);
+    return .ok;
+};
+
+// Settings for `server` alone, without a hosts file.
+config_for := proc(server: net.Address) -> resolver.Config {
+    config := resolver.Config{ .hosts = "/nonexistent/hosts"&, .timeout_ms = 2000 };
+    config.nameservers[0] = server;
+    config.nameserver_count = 1;
+    return config;
+};
+
+// Whether `found` holds the address written `text`.
+has := proc(found: *[]net.Address, text: *str) -> bool {
+    want := net.Address.parse(text, 0)?;
+    for x: in found {
+        if x*.ipv6 == want.ipv6 and x*.bytes == want.bytes {
+            return true;
+        }
+    }
+    return false;
+};
+
+test_numbers := proc() -> Result(Error) {
+    if on_linux {
+        config := config_for(net.Address.localhost(9));     // never asked
+        found := try resolver.lookup(allocator, "192.168.1.1"&, 80, config&);
+        defer allocator.free(found);
+        try expect(found.len == 1 and found[0]* == net.Address.ipv4(192, 168, 1, 1, 80));
+        found6 := try resolver.lookup(allocator, "fe80::1"&, 443, config&);
+        defer allocator.free(found6);
+        try expect(found6.len == 1 and found6[0]*.ipv6 and found6[0]*.port == 443 and has(found6, "fe80::1"&));
+    }
+    return .ok;
+};
+
+test_hosts := proc() -> Result(Error) {
+    if on_linux {
+        s := std.Stream.blocking();
+        buffer: [64]u8 = undefined;
+        path := try f"/tmp/nox_resolver_{linux.getpid()}_hosts".write_to(buffer mut&);
+        text := "# hosts\n10.0.0.5   myhost.test  myalias   # a comment\n::1 ip6-host\n".cat("10.0.0.6\tother.test\n10.0.0.7 MyHost.Test\n");
+        try std.fs.write_file(s, path, text&);
+        defer _ = std.fs.delete_file(s, path);
+        config := config_for(net.Address.localhost(9));
+        config.hosts = path;
+        found := try resolver.lookup(allocator, "myhost.test"&, 22, config&);
+        defer allocator.free(found);
+        // IPv4 alone: the file's order, names compared in any case
+        try expect(found.len == 2 and found[0]* == net.Address.ipv4(10, 0, 0, 5, 22) and found[1]* == net.Address.ipv4(10, 0, 0, 7, 22));
+        alias := try resolver.lookup(allocator, "MYALIAS."&, 22, config&);
+        defer allocator.free(alias);
+        try expect(alias.len == 1 and has(alias, "10.0.0.5"&));
+        six := try resolver.lookup(allocator, "ip6-host"&, 22, config&);
+        defer allocator.free(six);
+        try expect(six.len == 1 and has(six, "::1"&));
+        // not in the file: "localhost" and the names under it are the loopback addresses
+        local := try resolver.lookup(allocator, "app.localhost"&, 8080, config&);
+        defer allocator.free(local);
+        try expect(local.len == 2 and has(local, "127.0.0.1"&) and has(local, "::1"&) and local[0]*.port == 8080);
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ a DNS server
+
+// A reply being written.
+Reply := struct { bytes: [4800]u8, len: usize };
+
+Reply.byte := proc(this: *mut Self, value: u8) {
+    this*.bytes[this*.len] = value;
+    this*.len += 1;
+};
+
+Reply.word := proc(this: *mut Self, value: u16) {
+    this.byte(u8.truncate(value >> 8));
+    this.byte(u8.truncate(value));
+};
+
+Reply.name := proc(this: *mut Self, name: *str) {
+    with labels := name.split("."&) while labels mut&.next()? => label: {
+        this.byte(u8.truncate(label.len));
+        for ch: in label {
+            this.byte(ch*);
+        }
+    }
+    this.byte(0);
+};
+
+// A record's owner, kind, class, time to live and data length (the
+// answer count goes up by one).
+Reply.record := proc(this: *mut Self, owner: *str, kind: u16, length: usize) {
+    this.name(owner);
+    this.word(kind);
+    this.word(1);                           // IN
+    this.word(0);
+    this.word(60);                          // 60 s
+    this.word(u16.truncate(length));
+    this*.bytes[7] += 1;
+};
+
+Reply.a := proc(this: *mut Self, owner: *str, bytes: [4]u8) {
+    this.record(owner, A, 4);
+    for b: in bytes {
+        this.byte(b);
+    }
+};
+
+Reply.aaaa := proc(this: *mut Self, owner: *str, text: *str) {
+    this.record(owner, AAAA, 16);
+    for b: in net.Address.parse(text, 0)?.bytes {
+        this.byte(b);
+    }
+};
+
+Reply.cname := proc(this: *mut Self, owner: *str, target: *str) {
+    this.record(owner, 5, target.len + 2);
+    this.name(target);
+};
+
+// The server's reply to `query` (over TCP when `tcp`), in `out`: its
+// length, or 0 for none.
+reply_to := proc(query: *[]u8, tcp: bool, out: *mut Reply) -> usize {
+    name_buffer: [256]u8 = undefined;
+    name_len: usize = 0;
+    at: usize = 12;
+    while at < query.len and query[at]* != 0 and at + 1 + usize.from(query[at]*) <= query.len {
+        n := usize.from(query[at]*);
+        if name_len > 0 {
+            name_buffer[name_len] = '.';
+            name_len += 1;
+        }
+        for ch: in query[at + 1..at + 1 + n] {
+            name_buffer[name_len] = std.ascii.to_lower(ch*);
+            name_len += 1;
+        }
+        at += 1 + n;
+    }
+    if at + 5 > query.len {
+        return 0;
+    }
+    kind := u16.read(query[at + 1..at + 3], .big);
+    name := name_buffer&[0..name_len];
+    out*.len = 0;
+    for b: in query[0..at + 5] {
+        out.byte(b*);                       // the id, counts and question
+    }
+    out*.bytes[2] = 0x81;                   // a response, recursion desired
+    out*.bytes[3] = 0x80;                   // recursion available, no error
+    for k: in 6..12 {
+        out*.bytes[k] = 0;
+    }
+    switch name {
+        "host.test"& do {
+            host(out, kind);
+        }
+        "alias.test"& do {
+            out.cname("alias.test"&, "host.test"&);
+            host(out, kind);
+        }
+        "v4.test"& do {
+            if kind == A {
+                out.a(name, [10, 9, 9, 9]);
+                out.a(name, [10, 9, 9, 8]);
+            }
+        }
+        "short.corp.test"& do {
+            if kind == A {
+                out.a(name, [10, 7, 7, 7]);
+            }
+        }
+        "big.test"& do {
+            if kind == A and tcp {
+                for k: u8 in 0..40 {
+                    out.a(name, [10, 0, 1, k]);
+                }
+            } else if kind == A {
+                out*.bytes[2] |= 0x02;      // TC: too long for a datagram
+            }
+        }
+        "noaddr.test"& do { }
+        "silent.test"& do {
+            return 0;
+        }
+        "fail.test"& do {
+            out*.bytes[3] = 0x82;           // SERVFAIL
+        }
+        else {
+            out*.bytes[3] = 0x83;           // NXDOMAIN
+        }
+    }
+    return out*.len;
+};
+
+host := proc(out: *mut Reply, kind: u16) {
+    if kind == A {
+        out.a("host.test"&, [10, 1, 2, 3]);
+    } else {
+        out.aaaa("host.test"&, "2001:db8::5"&);
+    }
+};
+
+Server := struct {
+    udp: os.Socket,
+    tcp: os.Socket,                         // on the same port
+    address: net.Address,
+    stop: atomic.Value(bool),
+    questions: atomic.Value(u32),           // datagrams answered or not
+};
+
+Server.open := proc() -> Result(Error, Self) {
+    udp := try os.udp_bind(net.Address.localhost(0));
+    address := try os.socket_address(udp);
+    tcp := try os.listen(address, 4, false);
+    return Self{ .udp = udp, .tcp = tcp, .address = address, .stop = .{ .raw = false }, .questions = .{ .raw = 0 } };
+};
+
+Server.close := proc(this: *Self) {
+    os.close_socket(this*.udp);
+    os.close_socket(this*.tcp);
+};
+
+fd_of := proc(s: os.Socket) -> c.int {
+    return c.int.truncate(isize.bitcast(s));
+};
+
+// Answers datagrams and TCP connections until told to stop.
+serve := proc(server: *mut Server) {
+    reply: Reply = undefined;
+    while !server*.stop&.load(.acquire) {
+        fds: [2]linux.Pollfd = [
+            .{ .fd = fd_of(server*.udp), .events = linux.POLLIN, .revents = 0 },
+            .{ .fd = fd_of(server*.tcp), .events = linux.POLLIN, .revents = 0 },
+        ];
+        limit := linux.Timespec{ .seconds = 0, .nanoseconds = 10_000_000 };
+        _ = linux.ppoll(fds mut&[..].ptr, 2, limit&);
+        if fds[0].revents != 0 {
+            buffer: [512]u8 = undefined;
+            got := os.receive_from(server*.udp, buffer mut&[..]);
+            if got.ok => datagram: {
+                _ = server*.questions mut&.fetch_add(1, .relaxed);
+                n := reply_to(buffer&[0..datagram.len], false, reply mut&);
+                if n > 0 {
+                    _ = os.send_to(server*.udp, reply.bytes&[0..n], datagram.from);
+                }
+            }
+        }
+        if fds[1].revents != 0 {
+            accepted := os.accept(server*.tcp);
+            if accepted.ok => client: {
+                answer_stream(client.socket, reply mut&);
+                os.close_socket(client.socket);
+            }
+        }
+    }
+};
+
+// Reads one query from a TCP connection (its length first) and answers it.
+answer_stream := proc(s: os.Socket, reply: *mut Reply) {
+    length: [2]u8 = undefined;
+    if !receive_all(s, length mut&[..]) {
+        return;
+    }
+    n := usize.from(u16.read(length&[..], .big));
+    query: [512]u8 = undefined;
+    if n > query.len or !receive_all(s, query mut&[0..n]) {
+        return;
+    }
+    len := reply_to(query&[0..n], true, reply);
+    u16.truncate(len).write(length mut&[..], .big);
+    if len > 0 and send_all(s, length&[..]) {
+        _ = send_all(s, reply*.bytes&[0..len]);
+    }
+};
+
+receive_all := proc(s: os.Socket, bytes: *mut []u8) -> bool {
+    done: usize = 0;
+    while done < bytes.len {
+        n := os.receive(s, bytes[done..]).ok orelse return false;
+        if n == 0 {
+            return false;
+        }
+        done += n;
+    }
+    return true;
+};
+
+send_all := proc(s: os.Socket, bytes: *[]u8) -> bool {
+    done: usize = 0;
+    while done < bytes.len {
+        done += os.send(s, bytes[done..]).ok orelse return false;
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ questions
+
+test_dns := proc() -> Result(Error) {
+    if on_linux {
+        server := try Server.open();
+        defer server&.close();
+        t := try thread.Thread.spawn(allocator, serve, (server mut&,));
+        result := ask(server&);
+        server.stop mut&.store(true, .release);
+        t.join();
+        return result;
+    }
+    return .ok;
+};
+
+// The error of a lookup that should fail.
+error_of := proc(host: *str, config: *resolver.Config) -> ?os.Error {
+    r := resolver.lookup(allocator, host, 53, config);
+    if r.ok => found: {
+        allocator.free(found);
+        return null;
+    }
+    return r.err;
+};
+
+ask := proc(server: *Server) -> Result(Error) {
+    config := config_for(server*.address);
+    both := try resolver.lookup(allocator, "host.test"&, 443, config&);
+    defer allocator.free(both);
+    try expect(both.len == 2 and has(both, "10.1.2.3"&) and has(both, "2001:db8::5"&) and both[1]*.port == 443);
+    alias := try resolver.lookup(allocator, "Alias.Test"&, 443, config&);
+    defer allocator.free(alias);
+    try expect(alias.len == 2 and has(alias, "10.1.2.3"&) and has(alias, "2001:db8::5"&));
+    // IPv4 alone keeps the server's order (round robin)
+    v4 := try resolver.lookup(allocator, "v4.test"&, 80, config&);
+    defer allocator.free(v4);
+    try expect(v4.len == 2 and v4[0]* == net.Address.ipv4(10, 9, 9, 9, 80) and v4[1]* == net.Address.ipv4(10, 9, 9, 8, 80));
+    // cut short over UDP, whole over TCP
+    big := try resolver.lookup(allocator, "big.test"&, 80, config&);
+    defer allocator.free(big);
+    try expect(big.len == 40 and big[39]* == net.Address.ipv4(10, 0, 1, 39, 80));
+    try expect(error_of("missing.test"&, config&) == .unknown_host);
+    try expect(error_of("noaddr.test"&, config&) == .unknown_host);
+    // the search domains: first for names with fewer dots than ndots
+    search := config;
+    search.search[0..9] = "corp.test";
+    search.search_len = 9;
+    short := try resolver.lookup(allocator, "short"&, 80, search&);
+    defer allocator.free(short);
+    try expect(short.len == 1 and has(short, "10.7.7.7"&));
+    try expect(error_of("short."&, search&) == .unknown_host);    // a final dot: the name alone
+    search.ndots = 2;
+    search.search[0..4] = "test";
+    search.search_len = 4;
+    late := try resolver.lookup(allocator, "host.test"&, 80, search&);   // host.test.test first
+    defer allocator.free(late);
+    try expect(late.len == 2);
+    // no answer: asked again every timeout / attempts, then given up
+    quick := config;
+    quick.timeout_ms = 300;
+    quick.attempts = 3;
+    before := server*.questions&.load(.relaxed);
+    timer := std.time.Timer.start(std.Stream.blocking());
+    try expect(error_of("silent.test"&, quick&) == .timed_out);
+    ms := timer&.read(std.Stream.blocking()) / 1_000_000;
+    try expect(ms >= 290 and ms < 2000);
+    try expect(server*.questions&.load(.relaxed) - before >= 4);    // A and AAAA, at least twice
+    try expect(error_of("fail.test"&, quick&) == .timed_out);        // waits for another server
+    // a silent server first: the other one answers
+    two := config;
+    silent := try os.udp_bind(net.Address.localhost(0));
+    defer os.close_socket(silent);
+    two.nameservers[0] = try os.socket_address(silent);
+    two.nameservers[1] = server*.address;
+    two.nameserver_count = 2;
+    found := try resolver.lookup(allocator, "host.test"&, 80, two&);
+    defer allocator.free(found);
+    try expect(found.len == 2);
+    return .ok;
+};

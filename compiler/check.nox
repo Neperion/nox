@@ -1,0 +1,2249 @@
+// The checker of the compiler written in Nox: it types the body of each
+// procedure and makes its typed form (compiler/typed.nox), with every
+// conversion written out (stage 0: the `gen_*` and `stmt_*` methods of
+// bootstrap/noxc/codegen/, which generate C as they check).
+//
+// Expressions are checked with the type their context expects, when there
+// is one (`expected`): a literal takes it (`.red`, `.{ ... }`), and the
+// value is then converted to it, as in stage 0. Locals declared with an
+// untyped number (`i := 0`) get a placeholder type (`types.Flex`) that the
+// first concrete type they meet binds, in one pass; stage 0 compiles a body
+// again until its placeholders settle.
+//
+// Generic procedures are checked per instance (their compile-time
+// arguments bound), as stage 0 does. Only part of the language is
+// handled so far: anything else gives `.unsupported` and the procedure
+// is left out. `nox typed` (compiler/nox.nox) prints the typed form.
+//
+//   c := Checker.new(a, d);
+//   body := try c mut&.check(def);           // def: a `*mut decls.ProcDef`
+std := import("std.nox");
+builtin := import("builtin");
+using std.prelude;
+A := import("ast.nox");
+types := import("types.nox");
+decls := import("decls.nox");
+modules := import("modules.nox");
+T := import("typed.nox");
+lint := import("lint.nox");
+ctrun := import("ctrun.nox");
+ctfloat := import("ctfloat.nox");
+BigInt := std.math.big.BigInt;
+
+// the rest of the checker: methods of `Checker` in files of their own
+stmt_part := import("check_stmt.nox");
+convert_part := import("check_convert.nox");
+expr_part := import("check_expr.nox");
+flow_part := import("check_flow.nox");
+call_part := import("check_call.nox");
+
+export {
+    unknown_global,
+    accepts,
+    located,
+    runs_at_compile_time,
+    assigned_names,
+    changed_names,
+    bind,
+    bind_sink_note,
+    Binding,
+    c_string_note,
+    call_name,
+    Checker,
+    Span,
+    CheckError,
+    closure_address_note,
+    closure_noalias_note,
+    comptime_only,
+    constant_items,
+    contains,
+    decided,
+    deref_str_note,
+    discard_note,
+    Expr,
+    fail_with,
+    field_type,
+    fits,
+    fits_const,
+    flex_leaf,
+    FlowState,
+    Frame,
+    has_flex,
+    has_name,
+    has_variant,
+    hint_note,
+    holds_format,
+    Instance,
+    int_fits_float,
+    is_global_constant,
+    is_integer,
+    is_literal,
+    is_numeric,
+    is_slice,
+    is_untyped,
+    known_call,
+    Join,
+    keep_format_notes,
+    Local,
+    mask_note,
+    moved,
+    mutable_note,
+    NameNote,
+    Node,
+    not_variadic,
+    Pos,
+    ProcDef,
+    settle,
+    Sig,
+    sink_note,
+    sized_note,
+    Stmt,
+    text_of,
+    Type,
+    unconst_note,
+    undefines_param,
+    releases_param,
+    unify_flex,
+    unsized_if_note,
+    unsupported,
+    Value,
+    widens,
+    zero_note,
+}
+
+Node := A.Node;
+Pos := A.Pos;
+Type := types.Type;
+Value := decls.Value;
+ProcDef := decls.ProcDef;
+Expr := T.Expr;
+Local := T.Local;
+Stmt := T.Stmt;
+CheckError := decls.EvalError;
+
+// `to` named in the body of `from` (null: outside a procedure), or a
+// `compile_error` at `pos` in `from` (Checker.pruned_names).
+Ref := struct { from: ?*ProcDef, to: ?*ProcDef = null, pos: Pos = .{ .line = 0, .col = 0 } };
+
+// The errors and warnings found while a procedure was checked: those
+// from `errors` up to `errors_end` (and the warnings likewise).
+Span := struct { def: *ProcDef, errors: usize, errors_end: usize, warnings: usize, warnings_end: usize };
+
+// What a name in a body denotes: a local, or a constant declared there
+// (`Node := A.Node;`, `s := "text";`), which each use gives again.
+Binding := union { local: *mut Local, constant: *Expr, global: *T.Global, poison: };  // poison: its declaration failed (`nox check`)
+
+// The names declared in a block, and the enclosing block's.
+Frame := struct {
+    parent: ?*mut Frame,
+    names: std.HashMap(*str, Binding) = .{ },
+    usings: List(Value) = .{ },  // `using i32.wrapping;` in this block
+    scope: ?*mut modules.Scope = null,   // its local constants, for types (`buf: [N]u8`),
+    scope_of: ?*ProcDef = null,          // in the body of this procedure
+    defers: List(*str) = .{ },           // its labeled defers (`@failure defer x;`)
+    // locals handed to a thread whose `defer t.join()` is here: theirs
+    // again when the block ends
+    releases: List(*mut Local) = .{ },
+};
+
+// A procedure's signature: its run-time parameters' types (`index`: their
+// places in the procedure's parameter list) and its return type.
+Sig := struct { params: *[]Type, index: *[]usize, ret: Type, callconv: ?*str = null };
+
+// A call returning a pointer into what some of its arguments point to:
+// the procedure's name and those arguments.
+ReturnsFrom := struct { name: *str, given: *[]*Expr };
+
+// A copy of a generic procedure for one set of compile-time arguments:
+// `def` has the procedure's own syntax, in a scope where its compile-time
+// parameters are bound (`ct` says which they are). `runs`: called from
+// code that runs (not only from a global's value or a default, which the
+// compiler runs).
+Instance := struct { generic: *mut ProcDef, args: *[]Value, def: *mut ProcDef, ct: *[]bool, runs: bool = false };
+
+Checker := struct {
+    mode: *str = "debug"&,          // the build mode: `builtin.mode`
+    is_test: bool = false,          // built by `nox test`: `builtin.is_test()`
+    is_fuzz: bool = false,          // built by `nox test --fuzz`: `builtin.is_fuzz()`
+    assembly: List(*str) = .{ },    // texts given to `builtin.assemble` at the top level
+    keep_bodies: bool = false,      // every body checked, kept in `bodies` (`nox audit`, purple.nox)
+    bodies: List(KeptBody) = .{ },
+    reused: std.HashMap(*ProcDef, T.Body) = .{ },   // what the check before a build kept (Checker.reuse)
+    assembly_at: List(Gap) = .{ },    // where `builtin.assemble` is called
+    assembly_from: List(*str) = .{ }, // the file each text is (`builtin.read_file`), "" for others
+    unsafe_files: List(Gap) = .{ },   // where a file's top level calls `builtin.set_runtime_safety(false)`
+    a: Allocator,
+    d: *mut decls.Decls,
+    sigs: std.HashMap(*ProcDef, Sig) = .{ },
+    // the body being checked
+    def: *mut ProcDef = undefined,
+    ret: Type = undefined,
+    frame: *mut Frame = undefined,
+    failed_at: ?Pos = null,  // the innermost expression of this file that failed to check
+    globals: std.HashMap(*modules.Sym, *T.Global) = .{ },
+    declaring: std.HashMap(*modules.Sym, bool) = .{ },  // globals whose values are being checked: a cycle
+    quiet: bool = false,     // checking a global's value or a default: nothing noted for editors
+    loud_global: bool = false,   // but those of the global `check_global` checks are
+    call_site: ?*str = null, // "file:line:col" of the call whose default argument is being checked
+    probe: ?*Expr = null,    // `x` of `x*(...)`, checked once for both readings
+    home: ?*mut modules.Module = null,   // set: only names of this module are noted (for editors)
+    masks: std.HashMap(*ProcDef, ?*[]bool) = .{ },   // which parameters are compile-time (null: none)
+    instances: List(*mut Instance) = .{ },               // in the order they were made
+    instances_of: std.HashMap(*ProcDef, *mut List(*mut Instance)) = .{ },   // the same, by generic procedure
+    to_check: List(*mut Instance) = .{ },                // called from run-time code, for `nox typed`
+    checked_instances: usize = 0,                    // how many of those `nox typed` showed
+    of_instance: std.HashMap(*ProcDef, *mut Instance) = .{ },
+    methods: std.HashMap(*ProcDef, *mut Instance) = .{ },    // made from `with` blocks
+    // procedures written in a body (`f := proc...`, literals given for
+    // compile-time parameters), checked there
+    closures: std.HashMap(*ProcDef, T.Body) = .{ },
+    // `builtin.set_runtime_safety(b);` at a file's top level, by file path
+    file_safety: std.HashMap(*str, bool) = .{ },
+    // those that use the locals around them: the procedure they're in
+    homes: std.HashMap(*ProcDef, *mut ProcDef) = .{ },
+    inside: ?*mut ProcDef = null,        // the innermost of them being checked
+    first_call: ?*A.Call = null,         // the call that is the first statement of its block
+    probing: bool = false,   // typing a call's arguments before the parameters are known
+    stmt_now: ?Node = null,              // the statement being checked (a thread's `t := ...`)
+    closure_names: List(*str) = .{ },   // local procedures that use the locals around them
+    // `t := try Thread.spawn(a, f, (x&, 1))` with `x` a local: `t` must be
+    // joined before the procedure returns
+    joins: List(Join) = .{ },
+    // `t := try Thread.spawn(a, f, (x mut&,))`: `x` is the thread's until
+    // `t.join()` (`hand_off`)
+    handoffs: List(Handoff) = .{ },
+    defer_frame: ?*mut Frame = null,     // the block of the `defer` being checked
+    compile_time: bool = false,                          // checking a body to run while compiling
+    // `if builtin.target.os == .freestanding { } else { fails(); }`: the
+    // names in branches pruned while compiling, the procedures checked
+    // code refers to (from the body being checked: `referrer`), and the
+    // `compile_error`s met (diagnose.held_errors: a procedure named only
+    // where pruned isn't compiled, so its `compile_error` doesn't stop the
+    // build, nor those of the procedures only it reaches)
+    pruned_names: lint.Names = .{ },
+    // where those branches are, and where branches known at compile time
+    // were taken ("path:line:col", Checker.note_branch): a branch pruned in
+    // one check and taken in another (a generic's instances) counts as taken
+    pruned_at: lint.Names = .{ },
+    taken_at: lint.Names = .{ },
+    spans: List(Span) = .{ },        // what each procedure's check found (diagnose.held_errors)
+    referrer: ?*ProcDef = null,
+    refs: List(Ref) = .{ },
+    compile_errors: List(Ref) = .{ },
+    own_procs: List(*ProcDef) = .{ },     // the program's own, checked (diagnose.check_module)
+    type_functions: std.HashSet(*ProcDef) = .{ },        // instances of type functions (run_body)
+    ct_bodies: std.HashMap(*ProcDef, T.Body) = .{ },         // checked apart, for the interpreter
+    fold_calls: bool = false,       // a global's value: calls known at compile time run (stage 0)
+    // `first(x&[..])`: the arguments the pointer a call returns comes from
+    // (the lifetime rules see through a call one step)
+    returns_from: std.HashMap(*Expr, ReturnsFrom) = .{ },
+    sources: std.HashMap(*ProcDef, *[]usize) = .{ },   // `pointer_sources`, by procedure
+    pointer_holders: std.HashMap(Type, bool) = .{ },  // `holds_pointer`, by type
+    // `extern` procedures written by hand that the program uses (`check_externs`)
+    externs_met: List(*mut modules.Sym) = .{ },
+    externs_seen: std.HashMap(*modules.Sym, bool) = .{ },
+    flow: Flow = .{ },
+    // `nox check`: an error ends its statement, not the procedure
+    recover: bool = false,
+    errors: List(decls.Diagnostic) = .{ },
+    warnings: List(decls.Diagnostic) = .{ },
+    gaps: List(Gap) = .{ },          // where the checker stopped (not yet written)
+    flex_literals: List(FlexLiteral) = .{ },     // integer literals given to inferred locals
+    anon_structs: std.HashMap(*str, Type) = .{ },  // the struct types of `.{ .a = x }` by their fields
+    forgiven: List(*Local) = .{ },   // locals named in statements that failed: maybe initialized there
+    failed_lines: List(Gap) = .{ },  // the statements that failed: no warnings on their lines
+    // `nox lsp`: what each name of `home` stands for (see `NameNote`)
+    names: ?*mut List(NameNote) = null,
+    sym_at: ?SymAt = null,           // the declaration `sym` last gave
+    last_noted: ?ExprAt = null,      // the expression `note` last saw
+};
+
+Gap := struct { file: *str, pos: Pos };
+
+// For editors: a name of the file being checked and what the checker made
+// of it (`x`, the `name` of `x.name` and of `x.name(...)`).
+NameNote := struct {
+    pos: Pos,                    // where the name is written
+    name: *str,
+    value: *Expr,                // what it gave (of `x.name(...)`: the call)
+    sym: ?*mut modules.Sym = null,   // the declaration it named
+    owner: ?*Expr = null,        // of `x.name`: `x`
+    module: ?*modules.Module = null,     // of the procedure it is in
+};
+SymAt := struct { sym: *mut modules.Sym, pos: Pos };
+ExprAt := struct { e: *Expr, pos: Pos };
+FlexLiteral := struct { value: *Expr, type_of: Type };
+
+static mutable_note: [1]*str = ["locals and parameters are mutable; globals need `static`, pointers need `*mut`"&];
+static c_string_note: [1]*str = ["C strings also need a terminating zero: `\"text\\x00\"&.ptr`"&];
+static zero_note: [1]*str = ["give the type a field, or use a pointer to something with a size"&];
+static unconst_note: [1]*str = ["it only adds `mut`; change the type with `T.from` first"&];
+static deref_str_note: [1]*str = ["a `*str` is a pointer: dereference it, `path*`"&];
+static unsized_if_note: [1]*str = ["`\"a\"& if c else \"bc\"&` gives a `*str`"&];
+static discarded_note: [1]*str = ["`require(ok)` stops compilation when `ok` is false"&];
+static closure_address_note: [1]*str = ["a closure doesn't outlive the call it is passed to, and a pointer could"&];
+static mask_note: [1]*str = ["reduce the mask with `.all()` or `.any()`"&];
+static hint_note: [1]*str = ["`.likely`, `.unlikely` or `.cold`"&];
+static closure_noalias_note: [1]*str = ["the closure may reach what a `noalias` pointer points to"&];
+static noalias_note: [1]*str = ["it promises that no other argument points into the memory this one points to"&];
+
+// A pointer to data (a slice, `*T`, `[*]T`, or an optional of one), not
+// to a procedure.
+is_data_pointer := proc(t: Type) -> bool {
+    x := settle(t);
+    if x*.kind.opt => elem: {
+        x = settle(elem);
+    }
+    if x*.kind.ptr => p: {
+        return !(p.elem*.kind.@"proc" => _);
+    }
+    return x*.kind.many_ptr => _;
+};
+
+static keep_format_notes: [2]*str = [
+    "pass it straight to what writes it out: `println(f\"...\")`, `w.print(f\"...\")`, or a parameter of type `Format`"&,
+    "to keep the text, write it into memory: `f\"...\".allocate(a)` or `f\"...\".write_to(buf mut&)`"&,
+];
+
+// Whether a value of type `t` holds a `Format`: directly, or in an
+// optional, an array or a union's variant (`Result(E, Format)`).
+holds_format := proc(t: Type, depth: u32) -> bool {
+    x := settle(t);
+    if depth > 4 {
+        return false;
+    }
+    switch x*.kind {
+        .format do { return true }
+        .opt => elem: do { return holds_format(elem, depth + 1) }
+        .array => arr: do { return holds_format(arr.elem, depth + 1) }
+        .@"union" => u: do {
+            for var: in u*.variants {
+                if var*.payload? => p: and holds_format(p, depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        else { return false }
+    }
+};
+
+static discard_note: [1]*str = ["write `_ = ...;` to discard it on purpose"&];
+
+// A warning (`nox check`), once per place: a body checked several times
+// (generic instances) warns once.
+// The warnings for guards whose value is discarded (`T.supports(.neg);`
+// in a `with` block), found while instantiating.
+Checker.discarded_warnings := proc(this: *mut Self) -> Result(AllocError) {
+    if !this*.recover {
+        return .ok;
+    }
+    for d: in this*.d*.discarded.elems {
+        source := try text_of(d*.module*.source, d*.node);
+        pos := d*.node.pos;
+        file := d*.module*.path;
+        seen := false;
+        for w: in this*.warnings.elems {
+            seen = seen or w*.pos.line == pos.line and w*.pos.col == pos.col and w*.file?.eq(file);
+        }
+        if !seen {
+            text := try f"the result of this expression ('{d*.type_name}') is discarded: did you mean `require({source})`?".allocate(this*.a);
+            try this*.warnings mut&.append(this*.a, .{ .problem = .{ .text = text }, .pos = pos, .notes = discarded_note&[..], .file = file });
+        }
+    }
+    this*.d*.discarded.elems = this*.d*.discarded.elems[..0];
+    return .ok;
+};
+
+Checker.warn := proc(this: *mut Self, pos: Pos, text: *str, notes: *[]*str) -> Result(AllocError) {
+    if !this*.recover or this*.quiet {
+        return .ok;
+    }
+    file := this.file();
+    for w: in this*.warnings.elems {
+        if w*.pos.line == pos.line and w*.pos.col == pos.col and w*.file?.eq(file) {
+            return .ok;
+        }
+    }
+    return this*.warnings mut&.append(this*.a, .{ .problem = .{ .text = text }, .pos = pos, .notes = notes, .file = file });
+};
+
+// `compile_log(text)`: a warning, every time (unlike `warn`, the same
+// place can log several texts: a generic, a compile-time loop).
+Checker.log := proc(this: *mut Self, file: *str, pos: Pos, text: *str) -> Result(AllocError) {
+    if !this*.recover or this*.quiet {
+        return .ok;
+    }
+    message := try f"compile_log: {text}".allocate(this*.a);
+    return this*.warnings mut&.append(this*.a, .{ .problem = .{ .text = message }, .pos = pos, .file = file });
+};
+
+ct_log := proc(env: usize, file: ?*str, pos: Pos, text: *str) -> Result(AllocError) {
+    this := (*mut Checker).from(env);
+    return this.log(file? orelse this.file(), pos, text);
+};
+
+// What the code being checked can reach (stage 0's flow state): whether
+// the statement being checked runs at all (`dead` after a `return`), and
+// where `break` and `continue` go.
+Flow := struct {
+    dead: bool = false,
+    targets: List(*mut Target) = .{ },
+    in_defer: bool = false,
+    // locals without a value on some path here (`x: i32;`, `x = undefined;`)
+    uninit: List(*mut Local) = .{ },
+    // written in part (a field, an element, `x mut&`): initialized from
+    // there on, whatever the path (stage 0's rule for filling buffers)
+    touched: List(*mut Local) = .{ },
+    undefined_at: std.HashMap(*Local, Undone) = .{ },
+    meta_read: bool = false,     // checking `x.len`, `x.type`, the `x` of `x = v`: not a read of `x`
+    shape_read: bool = false,    // checking `x.len`, `x.type`: not a use of `x`'s memory at all
+    // names the body assigns or hands out writable: they may hold
+    // something else later
+    assigned: lint.Names = .{ },
+    // names the body may change in any way or point to: a local keeps a
+    // value known at compile time only when its name isn't here
+    changed: lint.Names = .{ },
+    // `q := x&;` with `q` never assigned: `q` holds the address of `x`
+    holds: std.HashMap(*Local, *mut Local) = .{ },
+    // `p = y&;` with `y` in a block that `p` outlives
+    inner: List(Inner) = .{ },
+    // `p := c&.get_ptr(k);`, `e := c.elems;`: pointers into a local
+    // container's memory, which a call given an allocator may move
+    borrows: List(Borrow) = .{ },
+    // reading these may read memory that is gone
+    stale: List(Stale) = .{ },
+    gapped: bool = false,        // a statement here wasn't checked (`nox check`): unknown labels follow
+    failed: bool = false,        // a statement here failed (`nox check`): a missing return may be why
+};
+
+Inner := struct { p: *mut Local, held: *mut Local, frame: *Frame, at: Pos };
+Join := struct { thread: *str, local: *str, at: Pos, names: *[]*str };
+Handoff := struct { names: *[]*str, local: *mut Local };
+Borrow := struct { p: *mut Local, container: *mut Local };
+Stale := struct { local: *mut Local, text: *str, notes: *[]*str, handed: bool = false };   // handed: to a thread, until its join
+
+// The part of the flow that branches change, saved to join them.
+FlowState := struct { dead: bool, uninit: *[]*mut Local, stale: *[]Stale = []& };
+
+// A loop, or a labeled block, `if` or `switch`, that a `break` can leave.
+Target := struct {
+    label: ?*str,
+    is_loop: bool,
+    broken: bool = false,        // a `break` leaves it
+    live_break: bool = false,    // one that runs: the code after it is reached
+    subject: ?Type = null,       // a labeled `switch`: the type `continue @label v` gives
+    exits: List(FlowState) = .{ },   // the flow at each `break` that runs
+};
+
+// What `enter` saves: the procedure being checked.
+Saved := struct { def: *mut ProcDef, frame: *mut Frame, ret: Type, quiet: bool, call_site: ?*str, stmt_now: ?Node };
+
+Checker.saved := proc(this: *Self) -> Saved {
+    return Saved{ .def = this*.def, .frame = this*.frame, .ret = this*.ret, .quiet = this*.quiet, .call_site = this*.call_site, .stmt_now = this*.stmt_now };
+};
+
+// Checks expressions of another scope (a global's value, a default
+// argument) as if in a procedure there, quietly; `leave` comes back.
+Checker.enter := proc(this: *mut Self, scope: *mut modules.Scope, lit: *A.ProcLit) -> Result(AllocError, Saved) {
+    saved := this.saved();
+    def := try this*.a.create(ProcDef);
+    def* = ProcDef{ .lit = lit, .scope = scope, .name = "_"&, .pos = this*.def*.pos };
+    frame := try this*.a.create(Frame);
+    frame* = Frame{ .parent = null };
+    this*.def = def;
+    this*.frame = frame;
+    this*.ret = this.types()*.void_type;
+    this*.quiet = true;
+    this*.call_site = null;
+    return saved;
+};
+
+// Checks code of no procedure (a top-level statement, a call run for a
+// declaration) in `scope`, quietly; `back` comes back.
+Outside := struct { saved: Saved, previous: *mut ProcDef, failed_at: ?Pos, fold_calls: bool };
+
+Checker.outside := proc(this: *mut Self, scope: *mut modules.Scope, pos: Pos) -> Result(AllocError, Outside) {
+    lit := try this*.a.create(A.ProcLit);
+    lit* = A.ProcLit{ .params = std.mem.empty(A.Param), .ret = null, .ret_inferred = false, .body = null, .callconv = null, .variadic = false, .inline = false, .noinline = false };
+    outer := try this*.a.create(ProcDef);
+    outer* = ProcDef{ .lit = lit, .scope = scope, .name = "_"&, .pos = pos };
+    previous := this*.def;
+    this*.def = outer;
+    out := Outside{ .saved = try this.enter(scope, lit), .previous = previous, .failed_at = this*.failed_at, .fold_calls = this*.fold_calls };
+    this*.fold_calls = true;                     // no procedure: what is known runs (stage 0)
+    return out;
+};
+
+Checker.back := proc(this: *mut Self, out: Outside) {
+    this*.failed_at = out.failed_at;
+    this*.fold_calls = out.fold_calls;
+    this.leave(out.saved);
+    this*.def = out.previous;
+};
+
+Checker.leave := proc(this: *mut Self, saved: Saved) {
+    this*.def = saved.def;
+    this*.frame = saved.frame;
+    this*.ret = saved.ret;
+    this*.quiet = saved.quiet;
+    this*.call_site = saved.call_site;
+    this*.stmt_now = saved.stmt_now;
+};
+
+Checker.new := proc(a: Allocator, d: *mut decls.Decls) -> Self {
+    return Self{ .a = a, .d = d };
+};
+
+Checker.types := proc(this: *Self) -> *mut types.Types {
+    return this*.d.types();
+};
+
+unsupported := proc(pos: Pos, where: *str = builtin.caller_location()&) -> CheckError {
+    return decls.gap(pos, where);
+};
+
+// An error in the program, in stage 0's words.
+Checker.error := proc(this: *Self, pos: Pos, message: Format) -> CheckError {
+    switch message.allocate(this*.a) {
+        .ok => text: do { return decls.fail(.{ .text = text }, pos) }
+        .err => failure: do { return CheckError{ .alloc = failure } }
+    }
+};
+
+// ------------------------------------------------------------ signatures
+
+// The parameter and return types of a procedure that takes no compile-time
+// parameters (generic ones are `.unsupported` for now).
+Checker.signature := proc(this: *mut Self, def: *mut ProcDef) -> Result(CheckError, Sig) {
+    if this*.sigs&.get(def)? => known: {
+        return known;
+    }
+    lit := def*.lit;
+    if def*.typed? => declared: and declared*.kind.@"proc" => want: {
+        // a literal typed by its declaration: the types it leaves out are that type's
+        if lit*.params.len != want.params.len or lit*.callconv != null or lit*.variadic {
+            return unsupported(def*.pos);
+        }
+        index := try this*.a.alloc(usize, want.params.len);
+        for q: in lit*.params, k: usize in 0.. {
+            index[k]* = k;
+            if q*.type_expr? => qt: and (try this*.d.eval_type(qt, def*.scope)) != want.params[k]* {
+                return unsupported(qt.pos);
+            }
+        }
+        if lit*.ret? => r: and (try this*.d.eval_type(r, def*.scope)) != want.ret {
+            return unsupported(r.pos);
+        }
+        sig := Sig{ .params = want.params, .index = index, .ret = want.ret, .callconv = want.callconv };
+        try this*.sigs mut&.put(this*.a, def, sig);
+        return sig;
+    }
+    if lit*.variadic and lit*.callconv == null {
+        return not_variadic(def);
+    }
+    if lit*.ret_inferred {
+        return fail_with(def*.pos, try f"cannot infer the return type of '{def*.name}'; write it after '->'".allocate(this*.a));
+    }
+    if lit*.variadic {
+        return unsupported(def*.pos);
+    }
+    callconv := try this*.d.callconv(lit*.callconv, def*.scope);
+    if callconv? => cc: and cc.eq("suspending"&) {
+        return fail_with(def*.pos, try f"'{def*.name}' is `proc.suspending`: only a WebAssembly import (`extern \"module\" f: proc.suspending(...)`) can wait for its host".allocate(this*.a));
+    }
+    ct: ?*[]bool = null;
+    if this*.of_instance&.get(def)? => inst: {
+        ct = inst*.ct;
+    }
+    params: List(Type) = .{ };
+    index: List(usize) = .{ };
+    for p: in lit*.params, k: usize in 0.. {
+        if ct? => mask: {
+            if mask[k]* {
+                continue;                        // bound in the instance's scope
+            }
+        }
+        if p*.type_expr == null {
+            name := p*.name? orelse "_"&;
+            return fail_with(p*.pos, try f"cannot infer the type of parameter '{name}'".allocate(this*.a));
+        }
+        te := p*.type_expr?;
+        if te.kind == .compl_type {
+            return unsupported(p*.pos);
+        }
+        t := try this*.d.eval_type(te, def*.scope);
+        if comptime_only(t) {
+            return unsupported(p*.pos);          // a compile-time parameter: generic
+        }
+        try this.no_opaque(t, p*.pos);
+        try params mut&.append(this*.a, t);
+        try index mut&.append(this*.a, k);
+    }
+    ret := this.types()*.void_type;
+    if lit*.ret? => r: {
+        if this*.type_functions&.contains(def) {
+            if r.kind.compl_type => ct: {
+                ret = try this*.d.eval_type(ct*.elem? orelse return unsupported(r.pos), def*.scope);
+            } else {
+                ret = try this*.d.eval_type(r, def*.scope);
+            }
+            sig := Sig{ .params = []&, .index = []&, .ret = ret };
+            try this*.sigs mut&.put(this*.a, def, sig);
+            return sig;
+        }
+        ret = try this*.d.eval_type(r, def*.scope);
+        try this.no_opaque(ret, r.pos);
+        if comptime_only(ret) {
+            return fail_with(r.pos, try f"'{def*.name}' returns '{ret.name()}', so it can only be called at compile time".allocate(this*.a));
+        }
+    }
+    sig := Sig{ .params = params.elems, .index = index.elems, .ret = ret, .callconv = callconv };
+    try this*.sigs mut&.put(this*.a, def, sig);
+    return sig;
+};
+
+not_variadic := proc(def: *ProcDef) -> CheckError {
+    return fail_with(def*.pos, "Nox procedures are not variadic: only C functions declared with `extern` take `..`"&, variadic_note&[..]);
+};
+
+variadic_note: [1]*str = ["pass a slice or a tuple, or format with an f-string"&];
+
+// Values that only exist at compile time: `type`, `int`, namespaces, ...
+comptime_only := proc(t: Type) -> bool {
+    switch t*.kind {
+        .typetype, .untyped_int, .untyped_float, .@"null", .enum_lit, .anon_lit, .namespace, .comptime, .unsized, .@"proc" do { return true }
+        .@"struct" => s: do { return s*.comptime_only }
+        .array => arr: do { return comptime_only(arr.elem) }
+        .opt => elem: do { return comptime_only(elem) }
+        else { return false }
+    }
+};
+
+// ------------------------------------------------------------ bodies
+
+// Checks a procedure's body.
+Checker.check := proc(this: *mut Self, def: *mut ProcDef) -> Result(CheckError, T.Body) {
+    if this*.reused&.get(def)? => body: {
+        return body;
+    }
+    this*.failed_at = null;
+    sig := try this.signature(def);
+    lit := def*.lit;
+    for t: in sig.params, k: usize in 0.. {
+        p := lit*.params[sig.index[k]*];
+        if p*.@"noalias" and !is_data_pointer(t*) {
+            return fail_with(p*.pos, try f"`noalias` is for pointer parameters: '{p*.name? orelse "_"&}' is a '{t*.name()}'".allocate(this*.a), noalias_note&[..]);
+        }
+    }
+    body := lit*.body? orelse return unsupported(def*.pos);
+    this*.def = def;
+    saved_referrer := this*.referrer;
+    this*.referrer = def;
+    defer this*.referrer = saved_referrer;
+    this*.ret = sig.ret;
+    root := try this*.a.create(Frame);
+    root* = Frame{ .parent = null };
+    this*.frame = root;
+    params := try this*.a.alloc(*mut Local, sig.params.len);
+    for t: in sig.params, k: usize in 0.. {
+        p := lit*.params[sig.index[k]*];
+        local := try this*.a.create(Local);
+        local* = Local{ .name = p*.name? orelse "_"&, .pos = p*.pos, .type_of = t*, .is_mut = true, .is_param = true };
+        params[k]* = local;
+        if p*.name? => name: {
+            try root*.names mut&.put(this*.a, name, .{ .local = local });
+        }
+    }
+    saved_flow := this*.flow;
+    this*.flow = .{ .assigned = try assigned_names(this*.a, body), .changed = try changed_names(this*.a, body) };
+    defer this*.flow = saved_flow;
+    saved_joins := this*.joins;
+    this*.joins = .{ };
+    defer this*.joins = saved_joins;
+    saved_handoffs := this*.handoffs;
+    this*.handoffs = .{ };
+    defer this*.handoffs = saved_handoffs;
+    literals := this*.flex_literals.elems.len;
+    stmts := try this.block(body*.stmts);
+    // `x := 5000000000;` with `x` an `i32` in the end
+    for lit: in this*.flex_literals.elems[literals..] {
+        decided := try this.settled(lit*.type_of);
+        if decided*.kind.int => ti: and lit*.value*.value?.int => n: and !fits(n, ti) {
+            range := try this.int_range(ti);
+            failure := fail_with(lit*.value*.pos, try f"value {n&.fmt()} does not fit in '{decided.name()}' ({range})".allocate(this*.a));
+            if !(try this.kept(failure)) {
+                return failure;
+            }
+            try this*.failed_lines mut&.append(this*.a, .{ .file = this.file(), .pos = lit*.value*.pos });
+        } else if decided*.kind.float => tf: and (try this.too_large(lit*.value, decided, tf))? => message: {
+            failure := fail_with(lit*.value*.pos, message);
+            if !(try this.kept(failure)) {
+                return failure;
+            }
+            try this*.failed_lines mut&.append(this*.a, .{ .file = this.file(), .pos = lit*.value*.pos });
+        }
+    }
+    this*.flex_literals.elems = this*.flex_literals.elems[..literals];
+    if this*.joins.elems.len > 0 and !this*.quiet {
+        j := this*.joins.elems[0]*;
+        return fail_with(j.at, try f"the thread '{j.thread}' uses the address of '{j.local}' but is never joined in '{def*.name}'".allocate(this*.a), try this.note1(try f"'{j.local}' is gone once '{def*.name}' returns, and the thread may still be running: call `{j.thread}.join()` before that".allocate(this*.a)));
+    }
+    rt := this*.ret;
+    if rt*.kind != .void and rt*.kind != .never and !this*.flow.dead and !this*.flow.failed and !this*.quiet {
+        return fail_with(body*.end, try f"'{def*.name}' can reach its end without returning a value of type '{rt.name()}'".allocate(this*.a), try this.note1(try this.return_hint(rt)));
+    }
+    out := T.Body{ .params = params, .stmts = stmts };
+    if this*.keep_bodies and !this*.quiet {
+        try this*.bodies mut&.append(this*.a, .{ .def = def, .body = out });
+    }
+    return out;
+};
+
+KeptBody := struct { def: *ProcDef, body: T.Body };
+
+// Hands this checker, which checked a program's own files without finding
+// an error (diagnose.check_found, run by `nox build` and the others
+// first), to the build of the same program: the bodies it checked are
+// used again, and what it had to say has been said.
+Checker.reuse := proc(this: *mut Self) -> Result(AllocError) {
+    for kept: in this*.bodies.elems {
+        try this*.reused mut&.put(this*.a, kept*.def, kept*.body);
+    }
+    this*.bodies mut&.truncate(0);
+    this*.keep_bodies = false;
+    this*.recover = false;
+    this*.warnings mut&.truncate(0);
+    return .ok;
+};
+
+// The error for a constant float `e` that `t` can't hold (it would be an
+// infinity), if so.
+Checker.too_large := proc(this: *mut Self, e: *T.Expr, t: Type, tf: types.Float) -> Result(CheckError, ?*str) {
+    v := e*.value? orelse return null;
+    f := v.float orelse return null;
+    p := ctfloat.Precision{ .bits = u32.from(tf.precision), .max_exp = i64.from(tf.max_exp) };
+    if !((try f.to(this*.a, p)).inf => _ and f.finite => _) {
+        return null;
+    }
+    shown := try f.show(this*.a);
+    return try f"{shown} is too large for '{t.name()}' (its largest finite value is just below 2**{p.max_exp})".allocate(this*.a);
+};
+
+// What to write to return from a procedure returning `rt`.
+Checker.return_hint := proc(this: *mut Self, rt: Type) -> Result(CheckError, *str) {
+    if rt*.kind.@"union" => u: and !u*.raw {
+        try this*.d.resolve_members(rt);
+        for var: in u*.variants {
+            if var*.name.eq("ok"&) and (var*.payload == null or var*.payload?*.kind == .void) {
+                return "write `return .ok;`: success is never implied"&;
+            }
+        }
+    }
+    if rt*.kind == .opt {
+        return "write `return null;` (or a value): nothing is implied"&;
+    }
+    return "every path must end with `return value;`"&;
+};
+
+Checker.flow_state := proc(this: *mut Self) -> Result(AllocError, FlowState) {
+    copy := try this*.a.alloc(*mut Local, this*.flow.uninit.elems.len);
+    for l: in this*.flow.uninit.elems, k: usize in 0.. {
+        copy[k]* = l*;
+    }
+    stale := try this*.a.alloc(Stale, this*.flow.stale.elems.len);
+    for x: in this*.flow.stale.elems, k: usize in 0.. {
+        stale[k]* = x*;
+    }
+    return FlowState{ .dead = this*.flow.dead, .uninit = copy, .stale = stale };
+};
+
+Checker.flow_set := proc(this: *mut Self, state: FlowState) -> Result(AllocError) {
+    this*.flow.dead = state.dead;
+    this*.flow.stale.elems = this*.flow.stale.elems[..0];
+    for x: in state.stale {
+        try this.set_stale(x*);
+    }
+    this*.flow.uninit.elems = this*.flow.uninit.elems[..0];
+    for l: in state.uninit {
+        if !contains(this*.flow.touched.elems, l*) {
+            try this*.flow.uninit mut&.append(this*.a, l*);
+        }
+    }
+    return .ok;
+};
+
+// After branches: a variable is initialized only if every branch that
+// goes on initialized it.
+Checker.flow_join := proc(this: *mut Self, states: *[]FlowState) -> Result(AllocError) {
+    union_: List(*mut Local) = .{ };
+    stale: List(Stale) = .{ };
+    live := false;
+    for st: in states {
+        if st*.dead {
+            continue;
+        }
+        live = true;
+        try stale mut&.extend(this*.a, st*.stale);
+        for l: in st*.uninit {
+            if !contains(union_.elems, l*) {
+                try union_ mut&.append(this*.a, l*);
+            }
+        }
+    }
+    return this.flow_set(.{ .dead = !live, .uninit = union_.elems, .stale = stale.elems });
+};
+
+// After a loop: its body may not have run (nothing it initializes counts),
+// but what it may have freed stays suspect.
+Checker.flow_after_loop := proc(this: *mut Self, entry: FlowState) -> Result(AllocError) {
+    now := (try this.flow_state()).stale;
+    try this.flow_set(entry);
+    for x: in now {
+        try this.set_stale(x*);
+    }
+    return .ok;
+};
+
+// Reading `x.local` may read memory that is gone (a later entry for the
+// same local replaces an earlier one).
+Checker.set_stale := proc(this: *mut Self, x: Stale) -> Result(AllocError) {
+    for y: in this*.flow.stale.elems {
+        if y*.local == x.local {
+            y* = x;
+            return .ok;
+        }
+    }
+    return this*.flow.stale mut&.append(this*.a, x);
+};
+
+// A thread holding `l` was joined: `l` is the procedure's again.
+Checker.release := proc(this: *mut Self, l: *mut Local) {
+    stale := this*.flow.stale mut&;
+    k: usize = 0;
+    while k < stale*.elems.len {
+        if stale*.elems[k]*.local == l and stale*.elems[k]*.handed {
+            stale*.elems[k]* = stale*.elems[stale*.elems.len - 1]*;
+            stale*.elems = stale*.elems[..stale*.elems.len - 1];
+        } else {
+            k += 1;
+        }
+    }
+};
+
+// `p` holds something else now.
+Checker.reassigned := proc(this: *mut Self, p: *mut Local) {
+    _ = this*.flow.holds mut&.remove(p);
+    stale := this*.flow.stale mut&;
+    k: usize = 0;
+    while k < stale*.elems.len {
+        if stale*.elems[k]*.local == p {
+            stale*.elems[k]* = stale*.elems[stale*.elems.len - 1]*;
+            stale*.elems = stale*.elems[..stale*.elems.len - 1];
+        } else {
+            k += 1;
+        }
+    }
+    borrows := this*.flow.borrows mut&;
+    k = 0;
+    while k < borrows*.elems.len {
+        if borrows*.elems[k]*.p == p {
+            borrows*.elems[k]* = borrows*.elems[borrows*.elems.len - 1]*;
+            borrows*.elems = borrows*.elems[..borrows*.elems.len - 1];
+        } else {
+            k += 1;
+        }
+    }
+    inner := this*.flow.inner mut&;
+    k = 0;
+    while k < inner*.elems.len {
+        if inner*.elems[k]*.p == p {
+            inner*.elems[k]* = inner*.elems[inner*.elems.len - 1]*;
+            inner*.elems = inner*.elems[..inner*.elems.len - 1];
+        } else {
+            k += 1;
+        }
+    }
+};
+
+contains := proc(list: *[]*mut Local, l: *mut Local) -> bool {
+    for x: in list {
+        if x* == l {
+            return true;
+        }
+    }
+    return false;
+};
+
+Checker.forget := proc(this: *mut Self, l: *mut Local) {
+    list := this*.flow.uninit mut&;
+    for x: in list*.elems, k: usize in 0.. {
+        if x* == l {
+            list*.elems[k]* = list*.elems[list*.elems.len - 1]*;
+            list*.elems = list*.elems[..list*.elems.len - 1];
+            return;
+        }
+    }
+};
+
+// A write to `e` (a local, or a field or element of one): it initializes
+// the local, along this path (the whole local) or from here on (a part).
+Checker.written := proc(this: *mut Self, e: *Expr, partial: bool) -> Result(AllocError) {
+    whole := true;
+    x := e;
+    while true {
+        if x*.kind.member => m: {
+            x = m.value;
+        } else if x*.kind.index => i: {
+            x = i.target;
+        } else if x*.kind.slice => sl: {
+            x = sl*.target;
+        } else {
+            break;
+        }
+        whole = false;
+    }
+    l := x*.kind.local orelse return .ok;
+    this.forget(l);
+    if (partial or !whole) and !contains(this*.flow.touched.elems, l) {
+        try this*.flow.touched mut&.append(this*.a, l);
+    }
+    return .ok;
+};
+
+// The loop or labeled statement a `break` or `continue` goes to.
+Checker.target := proc(this: *mut Self, label: ?*str, pos: Pos, what: *str) -> Result(CheckError, *mut Target) {
+    targets := this*.flow.targets.elems;
+    k := targets.len;
+    while k > 0 {
+        k -= 1;
+        t := targets[k]*;
+        if label? => l: {
+            if t*.label? => tl: and tl.eq(l) {
+                return t;
+            }
+        } else if t*.is_loop {
+            return t;
+        }
+    }
+    if label? => l: {
+        if this*.flow.gapped {
+            return CheckError{ .cascade = pos };
+        }
+        return fail_with(pos, try f"unknown label '@{l}'".allocate(this*.a));
+    }
+    return fail_with(pos, try f"'{what}' outside of a loop".allocate(this*.a));
+};
+
+// Enters a loop or labeled statement; `leave_target` gives it back.
+Checker.enter_target := proc(this: *mut Self, label: ?*str, is_loop: bool) -> Result(AllocError, *mut Target) {
+    t := try this*.a.create(Target);
+    t* = Target{ .label = label, .is_loop = is_loop };
+    try this*.flow.targets mut&.append(this*.a, t);
+    return t;
+};
+
+Checker.leave_target := proc(this: *mut Self) {
+    this*.flow.targets.elems = this*.flow.targets.elems[..this*.flow.targets.elems.len - 1];
+};
+
+// Whether a literal holds only values known at compile time (no
+// addresses), and something.
+constant_items := proc(e: *Expr) -> bool {
+    if e*.kind.convert => cv: {
+        return constant_items(cv.value);
+    }
+    if e*.kind.literal => items: {
+        if items.len == 0 {
+            return false;
+        }
+        for item: in items {
+            if !constant_items(item*.value) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if e*.kind.address => target: {
+        if target*.value? => v: {
+            return v.str => _;                   // `"word"&`
+        }
+        return is_global_constant(target);       // `CLASS_ARITHMETIC&`
+    }
+    return e*.value != null or is_global_constant(e);
+};
+
+// Whether all of a literal is known at compile time (`[1, 2]`,
+// `Point{ .x = 1 }`, `["lib"&]`), the fields it leaves out with their
+// defaults. Then its address (without `mut`) is of read-only static
+// memory, valid as long as the program runs, as a string literal's is
+// (Zig's rule, decided 2026-12-10); otherwise it is a temporary.
+Checker.constant_literal := proc(this: *mut Self, e: *Expr) -> Result(CheckError, bool) {
+    items := e*.kind.literal orelse return false;
+    for item: in items {
+        if !try this.known_part(item*.value) {
+            return false;
+        }
+    }
+    t := settle(e*.type_of);
+    if t*.kind.@"struct" => s: {
+        for f: in s*.fields, k: usize in 0.. {
+            if !is_given(items, f*.name, k) and !try this.known_part(try this.field_default(t, k, f*.type_of, e*.pos)) {
+                return false;
+            }
+        }
+    }
+    return true;
+};
+
+// A part of a constant literal: a value known at compile time, a module
+// constant, a constant literal, or an address fixed before the program
+// runs (of a string, a procedure, a global, a constant literal).
+Checker.known_part := proc(this: *mut Self, e: *Expr) -> Result(CheckError, bool) {
+    switch e*.kind {
+        .local do { return false }
+        .global => gl: do {
+            if gl*.is_static or gl*.is_extern or gl*.is_thread {
+                return false;
+            }
+            init := gl*.init? orelse return false;
+            return this.known_part(init);
+        }
+        .literal do { return this.constant_literal(e) }
+        .convert => cv: do {
+            switch cv.how {
+                .number, .wrap, .@"null", .ptr, .slice, .variant do { return this.known_part(cv.value) }
+                else { return e*.value != null }
+            }
+        }
+        .address => x: do {
+            if x*.kind.global => gl: {
+                return !gl*.is_thread;
+            }
+            writable := false;
+            if settle(e*.type_of)*.kind.ptr => p: {
+                writable = p.is_mut;
+            }
+            if x*.value? => v: {
+                switch v {
+                    .str do { return !writable }         // (`"ab" mut&` is a copy)
+                    .@"proc", .extern_proc do { return true }
+                    else { return false }
+                }
+            }
+            if x*.kind.literal => _ {
+                return !writable and try this.constant_literal(x);
+            }
+            return false;
+        }
+        else { return e*.value != null }
+    }
+};
+
+// Whether a literal's items set field `k`, named `name`.
+is_given := proc(items: *[]T.Item, name: *str, k: usize) -> bool {
+    for item: in items, n: usize in 0.. {
+        if item*.name? => given: {
+            if given.eq(name) {
+                return true;
+            }
+        } else if n == k {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Checks a constant's value when it is a name, a member, a number, a
+// call run while compiling or an import (`Error := std.Error;`).
+Checker.check_constant := proc(this: *mut Self, sym: *mut modules.Sym) -> Result(CheckError) {
+    d := sym*.kind.lazy orelse return .ok;
+    v := d*.value? orelse return .ok;
+    if d*.type_expr != null or d*.is_static or d*.is_extern {
+        return .ok;
+    }
+    switch v.kind {
+        .name, .member, .int_lit, .float_lit do { }
+        .call => c: do {
+            if modules.import_path(c) == null {
+                // `SQUARE_7 := square(7)`, run while compiling
+                if (try this*.d.resolve(sym)).str => _ {
+                    return this.check_constant_value(sym, v);    // `builtin.read_file(...)`
+                }
+                return .ok;
+            }
+        }
+        else { return .ok }
+    }
+    return this.check_constant_value(sym, v);
+};
+
+Checker.check_constant_value := proc(this: *mut Self, sym: *mut modules.Sym, v: Node) -> Result(CheckError) {
+    lit := try this*.a.create(A.ProcLit);
+    lit* = A.ProcLit{ .params = std.mem.empty(A.Param), .ret = null, .ret_inferred = false, .body = null, .callconv = null, .variadic = false, .inline = false, .noinline = false };
+    def := try this*.a.create(ProcDef);
+    def* = ProcDef{ .lit = lit, .scope = sym*.scope, .name = sym*.name, .pos = sym*.pos };
+    this*.def = def;
+    saved_frame := try this.enter(sym*.scope, lit);
+    defer this.leave(saved_frame);
+    this*.quiet = false;
+    _ = try this.expr(v, null);
+    return .ok;
+};
+
+// A global the linker places (`static buf: linksection(".dma") [512]u8`):
+// declared even if nothing in the program names it.
+Checker.placed_global := proc(this: *mut Self, sym: *mut modules.Sym, d: *A.Decl) -> Result(CheckError, *T.Global) {
+    if this*.globals&.get(sym)? => g: {
+        return g;
+    }
+    this*.failed_at = null;
+    lit := try this*.a.create(A.ProcLit);
+    lit* = A.ProcLit{ .params = std.mem.empty(A.Param), .ret = null, .ret_inferred = false, .body = null, .callconv = null, .variadic = false, .inline = false, .noinline = false };
+    def := try this*.a.create(ProcDef);
+    def* = ProcDef{ .lit = lit, .scope = sym*.scope, .name = sym*.name, .pos = sym*.pos };
+    this*.def = def;
+    this*.loud_global = true;
+    defer this*.loud_global = false;
+    return this.declare_global(sym, d);
+};
+
+// Checks the value of a global that isn't known at compile time
+// (`cases := [Case{ ... }, ...]`).
+Checker.check_global := proc(this: *mut Self, sym: *mut modules.Sym) -> Result(CheckError) {
+    this*.failed_at = null;
+    d := sym*.kind.lazy orelse return unsupported(sym*.pos);
+    if d*.is_extern or d*.is_thread or d*.is_static or this*.globals&.get(sym) != null {
+        return .ok;                              // (stage 0 evaluates a static's value apart)
+    }
+    lit := try this*.a.create(A.ProcLit);
+    lit* = A.ProcLit{ .params = std.mem.empty(A.Param), .ret = null, .ret_inferred = false, .body = null, .callconv = null, .variadic = false, .inline = false, .noinline = false };
+    def := try this*.a.create(ProcDef);
+    def* = ProcDef{ .lit = lit, .scope = sym*.scope, .name = sym*.name, .pos = sym*.pos };
+    this*.def = def;
+    if (try this.global_constant(sym, d, sym*.pos)) != null {
+        return .ok;                              // `NAME := "nox"`: a string constant
+    }
+    if (try this.global_fallback(sym, d)) != null {
+        return .ok;                              // `FALLBACK := f().ok orelse 80;` that falls back: the default
+    }
+    if (try this.generic_of(sym, 0)) != null {
+        // `println := std.io.println;`: an alias of procedures of `with` blocks
+        v := d*.value?;
+        saved_frame := try this.enter(sym*.scope, lit);
+        defer this.leave(saved_frame);
+        this*.quiet = false;
+        if v.kind.member => m: {
+            _ = try this.expr(m*.target, null);
+        }
+        if v.kind == .member or v.kind == .name {
+            try this.note(v, try this.constant(v.pos, try this.types().get(.comptime), .{ .bool = false }));
+        }
+        return .ok;
+    }
+    this*.loud_global = true;
+    defer this*.loud_global = false;
+    _ = try this.declare_global(sym, d);
+    return .ok;
+};
+
+// The final type of an expression: a placeholder's binding, or its
+// default (`i32`, `f64`) when nothing bound it.
+Checker.settled := proc(this: *mut Self, t: Type) -> Result(AllocError, Type) {
+    f := t*.kind.flex orelse return t;
+    root := f.root();
+    if root*.bound? => b: {
+        return b;
+    }
+    return (try this.types().builtin("f64"& if root*.is_float else "i32"&))?;
+};
+
+// A placeholder's binding so far (or the placeholder itself).
+settle := proc(t: Type) -> Type {
+    if t*.kind.flex => f: {
+        if f.root()*.bound? => b: {
+            return b;
+        }
+    }
+    return t;
+};
+
+Checker.push := proc(this: *mut Self) -> Result(AllocError, *mut Frame) {
+    f := try this*.a.create(Frame);
+    f* = Frame{ .parent = this*.frame };
+    this*.frame = f;
+    return f;
+};
+
+// The scope that names in types and compile-time expressions are looked
+// up in: the procedure's, and the local constants declared so far.
+Checker.scope := proc(this: *Self) -> *mut modules.Scope {
+    f: ?*mut Frame = this*.frame;
+    while f? => frame: {
+        if frame*.scope? => sc: and frame*.scope_of == this*.def {
+            return sc;
+        }
+        f = frame*.parent;
+    }
+    return this*.def*.scope;
+};
+
+// A local constant (`N: int = 4;`, `T := i32;`), named in the scope of
+// the current block too.
+Checker.scope_constant := proc(this: *mut Self, name: *str, pos: Pos, e: *Expr) -> Result(CheckError) {
+    c := e*.value? orelse return .ok;
+    v: Value = undefined;
+    switch c {
+        .int => n: do {
+            v = .{ .int = n };
+            if settle(e*.type_of)*.kind == .int {
+                v = .{ .typed_int = .{ .type_of = settle(e*.type_of), .value = n } };
+            }
+        }
+        .bool => b: do { v = .{ .bool = b } }
+        .str => text: do { v = .{ .str = text } }
+        .float => text: do { v = .{ .float = text } }
+        .@"null" do { return .ok }
+        else { v = c }
+    }
+    try this.scope_bind(this*.frame, name, pos, .{ .done = v });
+    return .ok;
+};
+
+// Names `name` in a new scope of `frame`'s block.
+Checker.scope_bind := proc(this: *mut Self, frame: *mut Frame, name: *str, pos: Pos, state: decls.State) -> Result(AllocError) {
+    parent := this.scope();
+    sc := try this*.a.create(modules.Scope);
+    sc* = modules.Scope{ .parent = parent, .kind = .ct, .module = parent*.module, .self_type = parent.get_self_type() };
+    sym := try this*.d*.program.define(sc, name, pos, .bound);
+    try this*.d*.states mut&.put(this*.a, sym, state);
+    frame*.scope = sc;
+    frame*.scope_of = this*.def;
+    return .ok;
+};
+
+Checker.pop := proc(this: *mut Self) {
+    this*.frame = this*.frame*.parent?;
+};
+
+Checker.block := proc(this: *mut Self, stmts: *[]Node) -> Result(CheckError, *[]Stmt) {
+    frame := try this.push();
+    defer this.pop();
+    out: List(Stmt) = .{ };
+    meta_read := this*.flow.meta_read;
+    in_defer := this*.flow.in_defer;
+    targets := this*.flow.targets.elems.len;
+    ended: ?Node = null;                         // the statement after which nothing runs
+    warned := false;
+    for s: in stmts, k: usize in 0.. {
+        this*.first_call = null;
+        this*.stmt_now = s*;
+        if k == 0 and s*.kind.expr_stmt => es: and es*.expr.kind.call => first: {
+            this*.first_call = first;
+        }
+        if ended? => end: and !warned {
+            what := "a call that never returns"&;
+            switch end.kind {
+                .@"return" do { what = "`return`"& }
+                .@"break" do { what = "`break`"& }
+                .@"continue" do { what = "`continue`"& }
+                else { }
+            }
+            try this.warn(s*.pos, "unreachable code"&, try this.note1(try f"it comes after {what} (line {end.pos.line})".allocate(this*.a)));
+            warned = true;
+        }
+        was_dead := this*.flow.dead;
+        defer {
+            if ended == null and !was_dead and this*.flow.dead {
+                switch s*.kind {
+                    .@"return", .@"break", .@"continue", .expr_stmt do { ended = s* }
+                    else { }
+                }
+            }
+        }
+        switch this.stmt(s*) {
+            .ok => st: do {
+                if st? => x: {
+                    try out mut&.append(this*.a, x);
+                }
+            }
+            .err => e: do {
+                if !(try this.kept(e)) {
+                    return e;
+                }
+                try this*.failed_lines mut&.append(this*.a, .{ .file = this.file(), .pos = s*.pos });
+                // what the statement left half done
+                this*.frame = frame;
+                // names it declares are poisoned (their uses follow from
+                // this); locals it names count as initialized
+                try lint.nodes(Node, s*, proc(x:) -> {
+                    if x.kind.decl => d: and d*.target.kind.name => n: {
+                        try frame*.names mut&.put(this*.a, n.name, .poison);
+                        try this.scope_bind(frame, n.name, d*.target.pos, .poisoned);
+                    } else if x.kind.name => n: and this.local_named(n.name)? => l: {
+                        this.forget(l);
+                        try this*.forgiven mut&.append(this*.a, l);
+                    }
+                    return true;
+                });
+                this*.flow.meta_read = meta_read;
+                this*.flow.in_defer = in_defer;
+                this*.flow.targets.elems = this*.flow.targets.elems[..targets];
+            }
+        }
+    }
+    for l: in frame*.releases.elems {
+        this.release(l*);
+    }
+    try this.end_inner(frame);
+    return out.elems;
+};
+
+// While recovering (`nox check`): keeps an error and says the next
+// statement can be checked.
+Checker.kept := proc(this: *mut Self, e: CheckError) -> Result(AllocError, bool) {
+    if !this*.recover or this*.quiet {
+        return false;
+    }
+    this*.flow.failed = true;
+    switch e {
+        .failed => d: do { try this.record(d) }
+        .unsupported, .elsewhere => at: do {
+            try this.gap(this*.failed_at? orelse at);
+            this*.flow.gapped = true;
+        }
+        .cascade do { }                          // follows from an error already kept
+        else { return false }
+    }
+    return true;
+};
+
+// The module of the body being checked.
+Checker.file := proc(this: *Self) -> *str {
+    if decls.scope_module(this*.def*.scope)? => m: {
+        return m*.path;
+    }
+    return "?"&;
+};
+
+Checker.record := proc(this: *mut Self, d: decls.Diagnostic) -> Result(AllocError) {
+    kept := d;
+    if kept.file == null {
+        kept.file = this.file();
+    }
+    return this*.errors mut&.append(this*.a, kept);
+};
+
+Checker.gap := proc(this: *mut Self, pos: Pos) -> Result(AllocError) {
+    return this*.gaps mut&.append(this*.a, .{ .file = this.file(), .pos = pos });
+};
+
+// A block ends: the pointers to its locals kept outside it dangle.
+Checker.end_inner := proc(this: *mut Self, frame: *Frame) -> Result(CheckError) {
+    inner := this*.flow.inner mut&;
+    k: usize = 0;
+    while k < inner*.elems.len {
+        x := inner*.elems[k]*;
+        if x.frame != frame {
+            k += 1;
+            continue;
+        }
+        inner*.elems[k]* = inner*.elems[inner*.elems.len - 1]*;
+        inner*.elems = inner*.elems[..inner*.elems.len - 1];
+        text := try f"'{x.p*.name}' points to '{x.held*.name}', which is gone since its block ended".allocate(this*.a);
+        at := try this.location(x.at);
+        note := try f"'{x.p*.name}' was given the address of '{x.held*.name}' at {at}; declare '{x.held*.name}' where '{x.p*.name}' is, or copy the value out of the block".allocate(this*.a);
+        try this.set_stale(.{ .local = x.p, .text = text, .notes = try this.note1(note) });
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ compile-time runs
+
+// What runs ordinary procedures for the declarations (`SQUARE_7 :=
+// square(7)`, `buf: [SQUARE_7]u8`).
+Checker.runner := proc(this: *mut Self) -> decls.Runner {
+    return decls.Runner{ .env = usize.from(this), .run = run_call&, .body = run_body&, .eval = run_expr& };
+};
+
+// An expression of `scope` (`N + 1` in `[N + 1]u8`): checked (quietly)
+// and run.
+run_expr := proc(env: usize, n: Node, scope: *mut modules.Scope) -> Result(CheckError, Value) {
+    this := (*mut Checker).from(env);
+    out := try this.outside(scope, n.pos);
+    result := this.expr(n, null);
+    this.back(out);
+    return this.run_in(try result, scope);
+};
+
+// Whether a procedure only runs while compiling: it returns a type or a
+// `compl` value (`-> compl bool`).
+runs_at_compile_time := proc(def: *ProcDef) -> bool {
+    r := def*.lit*.ret? orelse return false;
+    return decls.is_name(r, "type"&) or r.kind.compl_type => _ or decls.is_proc_type(r);
+};
+
+// The body of a type function (`List(T)`), its parameters bound in the
+// scope of `def`: checked (quietly) and run.
+run_body := proc(env: usize, def: *mut ProcDef) -> Result(CheckError, Value) {
+    this := (*mut Checker).from(env);
+    mask := try this*.a.alloc(bool, def*.lit*.params.len);
+    for m: in mask {
+        m* = true;
+    }
+    inst := try this*.a.create(Instance);
+    inst* = Instance{ .generic = def, .args = []&, .def = def, .ct = mask };
+    try this*.of_instance mut&.put(this*.a, def, inst);
+    _ = try this*.type_functions mut&.insert(this*.a, def);
+    m := this.machine();
+    v := try m mut&.call(def, []&, def*.pos);
+    switch v {
+        .type_value, .bool, .int, .@"proc" do { return v }
+        .typed_int => n: do { return Value{ .int = n.value } }
+        else { return decls.elsewhere(def*.pos) }
+    }
+};
+
+// `square(7)` in `scope`: the call is checked (quietly) and run.
+run_call := proc(env: usize, def: *mut ProcDef, c: *A.Call, scope: *mut modules.Scope, pos: Pos) -> Result(CheckError, Value) {
+    this := (*mut Checker).from(env);
+    out := try this.outside(scope, pos);
+    result := this.call_proc(def, null, c, pos);
+    this.back(out);
+    return this.run_in(try result, scope);
+};
+
+// A top-level statement (`check(...);`): checked, then run while
+// compiling; what goes wrong there is an error (stage 0 runs it).
+Checker.check_run := proc(this: *mut Self, n: Node, scope: *mut modules.Scope) -> Result(CheckError) {
+    out := try this.outside(scope, n.pos);
+    result := this.expr(n, null);
+    this.back(out);
+    e := try result;
+    m := this.machine();
+    ran := m mut&.expr(e);
+    if ran.err => failure: {
+        if failure.failed => d: and d.pos.line == 0 {
+            // a program error while running: at the statement
+            file: ?*str = null;
+            if decls.scope_module(scope)? => m: {
+                file = m*.path;
+            }
+            return CheckError{ .failed = .{ .problem = d.problem, .pos = e*.pos, .notes = d.notes, .file = file } };
+        }
+        if failure.elsewhere => at: {
+            return unsupported(at);              // it must run while compiling
+        }
+        return failure;
+    }
+    return .ok;
+};
+
+// The value of an expression, run while compiling.
+Checker.run := proc(this: *mut Self, e: *Expr) -> Result(CheckError, Value) {
+    return this.run_in(e, this.scope());
+};
+
+// The same for an expression of `scope`, whose file an error names.
+Checker.run_in := proc(this: *mut Self, e: *Expr, scope: *mut modules.Scope) -> Result(CheckError, Value) {
+    file: ?*str = null;
+    if decls.scope_module(scope)? => home: {
+        file = home*.path;
+    }
+    m := this.machine();
+    ran := m mut&.expr(e);
+    if m.leaving != null {
+        return decls.elsewhere(e*.pos);
+    }
+    if ran.err => failure: and failure.failed => d: and d.pos.line == 0 {
+        // a program error while running: at the call that started it
+        return CheckError{ .failed = .{ .problem = d.problem, .pos = e*.pos, .notes = d.notes, .file = file } };
+    }
+    v := try ran;
+    switch v {
+        .int => n: do {
+            if settle(e*.type_of)*.kind == .int {
+                return Value{ .typed_int = .{ .type_of = settle(e*.type_of), .value = n } };
+            }
+            if settle(e*.type_of)*.kind == .untyped_int {
+                return Value{ .int = n };
+            }
+        }
+        .tag => var: do {
+            if var.payload == null {
+                return Value{ .tag = var };
+            }
+        }
+        .str do {
+            // (bytes the interpreter points to are a `*str`, not a `str`)
+            if settle(e*.type_of)*.kind == .unsized {
+                return v;
+            }
+        }
+        .@"proc", .extern_proc do {
+            // a procedure, not a pointer to one (`tick&` runs as `tick`)
+            if !(settle(e*.type_of)*.kind.ptr => _) {
+                return v;
+            }
+        }
+        .void, .@"null", .byte, .aggregate, .ref, .slice, .global_ref, .raw_ptr do { }    // memory of the interpreter, addresses C sets
+        else { return v }
+    }
+    return decls.elsewhere(e*.pos);                // no value the declarations can hold
+};
+
+// Whether C can set a global to `e` before the program starts: constants,
+// addresses of globals and procedures, values made of those.
+Checker.c_constant := proc(this: *mut Self, e: *Expr) -> Result(CheckError, bool) {
+    if e*.value != null {
+        return true;
+    }
+    switch e*.kind {
+        .address => x: do {
+            writable := false;
+            if settle(e*.type_of)*.kind.ptr => p: {
+                writable = p.is_mut;
+            }
+            if x*.kind.literal => _ and !writable {
+                return try this.constant_literal(x);  // (a static object: `Gen.static_literal`)
+            }
+            return x*.kind.global => _ or x*.value != null;
+        }
+        .literal => items: do {
+            for it: in items {
+                if !try this.c_constant(it*.value) {
+                    return false;
+                }
+            }
+            // and the defaults of the fields it leaves out (`.{ }` of a `HashMap`)
+            t := try this.deep_settle(e*.type_of, true);
+            if t*.kind.@"struct" => s: {
+                for f: in s*.fields, k: usize in 0.. {
+                    given := false;
+                    for item: in items, n: usize in 0.. {
+                        if item*.name? => name: {
+                            given = given or name.eq(f*.name);
+                        } else {
+                            given = given or n == k;
+                        }
+                    }
+                    if !given and !try this.c_constant(try this.field_default(t, k, f*.type_of, e*.pos)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        .convert => cv: do {
+            switch cv.how {
+                .number, .wrap, .@"null", .ptr, .slice, .variant do { return this.c_constant(cv.value) }
+                // `(*mut volatile Regs).from(0x4000_0000)`: a number made a
+                // pointer is a C address constant
+                .explicit do { return cv.value*.value != null }
+                else { return false }
+            }
+        }
+        .global => gl: do {
+            if gl*.is_static or gl*.is_extern {
+                return false;
+            }
+            init := gl*.init? orelse return false;
+            return this.c_constant(init);
+        }
+        else { return false }
+    }
+};
+
+// Whether a global's value is known while compiling, as it must be (no
+// code runs before `main`): a constant, a value C can write (addresses
+// included), or data a procedure run now gives.
+// The error for a global that isn't (`nox check` and the backend).
+unknown_global := proc(a: Allocator, g: *T.Global) -> Result(AllocError, *str) {
+    what := "a static"& if g*.is_static else "a top-level constant"&;
+    return f"the value of {what} must be known while compiling: no code runs before `main` (compute it in `main`, or in a procedure `main` calls)".allocate(a);
+};
+
+Checker.known_global := proc(this: *mut Self, g: *T.Global) -> Result(CheckError, bool) {
+    init := g*.init? orelse return true;
+    if init*.value != null or try this.c_constant(init) {
+        return true;
+    }
+    return (try this.run_data(init)) != null;
+};
+
+// What a top-level constant's value gives when run while compiling,
+// arrays and structs included (`PRIMES := primes(10);`), for the backend
+// to store as data; null when it can't run here or holds what data can't
+// (pointers into the interpreter's memory).
+Checker.run_data := proc(this: *mut Self, e: *Expr) -> Result(CheckError, ?Value) {
+    m := this.machine();
+    ran := m mut&.expr(e);
+    if m.leaving != null {
+        return null;
+    }
+    if ran.err => failure: and failure.alloc => _ {
+        return failure;
+    }
+    v := ran.ok orelse return null;
+    return v if plain_data(v, 0) else null;
+};
+
+// Whether a value is numbers, procedures, null, strings, variants, arrays
+// and structs of those, and pointers to those or to globals (C data:
+// `static w: Writer = direct_writer(stdout, buffer mut&);`). `depth`
+// bounds pointers that lead back to themselves.
+plain_data := proc(v: Value, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    switch v {
+        .int, .typed_int, .float, .bool, .@"null", .enum_lit, .@"proc", .extern_proc, .str, .byte, .global_ref, .raw_ptr, .void do { return true }
+        .tag => t: do {
+            if t.payload? => p: {
+                return plain_data(p*, depth + 1);
+            }
+            return true;
+        }
+        .ref => cell: do { return plain_data(cell*, depth + 1) }
+        .aggregate, .slice => items: do {
+            for item: in items {
+                if !plain_data(item*, depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        else { return false }
+    }
+};
+
+// The text a call known at compile time gives (`Endian.big.tag_name()`,
+// a `*str` into the interpreter's memory), for an f-string to print; null
+// when it gives something else or can't run.
+Checker.run_text := proc(this: *mut Self, e: *Expr) -> Result(CheckError, ?*[]u8) {
+    m := this.machine();
+    ran := m mut&.expr(e);
+    if m.leaving != null {
+        return null;
+    }
+    if ran.err => failure: and failure.alloc => _ {
+        return failure;
+    }
+    v := ran.ok orelse return null;
+    return v.str orelse null;
+};
+
+// The compile-time interpreter, asking this checker for what it runs.
+Checker.machine := proc(this: *mut Self) -> ctrun.Machine {
+    return .{ .a = this*.a, .env = usize.from(this), .body_of = ct_body_of&, .log = ct_log&, .default_of = ct_default_of& };
+};
+
+// The default of a field that a literal run while compiling leaves out,
+// checked where the struct is declared (quietly: its errors are shown
+// there).
+ct_default_of := proc(env: usize, t: Type, index: usize, pos: Pos) -> Result(CheckError, *Expr) {
+    this := (*mut Checker).from(env);
+    s := t*.kind.@"struct" orelse return unsupported(pos);
+    found := (try this*.d.field_default(t, index))? orelse return unsupported(pos);
+    out := try this.outside(found.scope, pos);
+    this*.quiet = true;
+    e := this.field_default(t, index, s*.fields[index]*.type_of, pos);
+    this.back(out);
+    return e;
+};
+
+ct_body_of := proc(env: usize, def: *mut ProcDef) -> Result(CheckError, T.Body) {
+    return (*mut Checker).from(env).ct_body(def);
+};
+
+// A procedure's body checked apart from the rest (quietly), for the
+// interpreter.
+Checker.ct_body := proc(this: *mut Self, def: *mut ProcDef) -> Result(CheckError, T.Body) {
+    if this*.ct_bodies&.get(def)? => known: {
+        return known;
+    }
+    if this*.closures&.get(def)? => written: {
+        if this*.homes&.contains(def) {
+            return unsupported(def*.pos);        // the locals it uses aren't there
+        }
+        return written;
+    }
+    if (try this.generic_mask(def)) != null {
+        return unsupported(def*.pos);
+    }
+    saved := this.saved();
+    saved_failed := this*.failed_at;
+    saved_loud := this*.loud_global;
+    this*.quiet = true;
+    saved_ct := this*.compile_time;
+    this*.compile_time = true;
+    result := located(this.check(def), def);
+    this*.compile_time = saved_ct;
+    this*.loud_global = saved_loud;
+    this*.failed_at = saved_failed;
+    this.leave(saved);
+    body := try result;
+    try this*.ct_bodies mut&.put(this*.a, def, body);
+    return body;
+};
+
+// A procedure's body checked apart from the rest (quietly), as code that
+// runs: for a lint that follows calls into the library (purple.nox).
+Checker.quiet_body := proc(this: *mut Self, def: *mut ProcDef) -> Result(CheckError, T.Body) {
+    if this*.closures&.get(def)? => written: {
+        return written;
+    }
+    if def*.lit*.body == null or (try this.generic_mask(def)) != null {
+        return unsupported(def*.pos);
+    }
+    saved := this.saved();
+    saved_failed := this*.failed_at;
+    saved_loud := this*.loud_global;
+    this*.quiet = true;
+    result := located(this.check(def), def);
+    this*.loud_global = saved_loud;
+    this*.failed_at = saved_failed;
+    this.leave(saved);
+    return result;
+};
+
+// An error in the body of `def`, checked while checking another
+// procedure (maybe of another module): reported in `def`'s file.
+located := proc(result: Result(CheckError, T.Body), def: *ProcDef) -> Result(CheckError, T.Body) {
+    if result.err => e: and e.failed => d: and d.file == null and decls.scope_module(def*.scope)? => m: {
+        found := d;
+        found.file = m*.path;
+        return CheckError{ .failed = found };
+    }
+    return result;
+};
+
+// ------------------------------------------------------------ helpers
+
+is_literal := proc(e: *Expr) -> bool {
+    switch e*.type_of*.kind {
+        .anon_lit, .@"null", .enum_lit do { return true }
+        else { }
+    }
+    if e*.kind == .constant {
+        if e*.value? => v: {
+            return v.str => _;
+        }
+    }
+    return false;
+};
+
+// A condition known at compile time although part of it runs: `x and
+// <false>` is false, `x or <true>` true (stage 0: decided_condition).
+decided := proc(e: *Expr) -> ?bool {
+    if e*.value? => v: {
+        return v.bool;
+    }
+    switch e*.kind {
+        .unary => u: do {
+            if u.op.eq("!"&) {
+                d := decided(u.operand)? orelse return null;
+                return !d;
+            }
+        }
+        .binary => b: do {
+            is_or := b.op.eq("or"&);
+            if !is_or and !b.op.eq("and"&) {
+                return null;
+            }
+            if decided(b.left)? => d: {
+                if d == is_or {
+                    return d;
+                }
+            }
+            r := b.right*.value? orelse return null;
+            rb := r.bool orelse return null;
+            if rb == is_or and b.left*.value == null {
+                return is_or;
+            }
+        }
+        else { }
+    }
+    return null;
+};
+
+// The source of an expression, from where it starts up to the end of its
+// line or a `;`.
+text_of := proc(src: *str, n: Node) -> Result(AllocError, *str) {
+    start := start_pos(n);
+    line: u32 = 1;
+    i: usize = 0;
+    while i < src.len and line < start.line {
+        if src[i]* == '\n' {
+            line += 1;
+        }
+        i += 1;
+    }
+    i += usize.from(start.col) - 1;
+    end := i;
+    while end < src.len and src[end]* != '\n' and src[end]* != ';' {
+        end += 1;
+    }
+    if i > end {
+        return ""&;
+    }
+    return src[i..end].trim(" \t\r"&);
+};
+
+// A result whose error, if any, is reported at `pos`.
+moved := proc(r: Result(CheckError, *Expr), pos: Pos) -> Result(CheckError, *Expr) {
+    if r.err => e: and e.failed => d: {
+        moved_d := d;
+        moved_d.pos = pos;
+        return CheckError{ .failed = moved_d };
+    }
+    return r;
+};
+
+// Binds a placeholder's group to a type, or to another placeholder's group.
+bind := proc(f: *mut types.Flex, t: Type) -> bool {
+    r := f.root();
+    if t*.kind.flex => other: {
+        o := other.root();
+        if o == r {
+            return true;
+        }
+        if r*.is_float != o*.is_float {
+            return false;
+        }
+        if r*.bound != null and o*.bound == null {
+            o*.bound = r*.bound;
+        }
+        r*.link = o;
+        return r*.bound == null or o*.bound == r*.bound;
+    }
+    if r*.bound? => b: {
+        return b == t;
+    }
+    if !accepts(r, t) {
+        return false;
+    }
+    r*.bound = t;
+    return true;
+};
+
+// The innermost item type of nested arrays, pointers and optionals.
+flex_leaf := proc(t: Type) -> Type {
+    while true {
+        switch t*.kind {
+            .array => arr: do { t = arr.elem }
+            .ptr, .many_ptr => p: do { t = p.elem }
+            .unsized, .opt => elem: do { t = elem }
+            else { return t }
+        }
+    }
+};
+
+// Whether `t` holds an unbound placeholder inside (`[3]{integer}`; with
+// `bound`, a bound one). A bare placeholder doesn't count.
+has_flex := proc(t: Type, bound: bool = false) -> bool {
+    if t*.kind.flex => _ {
+        return false;
+    }
+    f := flex_leaf(t)*.kind.flex orelse return false;
+    return (f.root()*.bound != null) == bound;
+};
+
+// Matches two types that differ only by placeholders (`[2]{integer}` and
+// `[2]i64`), binding the placeholders (`apply`) or only seeing if they
+// would.
+unify_flex := proc(s: Type, t: Type, apply: bool) -> bool {
+    s = settle(s);
+    t = settle(t);
+    if s == t {
+        return true;
+    }
+    if t*.kind.flex => _ and !(s*.kind.flex => _) {
+        return unify_flex(t, s, apply);
+    }
+    if s*.kind.flex => f: {
+        if t*.kind.flex => g: {
+            return f.root()*.is_float == g.root()*.is_float and (!apply or bind(f, t));
+        }
+        return accepts(f.root(), t) and (!apply or bind(f, t));
+    }
+    switch s*.kind {
+        .array => sa: do {
+            ta := t*.kind.array orelse return false;
+            return sa.len == ta.len and unify_flex(sa.elem, ta.elem, apply);
+        }
+        .ptr => sp: do {
+            tp := t*.kind.ptr orelse return false;
+            return (sp.is_mut or !tp.is_mut) and unify_flex(sp.elem, tp.elem, apply);
+        }
+        .many_ptr => sp: do {
+            tp := t*.kind.many_ptr orelse return false;
+            return (sp.is_mut or !tp.is_mut) and unify_flex(sp.elem, tp.elem, apply);
+        }
+        .unsized => se: do {
+            te := t*.kind.unsized orelse return false;
+            return unify_flex(se, te, apply);
+        }
+        .opt => se: do {
+            te := t*.kind.opt orelse return false;
+            return unify_flex(se, te, apply);
+        }
+        else { return false }
+    }
+};
+
+// `t` with its bound placeholders replaced inside arrays, pointers and
+// optionals (`[2]{integer}` is `[2]i64` once bound); with `default`,
+// unbound ones take their default type (and keep it).
+Checker.deep_settle := proc(this: *mut Self, t: Type, default: bool = false) -> Result(AllocError, Type) {
+    ty := this.types();
+    switch t*.kind {
+        .flex => f: do {
+            if !default {
+                return settle(t);
+            }
+            d := try this.settled(t);
+            _ = bind(f, d);
+            return d;
+        }
+        .array => arr: do {
+            e := try this.deep_settle(arr.elem, default);
+            return t if e == arr.elem else try ty.get(.{ .array = .{ .len = arr.len, .elem = e } });
+        }
+        .ptr => p: do {
+            e := try this.deep_settle(p.elem, default);
+            q := p;
+            q.elem = e;
+            return t if e == p.elem else try ty.get(.{ .ptr = q });
+        }
+        .many_ptr => p: do {
+            e := try this.deep_settle(p.elem, default);
+            q := p;
+            q.elem = e;
+            return t if e == p.elem else try ty.get(.{ .many_ptr = q });
+        }
+        .unsized => elem: do {
+            e := try this.deep_settle(elem, default);
+            return t if e == elem else try ty.get(.{ .unsized = e });
+        }
+        .opt => elem: do {
+            e := try this.deep_settle(elem, default);
+            return t if e == elem else try ty.get(.{ .opt = e });
+        }
+        else { return t }
+    }
+};
+
+// The types a placeholder can become: an integer type for `i := 0`, a
+// float type for `x := 0.5` (or `i := 0` met by a float).
+accepts := proc(f: *types.Flex, t: Type) -> bool {
+    switch t*.kind {
+        .int do { return !f*.is_float }
+        .float do { return f*.is_float }
+        else { return false }
+    }
+};
+
+is_untyped := proc(t: Type) -> bool {
+    return t*.kind == .untyped_int or t*.kind == .untyped_float;
+};
+
+is_numeric := proc(t: Type) -> bool {
+    switch t*.kind {
+        .int, .float, .untyped_int, .untyped_float, .flex do { return true }
+        else { return false }
+    }
+};
+
+is_integer := proc(t: Type) -> bool {
+    switch settle(t)*.kind {
+        .int, .untyped_int do { return true }
+        .flex => f: do { return !f*.is_float }
+        else { return false }
+    }
+};
+
+// Every value of `s` is a value of `t`, on every target (C's types count
+// with the sizes C guarantees).
+widens := proc(s: types.Int, t: types.Int) -> bool {
+    if s.name.eq(t.name) {
+        return true;
+    }
+    if t.sign_varies {
+        return false;
+    }
+    if s.sign_varies {
+        return t.signed and t.min_bits > s.max_bits;
+    }
+    if s.signed == t.signed {
+        return t.min_bits >= s.max_bits;
+    }
+    return !s.signed and t.signed and t.min_bits > s.max_bits;
+};
+
+// Every value of integer type `s` is exactly a value of float type `t`.
+int_fits_float := proc(s: types.Int, t: types.Float) -> bool {
+    most := u32.from(s.max_bits);
+    if s.signed and !s.sign_varies {
+        most -= 1;
+    }
+    return most <= u32.from(t.precision);
+};
+
+// An integer constant that `t` holds.
+fits_const := proc(e: *Expr, t: types.Int) -> bool {
+    v := e*.value? orelse return false;
+    n := v.int orelse return false;
+    return fits(n, t);
+};
+
+fits := proc(n: BigInt, t: types.Int) -> bool {
+    bits := usize.from(t.bits);
+    if n.sign() >= 0 {
+        return n.bit_len() <= (bits - 1 if t.signed else bits);
+    }
+    if !t.signed {
+        return false;
+    }
+    // -2^(bits-1) is the smallest: |n| - 1 has at most bits - 1 bits
+    return n.bit_len() <= bits - 1 or n.bit_len() == bits and is_power_of_two(n);
+};
+
+// Whether |n| has one bit set.
+is_power_of_two := proc(n: BigInt) -> bool {
+    count: usize = 0;
+    for limb: in n.limbs {
+        x := limb*;
+        while x != 0 {
+            count += usize.from(x & 1);
+            x >>= 1;
+        }
+    }
+    return count == 1;
+};
+
+// An error, already worded, with notes.
+// A value that would hold an opaque struct (`x: Handle`, `p*`, `[2]Handle`,
+// `?Handle`): an error, since only pointers to one exist.
+Checker.no_opaque := proc(this: *mut Self, t: Type, pos: Pos) -> Result(CheckError) {
+    if types.opaque_in(settle(t))? => o: {
+        return fail_with(pos, try f"'{o.name()}' is opaque: it has no size and no values, only pointers to it (`*{o.name()}`)".allocate(this*.a));
+    }
+    return .ok;
+};
+
+fail_with := proc(pos: Pos, text: *str, notes: *[]*str = []&) -> CheckError {
+    return CheckError{ .failed = .{ .problem = .{ .text = text }, .pos = pos, .notes = notes } };
+};
+
+is_global_constant := proc(e: *Expr) -> bool {
+    if e*.kind.global => g: {
+        return !g*.is_static;
+    }
+    return false;
+};
+
+sized_note: [1]*str = ["give it a sized type such as i32"&];
+sink_note: [1]*str = ["write `_ = value;`"&];
+bind_sink_note: [1]*str = ["write `=> _`"&];
+
+// Where a local became undefined, and the procedure that freed what it
+// pointed to (`a.free(s)`), if one did.
+Undone := struct { pos: Pos, freer: ?*str = null };
+
+// Whether `def`'s body frees what parameter `k` points to: a
+// `p = undefined;` statement at its top level (`Allocator.free`); the
+// variable the caller passes is undefined after the call.
+releases_param := proc(def: *ProcDef, k: usize) -> bool {
+    lit := def*.lit;
+    name := lit*.params[k]*.name? orelse return false;
+    body := lit*.body? orelse return false;
+    for st: in body*.stmts {
+        if st*.kind.assign => asg: and asg*.op.eq("="&) and asg*.value.kind.@"undefined" => _ {
+            if asg*.target.kind.name => n: and n.name.eq(name) {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+// Whether `def`'s body ends the life of parameter `k`: a `p* = undefined;`
+// statement at its top level.
+undefines_param := proc(def: *ProcDef, k: usize) -> bool {
+    lit := def*.lit;
+    name := lit*.params[k]*.name? orelse return false;
+    body := lit*.body? orelse return false;
+    for st: in body*.stmts {
+        if st*.kind.assign => asg: and asg*.op.eq("="&) and asg*.value.kind.@"undefined" => _ {
+            if asg*.target.kind.deref => d: and d*.target.kind.name => n: and n.name.eq(name) {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+is_slice := types.is_slice;
+
+// A type as written before `.from`: `i32`, `(*mut u8)`.
+call_name := proc(a: Allocator, t: Type) -> *str {
+    n := t.name().allocate(a).ok orelse return "?"&;
+    if n.len > 0 and (n[0]* == '_' or n[0]* >= 'a' and n[0]* <= 'z' or n[0]* >= 'A' and n[0]* <= 'Z') {
+        return n;
+    }
+    return f"({n})".allocate(a).ok orelse n;
+};
+
+has_variant := proc(u: *types.Union, name: *str) -> bool {
+    for var: in u*.variants {
+        if var*.name.eq(name) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The type of the field an item of `.{ ... }` sets: by name, or by position.
+field_type := proc(fields: *[]types.Field, name: ?*str, k: usize) -> ?Type {
+    if name? => n: {
+        for f: in fields {
+            if f*.name.eq(n) {
+                return f*.type_of;
+            }
+        }
+        return null;
+    }
+    if k < fields.len {
+        return fields[k]*.type_of;
+    }
+    return null;
+};
+// Whether `e` calls a procedure with arguments all known at compile time.
+known_call := proc(e: *Expr) -> bool {
+    c := e*.kind.call orelse return false;
+    if !(c*.callee == .@"proc") or c*.args.len == 0 {
+        return false;
+    }
+    for arg: in c*.args {
+        if !constant_items(arg*) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ lifetimes
+
+// The names `body` assigns (`q = ...`, `q += ...`) or hands out writable
+// (`q mut&`).
+assigned_names := proc(a: Allocator, body: *A.Block) -> Result(AllocError, lint.Names) {
+    out: lint.Names = .{ };
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        if n.kind.assign => asg: and asg*.target.kind.name => t: {
+            _ = try out mut&.insert(a, t.name);
+        }
+        if n.kind.addr_of => ad: and ad*.@"mut" and ad*.target.kind.name => t: {
+            _ = try out mut&.insert(a, t.name);
+        }
+        return true;
+    });
+    return out;
+};
+
+// The names `body` may change or point to, which can't count as known at
+// compile time: assigned in any part (`x = v`, `x.f += v`, `x[i] = v`,
+// `(x, y) = t`), addressed in any part (`x&`, `x.f mut&`, `x[a..b]&`,
+// `x[*]`), switched on by reference (`switch x { .a mut& => p: ... }`),
+// or given a value by a `for` or `=>` that names it without `:`. Nested
+// procedures count (a closure can assign what it captures). A write
+// through a pointer (`p*.x = v`) leaves `p` itself alone.
+changed_names := proc(a: Allocator, body: *A.Block) -> Result(AllocError, lint.Names) {
+    out: lint.Names = .{ };
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        switch n.kind {
+            .assign => asg: do { try change_root(a, out mut&, asg*.target) }
+            .addr_of => ad: do { try change_root(a, out mut&, ad*.target) }
+            .many_ptr_of => mp: do { try change_root(a, out mut&, mp*.target) }
+            .bind => b: do { try change_root(a, out mut&, b*.capture) }
+            .@"for" => f: do {
+                for item: in f*.items {
+                    try change_capture(a, out mut&, item*.capture);
+                }
+            }
+            .@"switch" => sw: do {
+                for arm: in sw*.arms {
+                    if arm*.by_ref {
+                        try change_root(a, out mut&, sw*.subject);
+                    }
+                    if arm*.capture? => c: {
+                        try change_root(a, out mut&, c);
+                    }
+                }
+            }
+            else { }
+        }
+        return true;
+    });
+    return out;
+};
+
+// The variable a place is part of (`x` of `x.f[i]`), unless the place is
+// reached through a pointer; a declaring capture (`v:`) names none.
+change_root := proc(a: Allocator, out: *mut lint.Names, n: Node) -> Result(AllocError) {
+    switch n.kind {
+        .@"name" => nm: do { _ = try out.insert(a, nm.name) }
+        .member => m: do { try change_root(a, out, m*.target) }
+        .index => i: do { try change_root(a, out, i*.target) }
+        .unwrap => u: do { try change_root(a, out, u*.target) }
+        .probe => p: do { try change_root(a, out, p*.inner) }
+        .choice => c: do { try change_root(a, out, c*.probe*.inner) }
+        .tuple_lit => t: do {
+            for e: in t*.elems {
+                try change_root(a, out, e*);
+            }
+        }
+        else { }
+    }
+    return .ok;
+};
+
+change_capture := proc(a: Allocator, out: *mut lint.Names, c: A.Capture) -> Result(AllocError) {
+    switch c {
+        .assign => n: do { try change_root(a, out, n) }
+        .destructure => parts: do {
+            for part: in parts {
+                try change_capture(a, out, part*);
+            }
+        }
+        else { }
+    }
+    return .ok;
+};
+
+has_name := proc(names: *[]*str, name: ?*str) -> bool {
+    n := name? orelse return false;
+    for x: in names {
+        if x*.eq(n) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Where an expression starts (a binary expression's own position is its
+// operator's).
+start_pos := proc(n: Node) -> Pos {
+    switch n.kind {
+        .binary => b: do { return start_pos(b*.left) }
+        .call => c: do { return start_pos(c*.func) }
+        .member => m: do { return start_pos(m*.target) }
+        .index => i: do { return start_pos(i*.target) }
+        .or_else => o: do { return start_pos(o*.value) }
+        .bind => b: do { return start_pos(b*.value) }
+        .deref => d: do { return start_pos(d*.target) }
+        .addr_of => d: do { return start_pos(d*.target) }
+        .unwrap => u: do { return start_pos(u*.target) }
+        else { return n.pos }
+    }
+};

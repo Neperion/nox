@@ -1,0 +1,3939 @@
+// The Nox side of `nox translate-c` (compiler/ctrans.nox): typed C
+// (compiler/ctrans_c.nox) written out as Nox that does what the C does,
+// line for line, as Zig's translate-c does. Names stay C's. Every
+// conversion C makes silently is written: `T.from(x)` where no value is
+// lost, `T.truncate(x)` where C wraps, `T.wrapping.add(x, y)` for unsigned
+// arithmetic. Signed arithmetic keeps Nox's checks, which is where C's
+// undefined behavior was (overflow, out-of-bounds array indexing, null
+// pointers dereferenced through `p?`).
+//
+// One module per C file: `lvm.c` becomes `lvm.nox`, `lobject.h` becomes
+// `lobject_h.nox` (types, constants, variables declared there). Functions
+// with external linkage are `extern name := proc`, so C left behind and
+// other modules call them by their C names. What Nox can't express keeps
+// the function C (see `Func.left_in_c`).
+std := import("std.nox");
+ascii := std.ascii;
+using std.prelude;
+X := import("ctrans_c.nox");
+G := import("grammar.nox");
+lexer := import("lexer.nox");
+target := import("target.nox");
+
+export { Emitter, Module, EmitError, new_emitter }
+
+Ty := X.Ty;
+Expr := X.Expr;
+Stmt := X.Stmt;
+resolve := X.resolve;
+
+EmitError := union { alloc: AllocError, unsupported: *str };
+
+// ------------------------------------------------------------ output
+
+// A module of the output: what it declares, what it needs.
+Module := struct {
+    file: *str,                          // `lvm.nox`
+    src: *str,                           // the C file it comes from
+    header: bool,
+    body: List(u8) = .{ },
+    exports: List(*str) = .{ },
+    deps: List(*str) = .{ },
+    externs: HashSet(*str) = .{ },
+    extern_text: List(u8) = .{ },
+    defined: HashSet(*str) = .{ },
+    uses_std: bool = false,
+    uses_c: bool = false,
+    uses_tc: bool = false,
+    left: List(*X.Func) = .{ },          // functions that stay C, with why
+    done: List(*X.Func) = .{ },          // functions written in Nox
+    translated: usize = 0,
+    has_main: bool = false,
+    c_data: bool = false,                // defines variables C code can see (in its C file)
+    statics: List(*X.Var) = .{ },        // its `static` variables (in Nox, not in its C file)
+    c_vars: List(*X.Var) = .{ },         // its variables C code can see (in its C file)
+    keeps_c: bool = false,               // some of its functions stay C (so do its statics)
+    shared: List(Shared) = .{ },         // what of its C file Nox reaches through a pointer
+};
+
+// A static function or variable of a C file that Nox uses by the name
+// `nox_c_NAME`, an alias the C file defines (Nox has no way to name it,
+// and the C functions that stay need the one copy).
+Shared := struct { name: *str, func: bool };
+
+// A function defined with external linkage, and the module it's in.
+Home := struct { f: *X.Func, module: *mut Module };
+
+// Where a name declared at file scope lives.
+Owner := struct { module: *mut Module };
+
+// A place `break` or `continue` can go to.
+Jump := struct {
+    kind: JumpKind,
+    label: *str,
+    header: usize,                       // where its header starts in the output
+    used: bool = false,
+    cont: ?*str = null,                  // `continue` breaks this block (a `for` step, a `do`)
+    cont_used: bool = false,
+};
+JumpKind := union { loop:, @"switch":, block:, synthetic: };
+
+// A C label being jumped to, while its Nox form is open.
+LabelCtx := struct { name: *str, mode: LabelMode, nox: *str, value: *str = ""& };
+LabelMode := union { forward:, backward:, case: };
+
+Out := struct { text: *str, prec: u8, kind: OutKind = .value };
+OutKind := union { value:, boolean:, literal:, addr:, many: };   // many: a `[*]T` that can't be null
+
+P_ATOM: u8 = 20;
+P_PREFIX: u8 = 19;
+P_MUL: u8 = 17;
+P_ADD: u8 = 16;
+P_SHIFT: u8 = 15;
+P_BAND: u8 = 14;
+P_XOR: u8 = 13;
+P_BOR: u8 = 12;
+P_CMP: u8 = 11;
+P_AND: u8 = 9;
+P_OR: u8 = 8;
+P_IF: u8 = 6;
+
+Emitter := struct {
+    a: Allocator,
+    m: target.Target,
+    modules: List(*mut Module) = .{ },
+    owners: HashMap(*str, Owner) = .{ },     // file-scope names of the project
+    funcs: HashMap(*str, Home) = .{ },       // functions defined with external linkage
+    complete: HashSet(*str) = .{ },          // tags of records defined somewhere
+    alias_c: *str = "C"&,
+    alias_std: *str = "std"&,
+    alias_tc: *str = "tc"&,
+    unit: *X.Unit = undefined,
+    cur: *mut Module = undefined,
+    // the function being written
+    out: List(u8) = .{ },
+    depth: usize = 0,
+    jumps: List(Jump) = .{ },
+    labels: List(LabelCtx) = .{ },
+    count: usize = 0,
+    ret: Ty = .void,
+    func: ?*X.Func = null,
+    at: u32 = 0,                             // the C line being written
+    hoisted: List(*X.Var) = .{ },            // locals declared before a block a goto leaves
+    // whether an expression may write statements before the one being
+    // written (`(a, b)`: `a;` first): not in a loop's condition, nor where
+    // C may skip it (`x && (a, b)`)
+    pre_ok: bool = false,
+    static_names: HashSet(*str) = .{ },  // the function's statics, hoisted (their names)
+    switch_body: ?Stmt = null,               // the switch being flattened
+    switch_decls: List(*X.Var) = .{ },       // the locals of its segments
+    commas: List(*Expr) = .{ },              // the commas already written so
+    statics: List(u8) = .{ },                // `static` locals of the function, at file scope
+};
+
+new_emitter := proc(a: Allocator, m: target.Target) -> Emitter {
+    return Emitter{ .a = a, .m = m };
+};
+
+// How many functions stay C, in every module.
+Emitter.left_count := proc(this: *Self) -> usize {
+    n: usize = 0;
+    for m: in this*.modules.elems {
+        n += m**.left.elems.len;
+    }
+    return n;
+};
+
+Emitter.s := proc(this: *mut Self, f: Format) -> Result(AllocError, *str) {
+    return f.allocate(this*.a);
+};
+
+Emitter.unsupported := proc(this: *mut Self, f: Format) -> EmitError {
+    switch f.allocate(this*.a) {
+        .ok => text: do { return EmitError{ .unsupported = text } }
+        .err => e: do { return EmitError{ .alloc = e } }
+    }
+};
+
+// ------------------------------------------------------------ names
+
+is_reserved := proc(name: *str) -> bool {
+    for v: in G.Keyword.variants {
+        if name.eq(v.name&) {
+            return true;
+        }
+    }
+    return name.eq("type"&) or name.eq("Self"&) or name.eq("import"&) or name.eq("_"&) or lexer.reserved_name(name);
+};
+
+// A C name as Nox writes it: `@"type"` for Nox's own words.
+Emitter.name := proc(this: *mut Self, name: *str) -> Result(AllocError, *str) {
+    if is_reserved(name) {
+        return this.s(f"@\"{name}\"");
+    }
+    if name.eq("C"&) or name.eq("std"&) or name.eq("tc"&) {
+        return this.s(f"{name}_c");      // (the names of the translation's imports)
+    }
+    return name;
+};
+
+Emitter.field_name := proc(this: *mut Self, name: *str, sys: bool) -> Result(AllocError, *str) {
+    _ = sys;                             // (compiler/cheader.nox keeps C's field names too)
+    if is_reserved(name) {
+        return this.s(f"@\"{name}\"");
+    }
+    return name;
+};
+
+// ------------------------------------------------------------ modules
+
+module_file := proc(a: Allocator, path: *str) -> Result(AllocError, *str) {
+    base := path;
+    if path.last_index_of_scalar('/')? => k: {
+        base = path[k + 1..];
+    }
+    if base.ends_with(".c"&) {
+        return f"{base[0..base.len - 2]}.nox".allocate(a);
+    }
+    if base.ends_with(".h"&) {
+        return f"{base[0..base.len - 2]}_h.nox".allocate(a);
+    }
+    return f"{base}.nox".allocate(a);
+};
+
+Emitter.module := proc(this: *mut Self, path: *str) -> Result(AllocError, *mut Module) {
+    file := try module_file(this*.a, path);
+    for m: in this*.modules.elems {
+        if m**.file.eq(file) {
+            return m*;
+        }
+    }
+    m := try this*.a.create(Module);
+    m* = Module{ .file = file, .src = path, .header = path.ends_with(".h"&) };
+    try this*.modules mut&.append(this*.a, m);
+    return m;
+};
+
+Emitter.module_of := proc(this: *mut Self, file: u32) -> Result(AllocError, *mut Module) {
+    return this.module(this*.unit*.files[file]*.path);
+};
+
+Emitter.is_sys := proc(this: *Self, file: u32) -> bool {
+    return this*.unit*.files[file]*.sys;
+};
+
+// Notes that the current module uses a name `owner` declares.
+Emitter.depend := proc(this: *mut Self, owner: *mut Module) -> Result(AllocError) {
+    if owner == this*.cur {
+        return .ok;
+    }
+    for d: in this*.cur*.deps.elems {
+        if d*.eq(owner*.file) {
+            return .ok;
+        }
+    }
+    return this*.cur*.deps mut&.append(this*.a, owner*.file);
+};
+
+Emitter.ref_name := proc(this: *mut Self, name: *str) -> Result(AllocError, *str) {
+    if this*.owners&.get(name)? => o: {
+        try this.depend(o.module);
+        if o.module != this*.cur {
+            try this.export_name(o.module, name);    // a `.c` file's name another module uses
+        }
+    }
+    return this.name(name);
+};
+
+Emitter.export_name := proc(this: *mut Self, m: *mut Module, name: *str) -> Result(AllocError) {
+    for e: in m*.exports.elems {
+        if e*.eq(name) {
+            return .ok;
+        }
+    }
+    return m*.exports mut&.append(this*.a, name);
+};
+
+Emitter.c := proc(this: *mut Self) -> *str {
+    this*.cur*.uses_c = true;
+    return this*.alias_c;
+};
+
+Emitter.tc := proc(this: *mut Self) -> *str {
+    this*.cur*.uses_std = true;
+    this*.cur*.uses_tc = true;
+    return this*.alias_tc;
+};
+
+Emitter.std := proc(this: *mut Self) -> *str {
+    this*.cur*.uses_std = true;
+    return this*.alias_std;
+};
+
+// ------------------------------------------------------------ registering
+
+// The first pass over every unit: the aliases (`C`, `std`, `tc` unless C
+// uses those names), the names of records, the owners of file-scope names.
+Emitter.register := proc(this: *mut Self, units: *[]*X.Unit) -> Result(AllocError) {
+    a := this*.a;
+    for u: in units {
+        names := u**.names;
+        while names.contains(this*.alias_c) {
+            this*.alias_c = try this.s(f"{this*.alias_c}_");
+        }
+        while names.contains(this*.alias_std) {
+            this*.alias_std = try this.s(f"{this*.alias_std}_");
+        }
+        while names.contains(this*.alias_tc) {
+            this*.alias_tc = try this.s(f"{this*.alias_tc}_");
+        }
+    }
+    // ordinary names at file scope, project-wide; true: only a typedef of
+    // the record with that tag (`typedef struct X X;`), which doesn't clash
+    ordinary: HashMap(*str, bool) = .{ };
+    for u: in units {
+        for top: in u**.tops {
+            name: ?*str = null;
+            harmless := false;
+            switch top* {
+                .typedef => d: do {
+                    name = d*.name;
+                    if d*.ty.rec => r: {
+                        if r*.tag? => t: {
+                            harmless = t.eq(d*.name);
+                        }
+                    }
+                }
+                .@"var" => v: do { name = v*.name }
+                .func => f: do { name = f*.name }
+                .econst => k: do { name = k*.name }
+                .rec => r: do {
+                    if r*.complete {
+                        if r*.tag? => t: {
+                            _ = try this*.complete mut&.insert(a, t);
+                        }
+                    }
+                }
+            }
+            if name? => n: {
+                if ordinary&.get(n)? => before: {
+                    harmless = harmless and before;
+                }
+                try ordinary mut&.put(a, n, harmless);
+            }
+        }
+    }
+    for u: in units {
+        this*.unit = u*;
+        // records: by tag, or by the typedef that names an anonymous one
+        for top: in u**.tops {
+            switch top* {
+                .rec => r: do {
+                    if r*.name.len > 0 {
+                        continue;
+                    }
+                    sys := this.is_sys(r*.file);
+                    kind := "union"& if r*.is_union else "struct"&;
+                    if r*.tag? => t: {
+                        clash := !(ordinary&.get(t)? orelse true);
+                        if sys or clash {
+                            r*.name = try this.s(f"{kind}_{t}");
+                        } else {
+                            r*.name = t;
+                        }
+                    }
+                }
+                .typedef => d: do {
+                    if d*.ty.rec => r: {
+                        if r*.tag == null and r*.name.len == 0 {
+                            r*.name = d*.name;
+                        }
+                    }
+                }
+                else { }
+            }
+        }
+        for top: in u**.tops {
+            switch top* {
+                .rec => r: do {
+                    if r*.name.len > 0 and !this.is_sys(r*.file) {
+                        if r*.complete or this*.owners&.get(r*.name) == null {
+                            try this*.owners mut&.put(a, r*.name, Owner{ .module = try this.module_of(r*.file) });
+                        }
+                    }
+                }
+                .typedef => d: do {
+                    self_named := false;         // `typedef struct X X;`: the record owns `X`
+                    if d*.ty.rec => r: and r*.name.eq(d*.name) {
+                        self_named = true;
+                    }
+                    if !this.is_sys(d*.file) and !self_named {
+                        try this*.owners mut&.put(a, d*.name, Owner{ .module = try this.module_of(d*.file) });
+                    }
+                }
+                .econst => k: do {
+                    if !this.is_sys(k*.file) {
+                        try this*.owners mut&.put(a, k*.name, Owner{ .module = try this.module_of(k*.file) });
+                    }
+                }
+                .@"var" => v: do {
+                    if !this.is_sys(v*.file) and v*.defined {
+                        try this*.owners mut&.put(a, v*.name, Owner{ .module = try this.module_of(v*.file) });
+                    }
+                }
+                .func => f: do {
+                    if f*.body != null and !f*.is_static {
+                        try this*.funcs mut&.put(a, f*.name, Home{ .f = f, .module = try this.module_of(f*.file) });
+                    }
+                    if f*.body != null and f*.is_static and !this*.unit*.files[f*.file]*.path.ends_with(".c"&) and !this.is_sys(f*.file) {
+                        try this*.owners mut&.put(a, f*.name, Owner{ .module = try this.module_of(f*.file) });
+                    }
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ types
+
+Emitter.rec_name := proc(this: *mut Self, r: *X.Rec) -> Result(EmitError, *str) {
+    if r*.name.len == 0 {
+        return try this.inline_record(r);
+    }
+    if !r*.sys {
+        return try this.ref_name(r*.name);
+    }
+    return r*.name;
+};
+
+// Whether pointers to `r` are single pointers (`?*mut T`): a record no
+// unit defines, as compiler/cheader.nox treats them.
+Emitter.is_opaque := proc(this: *Self, r: *X.Rec) -> bool {
+    if r*.complete {
+        return false;
+    }
+    if r*.tag? => t: {
+        return !this*.complete&.contains(t);
+    }
+    return true;
+};
+
+// The Nox type of a C type.
+Emitter.ty := proc(this: *mut Self, t: Ty) -> Result(EmitError, *str) {
+    switch t {
+        .void do { return "()"& }
+        .int => i: do {
+            if i.nox.starts_with("C."&) {
+                return try this.s(f"{this.c()}{i.nox[1..]}");
+            }
+            return i.nox;
+        }
+        .float => f: do {
+            if f.nox.starts_with("C."&) {
+                return try this.s(f"{this.c()}{f.nox[1..]}");
+            }
+            return f.nox;
+        }
+        .@"enum" do { return try this.s(f"{this.c()}.int") }
+        .named => d: do {
+            if resolve(t).bad => why: and why.eq("va_list"&) {
+                return "?[*mut]u8"&;          // (a stand-in where a type names it: Nox never calls those)
+            }
+            if d*.sys {
+                // a number type of the system headers: its own Nox type
+                // (`size_t` is `usize`), else the C type it names, as the
+                // header's name may be hidden (`__off64_t`) or need a macro
+                // the C defines before its includes (`off64_t`)
+                n := nox_int(t);
+                if n.len > 0 and !n.starts_with("C."&) {
+                    return n;
+                }
+                if resolve(t) == .int or resolve(t) == .float {
+                    return this.ty(resolve(t));
+                }
+                return d*.name;
+            }
+            if d*.ty.rec => r: {
+                if r*.name.eq(d*.name) {
+                    return try this.ref_name(d*.name);
+                }
+            }
+            return try this.ref_name(d*.name);
+        }
+        .rec => r: do { return try this.rec_name(r) }
+        .ptr => p: do { return try this.ptr_ty(p*.to, p*.cnst) }
+        .array => arr: do {
+            elem := try this.ty(arr*.elem);
+            if arr*.len? => n: {
+                return try this.s(f"[{n}]{elem}");
+            }
+            return try this.s(f"[0]{elem}");
+        }
+        .func => f: do { return try this.proc_ty(f, false) }
+        .bad => why: do {
+            if why.eq("va_list"&) {
+                return "?[*mut]u8"&;
+            }
+            return this.unsupported(f"{why}");
+        }
+    }
+};
+
+Emitter.ptr_ty := proc(this: *mut Self, to: Ty, cnst: bool) -> Result(EmitError, *str) {
+    m := ""& if cnst else "mut"&;
+    switch resolve(to) {
+        .func => f: do { return try this.s(f"?*{try this.proc_ty(f, false)}") }
+        .void do { return try this.s(f"?[*{m}]u8") }
+        .rec => r: do {
+            if this.is_opaque(r) {
+                return try this.s(f"?*{"mut "& if !cnst else ""&}{try this.ty(to)}");
+            }
+        }
+        else { }
+    }
+    return try this.s(f"?[*{m}]{try this.ty(to)}");
+};
+
+// `proc(a: T, b: U) -> R` (`named`: with the parameter names).
+Emitter.proc_ty := proc(this: *mut Self, f: *X.FnT, named: bool) -> Result(EmitError, *str) {
+    parts: List(u8) = .{ };
+    try parts mut&.extend(this*.a, "proc("&);
+    for p: in f*.params, k: in 0.. {
+        if k > 0 {
+            try parts mut&.extend(this*.a, ", "&);
+        }
+        if named {
+            n: ?*str = null;
+            if k < f*.names.len {
+                n = f*.names[k]*;
+            }
+            try parts mut&.extend(this*.a, try this.s(f"{try this.param_name(n, k)}: "));
+        }
+        try parts mut&.extend(this*.a, try this.ty(p*));
+    }
+    if f*.variadic {
+        try parts mut&.extend(this*.a, ", .."& if f*.params.len > 0 else ".."&);
+    }
+    try parts mut&.append(this*.a, ')');
+    if !X.is_void(f*.ret) {
+        try parts mut&.extend(this*.a, try this.s(f" -> {try this.ty(f*.ret)}"));
+    }
+    return parts.elems;
+};
+
+Emitter.param_name := proc(this: *mut Self, n: ?*str, k: usize) -> Result(AllocError, *str) {
+    if n? => name: {
+        return this.name(name);
+    }
+    return this.s(f"p{k}");
+};
+
+// A struct or union written where it is used (an anonymous member's type).
+Emitter.inline_record := proc(this: *mut Self, r: *X.Rec) -> Result(EmitError, *str) {
+    return this.record_body(r);
+};
+
+Emitter.record_body := proc(this: *mut Self, r: *X.Rec) -> Result(EmitError, *str) {
+    a := this*.a;
+    parts: List(u8) = .{ };
+    kind := "union.raw"& if r*.is_union else "struct.ordered"&;
+    try parts mut&.extend(a, kind);
+    try parts mut&.extend(a, " { "&);
+    sys := r*.sys;
+    anon: usize = 0;
+    mr := (*mut X.Rec).unconst(r);
+    n := r*.fields.elems.len;
+    if r*.is_union {
+        for f: in r*.fields.elems, idx: in 0.. {
+            if f*.width != null {
+                return this.unsupported(f"a bitfield in a union");
+            }
+            if idx > 0 {
+                try parts mut&.extend(a, ", "&);
+            }
+            try this.plain_member(mr*.fields.elems[idx], parts mut&, anon mut&, null);
+        }
+        try parts mut&.extend(a, " }"&);
+        return parts.elems;
+    }
+    // Every field's place as System V puts it (bits; as Parser.layout).
+    m := this*.m&;
+    offs: List(u64) = .{ };
+    at: u64 = 0;
+    for f: in r*.fields.elems {
+        s := X.size_of(f*.ty, m);
+        if f*.width? => w: {
+            unit := s * 8;
+            if w == 0 or (at % unit) + u64.from(w) > unit {
+                at = (at + unit - 1) / unit * unit;
+            }
+            try offs mut&.append(a, at);
+            at += u64.from(w);
+            continue;
+        }
+        al := X.align_of(f*.ty, m);
+        bytes := (at + 7) / 8;
+        bytes = (bytes + al - 1) / al * al;
+        try offs mut&.append(a, bytes * 8);
+        at = (bytes + s) * 8;
+    }
+    // Bitfields go into `using` members of packed structs of 1, 2, 4 or 8
+    // bytes, aligned to their size; a group also takes in the plain
+    // fields that share its bytes (`u8 flags; unsigned a : 2;`).
+    plan: List(BitGroup) = .{ };
+    open := false;
+    cur := BitGroup{ .first = 0, .last = 0, .lo = 0, .size = 0 };
+    start: u64 = 0;                      // the bytes the open group's fields use
+    stop: u64 = 0;
+    for f: in r*.fields.elems, idx: in 0.. {
+        b := offs.elems[idx]* / 8;
+        e := this.field_end(r, offs.elems, idx);
+        if f*.width == 0 {
+            continue;                    // (`T : 0`: its place is in offs)
+        }
+        if open and (f*.width != null or b < cur.lo + cur.size) and fit(start, e) != null {
+            cur.last = idx;              // in the open group
+            stop = e;
+        } else {
+            if open {
+                if b < cur.lo + cur.size {
+                    return this.unsupported(f"bitfields spanning more than 8 aligned bytes");
+                }
+                try plan mut&.append(a, cur);
+                open = false;
+            }
+            if f*.width == null {
+                continue;
+            }
+            cur = BitGroup{ .first = idx, .last = idx, .lo = b, .size = 0 };
+            start = b;
+            stop = e;
+            open = true;
+        }
+        while true {
+            ft := fit(start, stop)? orelse return this.unsupported(f"bitfields spanning more than 8 aligned bytes");
+            cur.lo = ft.lo;
+            cur.size = ft.size;
+            if cur.first == 0 {
+                break;
+            }
+            prev := cur.first - 1;
+            if this.field_end(r, offs.elems, prev) <= cur.lo or r*.fields.elems[prev]*.width == 0 {
+                break;
+            }
+            // the field before shares the group's bytes: take it in
+            if plan.elems.len > 0 and plan.elems[plan.elems.len - 1]*.last == prev {
+                pg := plan.elems[plan.elems.len - 1]*;
+                plan.elems.len -= 1;
+                cur.first = pg.first;
+                start = pg.lo;
+            } else {
+                cur.first = prev;
+                start = offs.elems[prev]* / 8;
+            }
+        }
+    }
+    if open {
+        try plan mut&.append(a, cur);
+    }
+    // The members, with padding where C leaves bytes Nox wouldn't.
+    pos: u64 = 0;
+    gi: usize = 0;
+    k: usize = 0;                        // members written
+    raise: ?u64 = null;                  // the first member's alignment, when C's is more
+    nox_align: u64 = 1;
+    for g: in plan.elems {
+        nox_align = g*.size if g*.size > nox_align else nox_align;
+    }
+    for f: in r*.fields.elems, idx: in 0.. {
+        inside := false;
+        for g: in plan.elems {
+            inside = inside or (idx >= g*.first and idx <= g*.last);
+        }
+        if !inside and f*.width == null {
+            al := X.align_of(f*.ty, m);
+            nox_align = al if al > nox_align else nox_align;
+        }
+    }
+    if r*.alignment > nox_align {
+        raise = r*.alignment;
+    }
+    idx: usize = 0;
+    while idx < n {
+        slot := mr*.fields.elems[idx];
+        if gi < plan.elems.len and plan.elems[gi]*.first == idx {
+            g := plan.elems[gi];
+            gi += 1;
+            try this.pad_to(g*.lo, g*.size, pos mut&, parts mut&, k mut&);
+            if k > 0 {
+                try parts mut&.extend(a, ", "&);
+            }
+            group := try this.s(f"_bits{k}");
+            members: List(u8) = .{ };
+            bit := g*.lo * 8;
+            for j: in g*.first..g*.last + 1 {
+                gf := mr*.fields.elems[j];
+                if gf*.width == 0 {
+                    continue;
+                }
+                ob := offs.elems[j]*;
+                if ob > bit {
+                    try this.member_sep(members mut&);
+                    try members mut&.extend(a, try this.s(f"_pad{k}_{bit - g*.lo * 8}: u{ob - bit} = 0"));
+                    bit = ob;
+                }
+                member: *str = ""&;
+                if gf*.name? => nm: {
+                    member = try this.field_name(nm, sys);
+                } else {
+                    member = try this.s(f"_unnamed{k}_{bit - g*.lo * 8}");
+                }
+                try this.member_sep(members mut&);
+                if gf*.width? => w: {
+                    try members mut&.extend(a, try this.s(f"{member}: {try this.bits_type(gf)} = 0"));
+                    bit += u64.from(w);
+                } else {
+                    // a plain field sharing the group's bytes
+                    rt := resolve(gf*.ty);
+                    if !(rt == .int or rt == .named or rt == .@"enum") or gf*.name == null {
+                        return this.unsupported(f"a field of type `{try this.ty(gf*.ty)}` sharing bytes with bitfields");
+                    }
+                    t := try this.ty(gf*.ty);
+                    if t.eq("bool"&) {
+                        try members mut&.extend(a, try this.s(f"{member}: bool = false, _pad{k}_{bit - g*.lo * 8 + 1}: u7 = 0"));
+                    } else {
+                        try members mut&.extend(a, try this.s(f"{member}: {t} = 0"));
+                    }
+                    bit += X.size_of(gf*.ty, m) * 8;
+                }
+                gf*.out = member;
+                gf*.group = group;
+            }
+            end := (g*.lo + g*.size) * 8;
+            if end > bit {
+                try this.member_sep(members mut&);
+                try members mut&.extend(a, try this.s(f"_pad{k}_{bit - g*.lo * 8}: u{end - bit} = 0"));
+            }
+            al := g*.size;
+            if raise? => ra: {
+                al = ra if ra > al else al;
+                raise = null;
+            }
+            try parts mut&.extend(a, try this.s(f"using {group}: align({al}) struct.packed \{ {members.elems} } = .\{ }"));
+            k += 1;
+            pos = g*.lo + g*.size;
+            idx = g*.last + 1;
+            continue;
+        }
+        if slot*.width != null {
+            idx += 1;                    // (a `T : 0` outside any group)
+            continue;
+        }
+        try this.pad_to(offs.elems[idx]* / 8, X.align_of(slot*.ty, m), pos mut&, parts mut&, k mut&);
+        if k > 0 {
+            try parts mut&.extend(a, ", "&);
+        }
+        try this.plain_member(slot, parts mut&, anon mut&, raise);
+        raise = null;
+        k += 1;
+        pos = offs.elems[idx]* / 8 + X.size_of(slot*.ty, m);
+        idx += 1;
+    }
+    try parts mut&.extend(a, " }"&);
+    return parts.elems;
+};
+
+// A field outside any bitfield group: `name: T`, `using anonN: T`.
+Emitter.plain_member := proc(this: *mut Self, slot: *mut X.Field, parts: *mut List(u8), anon: *mut usize, raise: ?u64) -> Result(EmitError) {
+    a := this*.a;
+    t := slot*.ty;
+    ft: *str = ""&;
+    if resolve(t).array => arr: and arr*.len == null {
+        ft = try this.s(f"[0]{try this.ty(arr*.elem)}");   // a flexible array member
+    } else {
+        ft = try this.ty(t);
+    }
+    if raise? => ra: {
+        ft = try this.s(f"align({ra}) {ft}");
+    }
+    if slot*.name? => nm: {
+        slot*.out = try this.field_name(nm, false);
+        try parts.extend(a, try this.s(f"{slot*.out}: {ft}"));
+    } else {
+        anon* += 1;
+        slot*.out = try this.s(f"anon{anon*}");
+        try parts.extend(a, try this.s(f"using {slot*.out}: {ft}"));
+    }
+    return .ok;
+};
+
+// Bytes C leaves before a member at `offset` that Nox's own padding (to
+// `alignment`) wouldn't: `_padK: [n]u8`.
+Emitter.pad_to := proc(this: *mut Self, offset: u64, alignment: u64, pos: *mut u64, parts: *mut List(u8), k: *mut usize) -> Result(EmitError) {
+    natural := (pos* + alignment - 1) / alignment * alignment;
+    if offset < natural {
+        return this.unsupported(f"a record laid out in a way Nox can't follow (offset {offset}, after {pos*}, alignment {alignment})");
+    }
+    if offset > natural {
+        if k* > 0 {
+            try parts.extend(this*.a, ", "&);
+        }
+        try parts.extend(this*.a, try this.s(f"_pad{k*}: [{offset - pos*}]u8 = undefined"));
+        k* += 1;
+        pos* = offset;
+    }
+    return .ok;
+};
+
+Emitter.member_sep := proc(this: *mut Self, members: *mut List(u8)) -> Result(AllocError) {
+    if members*.elems.len > 0 {
+        try members.extend(this*.a, ", "&);
+    }
+    return .ok;
+};
+
+// Where a field ends, in bytes.
+Emitter.field_end := proc(this: *mut Self, r: *X.Rec, offs: *[]u64, k: usize) -> u64 {
+    f := r*.fields.elems[k];
+    if f*.width? => w: {
+        return (offs[k]* + u64.from(w) + 7) / 8;
+    }
+    return offs[k]* / 8 + X.size_of(f*.ty, this*.m&);
+};
+
+// The packed struct of 1, 2, 4 or 8 bytes, aligned to its size, holding
+// bytes start..stop.
+Fit := struct { lo: u64, size: u64 };
+fit := proc(start: u64, stop: u64) -> ?Fit {
+    size: u64 = 1;
+    while size <= 8 {
+        lo := start / size * size;
+        if lo + size >= stop {
+            return Fit{ .lo = lo, .size = size };
+        }
+        size *= 2;
+    }
+    return null;
+};
+
+// Bitfields (and the plain fields sharing their bytes) in one packed struct:
+// fields first..last, at byte lo, size bytes.
+BitGroup := struct { first: usize, last: usize, lo: u64, size: u64 };
+
+// The Nox type of a bitfield: `u3`, `i5`.
+Emitter.bits_type := proc(this: *mut Self, f: *X.Field) -> Result(AllocError, *str) {
+    signed := false;
+    if resolve(f*.ty).int => i: {
+        signed = i.signed and i.rank > 0;
+    }
+    return this.s(f"{"i"& if signed else "u"&}{f*.width? orelse 0}");
+};
+
+// A value of C's type for a bitfield's `truncate` (a `bool` as 0 or 1).
+Emitter.bits_value := proc(this: *mut Self, v: Out, t: Ty) -> Result(AllocError, *str) {
+    if resolve(t).int => i: and i.rank == 0 {
+        return this.s(f"u8.from({v.text})");
+    }
+    return v.text;
+};
+
+// The field of `e` when it is a bitfield (`s.flags`).
+bitfield := proc(e: *Expr) -> ?*X.Field {
+    if e*.k.member => m: {
+        if m*.field.width != null {
+            return m*.field&;
+        }
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ output helpers
+
+paren := proc(a: Allocator, o: Out, min: u8) -> Result(AllocError, *str) {
+    if o.prec < min {
+        return f"({o.text})".allocate(a);
+    }
+    return o.text;
+};
+
+Emitter.p := proc(this: *mut Self, o: Out, min: u8) -> Result(AllocError, *str) {
+    return paren(this*.a, o, min);
+};
+
+Emitter.atom := proc(this: *mut Self, f: Format) -> Result(AllocError, Out) {
+    return Out{ .text = try f.allocate(this*.a), .prec = P_ATOM };
+};
+
+Emitter.many := proc(this: *mut Self, f: Format) -> Result(AllocError, Out) {
+    return Out{ .text = try f.allocate(this*.a), .prec = P_ATOM, .kind = .many };
+};
+
+// A type written before `.from`: `C.int`, `(?[*mut]u8)`.
+Emitter.ty_call := proc(this: *mut Self, t: Ty) -> Result(EmitError, *str) {
+    text := try this.ty(t);
+    if text.len > 0 and (text[0]* == '?' or text[0]* == '*' or text[0]* == '[') {
+        return try this.s(f"({text})");
+    }
+    return text;
+};
+
+// A Nox string literal holding `bytes`.
+quote := proc(a: Allocator, bytes: *[]u8) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    try out mut&.append(a, '"');
+    for c: in bytes {
+        b := c*;
+        if b == '"' {
+            try out mut&.extend(a, "\\\""&);
+        } else if b == '\\' {
+            try out mut&.extend(a, "\\\\"&);
+        } else if b == '\n' {
+            try out mut&.extend(a, "\\n"&);
+        } else if b == '\t' {
+            try out mut&.extend(a, "\\t"&);
+        } else if b == '\r' {
+            try out mut&.extend(a, "\\r"&);
+        } else if b == '{' {
+            try out mut&.extend(a, "\\{"&);
+        } else if b == '}' {
+            try out mut&.extend(a, "\\}"&);
+        } else if b >= 0x20 and b < 0x7f {
+            try out mut&.append(a, b);
+        } else {
+            try out mut&.extend(a, try f"\\x{b#02x}".allocate(a));
+        }
+    }
+    try out mut&.append(a, '"');
+    return out.elems;
+};
+
+// ------------------------------------------------------------ expressions
+
+// Whether evaluating `e` changes nothing (it may be read twice).
+// A local variable whose address C never takes, of a number (not `bool`)
+// or pointer type: only the statement at hand can change it.
+plain_local := proc(e: *Expr) -> bool {
+    switch e*.k {
+        .@"var" => v: do {
+            if v*.global or v*.addressed {
+                return false;
+            }
+            switch resolve(e*.ty) {
+                .int => i: do { return i.rank > 0 }
+                .float, .ptr do { return true }
+                else { return false }
+            }
+        }
+        else { return false }
+    }
+};
+
+pure := proc(e: *Expr) -> bool {
+    switch e*.k {
+        .int_lit, .float_lit, .char_lit, .str_lit, .@"var", .func, .econst, .sizeof_type, .alignof_type do { return true }
+        .member => m: do { return pure(m*.x) }
+        .index => ix: do { return pure(ix*.x) and pure(ix*.i) }
+        .deref => x: do { return pure(x) }
+        .addr => x: do { return pure(x) }
+        .cast => c: do { return pure(c*.x) }
+        .unary => u: do { return pure(u*.x) }
+        .binary => b: do { return pure(b*.l) and pure(b*.r) }
+        else { return false }
+    }
+};
+
+is_bool_expr := proc(e: *Expr) -> bool {
+    switch e*.k {
+        .logical do { return true }
+        .unary => u: do { return u*.op.eq("!"&) }
+        .binary => b: do {
+            op := b*.op;
+            return op.eq("=="&) or op.eq("!="&) or op.eq("<"&) or op.eq(">"&) or op.eq("<="&) or op.eq(">="&);
+        }
+        else { return false }
+    }
+};
+
+Emitter.const_value := proc(this: *Self, e: *Expr) -> ?i128 {
+    return X.eval(e, this*.m&);
+};
+
+// Whether `v` fits the integer type `t`.
+fits := proc(v: i128, t: X.IntT) -> bool {
+    if t.rank == 0 {
+        return v == 0 or v == 1;
+    }
+    if t.bits >= 128 {
+        return true;
+    }
+    if t.signed {
+        lim := i128.from(1) << u32.from(t.bits - 1);
+        return v >= -lim and v < lim;
+    }
+    return v >= 0 and v < i128.from(1) << u32.from(t.bits);
+};
+
+// `e` as a value of type `to`, with the conversion C makes.
+Emitter.conv := proc(this: *mut Self, e: *Expr, to: Ty) -> Result(EmitError, Out) {
+    a := this*.a;
+    rt := resolve(to);
+    if rt == .void {
+        return this.expr(e);
+    }
+    if is_bool_expr(e) {
+        b := try this.cond(e);
+        if rt.int => i: {
+            if i.rank == 0 {
+                return b;
+            }
+            return try this.atom(f"{try this.ty_call(to)}.from(1 if {b.text} else 0)");
+        }
+        if rt == .float {
+            return try this.atom(f"{try this.ty_call(to)}.from(1 if {b.text} else 0)");
+        }
+        return b;
+    }
+    // integer constants convert where they fit, as C's do
+    if X.is_int(e*.ty) and !X.is_ptr(to) {
+        if this.const_value(e)? => v: {
+            o := try this.expr(e);
+            if rt.int => i: {
+                if i.rank == 0 {
+                    return Out{ .text = "true"& if v != 0 else "false"&, .prec = P_ATOM };
+                }
+                if !fits(v, i) {
+                    return try this.atom(f"{try this.ty_call(to)}.truncate({o.text})");
+                }
+                if o.kind == .literal {
+                    return o;
+                }
+            }
+            if rt == .float and o.kind == .literal {
+                return o;
+            }
+        }
+    }
+    if X.is_ptr(to) {
+        if X.is_int(e*.ty) {
+            if this.const_value(e)? => v: and v == 0 {
+                return Out{ .text = "null"&, .prec = P_ATOM };
+            }
+        }
+        if e*.k.cast => c: and X.is_ptr(c*.to) and X.is_void(X.pointee(c*.to)) and X.is_int(c*.x*.ty) {
+            if this.const_value(c*.x)? => v: and v == 0 {
+                return Out{ .text = "null"&, .prec = P_ATOM };   // `(void *)0`
+            }
+        }
+    }
+    from := try X.decay(a, e*.ty);
+    if e*.k.func => f: {
+        from = try X.decay(a, Ty{ .func = f*.ty });   // (its definition's type, which may come later)
+    }
+    o := try this.expr(e);
+    return this.convert(o, from, to, e);
+};
+
+// The Nox integer type of an integer C type: a system typedef of
+// `<stdint.h>` and `size_t` kin is Nox's own (`uint32_t` is `u32`, as
+// `import("x.h")` makes it), not the C type it names (`c.uint`).
+nox_int := proc(t: Ty) -> *str {
+    r := t;
+    while true {
+        switch r {
+            .named => d: do {
+                if d*.sys {
+                    for o: in OWN_INTS& {
+                        if o*.c.eq(d*.name) {
+                            return o*.nox;
+                        }
+                    }
+                }
+                r = d*.ty;
+            }
+            .int => i: do { return i.nox }
+            else { return ""& }
+        }
+    }
+    return ""&;
+};
+
+OwnInt := struct { c: *str, nox: *str };
+OWN_INTS := [
+    OwnInt{ .c = "int8_t"&, .nox = "i8"& },
+    OwnInt{ .c = "uint8_t"&, .nox = "u8"& },
+    OwnInt{ .c = "int16_t"&, .nox = "i16"& },
+    OwnInt{ .c = "uint16_t"&, .nox = "u16"& },
+    OwnInt{ .c = "int32_t"&, .nox = "i32"& },
+    OwnInt{ .c = "uint32_t"&, .nox = "u32"& },
+    OwnInt{ .c = "int64_t"&, .nox = "i64"& },
+    OwnInt{ .c = "uint64_t"&, .nox = "u64"& },
+    OwnInt{ .c = "intptr_t"&, .nox = "isize"& },
+    OwnInt{ .c = "uintptr_t"&, .nox = "usize"& },
+    OwnInt{ .c = "ssize_t"&, .nox = "isize"& },
+    OwnInt{ .c = "size_t"&, .nox = "usize"& },
+];
+
+// The conversion of an emitted value `o` of C type `from` to `to`.
+Emitter.convert := proc(this: *mut Self, o: Out, from: Ty, to: Ty, e: *Expr) -> Result(EmitError, Out) {
+    rf := resolve(from);
+    rt := resolve(to);
+    if o.kind == .boolean {
+        if rt.int => i: and i.rank > 0 {
+            return try this.atom(f"{try this.ty_call(to)}.from(1 if {o.text} else 0)");
+        }
+        return o;
+    }
+    switch rt {
+        .int => ti: do {
+            if rf.int => fi: {
+                if ti.rank == 0 {
+                    if fi.rank == 0 {
+                        return o;
+                    }
+                    return Out{ .text = try this.s(f"{try this.p(o, P_CMP + 1)} != 0"), .prec = P_CMP, .kind = .boolean };
+                }
+                if fi.rank == 0 {
+                    return try this.atom(f"{try this.ty_call(to)}.from(1 if {o.text} else 0)");
+                }
+                if o.kind == .literal {
+                    return o;
+                }
+                src := o;
+                fsigned := fi.signed;
+                if fi.char and fi.signed and ti.bits > 8 {
+                    src = try this.atom(f"i8.bitcast({o.text})");      // plain char is signed here
+                }
+                if nox_int(to).eq(nox_int(from)) and !(fi.char and fi.signed and ti.bits > 8) {
+                    return o;
+                }
+                lossless := ti.bits > fi.bits and (ti.signed or !fsigned) or ti.bits == fi.bits and ti.signed == fsigned;
+                if lossless {
+                    return try this.atom(f"{try this.ty_call(to)}.from({src.text})");
+                }
+                return try this.atom(f"{try this.ty_call(to)}.truncate({src.text})");
+            }
+            if rf == .float {
+                return try this.atom(f"{try this.ty_call(to)}.from({o.text})");
+            }
+            if rf == .ptr {
+                us := try this.atom(f"usize.from({o.text})");
+                if ti.nox.eq("usize"&) {
+                    return us;
+                }
+                return try this.atom(f"{try this.ty_call(to)}.truncate({us.text})");
+            }
+            return o;
+        }
+        .float => tf: do {
+            if rf.float => ff: {
+                if ff.nox.eq(tf.nox) or o.kind == .literal {
+                    return o;
+                }
+                return try this.atom(f"{try this.ty_call(to)}.from({o.text})");
+            }
+            if rf.int => fi: {
+                if o.kind == .literal {
+                    return o;
+                }
+                src := o;
+                if fi.char and fi.signed {
+                    src = try this.atom(f"i8.bitcast({o.text})");
+                }
+                if fi.rank == 0 {
+                    return try this.atom(f"{try this.ty_call(to)}.from(1 if {o.text} else 0)");
+                }
+                return try this.atom(f"{try this.ty_call(to)}.from({src.text})");
+            }
+            return o;
+        }
+        .ptr => tp: do {
+            if o.text.eq("null"&) {
+                return o;
+            }
+            if rf.ptr => fp: {
+                tt := try this.ty(to);
+                ft := try this.ty(from);
+                same_items := X.same_type(fp*.to, tp*.to) and (try this.ty(fp*.to)).eq(try this.ty(tp*.to));
+                if tt.eq(ft) or same_items and tp*.cnst == fp*.cnst {
+                    return o;
+                }
+                // `*mut T` to `*T`: Nox converts it
+                if same_items and tp*.cnst and !fp*.cnst {
+                    return o;
+                }
+                if same_items and !tp*.cnst and fp*.cnst {
+                    if o.kind == .addr {
+                        return Out{ .text = try this.s(f"(*mut {try this.ty(fp*.to)}).unconst({o.text})"), .prec = P_ATOM, .kind = .addr };
+                    }
+                    if o.kind == .many {
+                        return try this.many(f"({tt[1..]}).unconst({o.text})");
+                    }
+                    return try this.atom(f"({tt}).unconst({o.text})");
+                }
+                src := o;
+                fconst := fp*.cnst or o.text.ends_with("[&]"&);   // (a const array's items)
+                if fconst and !tp*.cnst {
+                    // drop const first, at the source type
+                    unconst := try this.ptr_ty(fp*.to, false);
+                    if o.kind == .many {
+                        unconst = unconst[1..];          // `[*mut]T` from `[*]T`
+                    }
+                    if o.kind == .addr {
+                        unconst = try this.s(f"*mut {try this.ty(fp*.to)}");
+                    }
+                    src = try this.atom(f"({unconst}).unconst({o.text})");
+                }
+                tfun := resolve(tp*.to) == .func;
+                ffun := resolve(fp*.to) == .func;
+                if ffun and !tfun and !tp*.cnst {
+                    // a procedure's address as data: read-only to Nox
+                    return try this.atom(f"({tt}).unconst(({try this.ptr_ty(tp*.to, true)}).from({src.text}))");
+                }
+                if tfun or ffun or X.is_void(fp*.to) or X.is_void(tp*.to) or is_byte(fp*.to) or is_byte(tp*.to) {
+                    return try this.atom(f"({tt}).from({src.text})");
+                }
+                // between pointers to two record types: through bytes, which
+                // T.from takes for any pointer type (C's casts carry no checks)
+                bytes := "?[*]u8"& if tp*.cnst else "?[*mut]u8"&;
+                return try this.atom(f"({tt}).from(({bytes}).from({src.text}))");
+            }
+            if rf.int => fi: {
+                _ = fi;
+                us := try this.conv_text(o, from, usize_ty());
+                return try this.atom(f"({try this.ty(to)}).from({us.text})");
+            }
+            if rf == .func {
+                return o;
+            }
+            return o;
+        }
+        else { return o }
+    }
+};
+
+is_byte := proc(t: Ty) -> bool {
+    if resolve(t).int => i: {
+        return i.bits == 8;
+    }
+    return false;
+};
+
+usize_ty := proc() -> Ty {
+    return Ty{ .int = X.IntT{ .rank = 4, .bits = 64, .signed = false, .nox = "usize"& } };
+};
+
+isize_ty := proc() -> Ty {
+    return Ty{ .int = X.IntT{ .rank = 4, .bits = 64, .signed = true, .nox = "isize"& } };
+};
+
+Emitter.conv_text := proc(this: *mut Self, o: Out, from: Ty, to: Ty) -> Result(EmitError, Out) {
+    dummy := try this*.a.create(Expr);
+    dummy* = Expr{ .k = .{ .builtin = ""& }, .ty = from, .line = 0 };
+    return this.convert(o, from, to, dummy);
+};
+
+// `e` as a Nox `bool`: C's test of a scalar against 0.
+Emitter.cond := proc(this: *mut Self, e: *Expr) -> Result(EmitError, Out) {
+    switch e*.k {
+        .logical => b: do {
+            if this*.pre_ok and has_comma(b*.r) {
+                // `x && (a, b)`: as statements, into a variable
+                tmp := try this.fresh("ok"&);
+                l0 := try this.cond(b*.l);
+                try this.line(f"{tmp} := {l0.text};");
+                try this.line(f"if {"!"& if b*.op.eq("||"&) else ""&}{tmp} \{");
+                this*.depth += 1;
+                this*.pre_ok = true;
+                r0 := try this.cond(b*.r);
+                try this.line(f"{tmp} = {r0.text};");
+                this*.depth -= 1;
+                try this.line(f"}");
+                this*.pre_ok = true;
+                return Out{ .text = tmp, .prec = P_ATOM, .kind = .boolean };
+            }
+            l := try this.cond(b*.l);
+            saved := this*.pre_ok;
+            this*.pre_ok = false;                // C may not evaluate it
+            rr := this.cond(b*.r);
+            this*.pre_ok = saved;
+            r := try rr;
+            if b*.op.eq("&&"&) {
+                return Out{ .text = try this.s(f"{try this.p(l, P_AND)} and {try this.p(r, P_AND + 1)}"), .prec = P_AND, .kind = .boolean };
+            }
+            return Out{ .text = try this.s(f"{try this.p(l, P_OR)} or {try this.p(r, P_OR + 1)}"), .prec = P_OR, .kind = .boolean };
+        }
+        .unary => u: do {
+            if u*.op.eq("!"&) {
+                x := try this.cond(u*.x);
+                return Out{ .text = try this.s(f"!{try this.p(x, P_PREFIX)}"), .prec = P_PREFIX, .kind = .boolean };
+            }
+        }
+        .binary => b: do {
+            if is_bool_expr(e) {
+                return this.compare(b);
+            }
+        }
+        else { }
+    }
+    if this.const_value(e)? => v: {
+        return Out{ .text = "true"& if v != 0 else "false"&, .prec = P_ATOM, .kind = .boolean };
+    }
+    t := try X.decay(this*.a, e*.ty);
+    o := try this.expr(e);
+    if o.kind == .boolean {
+        return o;
+    }
+    switch resolve(t) {
+        .ptr do { return Out{ .text = try this.s(f"{try this.p(o, P_CMP + 1)} != null"), .prec = P_CMP, .kind = .boolean } }
+        .int => i: do {
+            if i.rank == 0 {
+                return Out{ .text = o.text, .prec = o.prec, .kind = .boolean };
+            }
+            return Out{ .text = try this.s(f"{try this.p(o, P_CMP + 1)} != 0"), .prec = P_CMP, .kind = .boolean };
+        }
+        .float do { return Out{ .text = try this.s(f"{try this.p(o, P_CMP + 1)} != 0"), .prec = P_CMP, .kind = .boolean } }
+        else { return this.unsupported(f"a condition that isn't a number or pointer") }
+    }
+};
+
+is_null_const := proc(this: *Emitter, e: *Expr) -> bool {
+    if X.is_int(e*.ty) {
+        if this.const_value(e)? => v: {
+            return v == 0;
+        }
+    }
+    if e*.k.cast => c: and X.is_int(c*.x*.ty) {
+        if this.const_value(c*.x)? => v: {
+            return v == 0;
+        }
+    }
+    return false;
+};
+
+// A comparison, as a `bool`.
+Emitter.compare := proc(this: *mut Self, b: *X.Bin) -> Result(EmitError, Out) {
+    a := this*.a;
+    op := b*.op;
+    lt := try X.decay(a, b*.l*.ty);
+    rt := try X.decay(a, b*.r*.ty);
+    if X.is_ptr(lt) or X.is_ptr(rt) {
+        if is_null_const(this, b*.r) {
+            l := try this.expr(b*.l);
+            return Out{ .text = try this.s(f"{try this.p(l, P_CMP + 1)} {op} null"), .prec = P_CMP, .kind = .boolean };
+        }
+        if is_null_const(this, b*.l) {
+            r := try this.expr(b*.r);
+            return Out{ .text = try this.s(f"null {op} {try this.p(r, P_CMP + 1)}"), .prec = P_CMP, .kind = .boolean };
+        }
+        l := try this.expr(b*.l);
+        r := try this.conv(b*.r, lt);
+        if op.eq("=="&) or op.eq("!="&) {
+            // (`x mut&` is a single pointer: as the optional pointer C compares)
+            if l.kind == .addr or l.kind == .many {
+                l = try this.atom(f"({try this.ty(lt)}).from({l.text})");
+            }
+            if r.kind == .addr or r.kind == .many {
+                r = try this.atom(f"({try this.ty(lt)}).from({r.text})");
+            }
+            return Out{ .text = try this.s(f"{try this.p(l, P_CMP + 1)} {op} {try this.p(r, P_CMP + 1)}"), .prec = P_CMP, .kind = .boolean };
+        }
+        if (l.kind == .addr or l.kind == .many) and (r.kind == .addr or r.kind == .many) {
+            return Out{ .text = try this.s(f"{try this.unwrap_ptr(l, lt)} {op} {try this.unwrap_ptr(r, lt)}"), .prec = P_CMP, .kind = .boolean };
+        }
+        // (one may be null: C compilers compare the addresses)
+        return Out{ .text = try this.s(f"{try this.address(l, lt)} {op} {try this.address(r, lt)}"), .prec = P_CMP, .kind = .boolean };
+    }
+    // ==, != against a constant that fits the operand's own type: no promotion needed
+    if op.eq("=="&) or op.eq("!="&) or !is_plain_char(lt) and !is_plain_char(rt) {
+        if (try this.narrow_compare(b*.l, b*.r, op))? => o: {
+            return o;
+        }
+    }
+    ct := X.usual(lt, rt);
+    l := try this.conv(b*.l, ct);
+    r := try this.conv(b*.r, ct);
+    return Out{ .text = try this.s(f"{try this.p(l, P_CMP + 1)} {op} {try this.p(r, P_CMP + 1)}"), .prec = P_CMP, .kind = .boolean };
+};
+
+is_plain_char := proc(t: Ty) -> bool {
+    if resolve(t).int => i: {
+        return i.char and i.signed;
+    }
+    return false;
+};
+
+Emitter.narrow_compare := proc(this: *mut Self, l: *Expr, r: *Expr, op: *str) -> Result(EmitError, ?Out) {
+    x := l;
+    k := r;
+    flip := false;
+    if this.const_value(r) == null {
+        x = r;
+        k = l;
+        flip = true;
+    }
+    v := this.const_value(k)? orelse return null;
+    if this.const_value(x) != null {
+        return null;
+    }
+    xt := resolve(x*.ty);
+    i := xt.int orelse return null;
+    if i.rank >= 3 or i.rank == 0 {
+        return null;
+    }
+    lo: i128 = 0;
+    hi: i128 = 127 if i.char and i.signed else (i128.from(1) << u32.from(i.bits - 1)) - 1 if i.signed else (i128.from(1) << u32.from(i.bits)) - 1;
+    if i.signed and !i.char {
+        lo = -(hi + 1);
+    }
+    if v < lo or v > hi {
+        return null;
+    }
+    xo := try this.expr(x);
+    ko := try this.expr(k);
+    if ko.kind != .literal {
+        ko = Out{ .text = try this.s(f"{v}"), .prec = P_ATOM if v >= 0 else P_PREFIX, .kind = .literal };   // (`sizeof(T) * 8 - 1`: its value)
+    }
+    if flip {
+        return Out{ .text = try this.s(f"{try this.p(ko, P_CMP + 1)} {op} {try this.p(xo, P_CMP + 1)}"), .prec = P_CMP, .kind = .boolean };
+    }
+    return Out{ .text = try this.s(f"{try this.p(xo, P_CMP + 1)} {op} {try this.p(ko, P_CMP + 1)}"), .prec = P_CMP, .kind = .boolean };
+};
+
+// `p?` for a pointer value (single pointers from `x mut&` need nothing).
+// `[&]` or `[mut&]`: the items of an array place, as C's array decays.
+items_of := proc(t: Ty) -> *str {
+    if resolve(t).array => arr: and arr*.cnst {
+        return "[&]"&;
+    }
+    return "[mut&]"&;
+};
+
+Emitter.unwrap_ptr := proc(this: *mut Self, o: Out, t: Ty) -> Result(EmitError, *str) {
+    if o.kind == .addr {
+        return try this.s(f"({try this.ty(t)}).from({o.text})?");
+    }
+    if o.kind == .many {
+        return try this.p(o, P_ATOM);
+    }
+    return try this.s(f"{try this.p(o, P_ATOM)}?");
+};
+
+// The address of a C pointer, for `<`: `tc.address(p)` (0 for null).
+Emitter.address := proc(this: *mut Self, o: Out, t: Ty) -> Result(EmitError, *str) {
+    if o.kind == .addr or o.kind == .many {
+        return try this.s(f"usize.from({o.text})");
+    }
+    return try this.s(f"{this.tc()}.address({o.text})");
+};
+
+// A builtin Nox has a form of (see Parser.intrinsic).
+Emitter.intrinsic := proc(this: *mut Self, it: *X.Intrinsic) -> Result(EmitError, Out) {
+    w := it*.name;
+    args := it*.args;
+    if w.starts_with("__builtin_bswap"&) {
+        x := try this.typed(try this.conv(args[0]*, it*.arg), it*.arg);
+        return try this.atom(f"{this.std()}.math.byte_swap({x})");
+    }
+    if w.starts_with("__builtin_clz"&) or w.starts_with("__builtin_ctz"&) or w.starts_with("__builtin_popcount"&) {
+        x := try this.typed(try this.conv(args[0]*, it*.arg), it*.arg);
+        op := "clz"& if w.starts_with("__builtin_clz"&) else "ctz"& if w.starts_with("__builtin_ctz"&) else "pop_count"&;
+        return try this.atom(f"{this.c()}.int.from({this.std()}.math.{op}({x}))");
+    }
+    if w.ends_with("_overflow"&) {
+        l := try this.conv(args[0]*, it*.arg);
+        r := try this.conv(args[1]*, it*.arg);
+        p := try this.expr(args[2]*);
+        pt := try X.decay(this*.a, args[2]**.ty);
+        op := "add"& if w.eq("__builtin_add_overflow"&) else "sub"& if w.eq("__builtin_sub_overflow"&) else "mul"&;
+        return try this.atom(f"{this.tc()}.{op}_overflow({l.text}, {r.text}, {try this.unwrap_ptr(p, pt)}[0])");
+    }
+    order := ".relaxed"& if it*.order == 0 else ".acquire"& if it*.order <= 2 else ".release"& if it*.order == 3 else ".acq_rel"& if it*.order == 4 else ".seq_cst"&;
+    if w.eq("__sync_synchronize"&) {
+        return try this.atom(f"import(\"builtin\").fence(.seq_cst)");
+    }
+    p := try this.expr(args[0]*);
+    pt := try X.decay(this*.a, args[0]**.ty);
+    place := try this.unwrap_ptr(p, pt);
+    if w.eq("__atomic_load_n"&) {
+        return try this.atom(f"import(\"builtin\").atomic_load({place}[0], {order})");
+    }
+    v := try this.conv(args[1]*, it*.arg);
+    return try this.atom(f"import(\"builtin\").atomic_store({place}[0], {v.text}, {order})");
+};
+
+// `x` with the type `t` when it is a literal (which has none of its own).
+Emitter.typed := proc(this: *mut Self, x: Out, t: Ty) -> Result(EmitError, *str) {
+    if x.kind == .literal {
+        return try this.s(f"{try this.ty(t)}.from({x.text})");
+    }
+    return x.text;
+};
+
+// The value of `e`, of the Nox type of its C type (arrays and functions
+// decayed to pointers).
+Emitter.expr := proc(this: *mut Self, e: *Expr) -> Result(EmitError, Out) {
+    a := this*.a;
+    switch e*.k {
+        .int_lit => t: do { return Out{ .text = try int_text(a, t), .prec = P_ATOM, .kind = .literal } }
+        .float_lit => t: do {
+            if t.eq("inf"&) or t.eq("nan"&) {
+                return try this.atom(f"{try this.ty(e*.ty)}.{t}");
+            }
+            return Out{ .text = try float_text(a, t), .prec = P_ATOM, .kind = .literal };
+        }
+        .char_lit => v: do { return Out{ .text = try char_text(a, v), .prec = P_ATOM if v >= 0 else P_PREFIX, .kind = .literal } }
+        .str_lit => bytes: do {
+            q := try quote(a, try zero_ended(a, bytes));
+            return try this.many(f"{q}&.ptr");
+        }
+        .@"var" => v: do {
+            n := try this.var_ref(v);
+            if resolve(v*.ty) == .array {
+                if v*.cnst {
+                    return try this.many(f"{n}[&]");
+                }
+                return try this.many(f"{n}{items_of(v*.ty)}");
+            }
+            return Out{ .text = n, .prec = P_ATOM };
+        }
+        .func => f: do { return this.func_value(f) }
+        .econst => k: do { return Out{ .text = try this.ref_name(k*.name), .prec = P_ATOM } }
+        .unary => u: do { return this.unary(e, u) }
+        .deref => x: do {
+            if resolve(e*.ty) == .func {
+                return this.expr(x);     // `*f` of a function pointer is the function again
+            }
+            if resolve(e*.ty) == .array {
+                inner := try this.deref_place(x);
+                return try this.many(f"{inner.text}{items_of(e*.ty)}");
+            }
+            return this.deref_place(x);
+        }
+        .addr => x: do { return this.addr(x) }
+        .incdec => d: do {
+            which := ("pre_inc"& if d*.inc else "pre_dec"&) if !d*.post else ("post_inc"& if d*.inc else "post_dec"&);
+            if bitfield(d*.x) != null {
+                return this.unsupported(f"`++` of a bitfield inside an expression");
+            }
+            if this*.pre_ok and plain_local(d*.x) {
+                // `x++` of a local nothing else can reach: statements
+                // before this one (the helper call costs in debug builds)
+                pl := try this.place(d*.x);
+                if !d*.post {
+                    try this.incdec_stmt(d);
+                    return pl;
+                }
+                old := try this.fresh("old"&);
+                try this.line(f"{old} := {pl.text};");
+                try this.incdec_stmt(d);
+                return Out{ .text = old, .prec = P_ATOM, .kind = pl.kind };
+            }
+            if !pure(d*.x) {
+                return try this.atom(f"{this.tc()}.{which}({try this.place_ptr(d*.x)})");
+            }
+            pl := try this.place(d*.x);
+            return try this.atom(f"{this.tc()}.{which}({try this.p(pl, P_ATOM)} mut&)");
+        }
+        .binary => b: do {
+            if is_bool_expr(e) {
+                return this.compare(b);
+            }
+            return this.binary(e, b);
+        }
+        .logical do { return this.cond(e) }
+        .assign => s: do {
+            if bitfield(s*.l) != null {
+                return this.unsupported(f"an assignment to a bitfield inside an expression");
+            }
+            if !pure(s*.l) {
+                if s*.op.len > 0 {
+                    return this.unsupported(f"`{s*.op}=` to a place with side effects inside an expression");
+                }
+                v := try this.set_value(try this.conv(s*.r, s*.l*.ty), s*.l*.ty);
+                return try this.atom(f"{this.tc()}.set({try this.place_ptr(s*.l)}, {v})");
+            }
+            pl := try this.place(s*.l);
+            v := try this.set_value(try this.assigned_value(s), s*.l*.ty);
+            if this*.pre_ok and plain_local(s*.l) {
+                // as a statement before this one, then the variable
+                try this.line(f"{pl.text} = {v};");
+                return pl;
+            }
+            return try this.atom(f"{this.tc()}.set({try this.p(pl, P_ATOM)} mut&, {v})");
+        }
+        .cond => c: do {
+            if X.is_void(e*.ty) {
+                return this.unsupported(f"`?:` of void values inside an expression");
+            }
+            t := try X.decay(a, e*.ty);
+            if this*.pre_ok and (has_comma(c*.a) or has_comma(c*.b)) {
+                // `c ? (a, b) : d`: as statements, into a variable
+                tmp := try this.fresh("v"&);
+                k0 := try this.cond(c*.c);
+                try this.line(f"{tmp}: {try this.ty(t)} = undefined;");
+                try this.line(f"if {k0.text} \{");
+                this*.depth += 1;
+                this*.pre_ok = true;
+                x0 := try this.conv(c*.a, t);
+                try this.line(f"{tmp} = {x0.text};");
+                this*.depth -= 1;
+                try this.line(f"} else \{");
+                this*.depth += 1;
+                this*.pre_ok = true;
+                y0 := try this.conv(c*.b, t);
+                try this.line(f"{tmp} = {y0.text};");
+                this*.depth -= 1;
+                try this.line(f"}");
+                this*.pre_ok = true;
+                return Out{ .text = tmp, .prec = P_ATOM };
+            }
+            k := try this.cond(c*.c);
+            saved := this*.pre_ok;
+            this*.pre_ok = false;                // C evaluates one of them
+            xr := this.conv(c*.a, t);
+            yr := this.conv(c*.b, t);
+            this*.pre_ok = saved;
+            x := try xr;
+            y := try yr;
+            if (X.is_int(t) or X.is_float(t)) and this.untyped(c*.a, x) and this.untyped(c*.b, y) {
+                // two constants: the type C gives them (Nox's default is i32)
+                x = try this.atom(f"{try this.ty_call(t)}.from({x.text})");
+            }
+            kind: OutKind = .many if x.kind == .many and y.kind == .many else .value;
+            if x.text.eq("null"&) and !y.text.eq("null"&) {
+                // `c ? NULL : p`: the typed arm first, so Nox finds the type
+                return Out{ .text = try this.s(f"{try this.p(y, P_IF + 1)} if !{try this.p(k, P_PREFIX)} else null"), .prec = P_IF, .kind = kind };
+            }
+            return Out{ .text = try this.s(f"{try this.p(x, P_IF + 1)} if {try this.p(k, P_IF + 1)} else {try this.p(y, P_IF)}"), .prec = P_IF, .kind = kind };
+        }
+        .comma => b: do {
+            // `(a, b)`: `a;` as a statement before this one, then `b`
+            for done: in this*.commas.elems {
+                if done* == e {
+                    return this.expr(b*.r);
+                }
+            }
+            if !this*.pre_ok {
+                return this.unsupported(f"the comma operator where C may skip or repeat it (a loop's condition, after `&&`, `||` or `?`)");
+            }
+            try this*.commas mut&.append(a, e);
+            try this.expr_stmt(b*.l);
+            this*.pre_ok = true;
+            return this.expr(b*.r);
+        }
+        .call => c: do { return this.call(c, e) }
+        .member => m: do {
+            o := try this.member(m);
+            if resolve(e*.ty) == .array {
+                return try this.many(f"{o.text}{items_of(e*.ty)}");
+            }
+            if m*.field.width != null {
+                // a bitfield's value, as C's type
+                if resolve(e*.ty).int => i: and i.rank == 0 {
+                    return Out{ .text = try this.s(f"{try this.p(o, P_CMP + 1)} != 0"), .prec = P_CMP, .kind = .boolean };
+                }
+                return try this.atom(f"{try this.ty_call(e*.ty)}.from({o.text})");
+            }
+            return o;
+        }
+        .index => ix: do {
+            o := try this.index(ix);
+            if resolve(e*.ty) == .array {
+                return try this.many(f"{o.text}{items_of(e*.ty)}");
+            }
+            return o;
+        }
+        .cast => c: do {
+            if X.is_void(c*.to) {
+                return this.unsupported(f"a cast to void inside an expression");
+            }
+            return this.conv(c*.x, c*.to);
+        }
+        .sizeof_type => t: do { return try this.atom(f"{try this.ty_call(t)}.size") }
+        .alignof_type => t: do { return try this.atom(f"{try this.ty_call(t)}.align") }
+        .compound => c: do {
+            v := try this.init_value(c*.ty, c*.init, true);
+            if resolve(c*.ty) == .array {
+                return try this.many(f"{v}[mut&]");
+            }
+            return Out{ .text = v, .prec = P_ATOM };
+        }
+        .intrinsic => it: do { return this.intrinsic(it) }
+        .builtin => w: do {
+            if w.eq("__builtin_unreachable"&) or w.eq("__builtin_trap"&) or w.eq("__builtin_abort"&) {
+                return try this.atom(f"{this.std()}.unreachable()");
+            }
+            return this.unsupported(f"`{w}`");
+        }
+    }
+};
+
+zero_ended := proc(a: Allocator, bytes: *str) -> Result(AllocError, *str) {
+    out := try a.alloc(u8, bytes.len + 1);
+    out[0..bytes.len] = bytes;
+    out[bytes.len]* = 0;
+    return out;
+};
+
+// A C integer literal as Nox writes it: octal `0o`, no suffix.
+int_text := proc(a: Allocator, t: *str) -> Result(AllocError, *str) {
+    s := t.trim_end("uUlL"&);
+    if s.len > 1 and s[0]* == '0' and ascii.is_digit(s[1]*) {
+        return f"0o{s[1..]}".allocate(a);
+    }
+    if s.len > 1 and s[0]* == '0' and (s[1]* == 'X') {
+        return f"0x{s[2..]}".allocate(a);
+    }
+    return s;
+};
+
+float_text := proc(a: Allocator, t: *str) -> Result(AllocError, *str) {
+    s := t;
+    hex := s.len > 1 and s[0]* == '0' and (s[1]* == 'x' or s[1]* == 'X');
+    if !hex {
+        s = s.trim_end("fFlL"&);
+    } else {
+        s = s.trim_end("lL"&);
+        if s.ends_with("f"&) or s.ends_with("F"&) {
+            s = s[0..s.len - 1];
+        }
+    }
+    out: List(u8) = .{ };
+    if s[0]* == '.' {
+        try out mut&.append(a, '0');
+    }
+    for c: in s, k: in 0.. {
+        try out mut&.append(a, c*);
+        if c* == '.' and (k + 1 == s.len or !ascii.is_digit(s[k + 1]*)) and !hex {
+            try out mut&.append(a, '0');
+        }
+    }
+    if !hex and s.index_of_scalar('.') == null and s.index_of_scalar('e') == null and s.index_of_scalar('E') == null {
+        try out mut&.extend(a, ".0"&);
+    }
+    return out.elems;
+};
+
+char_text := proc(a: Allocator, v: i128) -> Result(AllocError, *str) {
+    if v >= 0x20 and v < 0x7f and v != '\'' and v != '\\' and v != '{' and v != '}' {
+        return f"'{u8.truncate(v)#c}'".allocate(a);
+    }
+    if v == '\n' { return "'\\n'"& }
+    if v == '\t' { return "'\\t'"& }
+    if v == '\r' { return "'\\r'"& }
+    if v == '\\' { return "'\\\\'"& }
+    if v == '\'' { return "'\\''"& }
+    if v == 0 { return "'\\0'"& }
+    return f"{v}".allocate(a);
+};
+
+Emitter.var_ref := proc(this: *mut Self, v: *X.Var) -> Result(AllocError, *str) {
+    if v*.out.len > 0 {
+        return v*.out;
+    }
+    if try this.shared_var(v) {
+        return this.s(f"nox_c_{v*.name}");
+    }
+    if v*.global {
+        return this.ref_name(v*.name);
+    }
+    return this.name(v*.name);
+};
+
+// A function as a value: `f&`.
+Emitter.func_value := proc(this: *mut Self, f: *X.Func) -> Result(EmitError, Out) {
+    return try this.atom(f"{try this.func_ref(f)}&");
+};
+
+// A function's name where it is called; an `extern` declaration for one
+// defined in another module (or left in C).
+Emitter.func_ref := proc(this: *mut Self, f: *X.Func) -> Result(EmitError, *str) {
+    a := this*.a;
+    name := try this.name(f*.name);
+    if this.is_sys(f*.file) and f*.body == null {
+        if this*.funcs&.get(f*.name) == null and !f*.name.starts_with("__"&) {
+            return name;                         // from the C headers (`_sys.h`)
+        }
+        // (`__errno_location`: Nox's C headers keep `__` names to themselves)
+    }
+    if this*.owners&.get(f*.name)? => o: {
+        try this.depend(o.module);
+        return name;
+    }
+    defined: ?*X.Func = null;
+    is_here := false;
+    if this*.funcs&.get(f*.name)? => h: {
+        defined = h.f;
+        is_here = h.module == this*.cur and h.f*.left_in_c == null;
+    }
+    if f*.is_static and f*.body != null and f*.left_in_c == null {
+        return name;
+    }
+    if !is_here and !f*.is_static {
+        if !this*.cur*.externs&.contains(f*.name) {
+            _ = try this*.cur*.externs mut&.insert(a, f*.name);
+            sig := (defined? orelse f)*.ty;
+            text := try this.s(f"extern {name}: {try this.proc_ty(sig, true)};\n");
+            try this*.cur*.extern_text mut&.extend(a, text);
+        }
+    }
+    if f*.is_static and f*.left_in_c != null {
+        // by the name its C file gives it (an alias)
+        key := try this.s(f"nox_c_{f*.name}");
+        if !this*.cur*.externs&.contains(key) {
+            _ = try this*.cur*.externs mut&.insert(a, key);
+            text := try this.s(f"extern {key}: {try this.proc_ty(f*.ty, true)};\n");
+            try this*.cur*.extern_text mut&.extend(a, text);
+            try this*.cur*.shared mut&.append(a, Shared{ .name = f*.name, .func = true });
+        }
+        return key;
+    }
+    return name;
+};
+
+Emitter.unary := proc(this: *mut Self, e: *Expr, u: *X.Un) -> Result(EmitError, Out) {
+    t := e*.ty;
+    if u*.op.eq("!"&) {
+        return this.cond(e);
+    }
+    if u*.op.eq("+"&) {
+        return this.conv(u*.x, t);
+    }
+    x := try this.conv(u*.x, t);
+    if u*.op.eq("-"&) {
+        if x.kind == .literal {
+            if x.text[0]* == '-' and x.prec == P_PREFIX {
+                return Out{ .text = x.text[1..], .prec = P_ATOM, .kind = .literal };     // `-(-1)`
+            }
+            return Out{ .text = try this.s(f"-{try this.p(x, P_PREFIX)}"), .prec = P_PREFIX, .kind = .literal };
+        }
+        if resolve(t).int => i: and !i.signed {
+            return try this.atom(f"{try this.ty_call(t)}.wrapping.neg({x.text})");
+        }
+        return Out{ .text = try this.s(f"-{try this.p(x, P_PREFIX)}"), .prec = P_PREFIX };
+    }
+    // `~`
+    tc_name := try this.ty_call(t);
+    if x.kind == .literal or this.const_value(u*.x) != null and !x.text.starts_with(try this.s(f"{tc_name}.")) {
+        x = try this.atom(f"{tc_name}.from({x.text})");     // `~0` of C's type, not of Nox's untyped numbers
+    }
+    return Out{ .text = try this.s(f"~{try this.p(x, P_PREFIX)}"), .prec = P_PREFIX };
+};
+
+Emitter.binary := proc(this: *mut Self, e: *Expr, b: *X.Bin) -> Result(EmitError, Out) {
+    a := this*.a;
+    op := b*.op;
+    t := e*.ty;
+    lt := try X.decay(a, b*.l*.ty);
+    rt := try X.decay(a, b*.r*.ty);
+    if X.is_ptr(lt) {
+        l := try this.expr(b*.l);
+        lp := try this.unwrap_ptr(l, lt);
+        if X.is_ptr(rt) {
+            r := try this.conv(b*.r, lt);
+            if l.kind != .addr and l.kind != .many and r.kind != .addr and r.kind != .many {
+                // (both may be null: then 0, as C compilers make it)
+                ct := try this.ty(lt);
+                if ct.starts_with("?[*mut]"&) {
+                    ct = try this.s(f"?[*]{ct[7..]}");     // (one may be const)
+                }
+                d := try this.atom(f"{this.tc()}.distance(({ct}).from({l.text}), ({ct}).from({r.text}))");
+                return this.conv_text(d, isize_ty(), t);
+            }
+            d := Out{ .text = try this.s(f"{lp} - {try this.unwrap_ptr(r, lt)}"), .prec = P_ADD };
+            return this.conv_text(d, isize_ty(), t);
+        }
+        n := try this.offset(b*.r);
+        return Out{ .text = try this.s(f"{lp} {op} {try this.p(n, P_ADD + 1)}"), .prec = P_ADD, .kind = .many };
+    }
+    if op.eq("<<"&) or op.eq(">>"&) {
+        l := try this.conv(b*.l, t);
+        r := try this.shift_amount(b*.r);
+        prec := P_SHIFT;
+        if l.kind == .literal and r.kind == .literal {
+            return Out{ .text = try this.s(f"{try this.p(l, prec)} {op} {try this.p(r, prec + 1)}"), .prec = prec, .kind = .literal };
+        }
+        if l.kind == .literal {
+            l = try this.atom(f"{try this.ty_call(t)}.from({l.text})");   // `1 << i` is C's type, not Nox's default
+        }
+        return Out{ .text = try this.s(f"{try this.p(l, prec)} {op} {try this.p(r, prec + 1)}"), .prec = prec };
+    }
+    l := try this.conv(b*.l, t);
+    r := try this.conv(b*.r, t);
+    return this.arith(op, l, r, t);
+};
+
+// `l op r` in the arithmetic type `t`: unsigned `+ - *` wrap.
+Emitter.arith := proc(this: *mut Self, op: *str, l: Out, r: Out, t: Ty) -> Result(EmitError, Out) {
+    if resolve(t).int => i: and !i.signed and (op.eq("+"&) or op.eq("-"&) or op.eq("*"&)) and !(l.kind == .literal and r.kind == .literal) {
+        name := "add"& if op.eq("+"&) else "sub"& if op.eq("-"&) else "mul"&;
+        return try this.atom(f"{try this.ty_call(t)}.wrapping.{name}({l.text}, {r.text})");
+    }
+    prec := P_MUL if op.eq("*"&) or op.eq("/"&) or op.eq("%"&) else P_ADD if op.eq("+"&) or op.eq("-"&) else P_BAND if op.eq("&"&) else P_XOR if op.eq("^"&) else P_BOR;
+    kind: OutKind = .literal if l.kind == .literal and r.kind == .literal else .value;
+    if X.is_float(t) and kind == .literal {
+        // C computes it in its type (`1e300 * 1e300` is infinity), Nox's untyped numbers exactly
+        return Out{ .text = try this.s(f"{try this.ty_call(t)}.from({try this.p(l, prec)}) {op} {try this.p(r, prec + 1)}"), .prec = prec };
+    }
+    return Out{ .text = try this.s(f"{try this.p(l, prec)} {op} {try this.p(r, prec + 1)}"), .prec = prec, .kind = kind };
+};
+
+// The amount of a shift: a `u32` (Nox checks it is below the width).
+Emitter.shift_amount := proc(this: *mut Self, e: *Expr) -> Result(EmitError, Out) {
+    if this.const_value(e)? => v: {
+        if v >= 0 and v < 128 {
+            return Out{ .text = try this.s(f"{v}"), .prec = P_ATOM, .kind = .literal };
+        }
+    }
+    t := X.promote(e*.ty);
+    if resolve(t).int => i: and !i.signed and i.bits <= 32 {
+        return this.conv(e, t);
+    }
+    o := try this.conv(e, t);
+    return try this.atom(f"u32.truncate({o.text})");
+};
+
+// An integer added to a pointer: `isize` or `usize`, as Nox's `p + n` takes.
+Emitter.offset := proc(this: *mut Self, e: *Expr) -> Result(EmitError, Out) {
+    if this.const_value(e)? => v: {
+        if v >= 0 {
+            return Out{ .text = try this.s(f"{v}"), .prec = P_ATOM, .kind = .literal };
+        }
+    }
+    i := X.int_of(e*.ty);
+    if i.signed {
+        return this.conv(e, isize_ty());
+    }
+    return this.conv(e, usize_ty());
+};
+
+// A place to assign to (or take the address of): a variable, a member,
+// an element, `p?[0]*`.
+Emitter.place := proc(this: *mut Self, e: *Expr) -> Result(EmitError, Out) {
+    switch e*.k {
+        .@"var" => v: do { return Out{ .text = try this.var_ref(v), .prec = P_ATOM } }
+        .member => m: do { return this.member(m) }
+        .index => ix: do { return this.index(ix) }
+        .deref => x: do { return this.deref_place(x) }
+        .compound => c: do { return Out{ .text = try this.init_value(c*.ty, c*.init, true), .prec = P_ATOM } }
+        .cast => c: do { return this.place(c*.x) }
+        else { return this.expr(e) }      // a value used as one (`"abc"[0]`, `f().x`)
+    }
+};
+
+Emitter.deref_place := proc(this: *mut Self, x: *Expr) -> Result(EmitError, Out) {
+    t := try X.decay(this*.a, x*.ty);
+    o := try this.expr(x);
+    if o.kind == .addr {
+        return try this.atom(f"{try this.p(o, P_ATOM)}*");
+    }
+    if resolve(t).ptr => p: {
+        if resolve(p*.to).rec => r: and this.is_opaque(r) {
+            return try this.atom(f"{try this.p(o, P_ATOM)}?*");
+        }
+    }
+    return try this.atom(f"{try this.unwrap_ptr(o, t)}[0]*");
+};
+
+Emitter.member := proc(this: *mut Self, m: *X.Mem) -> Result(EmitError, Out) {
+    sys := false;
+    rt := m*.x*.ty;
+    if m*.arrow {
+        rt = X.pointee(try X.decay(this*.a, rt));
+    }
+    if resolve(rt).rec => r: {
+        sys = r*.sys;
+    }
+    f := try this.field_name(m*.name, sys);
+    if m*.arrow {
+        base := try this.deref_place(m*.x);
+        return try this.atom(f"{base.text}.{f}");
+    }
+    base := try this.place(m*.x);
+    return try this.atom(f"{try this.p(base, P_ATOM)}.{f}");
+};
+
+// Whether `x` is a struct's last member, an array of 0 or 1 items (C's
+// flexible array member, or the older "struct hack" with `[1]`).
+Emitter.flexible := proc(this: *mut Self, x: *Expr) -> Result(AllocError, bool) {
+    m := x*.k.member orelse return false;
+    arr := resolve(x*.ty).array orelse return false;
+    if (arr*.len? orelse 0) > 1 {
+        return false;
+    }
+    rt := m*.x*.ty;
+    if m*.arrow {
+        rt = X.pointee(try X.decay(this*.a, rt));
+    }
+    r := resolve(rt).rec orelse return false;
+    fields := r*.fields.elems;
+    if fields.len == 0 or r*.is_union {
+        return false;
+    }
+    last := fields[fields.len - 1]*;
+    if last.name? => n: {
+        return n.eq(m*.name);
+    }
+    return false;
+};
+
+Emitter.index := proc(this: *mut Self, ix: *X.Idx) -> Result(EmitError, Out) {
+    if resolve(ix*.x*.ty) == .array {
+        base := try this.place(ix*.x);
+        i := try this.conv(ix*.i, usize_ty());
+        if try this.flexible(ix*.x) {
+            // `s->data[n]` of a struct's last array of 0 or 1 items: the
+            // memory after the struct, as C compilers read it
+            return try this.atom(f"{try this.p(base, P_ATOM)}{items_of(ix*.x*.ty)}[{i.text}]*");
+        }
+        if base.kind == .many {
+            return try this.atom(f"{try this.p(base, P_ATOM)}[{i.text}]*");   // `"abc"[1]`
+        }
+        return try this.atom(f"{try this.p(base, P_ATOM)}[{i.text}]");
+    }
+    pt := try X.decay(this*.a, ix*.x*.ty);
+    p := try this.expr(ix*.x);
+    n := try this.offset(ix*.i);
+    if n.kind == .literal and n.text[0]* == '-' {
+        return try this.atom(f"({try this.unwrap_ptr(p, pt)} - {n.text[1..]})[0]*");     // `p[-1]`
+    }
+    if X.int_of(ix*.i*.ty).signed and n.kind != .literal {
+        return try this.atom(f"({try this.unwrap_ptr(p, pt)} + {try this.p(n, P_ADD + 1)})[0]*");
+    }
+    return try this.atom(f"{try this.unwrap_ptr(p, pt)}[{n.text}]*");
+};
+
+// `&x`.
+// A single pointer (`*mut T`) to the place `x`, evaluating `x` once.
+Emitter.place_ptr := proc(this: *mut Self, x: *Expr) -> Result(EmitError, *str) {
+    o := try this.addr(x);
+    if o.kind == .addr {
+        return o.text;
+    }
+    if x*.k == .deref {
+        return try this.s(f"{try this.p(o, P_ATOM)}?[0]");
+    }
+    return try this.s(f"({o.text})[0]");
+};
+
+// Whether the place `x` is reached through something const (`p->f` with
+// `const T *p`, a member of a const variable): Nox gives a read-only
+// address of it.
+Emitter.const_base := proc(this: *mut Self, x: *Expr) -> Result(AllocError, bool) {
+    switch x*.k {
+        .@"var" => v: do { return v*.cnst }
+        .member => m: do {
+            if m*.field.cnst {
+                return true;
+            }
+            if m*.arrow {
+                return X.is_const_ptr(try X.decay(this*.a, m*.x*.ty));
+            }
+            return this.const_base(m*.x);
+        }
+        .deref => p: do { return X.is_const_ptr(try X.decay(this*.a, p*.ty)) }
+        .index => ix: do {
+            if resolve(ix*.x*.ty) == .array {
+                return this.const_base(ix*.x);
+            }
+            return X.is_const_ptr(try X.decay(this*.a, ix*.x*.ty));
+        }
+        else { return false }
+    }
+};
+
+Emitter.addr := proc(this: *mut Self, x: *Expr) -> Result(EmitError, Out) {
+    switch x*.k {
+        .@"var" => v: do {
+            n := try this.var_ref(v);
+            if v*.cnst {
+                return Out{ .text = try this.s(f"{n}&"), .prec = P_ATOM, .kind = .addr };
+            }
+            return Out{ .text = try this.s(f"{n} mut&"), .prec = P_ATOM - 1, .kind = .addr };
+        }
+        .func => f: do { return this.func_value(f) }
+        .deref => p: do { return this.expr(p) }
+        .index => ix: do {
+            if resolve(ix*.x*.ty) == .array {
+                base := try this.place(ix*.x);
+                n := try this.offset(ix*.i);
+                items := try this.p(base, P_ATOM) if base.kind == .many else try this.s(f"{try this.p(base, P_ATOM)}{items_of(ix*.x*.ty)}");
+                return Out{ .text = try this.s(f"{items} + {try this.p(n, P_ADD + 1)}"), .prec = P_ADD, .kind = .many };
+            }
+            pt := try X.decay(this*.a, ix*.x*.ty);
+            p := try this.expr(ix*.x);
+            n := try this.offset(ix*.i);
+            return Out{ .text = try this.s(f"{try this.unwrap_ptr(p, pt)} + {try this.p(n, P_ADD + 1)}"), .prec = P_ADD, .kind = .many };
+        }
+        .member => m: do {
+            o := try this.member(m);
+            if m*.field.cnst or try this.const_base(x) {
+                return Out{ .text = try this.s(f"{o.text}&"), .prec = P_ATOM, .kind = .addr };
+            }
+            return Out{ .text = try this.s(f"{o.text} mut&"), .prec = P_ATOM - 1, .kind = .addr };
+        }
+        .compound => c: do {
+            v := try this.init_value(c*.ty, c*.init, true);
+            return Out{ .text = try this.s(f"{v} mut&"), .prec = P_ATOM - 1, .kind = .addr };
+        }
+        .str_lit => bytes: do {
+            q := try quote(this*.a, try zero_ended(this*.a, bytes));
+            return try this.many(f"{q}&.ptr");
+        }
+        else { return this.unsupported(f"the address of something that isn't a place") }
+    }
+};
+
+Emitter.call := proc(this: *mut Self, c: *X.Call, e: *Expr) -> Result(EmitError, Out) {
+    a := this*.a;
+    fn_text: *str = ""&;
+    ft: ?*X.FnT = null;
+    if c*.f*.k.func => f: {
+        fn_text = try this.func_ref(f);
+        ft = f*.ty;
+        if this*.funcs&.get(f*.name)? => h: {
+            ft = h.f*.ty;
+        }
+    } else {
+        callee := c*.f;
+        while callee*.k.deref => x: and resolve(callee*.ty) == .func {
+            callee = x;
+        }
+        pt := try X.decay(a, callee*.ty);
+        o := try this.expr(callee);
+        fn_text = try this.s(f"{try this.p(o, P_ATOM)}?*");
+        if resolve(X.pointee(pt)).func => f: {
+            ft = f;
+            if f*.variadic {
+                return this.unsupported(f"a call through a pointer to a variadic function");
+            }
+        }
+    }
+    args: List(u8) = .{ };
+    sig := ft? orelse return this.unsupported(f"a call without a known signature");
+    for arg: in c*.args, k: in 0.. {
+        if k > 0 {
+            try args mut&.extend(a, ", "&);
+        }
+        if k < sig*.params.len {
+            o := try this.conv(arg*, sig*.params[k]*);
+            try args mut&.extend(a, o.text);
+        } else {
+            // C's default argument promotions; untyped literals get a C type
+            t := try X.decay(a, arg**.ty);
+            pt := X.promote(t);
+            if resolve(pt).float => f: and f.bits == 32 {
+                pt = Ty{ .float = X.FloatT{ .bits = 64, .nox = "f64"& } };
+            }
+            o := try this.conv(arg*, pt);
+            if o.kind == .literal and !(X.is_int(pt) and X.int_of(pt).nox.eq("C.int"&)) and !X.is_float(pt) {
+                o = try this.atom(f"{try this.ty_call(pt)}.from({o.text})");
+            }
+            try args mut&.extend(a, o.text);
+        }
+    }
+    return try this.atom(f"{fn_text}({args.elems})");
+};
+
+// The value an assignment stores (compound ones computed as C does).
+// A pointer stored by `tc.set` has its type written: `set`'s `T` comes
+// from both arguments, which must agree.
+// Whether Nox sees `o` (the text of `e`) as an untyped constant.
+Emitter.untyped := proc(this: *mut Self, e: *Expr, o: Out) -> bool {
+    if o.kind == .literal {
+        return true;
+    }
+    if e*.k.int_lit => _ or e*.k.float_lit => _ or e*.k.char_lit => _ {
+        return true;
+    }
+    switch e*.k {
+        .unary => u: do { return this.untyped(u*.x, o) }
+        .binary => b: do {
+            return this.untyped(b*.l, Out{ .text = ""&, .prec = 0 }) and this.untyped(b*.r, Out{ .text = ""&, .prec = 0 });
+        }
+        else { return false }
+    }
+};
+
+Emitter.set_value := proc(this: *mut Self, v: Out, t: Ty) -> Result(EmitError, *str) {
+    if X.is_ptr(t) and !v.text.eq("null"&) {
+        return try this.s(f"({try this.ty(t)}).from({v.text})");
+    }
+    return v.text;
+};
+
+Emitter.assigned_value := proc(this: *mut Self, s: *X.Asg) -> Result(EmitError, Out) {
+    lt := s*.l*.ty;
+    if s*.op.len == 0 {
+        return this.conv(s*.r, lt);
+    }
+    // `l op= r`: `l = (T)(l op r)` with C's types
+    tmp := try this*.a.create(X.Bin);
+    tmp* = X.Bin{ .op = s*.op, .l = s*.l, .r = s*.r };
+    rt := try X.decay(this*.a, s*.r*.ty);
+    ct := lt;
+    if X.is_ptr(lt) {
+        ct = lt;
+    } else if s*.op.eq("<<"&) or s*.op.eq(">>"&) {
+        ct = X.promote(lt);
+    } else {
+        ct = X.usual(lt, rt);
+    }
+    be := try this*.a.create(Expr);
+    be* = Expr{ .k = .{ .binary = tmp }, .ty = ct, .line = s*.l*.line };
+    v := try this.binary(be, tmp);
+    return this.convert(v, ct, lt, be);
+};
+
+// ------------------------------------------------------------ initializers
+
+// The Nox value of a C initializer for type `t`; `typed` writes the type
+// before a braced value (`T{ ... }`), otherwise `.{ ... }`.
+Emitter.init_value := proc(this: *mut Self, t: Ty, init: *X.Init, typed: bool) -> Result(EmitError, *str) {
+    switch init* {
+        .expr => e: do {
+            if resolve(t).array => arr: {
+                if e*.k.str_lit => bytes: {
+                    return this.string_array(bytes, arr);
+                }
+                if e*.k.compound => c: {
+                    return this.init_value(t, c*.init, typed);
+                }
+                return this.unsupported(f"an array initialized from an expression");
+            }
+            o := try this.conv(e, t);
+            return o.text;
+        }
+        .list => items: do {
+            pos: usize = 0;
+            return this.aggregate(t, items, pos mut&, true, typed);
+        }
+    }
+};
+
+Emitter.string_array := proc(this: *mut Self, bytes: *str, arr: *X.ArrT) -> Result(EmitError, *str) {
+    a := this*.a;
+    n := arr*.len? orelse u64.from(bytes.len) + 1;
+    out := try a.alloc(u8, usize.truncate(n));
+    for k: in 0..out.len {
+        out[k]* = bytes[k]* if k < bytes.len else 0;
+    }
+    return try quote(a, out);
+};
+
+// A braced list for an aggregate (`braced`: the items are its own list;
+// otherwise it takes as many items as it needs from an outer list, C's
+// brace elision).
+Emitter.aggregate := proc(this: *mut Self, t: Ty, items: *[]X.InitItem, pos: *mut usize, braced: bool, typed: bool) -> Result(EmitError, *str) {
+    a := this*.a;
+    switch resolve(t) {
+        .array => arr: do {
+            n := arr*.len? orelse 0;
+            vals: List(?*str) = .{ };
+            for _ in 0..n {
+                try vals mut&.append(a, null);
+            }
+            at: usize = 0;
+            while pos* < items.len and at < usize.truncate(n) {
+                it := items[pos*];
+                if it*.desig.len > 0 {
+                    if !braced {
+                        break;
+                    }
+                    if it*.desig[0]*.index => k: {
+                        at = usize.truncate(k);
+                    }
+                }
+                if at >= vals.elems.len {
+                    break;
+                }
+                vals.elems[at]* = try this.element(arr*.elem, items, pos);
+                at += 1;
+            }
+            parts: List(u8) = .{ };
+            all_zero := true;
+            for v: in vals.elems {
+                if v* != null {
+                    all_zero = false;
+                }
+            }
+            if all_zero {
+                return try this.s(f"{this.std()}.mem.zeroes({try this.ty(t)})");
+            }
+            try parts mut&.append(a, '[');
+            for v: in vals.elems, k: in 0.. {
+                if k > 0 {
+                    try parts mut&.extend(a, ", "&);
+                }
+                try parts mut&.extend(a, v*? orelse (try this.zero(arr*.elem)));
+            }
+            try parts mut&.append(a, ']');
+            return parts.elems;
+        }
+        .rec => r: do {
+            sys := r*.sys;
+            nf := r*.fields.elems.len;
+            vals: List(?*str) = .{ };
+            for _ in 0..nf {
+                try vals mut&.append(a, null);
+            }
+            at: usize = 0;
+            while pos* < items.len and at < nf {
+                it := items[pos*];
+                if it*.desig.len > 0 {
+                    if !braced {
+                        break;
+                    }
+                    if it*.desig[0]*.field => name: {
+                        found := false;
+                        for f: in r*.fields.elems, k: in 0.. {
+                            if f*.name? => n: and n.eq(name) {
+                                at = k;
+                                found = true;
+                            }
+                        }
+                        if !found {
+                            return this.unsupported(f"a designator of a field of an anonymous member");
+                        }
+                    }
+                }
+                vals.elems[at]* = try this.element(r*.fields.elems[at]*.ty, items, pos);
+                at += 1;
+                if r*.is_union {
+                    break;
+                }
+            }
+            parts: List(u8) = .{ };
+            prefix: *str = ".{ "&;
+            if typed {
+                prefix = try this.s(f"{try this.ty(t)}\{ ");
+            }
+            try parts mut&.extend(a, prefix);
+            first := true;
+            if r*.fields.elems.len > 0 and r*.fields.elems[0]*.out.len == 0 {
+                _ = try this.record_body(r);         // (names its members)
+            }
+            group: *str = ""&;                       // the bitfield group open
+            gfirst := true;
+            for f: in r*.fields.elems, k: in 0.. {
+                v := vals.elems[k]*;
+                if f*.group.len > 0 {
+                    // bitfields: inside their group's packed struct
+                    if !f*.group.eq(group) {
+                        if group.len > 0 {
+                            try parts mut&.extend(a, " }"&);
+                        }
+                        if !first {
+                            try parts mut&.extend(a, ", "&);
+                        }
+                        first = false;
+                        group = f*.group;
+                        gfirst = true;
+                        try parts mut&.extend(a, try this.s(f".{group} = .\{ "));
+                    }
+                    if v? => val: {
+                        if !gfirst {
+                            try parts mut&.extend(a, ", "&);
+                        }
+                        gfirst = false;
+                        if f*.width == null {
+                            try parts mut&.extend(a, try this.s(f".{f*.out} = {val}"));   // a plain field in the group
+                        } else {
+                            try parts mut&.extend(a, try this.s(f".{f*.out} = {try this.bits_type(f)}.truncate({val})"));
+                        }
+                    }
+                    continue;
+                }
+                if group.len > 0 {
+                    try parts mut&.extend(a, " }"&);
+                    group = ""&;
+                }
+                if r*.is_union and v == null {
+                    continue;
+                }
+                if !first {
+                    try parts mut&.extend(a, ", "&);
+                }
+                first = false;
+                fname := f*.out;
+                try parts mut&.extend(a, try this.s(f".{fname} = {v? orelse (try this.zero(f*.ty))}"));
+                if r*.is_union {
+                    break;
+                }
+            }
+            if group.len > 0 {
+                try parts mut&.extend(a, " }"&);
+            }
+            if r*.is_union and first {
+                // `= {0}` of a union: its first field
+                f := r*.fields.elems[0];
+                fname := try this.field_name(f*.name? orelse "anon1"&, sys);
+                try parts mut&.extend(a, try this.s(f".{fname} = {try this.zero(f*.ty)}"));
+            }
+            try parts mut&.extend(a, " }"&);
+            return parts.elems;
+        }
+        else {
+            // a scalar in braces: `int x = { 1 };`
+            if pos* < items.len {
+                it := items[pos*];
+                pos* += 1;
+                return this.init_value(t, it*.init, false);
+            }
+            return this.zero(t);
+        }
+    }
+};
+
+// One element of an aggregate, from the items at `pos`.
+Emitter.element := proc(this: *mut Self, t: Ty, items: *[]X.InitItem, pos: *mut usize) -> Result(EmitError, *str) {
+    it := items[pos*];
+    switch it*.init* {
+        .list => sub: do {
+            pos* += 1;
+            p: usize = 0;
+            if resolve(t) == .array or resolve(t) == .rec {
+                return this.aggregate(t, sub, p mut&, true, false);
+            }
+            return this.aggregate(t, sub, p mut&, true, false);
+        }
+        .expr => e: do {
+            rt := resolve(t);
+            is_agg := rt == .array or rt == .rec;
+            if is_agg {
+                // a string for a char array, or a value of the same struct
+                if rt.array => arr: and e*.k == .str_lit {
+                    pos* += 1;
+                    return this.string_array(e*.k.str_lit, arr);
+                }
+                if rt.rec => r: and resolve(e*.ty).rec => er: and r == er {
+                    pos* += 1;
+                    o := try this.expr(e);
+                    return o.text;
+                }
+                if rt.rec => r: and resolve(e*.ty).rec => er: and r*.name.eq(er*.name) {
+                    pos* += 1;
+                    o := try this.expr(e);
+                    return o.text;
+                }
+                return this.aggregate(t, items, pos, false, false);
+            }
+            pos* += 1;
+            o := try this.conv(e, t);
+            return o.text;
+        }
+    }
+};
+
+// The zero value of a type.
+Emitter.zero := proc(this: *mut Self, t: Ty) -> Result(EmitError, *str) {
+    switch resolve(t) {
+        .int => i: do { return "false"& if i.rank == 0 else "0"& }
+        .float do { return "0.0"& }
+        .ptr do { return "null"& }
+        .rec => r: do {
+            if r*.name.len == 0 {
+                // an anonymous struct or union, which has no name to give
+                // `std.mem.zeroes`: a literal of its fields' zeros
+                if r*.fields.elems.len > 0 and r*.fields.elems[0]*.out.len == 0 {
+                    _ = try this.record_body(r);
+                }
+                parts: List(u8) = .{ };
+                try parts mut&.extend(this*.a, ".{ "&);
+                first := true;
+                for f: in r*.fields.elems {
+                    if f*.group.len > 0 or f*.width != null {
+                        continue;            // (bitfields: their groups start zeroed)
+                    }
+                    if !first {
+                        try parts mut&.extend(this*.a, ", "&);
+                    }
+                    first = false;
+                    try parts mut&.extend(this*.a, try this.s(f".{f*.out} = {try this.zero(f*.ty)}"));
+                    if r*.is_union {
+                        break;
+                    }
+                }
+                try parts mut&.extend(this*.a, " }"&);
+                return parts.elems;
+            }
+            return try this.s(f"{this.std()}.mem.zeroes({try this.ty(t)})");
+        }
+        else { return try this.s(f"{this.std()}.mem.zeroes({try this.ty(t)})") }
+    }
+};
+
+// ------------------------------------------------------------ statements
+
+Emitter.line := proc(this: *mut Self, f: Format) -> Result(AllocError) {
+    a := this*.a;
+    for _ in 0..this*.depth {
+        try this*.out mut&.extend(a, "    "&);
+    }
+    try this*.out mut&.extend(a, try f.allocate(a));
+    try this*.out mut&.append(a, '\n');
+    return .ok;
+};
+
+// Where the next line's text will start (after its indentation).
+Emitter.here := proc(this: *Self) -> usize {
+    return this*.out.elems.len + this*.depth * 4;
+};
+
+Emitter.fresh := proc(this: *mut Self, base: *str) -> Result(AllocError, *str) {
+    while true {
+        this*.count += 1;
+        name := try this.s(f"{base}{this*.count}");
+        if !this*.unit*.names.contains(name) {
+            return name;                         // no C name of the file
+        }
+    }
+};
+
+// Puts `@label ` before the header of a jump target that was used.
+Emitter.insert_label := proc(this: *mut Self, at: usize, label: *str) -> Result(AllocError) {
+    a := this*.a;
+    text := try this.s(f"@{label} ");
+    old := this*.out.elems.len;
+    try this*.out mut&.resize(a, old + text.len);
+    buf := this*.out.elems;
+    k := old;
+    while k > at {
+        k -= 1;
+        buf[k + text.len]* = buf[k]*;
+    }
+    buf[at..at + text.len] = text;
+    return .ok;
+};
+
+Emitter.push_jump := proc(this: *mut Self, kind: JumpKind, header: usize, cont: ?*str) -> Result(AllocError, *str) {
+    label := try this.fresh("l"& if kind == .loop or kind == .synthetic else "sw"& if kind == .@"switch" else "b"&);
+    try this*.jumps mut&.append(this*.a, Jump{ .kind = kind, .label = label, .header = header, .cont = cont });
+    return label;
+};
+
+// Closes the innermost jump target, labeling its header if needed.
+Emitter.pop_jump := proc(this: *mut Self) -> Result(AllocError) {
+    j := this*.jumps mut&.pop()?;
+    if j.used {
+        try this.insert_label(j.header, j.label);
+    }
+    return .ok;
+};
+
+Emitter.stmts := proc(this: *mut Self, items: *[]Stmt) -> Result(EmitError) {
+    a := this*.a;
+    // the last label in the list that a goto before it names (labels before
+    // it nest inside its block), else the first one a goto after it names
+    pick: ?usize = null;
+    for item: in items, k: in 0.. {
+        if item*.k.label => l: and contains_goto(items[0..k], l*.name) {
+            pick = k;
+        }
+    }
+    if pick == null {
+        for item: in items, k: in 0.. {
+            if item*.k.label => _ {
+                pick = k;
+                break;
+            }
+        }
+    }
+    for item: in items, k: in 0.. {
+        if k != (pick? orelse items.len) {
+            continue;
+        }
+        if item*.k.label => l: {
+            pre := items[0..k];
+            post_list: List(Stmt) = .{ };
+            try post_list mut&.append(a, l*.body);
+            try post_list mut&.extend(a, items[k + 1..]);
+            post := post_list.elems;
+            fwd := contains_goto(pre, l*.name);
+            bwd := contains_goto(post, l*.name);
+            if fwd {
+                // what the block declares is still in scope after the label
+                for s: in pre {
+                    if s*.k.decl => vars: {
+                        for v: in vars {
+                            if !v**.global {
+                                try this.local_decl(v*, false);
+                                try this*.hoisted mut&.append(a, v*);
+                            }
+                        }
+                    }
+                }
+                label := try this.fresh(l*.name);
+                try this.line(f"@{label} \{");
+                this*.depth += 1;
+                try this*.labels mut&.append(a, LabelCtx{ .name = l*.name, .mode = .forward, .nox = label });
+                try this.stmts(pre);
+                _ = this*.labels mut&.pop();
+                this*.depth -= 1;
+                try this.line(f"}");
+            } else {
+                try this.stmts(pre);
+            }
+            if bwd {
+                header := this.here();
+                try this.line(f"while true \{");
+                label := try this.push_jump(.synthetic, header, null);
+                this*.jumps.elems[this*.jumps.elems.len - 1]*.used = true;
+                this*.depth += 1;
+                try this*.labels mut&.append(a, LabelCtx{ .name = l*.name, .mode = .backward, .nox = label });
+                try this.stmts(post);
+                _ = this*.labels mut&.pop();
+                if can_complete(post) {
+                    try this.line(f"break @{label};");
+                }
+                this*.depth -= 1;
+                try this.line(f"}");
+                try this.pop_jump();
+            } else {
+                try this.stmts(post);
+            }
+            return .ok;
+        }
+    }
+    for item: in items {
+        try this.stmt(item*);
+    }
+    return .ok;
+};
+
+contains_goto := proc(items: *[]Stmt, name: *str) -> bool {
+    for s: in items {
+        if stmt_has_goto(s*, name) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// How many `goto name` there are in `s`.
+count_goto := proc(s: Stmt, name: *str) -> usize {
+    switch s.k {
+        .goto => n: do { return 1 if n.eq(name) else 0 }
+        .block => items: do {
+            n: usize = 0;
+            for x: in items {
+                n += count_goto(x*, name);
+            }
+            return n;
+        }
+        .@"if" => n: do {
+            k := count_goto(n*.then, name);
+            if n*.els? => e: {
+                k += count_goto(e, name);
+            }
+            return k;
+        }
+        .@"while", .do_while => n: do { return count_goto(n*.body, name) }
+        .@"for" => n: do { return count_goto(n*.body, name) }
+        .@"switch" => n: do { return count_goto(n*.body, name) }
+        .case => n: do { return count_goto(n*.body, name) }
+        .default => n: do { return count_goto(n*, name) }
+        .label => n: do { return count_goto(n*.body, name) }
+        else { return 0 }
+    }
+};
+
+stmt_has_goto := proc(s: Stmt, name: *str) -> bool {
+    switch s.k {
+        .goto => n: do { return n.eq(name) }
+        .block => items: do { return contains_goto(items, name) }
+        .@"if" => n: do {
+            if stmt_has_goto(n*.then, name) {
+                return true;
+            }
+            if n*.els? => e: {
+                return stmt_has_goto(e, name);
+            }
+            return false;
+        }
+        .@"while", .do_while => n: do { return stmt_has_goto(n*.body, name) }
+        .@"for" => n: do { return stmt_has_goto(n*.body, name) }
+        .@"switch" => n: do { return stmt_has_goto(n*.body, name) }
+        .case => n: do { return stmt_has_goto(n*.body, name) }
+        .default => n: do { return stmt_has_goto(n*, name) }
+        .label => n: do { return stmt_has_goto(n*.body, name) }
+        else { return false }
+    }
+};
+
+// Whether a C `continue` in `s` goes to the loop around `s`.
+has_continue := proc(s: Stmt) -> bool {
+    switch s.k {
+        .@"continue" do { return true }
+        .block => items: do {
+            for i: in items {
+                if has_continue(i*) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .@"if" => n: do {
+            if has_continue(n*.then) {
+                return true;
+            }
+            if n*.els? => e: {
+                return has_continue(e);
+            }
+            return false;
+        }
+        .@"switch" => n: do { return has_continue(n*.body) }
+        .case => n: do { return has_continue(n*.body) }
+        .default => n: do { return has_continue(n*) }
+        .label => n: do { return has_continue(n*.body) }
+        else { return false }
+    }
+};
+
+// Whether running `items` can reach its end.
+can_complete := proc(items: *[]Stmt) -> bool {
+    if items.len == 0 {
+        return true;
+    }
+    return stmt_completes(items[items.len - 1]*);
+};
+
+stmt_completes := proc(s: Stmt) -> bool {
+    switch s.k {
+        .@"return", .goto, .@"break", .@"continue" do { return false }
+        .block => items: do { return can_complete(items) }
+        .@"if" => n: do {
+            if n*.els? => e: {
+                return stmt_completes(n*.then) or stmt_completes(e);
+            }
+            return true;
+        }
+        .label => n: do { return stmt_completes(n*.body) }
+        .@"for" => n: do {
+            if n*.c == null {
+                return has_break(n*.body);
+            }
+            return true;
+        }
+        .@"while" => n: do {
+            if n*.c*.k.int_lit => t: and !t.eq("0"&) {
+                return has_break(n*.body);
+            }
+            return true;
+        }
+        .expr => e: do {
+            if e*.k.call => c: {
+                if c*.f*.k.func => f: {
+                    n := f*.name;
+                    if n.eq("abort"&) or n.eq("exit"&) or n.eq("longjmp"&) or n.eq("_longjmp"&) or n.eq("__builtin_unreachable"&) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        else { return true }
+    }
+};
+
+// Whether a C `break` in `s` leaves the loop around it.
+has_break := proc(s: Stmt) -> bool {
+    switch s.k {
+        .@"break" do { return true }
+        .block => items: do {
+            for i: in items {
+                if has_break(i*) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .@"if" => n: do {
+            if has_break(n*.then) {
+                return true;
+            }
+            if n*.els? => e: {
+                return has_break(e);
+            }
+            return false;
+        }
+        .label => n: do { return has_break(n*.body) }
+        .case => n: do { return has_break(n*.body) }
+        .default => n: do { return has_break(n*) }
+        else { return false }
+    }
+};
+
+Emitter.block := proc(this: *mut Self, s: Stmt) -> Result(EmitError) {
+    this*.depth += 1;
+    if s.k.block => items: {
+        try this.stmts(items);
+    } else {
+        one := [s];
+        try this.stmts(one&);
+    }
+    this*.depth -= 1;
+    return .ok;
+};
+
+Emitter.stmt := proc(this: *mut Self, s: Stmt) -> Result(EmitError) {
+    a := this*.a;
+    this*.at = s.line;
+    this*.pre_ok = true;
+    switch s.k {
+        .empty do { }
+        .expr => e: do { try this.expr_stmt(e) }
+        .decl => vars: do {
+            for v: in vars {
+                try this.local_decl(v*, true);
+            }
+        }
+        .block => items: do {
+            try this.line(f"\{");
+            this*.depth += 1;
+            try this.stmts(items);
+            this*.depth -= 1;
+            try this.line(f"}");
+        }
+        .@"if" => n: do { try this.if_stmt(n, false) }
+        .@"while" => n: do {
+            if has_comma(n*.c) {
+                // its condition writes statements: tested at the top of `while true`
+                header := this.here();
+                try this.line(f"while true \{");
+                _ = try this.push_jump(.loop, header, null);
+                this*.depth += 1;
+                c := try this.cond(n*.c);
+                try this.line(f"if !{try this.p(c, P_PREFIX)} \{ break; }");
+                try this.stmts(try as_list(a, n*.body));
+                this*.depth -= 1;
+                try this.line(f"}");
+                try this.pop_jump();
+                return .ok;
+            }
+            this*.pre_ok = false;
+            c := try this.cond(n*.c);
+            header := this.here();
+            try this.line(f"while {c.text} \{");
+            _ = try this.push_jump(.loop, header, null);
+            try this.block(n*.body);
+            try this.line(f"}");
+            try this.pop_jump();
+        }
+        .do_while => n: do {
+            if this.const_value(n*.c)? => v: and v == 0 {
+                // `do { ... } while (0)`: a block that `break` and `continue` leave
+                header := this.here();
+                try this.line(f"\{");
+                label := try this.push_jump(.block, header, null);
+                this*.jumps.elems[this*.jumps.elems.len - 1]*.cont = label;
+                try this.block(n*.body);
+                try this.line(f"}");
+                j := this*.jumps.elems[this*.jumps.elems.len - 1]*;
+                if j.cont_used {
+                    this*.jumps.elems[this*.jumps.elems.len - 1]*.used = true;
+                }
+                try this.pop_jump();
+                return .ok;
+            }
+            header := this.here();
+            try this.line(f"while true \{");
+            cont: ?*str = null;
+            if has_continue(n*.body) {
+                cont = try this.fresh("next"&);
+            }
+            _ = try this.push_jump(.loop, header, cont);
+            this*.depth += 1;
+            if cont? => cl: {
+                try this.line(f"@{cl} \{");
+                try this.block(n*.body);
+                try this.line(f"}");
+            } else {
+                try this.stmts(try as_list(a, n*.body));
+            }
+            c := try this.cond(n*.c);
+            try this.line(f"if !{try this.p(c, P_PREFIX)} \{ break }");
+            this*.depth -= 1;
+            try this.line(f"}");
+            try this.pop_jump();
+        }
+        .@"for" => n: do { try this.for_stmt(n) }
+        .@"switch" => n: do { try this.switch_stmt(n) }
+        .case, .default do { return this.unsupported(f"a case label outside the top of its switch") }
+        .@"break" do {
+            k := this*.jumps.elems.len;
+            synthetic := false;
+            while k > 0 {
+                k -= 1;
+                j := this*.jumps.elems[k];
+                switch j*.kind {
+                    .synthetic do { synthetic = true }
+                    .loop do {
+                        if synthetic {
+                            j*.used = true;
+                            try this.line(f"break @{j*.label};");
+                        } else {
+                            try this.line(f"break;");
+                        }
+                        return .ok;
+                    }
+                    .@"switch", .block do {
+                        j*.used = true;
+                        try this.line(f"break @{j*.label};");
+                        return .ok;
+                    }
+                }
+            }
+            return this.unsupported(f"`break` outside a loop");
+        }
+        .@"continue" do {
+            k := this*.jumps.elems.len;
+            synthetic := false;
+            while k > 0 {
+                k -= 1;
+                j := this*.jumps.elems[k];
+                switch j*.kind {
+                    .synthetic do { synthetic = true }
+                    .loop, .block do {
+                        if j*.cont? => cl: {
+                            j*.cont_used = true;
+                            try this.line(f"break @{cl};");
+                        } else if synthetic {
+                            j*.used = true;
+                            try this.line(f"continue @{j*.label};");
+                        } else {
+                            try this.line(f"continue;");
+                        }
+                        return .ok;
+                    }
+                    .@"switch" do { }
+                }
+            }
+            return this.unsupported(f"`continue` outside a loop");
+        }
+        .@"return" => e: do {
+            if e? => x: {
+                if X.is_void(this*.ret) {
+                    try this.expr_stmt(x);
+                    try this.line(f"return;");
+                    return .ok;
+                }
+                x2 := try this.hoist(x);
+                o := try this.conv(x2, this*.ret);
+                try this.line(f"return {o.text};");
+            } else {
+                if X.is_void(this*.ret) {
+                    try this.line(f"return;");
+                } else {
+                    try this.line(f"return undefined;");
+                }
+            }
+        }
+        .goto => name: do {
+            k := this*.labels.elems.len;
+            while k > 0 {
+                k -= 1;
+                l := this*.labels.elems[k];
+                if l*.name.eq(name) {
+                    switch l*.mode {
+                        .forward do { try this.line(f"break @{l*.nox};") }
+                        .backward do { try this.line(f"continue @{l*.nox};") }
+                        .case do {
+                            try this.mark_jump_used(l*.nox);
+                            try this.line(f"continue @{l*.nox} {l*.value};");
+                        }
+                    }
+                    return .ok;
+                }
+            }
+            return this.unsupported(f"`goto {name}` into a block");
+        }
+        .label => l: do {
+            // a label nothing jumps to from outside its statement
+            try this.stmts(try as_list(a, s));
+        }
+    }
+    return .ok;
+};
+
+Emitter.mark_jump_used := proc(this: *mut Self, label: *str) -> Result(AllocError) {
+    for j: in this*.jumps.elems {
+        if j*.label.eq(label) {
+            j*.used = true;
+        }
+    }
+    return .ok;
+};
+
+as_list := proc(a: Allocator, s: Stmt) -> Result(AllocError, *[]Stmt) {
+    if s.k.block => items: {
+        return items;
+    }
+    if s.k.label => l: {
+        // the label's own statement, in a list (no goto reaches it here)
+        return as_list(a, l*.body);
+    }
+    one := try a.alloc(Stmt, 1);
+    one[0]* = s;
+    return one;
+};
+
+Emitter.if_stmt := proc(this: *mut Self, n: *X.If, is_else: bool) -> Result(EmitError) {
+    if is_else and has_comma(n*.c) {
+        // `else if ((a, b))`: `a;` goes inside the `else`
+        try this.line(f"} else \{");
+        this*.depth += 1;
+        this*.pre_ok = true;
+        try this.if_stmt(n, false);
+        this*.depth -= 1;
+        try this.line(f"}");
+        return .ok;
+    }
+    if is_else {
+        this*.pre_ok = false;                    // nowhere to put statements
+    }
+    c := try this.cond(n*.c);
+    if is_else {
+        // continue the `} else if ... {` line
+        try this.line(f"} else if {c.text} \{");
+    } else {
+        try this.line(f"if {c.text} \{");
+    }
+    try this.block(n*.then);
+    if n*.els? => e: {
+        if e.k.@"if" => inner: {
+            return this.if_stmt(inner, true);
+        }
+        try this.line(f"} else \{");
+        try this.block(e);
+    }
+    try this.line(f"}");
+    return .ok;
+};
+
+Emitter.for_stmt := proc(this: *mut Self, n: *X.For) -> Result(EmitError) {
+    a := this*.a;
+    scoped := false;
+    if n*.init? => init: {
+        if init.k.decl => vars: and vars.len > 0 {
+            scoped = true;
+            try this.line(f"\{");
+            this*.depth += 1;
+        }
+        try this.stmt(init);
+    }
+    c: *str = "true"&;
+    late := false;                           // a condition that writes statements
+    if n*.c? => cond: {
+        if has_comma(cond) {
+            late = true;
+        } else {
+            this*.pre_ok = false;
+            c = (try this.cond(cond)).text;
+        }
+    }
+    header := this.here();
+    try this.line(f"while {c} \{");
+    cont: ?*str = null;
+    if n*.step != null and has_continue(n*.body) {
+        cont = try this.fresh("next"&);
+    }
+    _ = try this.push_jump(.loop, header, cont);
+    this*.depth += 1;
+    if late {
+        this*.pre_ok = true;
+        cc := try this.cond(n*.c?);
+        try this.line(f"if !{try this.p(cc, P_PREFIX)} \{ break; }");
+    }
+    if cont? => cl: {
+        try this.line(f"@{cl} \{");
+        try this.block(n*.body);
+        try this.line(f"}");
+    } else {
+        try this.stmts(try as_list(a, n*.body));
+    }
+    if n*.step? => step: {
+        if cont != null or stmt_completes(n*.body) or has_continue(n*.body) {
+            try this.expr_stmt(step);
+        }
+    }
+    this*.depth -= 1;
+    try this.line(f"}");
+    try this.pop_jump();
+    if scoped {
+        this*.depth -= 1;
+        try this.line(f"}");
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ switch
+
+// A run of a switch body between labels: what enters it, what it does.
+Seg := struct { values: List(*Expr) = .{ }, default: bool = false, labels: List(*str) = .{ }, stmts: List(Stmt) = .{ } };
+
+Emitter.flatten := proc(this: *mut Self, s: Stmt, segs: *mut List(*mut Seg)) -> Result(AllocError) {
+    a := this*.a;
+    switch s.k {
+        .case => c: do {
+            seg := try this.entry(segs);
+            try seg*.values mut&.append(a, c*.value);
+            try this.flatten(c*.body, segs);
+        }
+        .default => d: do {
+            seg := try this.entry(segs);
+            seg*.default = true;
+            try this.flatten(d*, segs);
+        }
+        .label => l: do {
+            seg := try this.entry(segs);
+            try seg*.labels mut&.append(a, l*.name);
+            try this.flatten(l*.body, segs);
+        }
+        .block => items: do {
+            if this.has_entry(items, s) {
+                for i: in items {
+                    try this.flatten(i*, segs);
+                }
+            } else {
+                try this.seg_stmt(segs, s);
+            }
+        }
+        .empty do { }
+        .decl => vars: do {
+            // its scope is now one prong: declared before the switch
+            for v: in vars {
+                if !v**.global {
+                    try this*.switch_decls mut&.append(a, v*);
+                }
+            }
+            try this.seg_stmt(segs, s);
+        }
+        else { try this.seg_stmt(segs, s) }
+    }
+    return .ok;
+};
+
+// Whether a block holds case or default labels at its top, or a goto
+// label that a goto outside the block names.
+Emitter.has_entry := proc(this: *mut Self, items: *[]Stmt, block: Stmt) -> bool {
+    for i: in items {
+        switch i*.k {
+            .case, .default do { return true }
+            .label => l: do {
+                if this*.switch_body? => body: and count_goto(body, l*.name) > count_goto(block, l*.name) {
+                    return true;
+                }
+            }
+            else { }
+        }
+    }
+    return false;
+};
+
+// The segment new labels go to: the last one if nothing is in it yet.
+Emitter.entry := proc(this: *mut Self, segs: *mut List(*mut Seg)) -> Result(AllocError, *mut Seg) {
+    if segs*.elems.len > 0 {
+        last := segs*.elems[segs*.elems.len - 1]*;
+        if last*.stmts.elems.len == 0 {
+            return last;
+        }
+    }
+    seg := try this*.a.create(Seg);
+    seg* = Seg{ };
+    try segs.append(this*.a, seg);
+    return seg;
+};
+
+Emitter.seg_stmt := proc(this: *mut Self, segs: *mut List(*mut Seg), s: Stmt) -> Result(AllocError) {
+    if segs*.elems.len == 0 {
+        return .ok;                     // before the first case: never runs
+    }
+    seg := segs*.elems[segs*.elems.len - 1]*;
+    return seg*.stmts mut&.append(this*.a, s);
+};
+
+Emitter.switch_stmt := proc(this: *mut Self, n: *X.Switch) -> Result(EmitError) {
+    a := this*.a;
+    segs: List(*mut Seg) = .{ };
+    saved_body := this*.switch_body;
+    saved_decls := this*.switch_decls;
+    this*.switch_body = n*.body;
+    this*.switch_decls = .{ };
+    try this.flatten(n*.body, segs mut&);
+    decls := this*.switch_decls;
+    this*.switch_body = saved_body;
+    this*.switch_decls = saved_decls;
+    for v: in decls.elems {
+        if !this.is_hoisted(v*) {
+            try this.local_decl(v*, false);
+            try this*.hoisted mut&.append(a, v*);
+        }
+    }
+    // the type switched on: C's promoted one, or the operand's own when
+    // every case fits it (`switch (*p)` over characters)
+    st := X.promote(n*.x*.ty);
+    own := resolve(n*.x*.ty);
+    narrow := false;
+    if own.int => i: and i.rank > 0 and i.rank < 3 {
+        narrow = true;
+        hi: i128 = 127 if i.char and i.signed else (i128.from(1) << u32.from(i.bits - 1)) - 1 if i.signed else (i128.from(1) << u32.from(i.bits)) - 1;
+        lo: i128 = 0 if !i.signed or i.char else -(hi + 1);
+        for seg: in segs.elems {
+            for v: in seg**.values.elems {
+                k := this.const_value(v*)? orelse 0;
+                if k < lo or k > hi {
+                    narrow = false;
+                }
+            }
+        }
+        if narrow {
+            st = n*.x*.ty;
+        }
+    }
+    x: Out = undefined;
+    if narrow {
+        x = try this.expr(n*.x);
+    } else {
+        x = try this.conv(n*.x, st);
+    }
+    // values for the segments no case value enters (goto labels, fallthrough)
+    used: List(i128) = .{ };
+    for seg: in segs.elems {
+        for v: in seg**.values.elems {
+            try used mut&.append(a, this.const_value(v*)? orelse 0);
+        }
+    }
+    sti := X.int_of(st);
+    next_free: i128 = (i128.from(1) << u32.from(sti.bits - 1)) - 1 if sti.signed else (i128.from(1) << u32.from(sti.bits)) - 1;
+    if narrow and sti.char and sti.signed {
+        next_free = 255;
+    }
+    keys: List(*str) = .{ };              // the value that enters each segment
+    for seg: in segs.elems {
+        if seg**.values.elems.len > 0 {
+            o := try this.case_value(seg**.values.elems[0]*, st, narrow);
+            try keys mut&.append(a, o);
+        } else {
+            while contains_value(used.elems, next_free) {
+                next_free -= 1;
+            }
+            try used mut&.append(a, next_free);
+            try keys mut&.append(a, try this.s(f"{next_free}"));
+            if !seg**.default {
+                try seg**.values mut&.append(a, try this.synthetic(next_free, st));
+            }
+        }
+    }
+    header := this.here();
+    try this.line(f"switch {x.text} \{");
+    label := try this.push_jump(.@"switch", header, null);
+    for seg: in segs.elems, k: in 0.. {
+        for l: in seg**.labels.elems {
+            try this*.labels mut&.append(a, LabelCtx{ .name = l*, .mode = .case, .nox = label, .value = keys.elems[k]* });
+        }
+    }
+    this*.depth += 1;
+    default_seg: ?usize = null;
+    for seg: in segs.elems, k: in 0.. {
+        if seg**.default {
+            default_seg = k;
+            continue;
+        }
+        vals: List(u8) = .{ };
+        for v: in seg**.values.elems, j: in 0.. {
+            if j > 0 {
+                try vals mut&.extend(a, ", "&);
+            }
+            try vals mut&.extend(a, try this.case_value(v*, st, narrow));
+        }
+        try this.line(f"{vals.elems} do \{");
+        try this.prong(segs.elems, k, keys.elems, label);
+        try this.line(f"}");
+    }
+    if default_seg? => k: {
+        try this.line(f"else \{");
+        try this.prong(segs.elems, k, keys.elems, label);
+        try this.line(f"}");
+    } else {
+        try this.line(f"else \{ }");
+    }
+    this*.depth -= 1;
+    try this.line(f"}");
+    for seg: in segs.elems {
+        for _ in seg**.labels.elems {
+            _ = this*.labels mut&.pop();
+        }
+    }
+    try this.pop_jump();
+    return .ok;
+};
+
+contains_value := proc(vals: *[]i128, v: i128) -> bool {
+    for x: in vals {
+        if x* == v {
+            return true;
+        }
+    }
+    return false;
+};
+
+// A literal expression for a made-up case value.
+Emitter.synthetic := proc(this: *mut Self, v: i128, st: Ty) -> Result(AllocError, *Expr) {
+    e := try this*.a.create(Expr);
+    e* = Expr{ .k = .{ .int_lit = try this.s(f"{v}") }, .ty = st, .line = 0 };
+    return e;
+};
+
+Emitter.case_value := proc(this: *mut Self, v: *Expr, st: Ty, narrow: bool) -> Result(EmitError, *str) {
+    if this.const_value(v)? => k: {
+        if v*.k == .char_lit or v*.k == .int_lit {
+            if narrow and k >= 0 and k < 128 and v*.k == .char_lit {
+                return try char_text(this*.a, k);
+            }
+            return try this.s(f"{k}");
+        }
+    }
+    o := try this.conv(v, st);
+    return o.text;
+};
+
+Emitter.prong := proc(this: *mut Self, segs: *[]*mut Seg, k: usize, keys: *[]*str, label: *str) -> Result(EmitError) {
+    this*.depth += 1;
+    stmts := segs[k]**.stmts.elems;
+    try this.stmts(stmts);
+    if k + 1 < segs.len and can_complete(stmts) {
+        // C falls through into the next segment
+        try this.mark_jump_used(label);
+        try this.line(f"continue @{label} {keys[k + 1]*};");
+    }
+    this*.depth -= 1;
+    return .ok;
+};
+
+// ------------------------------------------------------------ expression statements
+
+// Leading comma operands, run as statements: `return (a, b)` is `a; return b`.
+// Whether `e` has a comma operator in it (one that writes a statement).
+has_comma := proc(e: *Expr) -> bool {
+    switch e*.k {
+        .comma do { return true }
+        .unary => u: do { return has_comma(u*.x) }
+        .deref => x: do { return has_comma(x) }
+        .addr => x: do { return has_comma(x) }
+        .incdec => d: do { return has_comma(d*.x) }
+        .binary => b: do { return has_comma(b*.l) or has_comma(b*.r) }
+        .logical => b: do { return has_comma(b*.l) or has_comma(b*.r) }
+        .assign => s: do { return has_comma(s*.l) or has_comma(s*.r) }
+        .cond => c: do { return has_comma(c*.c) or has_comma(c*.a) or has_comma(c*.b) }
+        .call => c: do {
+            if has_comma(c*.f) {
+                return true;
+            }
+            for x: in c*.args {
+                if has_comma(x*) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .member => m: do { return has_comma(m*.x) }
+        .index => ix: do { return has_comma(ix*.x) or has_comma(ix*.i) }
+        .cast => c: do { return has_comma(c*.x) }
+        else { return false }
+    }
+};
+
+Emitter.hoist := proc(this: *mut Self, e: *Expr) -> Result(EmitError, *Expr) {
+    x := e;
+    while x*.k.comma => c: {
+        try this.expr_stmt(c*.l);
+        x = c*.r;
+    }
+    return x;
+};
+
+Emitter.expr_stmt := proc(this: *mut Self, e: *Expr) -> Result(EmitError) {
+    a := this*.a;
+    switch e*.k {
+        .comma => c: do {
+            try this.expr_stmt(c*.l);
+            try this.expr_stmt(c*.r);
+        }
+        .cast => c: do {
+            if X.is_void(c*.to) {
+                if pure(c*.x) {
+                    if c*.x*.k == .int_lit or c*.x*.k == .char_lit or this.const_value(c*.x) != null {
+                        return .ok;                     // `(void)0`
+                    }
+                    o := try this.expr(c*.x);
+                    if o.text.eq("null"&) {
+                        return .ok;
+                    }
+                    try this.line(f"_ = {o.text};");
+                    return .ok;
+                }
+                return this.expr_stmt(c*.x);
+            }
+            return this.expr_stmt(c*.x);
+        }
+        .assign => s: do {
+            x := try this.hoist(s*.r);
+            if x != s*.r {
+                n := try a.create(X.Asg);
+                n* = X.Asg{ .op = s*.op, .l = s*.l, .r = x };
+                s2 := try a.create(Expr);
+                s2* = Expr{ .k = .{ .assign = n }, .ty = e*.ty, .line = e*.line };
+                return this.expr_stmt(s2);
+            }
+            try this.assign_stmt(s);
+        }
+        .incdec => d: do { try this.incdec_stmt(d) }
+        .call => c: do {
+            o := try this.call(c, e);
+            if X.is_void(e*.ty) {
+                try this.line(f"{o.text};");
+            } else {
+                try this.line(f"_ = {o.text};");
+            }
+        }
+        .logical => b: do {
+            // `a && f()` run for `f`'s effect
+            l := try this.cond(b*.l);
+            if b*.op.eq("&&"&) {
+                try this.line(f"if {l.text} \{");
+            } else {
+                try this.line(f"if !{try this.p(l, P_PREFIX)} \{");
+            }
+            this*.depth += 1;
+            try this.expr_stmt(b*.r);
+            this*.depth -= 1;
+            try this.line(f"}");
+        }
+        .cond => c: do {
+            k := try this.cond(c*.c);
+            try this.line(f"if {k.text} \{");
+            this*.depth += 1;
+            try this.expr_stmt(c*.a);
+            this*.depth -= 1;
+            try this.line(f"} else \{");
+            this*.depth += 1;
+            try this.expr_stmt(c*.b);
+            this*.depth -= 1;
+            try this.line(f"}");
+        }
+        .builtin => w: do {
+            if w.eq("__builtin_unreachable"&) or w.eq("__builtin_trap"&) or w.eq("__builtin_abort"&) {
+                try this.line(f"{this.std()}.unreachable();");
+                return .ok;
+            }
+            return this.unsupported(f"`{w}`");
+        }
+        .int_lit, .char_lit, .float_lit do { }
+        else {
+            if X.is_void(e*.ty) {
+                o := try this.expr(e);
+                try this.line(f"{o.text};");
+                return .ok;
+            }
+            o := try this.expr(e);
+            try this.line(f"_ = {o.text};");
+        }
+    }
+    return .ok;
+};
+
+Emitter.assign_stmt := proc(this: *mut Self, s: *X.Asg) -> Result(EmitError) {
+    a := this*.a;
+    lt := s*.l*.ty;
+    if !pure(s*.l) {
+        // `*p++ = v`, `a[i++] += v`: the place once, through a pointer
+        addr := try this.place_ptr(s*.l);
+        tmp := try this.fresh("p"&);
+        try this.line(f"\{");
+        this*.depth += 1;
+        if s*.op.len > 0 {
+            // (as a C pointer: the value reads `*tmp` the way C does)
+            pt := try this.ptr_ty(lt, false);
+            try this.line(f"{tmp} := ({pt}).from({addr});");
+            v := try this.assigned_value_at(s, tmp);
+            try this.line(f"{tmp}?[0]* = {v.text};");
+        } else {
+            try this.line(f"{tmp} := {addr};");
+            v := try this.assigned_value_at(s, tmp);
+            try this.line(f"{tmp}* = {v.text};");
+        }
+        this*.depth -= 1;
+        try this.line(f"}");
+        return .ok;
+    }
+    pl := try this.place(s*.l);
+    if bitfield(s*.l)? => bf: {
+        v := try this.assigned_value(s);
+        try this.line(f"{pl.text} = {try this.bits_type(bf)}.truncate({try this.bits_value(v, lt)});");
+        return .ok;
+    }
+    if resolve(lt) == .array {
+        return this.unsupported(f"an assignment of an array");
+    }
+    if s*.op.len > 0 {
+        // the short forms where Nox's operator does what C does
+        rt := try X.decay(a, s*.r*.ty);
+        op := s*.op;
+        if resolve(lt).int => i: and i.rank >= 3 and X.is_int(rt) and X.same_type(X.usual(lt, rt), lt) {
+            if i.signed and (op.eq("+"&) or op.eq("-"&) or op.eq("*"&) or op.eq("/"&) or op.eq("%"&)) or op.eq("&"&) or op.eq("|"&) or op.eq("^"&) or (!i.signed and (op.eq("/"&) or op.eq("%"&))) {
+                r := try this.conv(s*.r, lt);
+                try this.line(f"{pl.text} {op}= {r.text};");
+                return .ok;
+            }
+        }
+        if resolve(lt).int => i: and i.rank >= 3 and (op.eq("<<"&) or op.eq(">>"&)) {
+            r := try this.shift_amount(s*.r);
+            try this.line(f"{pl.text} {op}= {r.text};");
+            return .ok;
+        }
+        if X.is_float(lt) and X.same_type(X.usual(lt, rt), lt) {
+            r := try this.conv(s*.r, lt);
+            try this.line(f"{pl.text} {op}= {r.text};");
+            return .ok;
+        }
+        if X.is_ptr(lt) and X.is_int(rt) {
+            n := try this.offset(s*.r);
+            try this.line(f"{pl.text} = {try this.unwrap_ptr(pl, lt)} {op} {try this.p(n, P_ADD + 1)};");
+            return .ok;
+        }
+    }
+    v := try this.assigned_value(s);
+    try this.line(f"{pl.text} = {v.text};");
+    return .ok;
+};
+
+// The value of `l op= r` when `l` is reached through the pointer `tmp`.
+Emitter.assigned_value_at := proc(this: *mut Self, s: *X.Asg, tmp: *str) -> Result(EmitError, Out) {
+    a := this*.a;
+    if s*.op.len == 0 {
+        return this.conv(s*.r, s*.l*.ty);
+    }
+    // a variable standing for `*tmp`
+    pt := try a.create(X.PtrT);
+    pt* = X.PtrT{ .to = s*.l*.ty, .cnst = false };
+    v := try a.create(X.Var);
+    v* = X.Var{ .name = tmp, .ty = Ty{ .ptr = pt }, .cnst = false, .global = false, .is_static = false, .is_extern = false, .file = 0, .line = 0 };
+    ve := try a.create(Expr);
+    ve* = Expr{ .k = .{ .@"var" = v }, .ty = Ty{ .ptr = pt }, .line = 0 };
+    de := try a.create(Expr);
+    de* = Expr{ .k = .{ .deref = ve }, .ty = s*.l*.ty, .line = 0, .lvalue = true };
+    n := try a.create(X.Asg);
+    n* = X.Asg{ .op = s*.op, .l = de, .r = s*.r };
+    return this.assigned_value(n);
+};
+
+Emitter.incdec_stmt := proc(this: *mut Self, d: *X.IncDec) -> Result(EmitError) {
+    t := d*.x*.ty;
+    if !pure(d*.x) {
+        addr := try this.place_ptr(d*.x);
+        try this.line(f"_ = {this.tc()}.{"post_inc"& if d*.inc else "post_dec"&}({addr});");
+        return .ok;
+    }
+    pl := try this.place(d*.x);
+    op := "+"& if d*.inc else "-"&;
+    if bitfield(d*.x)? => bf: {
+        bt := try this.bits_type(bf);
+        try this.line(f"{pl.text} = {bt}.wrapping.{"add"& if d*.inc else "sub"&}({pl.text}, 1);");
+        return .ok;
+    }
+    switch resolve(t) {
+        .int => i: do {
+            if i.signed and i.rank >= 3 {
+                try this.line(f"{pl.text} {op}= 1;");
+            } else if i.rank == 0 {
+                try this.line(f"{pl.text} = {"true"& if d*.inc else "!"&}{pl.text if !d*.inc else ""&};");
+            } else {
+                try this.line(f"{pl.text} = {try this.ty_call(t)}.wrapping.{"add"& if d*.inc else "sub"&}({pl.text}, 1);");
+            }
+        }
+        .float do { try this.line(f"{pl.text} {op}= 1;") }
+        .ptr do { try this.line(f"{pl.text} = {try this.unwrap_ptr(pl, t)} {op} 1;") }
+        else { return this.unsupported(f"`++` of something that isn't a number or pointer") }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ declarations in bodies
+
+// A local variable (`with_value`: with its initializer; a hoisted one gets
+// its initializer as an assignment where C declared it).
+Emitter.is_hoisted := proc(this: *Self, v: *X.Var) -> bool {
+    for h: in this*.hoisted.elems {
+        if h* == v {
+            return true;
+        }
+    }
+    return false;
+};
+
+Emitter.local_decl := proc(this: *mut Self, v: *X.Var, with_value: bool) -> Result(EmitError) {
+    name := try this.name(v*.name);
+    if this.is_hoisted(v) {
+        if with_value {
+            if v*.init? => init: {
+                val := try this.init_value(v*.ty, init, true);
+                try this.line(f"{name} = {val};");
+            }
+        }
+        return .ok;
+    }
+    t := try this.ty(v*.ty);
+    if v*.global {
+        // a `static` local, kept between calls: at file scope, named after
+        // its function (Nox has no `static` in procedures)
+        fname := (this*.func? orelse return this.unsupported(f"a static local outside a function"))*.name;
+        out := try this.s(f"{fname}_{v*.name}");
+        n := 1;
+        while this*.static_names&.contains(out) {
+            // (statics of one name in two blocks of the function)
+            n += 1;
+            out = try this.s(f"{fname}_{v*.name}_{n}");
+        }
+        _ = try this*.static_names mut&.insert(this*.a, out);
+        (*mut X.Var).unconst(v)*.out = out;
+        val := try this.static_value(v);
+        try this*.statics mut&.extend(this*.a, try this.s(f"static {out}: {t} = {val};\n"));
+        return .ok;
+    }
+    if with_value {
+        if v*.init? => init: {
+            val := try this.init_value(v*.ty, init, false);
+            try this.line(f"{name}: {t} = {val};");
+            return .ok;
+        }
+    }
+    switch resolve(v*.ty) {
+        .int, .float, .ptr do { try this.line(f"{name}: {t} = {try this.zero(v*.ty)};") }
+        else {
+            // a small array or struct starts zeroed too (Nox's checks can't
+            // follow C reading only what it wrote); a big one undefined
+            if X.size_of(v*.ty, this*.m&) <= 1024 {
+                try this.line(f"{name}: {t} = {try this.zero(v*.ty)};");
+            } else {
+                try this.line(f"{name}: {t} = undefined;");
+            }
+        }
+    }
+    return .ok;
+};
+
+// A static's first value. A zeroed aggregate is `undefined`, which holds
+// zeros in a static (`std.mem.zeroes` runs, and no code runs before main).
+Emitter.static_value := proc(this: *mut Self, v: *X.Var) -> Result(EmitError, *str) {
+    used := this*.cur*.uses_std;
+    val := try this.zero(v*.ty);
+    if v*.init? => init: {
+        this*.cur*.uses_std = used;
+        val = try this.init_value(v*.ty, init, false);
+    }
+    if val.starts_with(try this.s(f"{this*.alias_std}.mem.zeroes(")) {
+        this*.cur*.uses_std = used;
+        return "undefined"&;
+    }
+    return val;
+};
+
+// ------------------------------------------------------------ functions
+
+// Writes a function into the current module, or keeps it C (with why).
+Emitter.function := proc(this: *mut Self, f: *X.Func) -> Result(AllocError) {
+    a := this*.a;
+    if f*.left_in_c != null {
+        try this*.cur*.left mut&.append(a, f);
+        return .ok;
+    }
+    this*.out = .{ };
+    this*.depth = 0;
+    this*.jumps = .{ };
+    this*.labels = .{ };
+    this*.hoisted = .{ };
+    this*.static_names = .{ };
+    this*.statics = .{ };
+    this*.count = 0;
+    this*.ret = f*.ty*.ret;
+    this*.func = f;
+    saved_externs := this*.cur*.extern_text.elems.len;
+    switch this.function_text(f) {
+        .ok => text: do {
+            try this*.cur*.body mut&.extend(a, this*.statics.elems);
+            try this*.cur*.body mut&.extend(a, text);
+            this*.cur*.translated += 1;
+            try this*.cur*.done mut&.append(a, f);
+            if f*.name.eq("main"&) {
+                this*.cur*.has_main = true;
+                try this.export_name(this*.cur, "main"&);
+            }
+        }
+        .err => e: do {
+            switch e {
+                .alloc => failure: do { return failure }
+                .unsupported => why: do {
+                    (*mut X.Func).unconst(f)*.left_in_c = try this.s(f"{why} (line {this*.at})");
+                    try this*.cur*.left mut&.append(a, f);
+                    _ = saved_externs;
+                }
+            }
+        }
+    }
+    this*.func = null;
+    return .ok;
+};
+
+Emitter.function_text := proc(this: *mut Self, f: *X.Func) -> Result(EmitError, *str) {
+    a := this*.a;
+    is_main := f*.name.eq("main"&);
+    params: List(u8) = .{ };
+    for p: in f*.params, k: in 0.. {
+        if k > 0 {
+            try params mut&.extend(a, ", "&);
+        }
+        pn := try this.param_name(p**.name if p**.name.len > 0 else null, k);
+        try params mut&.extend(a, try this.s(f"{pn}: {try this.ty(p**.ty)}"));
+    }
+    ret: *str = ""&;
+    if !X.is_void(f*.ty*.ret) {
+        ret = try this.s(f" -> {try this.ty(f*.ty*.ret)}");
+    }
+    name := try this.name(f*.name);
+    head: *str = ""&;
+    if is_main {
+        head = try this.s(f"c_main := proc({params.elems}){ret} \{");
+    } else if f*.is_static {
+        head = try this.s(f"{name} := proc({params.elems}){ret} \{");
+    } else {
+        head = try this.s(f"extern {name} := proc({params.elems}){ret} \{");
+    }
+    try this.line(f"{head}");
+    this*.depth = 1;
+    body := f*.body?;
+    try this.stmts(body);
+    if !X.is_void(f*.ty*.ret) and can_complete(body) {
+        if is_main {
+            try this.line(f"return 0;");            // C's main returns 0 at its end
+        } else {
+            try this.line(f"{this.std()}.unreachable();");    // C: the value is undefined
+        }
+    }
+    this*.depth = 0;
+    try this.line(f"};");
+    if is_main {
+        try this.line(f"");
+        if f*.params.len >= 2 {
+            try this.line(f"main := proc() \{");
+            try this.line(f"    args := {this.tc()}.args();");
+            try this.line(f"    {this.tc()}.exit(c_main(args.argc, args.argv));");
+            try this.line(f"};");
+        } else {
+            try this.line(f"main := proc() \{");
+            try this.line(f"    {this.tc()}.exit(c_main());");
+            try this.line(f"};");
+        }
+    }
+    try this.line(f"");
+    return this*.out.elems;
+};
+
+// ------------------------------------------------------------ file-scope declarations
+
+Emitter.put := proc(this: *mut Self, m: *mut Module, name: *str, text: *str, exported: bool) -> Result(AllocError) {
+    a := this*.a;
+    if m*.defined&.contains(name) {
+        return .ok;
+    }
+    _ = try m*.defined mut&.insert(a, name);
+    try m*.body mut&.extend(a, text);
+    try m*.body mut&.append(a, '\n');
+    if exported {
+        try this.export_name(m, name);
+    }
+    return .ok;
+};
+
+// Every declaration of a unit, into the modules they belong to.
+Emitter.unit_decls := proc(this: *mut Self, u: *X.Unit, src: *str) -> Result(AllocError) {
+    a := this*.a;
+    this*.unit = u;
+    main_module := try this.module(src);
+    _ = main_module;
+    for top: in u*.tops {
+        if top*.func => f: and f*.body != null and f*.left_in_c != null and !this.is_sys(f*.file) {
+            (try this.module_of(f*.file))*.keeps_c = true;
+        }
+    }
+    for top: in u*.tops {
+        switch top* {
+            .rec => r: do {
+                if this.is_sys(r*.file) or r*.name.len == 0 {
+                    continue;
+                }
+                m := try this.module_of(r*.file);
+                this*.cur = m;
+                if r*.complete {
+                    switch this.record_body(r) {
+                        .ok => body: do {
+                            if m*.defined&.contains(r*.name) and !m*.header {
+                                continue;
+                            }
+                            try this.put(m, r*.name, try this.s(f"{try this.name(r*.name)} := {body};"), m*.header);
+                        }
+                        .err => e: do {
+                            try this.put(m, r*.name, try this.failed_decl(r*.name, e), m*.header);
+                        }
+                    }
+                } else if this.is_opaque(r) {
+                    try this.put(m, r*.name, try this.s(f"{try this.name(r*.name)} := struct.opaque;"), m*.header);
+                }
+            }
+            .typedef => d: do {
+                if this.is_sys(d*.file) {
+                    continue;
+                }
+                if d*.ty.rec => r: and r*.name.eq(d*.name) {
+                    continue;                   // `typedef struct X X;`: the record's own name
+                }
+                m := try this.module_of(d*.file);
+                this*.cur = m;
+                switch this.ty(d*.ty) {
+                    .ok => t: do { try this.put(m, d*.name, try this.s(f"{try this.name(d*.name)} := {t};"), m*.header) }
+                    .err => e: do { try this.put(m, d*.name, try this.failed_decl(d*.name, e), m*.header) }
+                }
+            }
+            .econst => k: do {
+                if this.is_sys(k*.file) {
+                    continue;
+                }
+                m := try this.module_of(k*.file);
+                this*.cur = m;
+                try this.put(m, k*.name, try this.s(f"{try this.name(k*.name)}: {this.c()}.int = {k*.value};"), m*.header);
+            }
+            .@"var" => v: do {
+                if this.is_sys(v*.file) or !v*.defined {
+                    continue;
+                }
+                m := try this.module_of(v*.file);
+                this*.cur = m;
+                if !m*.defined&.contains(v*.name) {
+                    if v*.is_static {
+                        try m*.statics mut&.append(a, v);
+                    } else {
+                        try m*.c_vars mut&.append(a, v);
+                    }
+                }
+                switch this.global_var(v) {
+                    .ok => text: do { try this.put(m, v*.name, text, m*.header or !v*.is_static) }
+                    .err => e: do { try this.put(m, v*.name, try this.failed_decl(v*.name, e), m*.header) }
+                }
+            }
+            .func => f: do {
+                if this.is_sys(f*.file) or f*.body == null {
+                    continue;
+                }
+                m := try this.module_of(f*.file);
+                this*.cur = m;
+                key := try this.s(f"proc {f*.name}");
+                if m*.defined&.contains(key) {
+                    continue;
+                }
+                _ = try m*.defined mut&.insert(a, key);
+                try this.function(f);
+                if m*.header and f*.left_in_c == null {
+                    try this.export_name(m, f*.name);
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+Emitter.failed_decl := proc(this: *mut Self, name: *str, e: EmitError) -> Result(AllocError, *str) {
+    switch e {
+        .alloc => failure: do { return failure }
+        .unsupported => why: do {
+            q := try quote(this*.a, try this.s(f"{name} (translated from C): {why} has no Nox form"));
+            return this.s(f"{try this.name(name)} := import(\"builtin\").compile_error({q});");
+        }
+    }
+};
+
+// A static variable of a C file whose functions don't all become Nox: it
+// stays in C, for Nox to use through a pointer (constant numbers stay
+// copies; a constant struct or array is shared too, as its address may be
+// compared: `p->pMethods != &memdb_io_methods`).
+Emitter.shared_var := proc(this: *mut Self, v: *X.Var) -> Result(AllocError, bool) {
+    if !v*.global or !v*.is_static or this.is_sys(v*.file) {
+        return false;
+    }
+    if v*.cnst and v*.init != null and !(resolve(v*.ty) == .rec or resolve(v*.ty) == .array) {
+        return false;
+    }
+    m := try this.module_of(v*.file);
+    return m*.keeps_c and !m*.header;
+};
+
+Emitter.global_var := proc(this: *mut Self, v: *X.Var) -> Result(EmitError, *str) {
+    name := try this.name(v*.name);
+    t := try this.ty(v*.ty);
+    if try this.shared_var(v) {
+        try this*.cur*.shared mut&.append(this*.a, Shared{ .name = v*.name, .func = false });
+        return try this.s(f"extern nox_c_{v*.name}: {t};");
+    }
+    if !v*.is_static {
+        // C code can see it: the C file beside defines it (Nox defines no
+        // data symbols); a constant is also known here, while compiling
+        this*.cur*.c_data = true;
+        if !(v*.cnst and v*.init != null) {
+            return try this.s(f"extern {name}: {t};");
+        }
+    }
+    val := try this.static_value(v);
+    if v*.cnst and v*.init != null {
+        return try this.s(f"{name}: {t} = {val};");
+    }
+    return try this.s(f"static {name}: {t} = {val};");
+};
+
+// ------------------------------------------------------------ module text
+
+Emitter.module_text := proc(this: *mut Self, m: *mut Module, sys_header: *str) -> Result(AllocError, *str) {
+    a := this*.a;
+    out: List(u8) = .{ };
+    try out mut&.extend(a, try this.s(f"// Translated from {m*.src} by `nox translate-c`.\n"));
+    if m*.left.elems.len > 0 {
+        try out mut&.extend(a, try this.s(f"// Left in C (in the .c file beside this one):\n"));
+        for f: in m*.left.elems {
+            try out mut&.extend(a, try this.s(f"//   {f**.name}: {f**.left_in_c? orelse ""&}\n"));
+        }
+    }
+    if m*.uses_std {
+        try out mut&.extend(a, try this.s(f"{this*.alias_std} := import(\"std.nox\");\n"));
+    }
+    if m*.uses_tc {
+        try out mut&.extend(a, try this.s(f"{this*.alias_tc} := {this*.alias_std}.c_translation;\n"));
+    }
+    if m*.uses_c {
+        try out mut&.extend(a, try this.s(f"{this*.alias_c} := import(\"c\");\n"));
+    }
+    try out mut&.extend(a, try this.s(f"using import(\"{sys_header}\");\n"));
+    for d: in m*.deps.elems {
+        try out mut&.extend(a, try this.s(f"using import(\"{d*}\");\n"));
+    }
+    try out mut&.append(a, '\n');
+    try out mut&.extend(a, "export {"&);
+    for e: in m*.exports.elems, k: in 0.. {
+        try out mut&.extend(a, try this.s(f"{", "& if k > 0 else " "&}{try this.name(e*)}"));
+    }
+    try out mut&.extend(a, " }\n\n"&);
+    if m*.extern_text.elems.len > 0 {
+        try out mut&.extend(a, m*.extern_text.elems);
+        try out mut&.append(a, '\n');
+    }
+    try out mut&.extend(a, m*.body.elems);
+    return out.elems;
+};

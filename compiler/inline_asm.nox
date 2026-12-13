@@ -1,0 +1,427 @@
+// Inline assembly: `builtin.assemble(text, inputs, Outputs, changes)`
+// inside a procedure (check_call.nox checks it, cgen_expr.nox writes the
+// C compiler's `asm` statement; the native backend leaves procedures
+// that have it to C for now). This file knows the registers a program
+// may name on each processor and turns the text into the C compiler's
+// form of it.
+//
+// The text is written as in an assembly file (AT&T syntax on x86): a
+// register is `%rax`, not C's `%%rax`. An operand the compiler places in a
+// register of its choice is named in the text as `%[name]`, and the C
+// compiler's text gets the name of the register of the operand's size
+// (`%eax` for a `u32` on x86).
+std := import("std.nox");
+using std.prelude;
+
+export { Register, Names, Operand, arch_of, supported, register, reserved, placeholders, c_template, free_bytes_ok, free_sizes, free_kind, float_kind, unsigned_name }
+
+// A register the text may name: `name` as written, `c_name` the C
+// compiler's name of the whole register (`al` and `eax` are both `rax`:
+// operands in one register share it), `bytes` its size. A float
+// register (`float`) holds an `f32` or an `f64` when `bytes` is 0, else
+// exactly that size (Arm's and AArch64's `s0` and `d0`).
+Register := struct { name: *str, c_name: *str, bytes: u8, float: bool = false };
+
+// The processor of a target (`x86_64` of `x86_64-linux`).
+arch_of := proc(target: *str) -> *str {
+    dash := target.index_of("-"&)? orelse return target;
+    return target[..dash];
+};
+
+// Whether inline assembly is available there (not WebAssembly).
+supported := proc(arch: *str) -> bool {
+    for name: in ["x86_64"&, "x86"&, "aarch64"&, "arm"&, "riscv32"&, "riscv64"&] {
+        if arch.eq(name) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// x86's general registers by size: 8, 4, 2 and 1 bytes.
+Family := struct { q: *str, d: *str, w: *str, b: *str };
+
+X86: [6]Family = [
+    .{ .q = "rax"&, .d = "eax"&, .w = "ax"&, .b = "al"& },
+    .{ .q = "rbx"&, .d = "ebx"&, .w = "bx"&, .b = "bl"& },
+    .{ .q = "rcx"&, .d = "ecx"&, .w = "cx"&, .b = "cl"& },
+    .{ .q = "rdx"&, .d = "edx"&, .w = "dx"&, .b = "dl"& },
+    .{ .q = "rsi"&, .d = "esi"&, .w = "si"&, .b = "sil"& },
+    .{ .q = "rdi"&, .d = "edi"&, .w = "di"&, .b = "dil"& },
+];
+
+// The number after `prefix` in `name` (`8` of `r8d` after "r", the rest
+// after it in `rest`), if it is one below `limit`.
+numbered := proc(name: *str, prefix: *str, limit: u32) -> ?u32 {
+    if !name.starts_with(prefix) or name.len == prefix.len {
+        return null;
+    }
+    digits := name[prefix.len..];
+    if digits.len > 1 and digits[0]* == '0' {
+        return null;                 // (`r08` isn't a name)
+    }
+    n := u32.parse(digits, 10).ok orelse return null;
+    return n if n < limit else null;
+};
+
+// The register `name` on `target`'s processor, or null if it has none of
+// that name (`reserved` says whether it is one the compiler keeps).
+register := proc(a: Allocator, target: *str, name: *str) -> Result(AllocError, ?Register) {
+    arch := arch_of(target);
+    if arch.eq("x86_64"&) or arch.eq("x86"&) {
+        wide := arch.eq("x86_64"&);
+        for f: in X86 {
+            c_name := f.q if wide else f.d;
+            if wide and name.eq(f.q) {
+                return Register{ .name = name, .c_name = c_name, .bytes = 8 };
+            }
+            if name.eq(f.d) {
+                return Register{ .name = name, .c_name = c_name, .bytes = 4 };
+            }
+            if name.eq(f.w) {
+                return Register{ .name = name, .c_name = c_name, .bytes = 2 };
+            }
+            if name.eq(f.b) and (wide or name.len == 2) {
+                return Register{ .name = name, .c_name = c_name, .bytes = 1 };
+            }
+        }
+        if wide {
+            // r8 to r15, and their halves: r8d, r8w, r8b
+            for k: u32 in 8..16 {
+                base := try f"r{k}".allocate(a);
+                if name.eq(base) {
+                    return Register{ .name = name, .c_name = base, .bytes = 8 };
+                }
+                if name.starts_with(base) and name.len == base.len + 1 {
+                    switch name[base.len]* {
+                        'd' do { return Register{ .name = name, .c_name = base, .bytes = 4 } }
+                        'w' do { return Register{ .name = name, .c_name = base, .bytes = 2 } }
+                        'b' do { return Register{ .name = name, .c_name = base, .bytes = 1 } }
+                        else { }
+                    }
+                }
+            }
+        }
+        if numbered(name, "xmm"&, 16 if wide else 8) != null {
+            return Register{ .name = name, .c_name = name, .bytes = 0, .float = true };
+        }
+        return null;
+    }
+    if arch.eq("aarch64"&) {
+        if numbered(name, "x"&, 31) != null {
+            return Register{ .name = name, .c_name = name, .bytes = 8 };
+        }
+        if numbered(name, "w"&, 31)? => n: {
+            return Register{ .name = name, .c_name = try f"x{n}".allocate(a), .bytes = 4 };
+        }
+        if name.eq("lr"&) {
+            return Register{ .name = name, .c_name = "x30"&, .bytes = 8 };
+        }
+        if numbered(name, "d"&, 32)? => n: {
+            return Register{ .name = name, .c_name = try f"v{n}".allocate(a), .bytes = 8, .float = true };
+        }
+        if numbered(name, "s"&, 32)? => n: {
+            return Register{ .name = name, .c_name = try f"v{n}".allocate(a), .bytes = 4, .float = true };
+        }
+        return null;
+    }
+    if arch.eq("arm"&) {
+        if numbered(name, "r"&, 16) != null {
+            return Register{ .name = name, .c_name = name, .bytes = 4 };
+        }
+        if name.eq("lr"&) or name.eq("ip"&) {
+            return Register{ .name = name, .c_name = name, .bytes = 4 };
+        }
+        if numbered(name, "s"&, 32) != null {
+            return Register{ .name = name, .c_name = name, .bytes = 4, .float = true };
+        }
+        if numbered(name, "d"&, 32) != null {
+            return Register{ .name = name, .c_name = name, .bytes = 8, .float = true };
+        }
+        return null;
+    }
+    if arch.eq("riscv32"&) or arch.eq("riscv64"&) {
+        size: u8 = 8 if arch.eq("riscv64"&) else 4;
+        // the integer registers by their ABI names (s0 is the frame pointer)
+        saved := numbered(name, "s"&, 12)? orelse 0;
+        if name.eq("ra"&) or numbered(name, "t"&, 7) != null or numbered(name, "a"&, 8) != null or saved > 0 {
+            return Register{ .name = name, .c_name = name, .bytes = size };
+        }
+        if numbered(name, "ft"&, 12) != null or numbered(name, "fa"&, 8) != null or numbered(name, "fs"&, 12) != null {
+            return Register{ .name = name, .c_name = name, .bytes = 0, .float = true };
+        }
+        return null;
+    }
+    return null;
+};
+
+// Why the register `name` can't be an operand or changed by the text on
+// `target` (the compiler keeps it: the stack pointer, the frame
+// pointer...), or null.
+reserved := proc(target: *str, name: *str) -> ?*str {
+    arch := arch_of(target);
+    if arch.eq("x86_64"&) or arch.eq("x86"&) {
+        for r: in ["rsp"&, "esp"&, "sp"&, "spl"&] {
+            if name.eq(r) {
+                return "the stack pointer"&;
+            }
+        }
+        for r: in ["rbp"&, "ebp"&, "bp"&, "bpl"&] {
+            if name.eq(r) {
+                return "the frame pointer, which debuggers and call stacks follow"&;
+            }
+        }
+        if name.eq("rip"&) or name.eq("eip"&) {
+            return "the instruction pointer"&;
+        }
+        return null;
+    }
+    if arch.eq("aarch64"&) {
+        if name.eq("sp"&) or name.eq("wsp"&) {
+            return "the stack pointer"&;
+        }
+        if name.eq("x29"&) or name.eq("w29"&) or name.eq("fp"&) {
+            return "the frame pointer, which debuggers and call stacks follow"&;
+        }
+        if name.eq("xzr"&) or name.eq("wzr"&) {
+            return "the zero register: write it in the text"&;
+        }
+        if (name.eq("x18"&) or name.eq("w18"&)) and (target.ends_with("-macos"&) or target.ends_with("-windows"&)) {
+            return "the platform register on this system"&;
+        }
+        return null;
+    }
+    if arch.eq("arm"&) {
+        if name.eq("sp"&) or name.eq("r13"&) {
+            return "the stack pointer"&;
+        }
+        if name.eq("pc"&) or name.eq("r15"&) {
+            return "the program counter"&;
+        }
+        if name.eq("r7"&) or name.eq("r11"&) or name.eq("fp"&) {
+            return "a frame pointer (r7 in Thumb code, r11 in Arm code): move a value through another register in the text"&;
+        }
+        if name.eq("r14"&) {
+            return "`lr`'s other name: write `lr`"&;
+        }
+        return null;
+    }
+    if arch.eq("riscv32"&) or arch.eq("riscv64"&) {
+        if name.eq("sp"&) {
+            return "the stack pointer"&;
+        }
+        if name.eq("s0"&) or name.eq("fp"&) {
+            return "the frame pointer, which debuggers and call stacks follow"&;
+        }
+        if name.eq("gp"&) or name.eq("tp"&) {
+            return "the global or thread pointer, which the program's code relies on"&;
+        }
+        if name.eq("zero"&) {
+            return "the zero register: write it in the text"&;
+        }
+        return null;
+    }
+    return null;
+};
+
+// Whether an operand of `bytes` bytes (not a float) can be in a register
+// the compiler picks on `arch`: on x86 any of 1, 2, 4 and 8 (4 at most
+// on 32-bit x86); elsewhere a whole register (32 or 64 bits on AArch64).
+free_bytes_ok := proc(arch: *str, bytes: u64) -> bool {
+    if arch.eq("x86_64"&) {
+        return bytes == 1 or bytes == 2 or bytes == 4 or bytes == 8;
+    }
+    if arch.eq("x86"&) {
+        return bytes == 1 or bytes == 2 or bytes == 4;
+    }
+    if arch.eq("aarch64"&) {
+        return bytes == 4 or bytes == 8;
+    }
+    if arch.eq("riscv64"&) {
+        return bytes == 8;
+    }
+    return bytes == 4;               // arm, riscv32
+};
+
+// The sizes `free_bytes_ok` takes on `arch`, for a message.
+free_sizes := proc(arch: *str) -> *str {
+    if arch.eq("x86_64"&) {
+        return "1, 2, 4 or 8 bytes"&;
+    }
+    if arch.eq("x86"&) {
+        return "1, 2 or 4 bytes"&;
+    }
+    if arch.eq("aarch64"&) {
+        return "4 or 8 bytes"&;
+    }
+    if arch.eq("riscv64"&) {
+        return "8 bytes"&;
+    }
+    return "4 bytes"&;
+};
+
+// The unsigned integer type of `bytes` bytes (1, 2, 4 or 8).
+unsigned_name := proc(bytes: u8) -> *str {
+    switch bytes {
+        1 do { return "u8"& }
+        2 do { return "u16"& }
+        4 do { return "u32"& }
+        else { return "u64"& }
+    }
+};
+
+// The C compiler's constraint for an operand in a register it picks: "r"
+// (on 32-bit x86, "q" for a byte: only a, b, c and d have one), or the
+// float letter (float_kind).
+free_kind := proc(arch: *str, bytes: u64, float: bool) -> *str {
+    if float {
+        return float_kind(arch, bytes)? orelse "r"&;
+    }
+    if arch.eq("x86"&) and bytes == 1 {
+        return "q"&;
+    }
+    return "r"&;
+};
+
+// The C compiler's constraint letter for a float operand of `bytes` on
+// `arch` ("x": SSE, "w": NEON or VFP doubles, "t": VFP singles, "f":
+// RISC-V), or null where floats aren't operands.
+float_kind := proc(arch: *str, bytes: u64) -> ?*str {
+    if arch.eq("x86_64"&) or arch.eq("x86"&) {
+        return "x"&;
+    }
+    if arch.eq("aarch64"&) {
+        return "w"&;
+    }
+    if arch.eq("arm"&) {
+        return "t"& if bytes == 4 else "w"&;
+    }
+    if arch.eq("riscv32"&) or arch.eq("riscv64"&) {
+        return "f"&;
+    }
+    return null;
+};
+
+// The names the text uses as `%[name]`, each once, in order; an error
+// message for a `%[` that doesn't name one.
+Names := union { ok: *[]*str, bad: *str };
+
+placeholders := proc(a: Allocator, text: *str) -> Result(AllocError, Names) {
+    found: List(*str) = .{ };
+    k: usize = 0;
+    while k + 1 < text.len {
+        if text[k]* != '%' {
+            k += 1;
+            continue;
+        }
+        if text[k + 1]* == '%' {
+            return .{ .bad = "the text is written as in an assembly file: `%eax`, not C's `%%eax`"& };
+        }
+        if text[k + 1]* != '[' {
+            // `%w[x]`: C's way of choosing the register's size, here the
+            // operand's type's (and `%eax`, `%hi(x)` are text)
+            m := k + 1;
+            while m < text.len and is_name_byte(text[m]*, true) {
+                m += 1;
+            }
+            if m > k + 1 and m < text.len and text[m]* == '[' {
+                return .{ .bad = "the register of `%[name]` has the size of the operand's type: give a value of the size wanted (`u32.truncate(x)` for a `w` register), and write `%[name]`"& };
+            }
+            k += 1;
+            continue;
+        }
+        start := k + 2;
+        end := start;
+        while end < text.len and is_name_byte(text[end]*, end == start) {
+            end += 1;
+        }
+        if end == start or end >= text.len or text[end]* != ']' {
+            return .{ .bad = "`%[` starts the name of an operand in a register the compiler picks: `%[name]`"& };
+        }
+        name := text[start..end];
+        seen := false;
+        for f: in found.elems {
+            seen = seen or f*.eq(name);
+        }
+        if !seen {
+            try found mut&.append(a, name);
+        }
+        k = end + 1;
+    }
+    return .{ .ok = found.elems };
+};
+
+is_name_byte := proc(c: u8, first: bool) -> bool {
+    if c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_' {
+        return true;
+    }
+    return !first and c >= '0' and c <= '9';
+};
+
+// An operand in a register the compiler picks, as the text names it
+// (`%[name]`): its size and whether it is a float.
+Operand := struct { name: *str, bytes: u64, float: bool };
+
+// The text as the C compiler's `asm` statement takes it: `%` doubled,
+// `%[name]` with the modifier that prints the register of the operand's
+// size (`%k[n]` for a `u32` on x86: `%eax`), and on x86 `{`, `|` and `}`
+// kept from meaning assembler dialects. Every `%[name]` is one of
+// `operands` (Checker.inline_assembly made sure).
+c_template := proc(a: Allocator, arch: *str, text: *str, operands: *[]Operand) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    x86 := arch.eq("x86_64"&) or arch.eq("x86"&);
+    k: usize = 0;
+    while k < text.len {
+        c := text[k]*;
+        if c == '%' and k + 1 < text.len and text[k + 1]* == '[' {
+            end := (text[k..].index_of("]"&)? orelse text.len - k) + k;
+            name := text[k + 2..end];
+            try out mut&.append(a, '%');
+            for op: in operands {
+                if op*.name.eq(name) {
+                    try out mut&.extend(a, modifier(arch, op*.bytes, op*.float));
+                }
+            }
+            try out mut&.extend(a, text[k + 1..end + 1]);
+            k = end + 1;
+            continue;
+        }
+        if c == '%' {
+            try out mut&.extend(a, "%%"&);
+        } else if x86 and (c == '{' or c == '|' or c == '}') {
+            try out mut&.append(a, '%');
+            try out mut&.append(a, c);
+        } else {
+            try out mut&.append(a, c);
+        }
+        k += 1;
+    }
+    return out.elems;
+};
+
+// The C compiler's modifier for an operand of `bytes` (a float or not):
+// x86 names a register by its size (`%b0` `%w0` `%k0` `%q0`), AArch64 too
+// (`%w0` `%x0`, `%s0` `%d0`), Arm's doubles are `%P0`.
+modifier := proc(arch: *str, bytes: u64, float: bool) -> *str {
+    if arch.eq("x86_64"&) or arch.eq("x86"&) {
+        if float {
+            return ""&;
+        }
+        switch bytes {
+            1 do { return "b"& }
+            2 do { return "w"& }
+            4 do { return "k"& }
+            else { return "q"& }
+        }
+    }
+    if arch.eq("aarch64"&) {
+        if float {
+            return "s"& if bytes == 4 else "d"&;
+        }
+        return "w"& if bytes == 4 else "x"&;
+    }
+    if arch.eq("arm"&) and float and bytes == 8 {
+        return "P"&;
+    }
+    return ""&;
+};

@@ -1,0 +1,1122 @@
+// The check of one file, as `nox check` and `nox lsp` do it (stage 0's
+// `check_errors`): its syntax errors (a line that doesn't parse is set
+// aside and the parse tried again, one error per line), the lint's
+// warnings, then the checker's errors and warnings, going on after an
+// error (a statement, a declaration or a procedure at a time) without
+// those that only follow from it.
+std := import("std.nox");
+using std.prelude;
+A := import("ast.nox");
+lexer := import("lexer.nox");
+parser := import("parser.nox");
+lint := import("lint.nox");
+modules := import("modules.nox");
+cache := import("cache.nox");
+decls_mod := import("decls.nox");
+types := import("types.nox");
+check := import("check.nox");
+purple := import("purple.nox");
+orders := import("orders.nox");
+target := import("target.nox");
+grammar := import("grammar.nox");
+
+export {
+    Shown,
+    Options,
+    Checked,
+    check_text,
+}
+
+// How to check: for which target, and with which C compiler for C headers.
+Options := struct {
+    target: target.Target,
+    cc: ?*[]*str = null,
+    names: ?*mut List(check.NameNote) = null,   // editors: what each name of the file is
+    mode: *str = "debug"&,                     // `builtin.mode` (that of the build that follows)
+    is_test: bool = false,                     // `builtin.is_test()`
+    is_fuzz: bool = false,                     // `builtin.is_fuzz()`
+};
+
+// What a check found. `invalid_utf8`: the file isn't UTF-8 (nothing else
+// is checked); `checker` null: a file it imports failed to load.
+Checked := struct {
+    errors: *mut []Shown,
+    warnings: *mut []Shown,
+    program: *mut modules.Program,
+    checker: ?*mut check.Checker = null,
+    invalid_utf8: ?Shown = null,
+};
+
+Held := struct { table: types.Types };
+
+// Checks `original`, the text of the file at `path`. The errors and the
+// warnings come by place.
+check_text := proc(a: Allocator, o: Options, path: *str, original: *str) -> Result(Error, Checked) {
+    found := try check_found(a, o, path, original);
+    if found.checker != null and !found.program*.types*.target.libc and !o.target.name.ends_with("-freestanding"&) and try uses_c(found.program) {
+        // a file reached by a computed import (`import("snd.nox" if
+        // desktop else "web.nox")`) uses C: the choice made before it was
+        // loaded is wrong, and what read it must be checked again
+        again := o;
+        again.target.libc = true;
+        found = try check_found(a, again, path, original);
+    }
+    found.errors = try in_order(a, found.errors, true);
+    found.warnings = try in_order(a, found.warnings, false);
+    return found;
+};
+
+// Whether the program's own files (its root, and the files it imports
+// that aren't the library's) use C: an `import("x.h")`, or an `extern`
+// declaration without a value (a C function or variable). Where std can do
+// without the C library (Linux on x86-64), a program that doesn't is built
+// without it.
+uses_c := proc(program: *modules.Program) -> Result(AllocError, bool) {
+    found := false;
+    for m: in program*.modules.elems, k: usize in 0.. {
+        if m**.header != null or (k > 0 and in_library(program, m**.path)) {
+            continue;
+        }
+        try lint.nodes(*[]A.Node, m**.tree, proc(n:) -> {
+            if n.kind.decl => d: and d*.is_extern and d*.value == null {
+                found = true;
+            }
+            if n.kind.call => c: and modules.import_path(c)? => path: and path.ends_with(".h"&) {
+                found = true;
+            }
+            return !found;
+        });
+        if found {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Whether `path` is a file of the library (lib/).
+in_library := proc(program: *modules.Program, path: *str) -> bool {
+    for dir: in program*.lib_dirs {
+        if path.len > dir*.len and path.starts_with(dir*) and (path[dir*.len]* == '/' or path[dir*.len]* == '\\') {
+            return true;
+        }
+    }
+    return false;
+};
+
+// By place (file, line, column); `once`: an error found again at the same
+// place (a failed constant fails again where it's used) is kept once.
+in_order := proc(a: Allocator, list: *mut []Shown, once: bool) -> Result(AllocError, *mut []Shown) {
+    by_place := proc(x: *Shown, y: *Shown) -> bool {
+        if !x*.file.eq(y*.file) {
+            return x*.file.order(y*.file) == .less;
+        }
+        return x*.pos.line < y*.pos.line or x*.pos.line == y*.pos.line and x*.pos.col < y*.pos.col;
+    };
+    try std.sort.stable_sort_by(a, list, proc(x:, y:) -> {
+        return by_place(x&, y&);
+    });
+    if !once {
+        return list;
+    }
+    out: List(Shown) = .{ };
+    for e: in list, k: usize in 0.. {
+        if k > 0 and e*.file.eq(list[k - 1]*.file) and e*.pos == list[k - 1]*.pos and e*.text.eq(list[k - 1]*.text) {
+            continue;
+        }
+        try out mut&.append(a, e*);
+    }
+    return out.elems;
+};
+
+check_found := proc(a: Allocator, o: Options, path: *str, original: *str) -> Result(Error, Checked) {
+    errors: List(Shown) = .{ };
+    warns: List(Shown) = .{ };
+    held := try a.create(Held);          // (`create(types.Types)` would read `Types.size` as its `T.size`)
+    held* = Held{ .table = try types.Types.new(a, o.target) };
+    table := held*.table mut&;
+    program := try a.create(modules.Program);
+    program* = modules.Program{ .a = a, .types = table, .lib_dirs = try modules.lib_dirs(a), .cc = o.cc, .cache = try cache.open(a) };
+    program*.as_builtin = modules.same_path(try std.path.normalize(a, path), "lib/builtin.nox"&);
+    if (try syntax_error(a, original))? => e: and e.text.eq("invalid UTF-8"&) {
+        return Checked{ .errors = errors.elems, .warnings = warns.elems, .program = program, .invalid_utf8 = e };
+    }
+    // the syntax errors: each line that doesn't parse is set aside
+    repaired := try repair(a, original, path, errors mut&);
+    switch program.load_text(path, repaired.source) {
+        .ok do { }
+        .err => e: do {
+            switch e {
+                .alloc => failure: do { return Error{ .alloc = failure } }
+                .failed => dg: do {
+                    notes: List(*str) = .{ };
+                    if (try dg&.note(a))? => note: {
+                        try notes mut&.append(a, note);
+                    }
+                    try errors mut&.append(a, .{ .file = path, .pos = dg.pos, .severity = "error"&, .text = try f"{dg&.message()}".allocate(a), .notes = notes.elems });
+                    return Checked{ .errors = errors.elems, .warnings = warns.elems, .program = program };
+                }
+            }
+        }
+    }
+    if !table*.target.libc and !table*.target.name.ends_with("-freestanding"&) and try uses_c(program) {
+        table*.target.libc = true;      // (`builtin.target.libc`, before anything reads it)
+    }
+    // the lint, on every file loaded (as stage 0)
+    for m: in program*.modules.elems {
+        if m**.header != null {
+            continue;
+        }
+        for w: in try lint.lint(a, m**.tree) {
+            if w*.problem.unused_import => name: {
+                if (try import_failure(a, program, m*, name))? => dg: {
+                    notes: List(*str) = .{ };
+                    if (try dg&.note(a))? => note: {
+                        try notes mut&.append(a, note);
+                    }
+                    try errors mut&.append(a, .{ .file = dg.file? orelse m**.path, .pos = dg.pos, .severity = "error"&, .text = try f"{dg&.message()}".allocate(a), .notes = notes.elems });
+                    continue;
+                }
+                if try brings_methods(a, program, m*, name) {
+                    continue;
+                }
+            }
+            notes := try a.alloc(*str, 1);
+            notes[0]* = w.note();
+            try warns mut&.append(a, .{ .file = m**.path, .pos = w*.pos, .severity = "warning"&, .text = try f"{w.message()}".allocate(a), .notes = notes });
+        }
+    }
+    // `with T: type { T.kind == .int; ... }`: a guard is a call, `require(...)`
+    for m: in program*.modules.elems {
+        if m**.header == null {
+            try bare_guards(a, m*, m**.tree, false, warns mut&);
+        }
+    }
+    d := try a.create(decls_mod.Decls);
+    d* = decls_mod.Decls{ .program = program };
+    home := program*.modules.elems[0]*;
+    c := try a.create(check.Checker);
+    c* = check.Checker.new(a, d);
+    c*.recover = true;
+    c*.keep_bodies = true;               // `nox audit` and the Stream lint (purple.nox) read them
+    c*.names = o.names;
+    c*.mode = o.mode;
+    c*.is_test = o.is_test;
+    c*.is_fuzz = o.is_fuzz;
+    d*.runner = c.runner();
+    // the program's own files (not the library's), each declaration
+    k: usize = 0;
+    while k < program*.modules.elems.len {
+        m := program*.modules.elems[k]*;
+        k += 1;
+        if m*.header != null or m != home and modules.in_lib(m*.path) != null {
+            continue;
+        }
+        try check_module(a, c, table, m);
+    }
+    // the instances of generic procedures they made, wherever declared
+    while c*.checked_instances < c*.to_check.elems.len {
+        inst := c*.to_check.elems[c*.checked_instances]*;
+        c*.checked_instances += 1;
+        try checked_apart(a, c, inst*.def);
+    }
+    try held_errors(a, c, program);
+    // hand-written `extern` procedures against the C headers loaded
+    if c.check_externs().err => e: {
+        try keep(c, e, path);
+    }
+    // globals whose values only the running program would know: no code
+    // runs before `main` (the backend says it too)
+    with it := c*.globals&.iterator() while it mut&.next()? => entry: {
+        g := entry.value*;
+        if g*.is_extern or g*.init == null {
+            continue;
+        }
+        if (c.known_global(g)).ok => known: and !known {
+            file := path;
+            if g*.sym? => sym: and decls_mod.scope_module(sym*.scope)? => m: {
+                file = m*.path;
+            }
+            said := false;           // (`start := clock();` says why already)
+            for e: in c*.errors.elems {
+                if e*.file? => f: {
+                    said = said or f.eq(file) and e*.pos.line == g*.pos.line;
+                }
+            }
+            if said {
+                continue;
+            }
+            try c*.errors mut&.append(a, .{ .problem = .{ .text = try check.unknown_global(a, g) }, .pos = g*.pos, .file = file });
+        }
+    }
+    // code taking a Stream that blocks the thread (purple.nox)
+    try purple.lint(a, c, home);
+    // a store, then a load of another variable, mirrored elsewhere (orders.nox)
+    try orders.lint(a, c, home);
+    for e: in c*.errors.elems {
+        x := try shown(a, e, "error"&, path);
+        if repaired.dropped.len > 0 and x.file.eq(path) and x.text.starts_with("use of undeclared identifier '"&) {
+            // a name declared on a line set aside
+            name := x.text["use of undeclared identifier '".len..x.text.len - 1];
+            follows := false;
+            for line: in repaired.dropped {
+                follows = follows or has_word(line*, name);
+            }
+            if follows {
+                continue;
+            }
+        }
+        try errors mut&.append(a, x);
+    }
+    for g: in c*.gaps.elems {
+        // where the checker stopped: a construct the compiler doesn't handle yet
+        try errors mut&.append(a, .{ .file = g*.file, .pos = g*.pos, .severity = "error"&, .text = "not supported yet"&, .notes = []& });
+    }
+    try c.discarded_warnings();
+    for w: in c*.warnings.elems {
+        try warns mut&.append(a, try shown(a, w, "warning"&, path));
+    }
+    // no warning on the line of a statement that failed
+    kept: List(Shown) = .{ };
+    for w: in warns.elems {
+        quiet := false;
+        for g: in c*.failed_lines.elems {
+            quiet = quiet or g*.file.eq(w*.file) and g*.pos.line == w*.pos.line;
+        }
+        if !quiet {
+            try kept mut&.append(a, w*);
+        }
+    }
+    return Checked{ .errors = errors.elems, .warnings = kept.elems, .program = program, .checker = c };
+};
+
+// `import(...)`.
+is_import := proc(n: A.Node) -> bool {
+    if n.kind.call => c: and c*.func.kind.name => f: {
+        return f.name.eq("import"&);
+    }
+    return false;
+};
+
+// What `nox check` shows: an error or a warning, where, and its notes.
+Shown := struct { file: *str, pos: A.Pos, severity: *str, text: *str, notes: *[]*str };
+
+shown := proc(a: Allocator, d: *decls_mod.Diagnostic, severity: *str, path: *str) -> Result(Error, Shown) {
+    notes: List(*str) = .{ };
+    if d.note()? => note: {
+        try notes mut&.append(a, note);
+    }
+    if d*.notes? => more: {
+        try notes mut&.extend(a, more);
+    }
+    return Shown{ .file = d*.file? orelse path, .pos = d*.pos, .severity = severity, .text = try f"{d.message()}".allocate(a), .notes = notes.elems };
+};
+
+// The globals, constants and procedures a module declares.
+check_module := proc(a: Allocator, c: *mut check.Checker, table: *mut types.Types, m: *mut modules.Module) -> Result(Error) {
+    d := c*.d;
+    c*.home = m;
+    for s: in m*.tree {
+        decl := s*.kind.decl orelse continue;
+        try declaration(a, c, table, m, decl, s*.pos);
+    }
+    for s: in m*.tree {
+        decl := s*.kind.decl orelse continue;
+        value := decl*.value? orelse continue;
+        if value.kind == .proc_lit or value.kind == .@"undefined" or is_import(value) {
+            continue;
+        }
+        n := decl*.target.kind.name orelse continue;
+        sym := m*.scope*.syms&.get(n.name)? orelse continue;
+        constant := false;
+        switch d.resolve(sym) {
+            .ok do { constant = true }
+            .err => e: do {
+                if e.alloc => failure: {
+                    return Error{ .alloc = failure };
+                }
+                if e.failed => _ and lexer.reserved_name(n.name) {
+                    try keep(c, e, m*.path);       // `i32 := S.i32;`: checking it as a global only says "not supported"
+                    continue;
+                }
+            }
+        }
+        switch (c.check_constant(sym) if constant else c.check_global(sym)) {
+            .ok do { }
+            .err => e: do { try keep(c, e, m*.path) }
+        }
+    }
+    // top-level statements, run while compiling
+    for r: in d*.program*.runs.elems {
+        if r*.scope != m*.scope {
+            continue;
+        }
+        switch c.check_run(r*.expr, r*.scope) {
+            .ok do { r*.done = true }
+            .err => e: do { try keep(c, e, m*.path) }
+        }
+    }
+    for s: in m*.tree {
+        decl := s*.kind.decl orelse continue;
+        value := decl*.value? orelse continue;
+        if value.kind != .proc_lit {
+            continue;
+        }
+        v: decls_mod.Value = undefined;
+        if decl*.target.kind.name => n: {
+            sym := m*.scope*.syms&.get(n.name)? orelse continue;
+            switch d.resolve(sym) {
+                .ok => found_value: do { v = found_value }
+                .err => e: do {
+                    try keep(c, e, m*.path);
+                    continue;
+                }
+            }
+        } else {
+            // methods attached to builtin types are checked where called
+            if decl*.target.kind.member*.target.kind.name => owner: {
+                if (try table.builtin(owner.name)) != null {
+                    continue;
+                }
+            }
+            if clashes(c, m, decl) {
+                continue;                       // (`declaration` said so)
+            }
+            switch d.eval_value(decl*.target, m*.scope) {
+                .ok => found_value: do { v = found_value }
+                .err => e: do {
+                    try keep(c, e, m*.path);
+                    continue;
+                }
+            }
+        }
+        def := v.@"proc" orelse continue;
+        if def*.lit != value.kind.proc_lit or check.runs_at_compile_time(def) {
+            continue;
+        }
+        switch c.generic_mask(def) {
+            .ok => mask: do {
+                if mask != null {
+                    continue;
+                }
+            }
+            .err => e: do {
+                try keep(c, e, m*.path);
+                continue;
+            }
+        }
+        try c*.own_procs mut&.append(a, def);
+        try checked_apart(a, c, def);
+    }
+    return .ok;
+};
+
+// check_body, and what it found kept apart (held_errors).
+checked_apart := proc(a: Allocator, c: *mut check.Checker, def: *mut decls_mod.ProcDef) -> Result(Error) {
+    span := check.Span{ .def = def, .errors = c*.errors.elems.len, .errors_end = 0, .warnings = c*.warnings.elems.len, .warnings_end = 0 };
+    try check_body(a, c, def);
+    span.errors_end = c*.errors.elems.len;
+    span.warnings_end = c*.warnings.elems.len;
+    try c*.spans mut&.append(a, span);
+    return .ok;
+};
+
+// `T.size := ...`: a declaration attached to a type that has that member.
+clashes := proc(c: *mut check.Checker, m: *mut modules.Module, decl: *A.Decl) -> bool {
+    mb := decl*.target.kind.member orelse return false;
+    attached := mb*.name.name orelse return false;
+    if mb*.quoted {
+        return false;
+    }
+    t := c*.d.eval_type(mb*.target, m*.scope).ok orelse return false;
+    return decls_mod.type_member_named(t, attached) or decls_mod.value_member_named(t, attached);
+};
+
+check_body := proc(a: Allocator, c: *mut check.Checker, def: *mut decls_mod.ProcDef) -> Result(Error) {
+    _ = a;
+    switch c.check(def) {
+        .ok do { }
+        .err => e: do {
+            path := "?"&;
+            if decls_mod.scope_module(def*.scope)? => m: {
+                path = m*.path;
+            }
+            try keep(c, e, path);
+        }
+    }
+    return .ok;
+};
+
+// What procedures only reached from branches pruned while compiling
+// (`if windows { ... } else { return linux_only(); }`) found, dropped:
+// those are never compiled for this target, like the branch, so neither
+// their errors (a `compile_error`, a Linux system call on Windows) nor
+// their warnings count. "Used" is told on the safe side: a procedure is
+// used when anything outside the pruned branches may use it (its name in
+// a used procedure's body or at the top level of the program's files, a
+// reference the checks found), so an error is dropped only where the
+// procedure is named in pruned code and nowhere else. Methods are always
+// checked: the library calls some by their names alone (`format` for
+// `{x}`). A procedure that nothing names at all is still checked.
+held_errors := proc(a: Allocator, c: *mut check.Checker, program: *modules.Program) -> Result(Error) {
+    if c*.pruned_names&.count() == 0 {
+        return .ok;
+    }
+    // the candidates: the program's procedures that pruned code names,
+    // and those their bodies name in turn, by name or by reference
+    candidates: std.HashSet(*decls_mod.ProcDef) = .{ };
+    named: lint.Names = .{ };
+    grew := true;
+    while grew {
+        grew = false;
+        for def: in c*.own_procs.elems {
+            name := def**.name;
+            if plain(def*) and !candidates&.contains(def*) and (c*.pruned_names&.contains(name) or named&.contains(name)) {
+                _ = try candidates mut&.insert(a, def*);
+                try body_names(a, def*, named mut&);
+                grew = true;
+            }
+        }
+        for r: in c*.refs.elems {
+            from := r*.from? orelse continue;
+            to := r*.to? orelse continue;
+            if candidates&.contains(from) and !candidates&.contains(to) and plain(to) {
+                _ = try candidates mut&.insert(a, to);
+                try body_names(a, to, named mut&);
+                grew = true;
+            }
+        }
+    }
+    // used: the other procedures, `main` and the tests, then whatever the
+    // names and references of used code reach
+    used: std.HashSet(*decls_mod.ProcDef) = .{ };
+    order: List(*decls_mod.ProcDef) = .{ };
+    for def: in c*.own_procs.elems {
+        name := last_name(def**.name);
+        if !candidates&.contains(def*) or name.eq("main"&) or name.starts_with("test"&) {
+            _ = try used mut&.insert(a, def*);
+            try order mut&.append(a, def*);
+        }
+    }
+    live: lint.Names = .{ };
+    try top_level_names(a, program, live mut&);
+    walked: usize = 0;
+    more := true;
+    while more {
+        more = false;
+        while walked < order.elems.len {
+            try live_names(a, c, order.elems[walked]*, live mut&);
+            walked += 1;
+        }
+        for sp: in c*.spans.elems { // the program's procedures and instances
+            if !used&.contains(sp*.def) and live&.contains(last_name(sp*.def*.name)) {
+                _ = try used mut&.insert(a, sp*.def);
+                try order mut&.append(a, sp*.def);
+                more = true;
+            }
+        }
+        for r: in c*.refs.elems {
+            to := r*.to? orelse continue;
+            if used&.contains(to) {
+                continue;
+            }
+            if r*.from? => from: and !used&.contains(from) {
+                continue;
+            }
+            _ = try used mut&.insert(a, to);
+            try order mut&.append(a, to);
+            more = true;
+        }
+    }
+    // dropped: candidates not used, and instances that only unused code
+    // refers to (one nothing refers to is kept)
+    dropped: std.HashSet(*decls_mod.ProcDef) = .{ };
+    for sp: in c*.spans.elems {
+        def := sp*.def;
+        if used&.contains(def) or !plain(def) {
+            continue;
+        }
+        if candidates&.contains(def) or only_unused_refer(c, def, used&) {
+            _ = try dropped mut&.insert(a, def);
+        }
+    }
+    // a `compile_error` also in a method that pruned code names and no
+    // used code names or refers to (`Box.fails` in a pruned branch)
+    gives_up: std.HashSet(*decls_mod.ProcDef) = .{ };
+    for f: in c*.compile_errors.elems {
+        from := f*.from? orelse continue;
+        if dropped&.contains(from) {
+            _ = try gives_up mut&.insert(a, from);
+        } else if !plain(from) and c*.pruned_names&.contains(from*.name) and !live&.contains(from*.name) and !referred_by(c, from, used&) {
+            _ = try gives_up mut&.insert(a, from);
+        }
+    }
+    // what the check of a dropped procedure found in its own lines
+    unreached: List(Extent) = .{ };
+    for sp: in c*.spans.elems {
+        if !dropped&.contains(sp*.def) {
+            continue;
+        }
+        if (try extent(a, program, sp*.def))? => x: {
+            try unreached mut&.append(a, x);
+        }
+    }
+    if unreached.elems.len > 0 {
+        c*.errors = try outside(a, c*.errors.elems, c*.spans.elems, unreached.elems, true);
+        c*.warnings = try outside(a, c*.warnings.elems, c*.spans.elems, unreached.elems, false);
+    }
+    kept: List(decls_mod.Diagnostic) = .{ };
+    for e: in c*.errors.elems {
+        gone := false;
+        for f: in c*.compile_errors.elems {
+            from := f*.from? orelse continue;
+            if f*.pos.line == e*.pos.line and f*.pos.col == e*.pos.col and gives_up&.contains(from) {
+                file := e*.file? orelse ""&;
+                if decls_mod.scope_module(from*.scope)? => m: {
+                    gone = gone or e*.file == null or m*.path.eq(file);
+                }
+            }
+        }
+        if !gone {
+            try kept mut&.append(a, e*);
+        }
+    }
+    c*.errors = kept;
+    return .ok;
+};
+
+// A procedure, not a method (one declared where `Self` is a type:
+// `Checker.method`, a `with` block's `List(T).append`).
+plain := proc(def: *decls_mod.ProcDef) -> bool {
+    return def*.scope.get_self_type() == null;
+};
+
+// `Checker.method` -> `method`.
+last_name := proc(name: *str) -> *str {
+    if name.last_index_of_scalar('.')? => dot: {
+        return name[dot + 1..];
+    }
+    return name;
+};
+
+// Whether used code (or code outside procedures) refers to `def`.
+referred_by := proc(c: *check.Checker, def: *decls_mod.ProcDef, used: *std.HashSet(*decls_mod.ProcDef)) -> bool {
+    for r: in c*.refs.elems {
+        if r*.to == def and (r*.from == null or used.contains(r*.from?)) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Whether code refers to `def` (Checker.refs), and only code that isn't used.
+only_unused_refer := proc(c: *check.Checker, def: *decls_mod.ProcDef, used: *std.HashSet(*decls_mod.ProcDef)) -> bool {
+    some := false;
+    for r: in c*.refs.elems {
+        if r*.to != def {
+            continue;
+        }
+        from := r*.from? orelse return false;
+        if used.contains(from) {
+            return false;
+        }
+        some = true;
+    }
+    return some;
+};
+
+// The names a procedure of the program's own files mentions outside the
+// branches its checks pruned (Checker.pruned_at), plain or after a dot:
+// what it may use. (The library's procedures reach the program's through
+// the references their checks found: `println` calling a `format`.)
+live_names := proc(a: Allocator, c: *check.Checker, def: *decls_mod.ProcDef, out: *mut lint.Names) -> Result(AllocError) {
+    body := def*.lit*.body? orelse return .ok;
+    m := decls_mod.scope_module(def*.scope)? orelse return .ok;
+    if m*.header != null or modules.in_lib(m*.path) != null {
+        return .ok;
+    }
+    path := m*.path;
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        if n.kind.block => _ or n.kind.@"if" => _ {
+            key := try f"{path}:{n.pos.line}:{n.pos.col}".allocate(a);
+            if c*.pruned_at&.contains(key) and !c*.taken_at&.contains(key) {
+                return false;
+            }
+        }
+        if n.kind.name => name: {
+            _ = try out.insert(a, name.name);
+        } else if n.kind.member => m: and m*.name.name => name: {
+            _ = try out.insert(a, name);
+        }
+        return true;
+    });
+    return .ok;
+};
+
+// The names the top level of the program's own files mentions outside
+// the procedures it declares (globals' values, `export { ... }`,
+// `options`, guards).
+top_level_names := proc(a: Allocator, program: *modules.Program, out: *mut lint.Names) -> Result(AllocError) {
+    home := program*.modules.elems[0]*;
+    for m: in program*.modules.elems {
+        if m**.header != null or m* != home and modules.in_lib(m**.path) != null {
+            continue;
+        }
+        for s: in m**.tree {
+            try lint.nodes(A.Node, s*, proc(n:) -> {
+                if n.kind.decl => decl: and decl*.value? => value: and value.kind == .proc_lit {
+                    return false;            // a procedure (in a `with` block too): its own body
+                }
+                if n.kind.name => name: {
+                    _ = try out.insert(a, name.name);
+                } else if n.kind.member => mb: and mb*.name.name => name: {
+                    _ = try out.insert(a, name);
+                }
+                return true;
+            });
+        }
+    }
+    return .ok;
+};
+
+// The names a procedure's body mentions, plain (`f()`) or after a dot
+// (`x.f()`), as check_stmt's pruned_names takes them from a branch.
+body_names := proc(a: Allocator, def: *decls_mod.ProcDef, out: *mut lint.Names) -> Result(AllocError) {
+    body := def*.lit*.body? orelse return .ok;
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        if n.kind.name => name: {
+            _ = try out.insert(a, name.name);
+        } else if n.kind.member => m: and m*.name.name => name: {
+            _ = try out.insert(a, name);
+        }
+        return true;
+    });
+    return .ok;
+};
+
+// Where a procedure is written: its file, and its lines (up to the next
+// declaration of the file's top level).
+Extent := struct { def: *decls_mod.ProcDef, file: *str, first: u32, last: u32 };
+
+extent := proc(a: Allocator, program: *modules.Program, def: *decls_mod.ProcDef) -> Result(AllocError, ?Extent) {
+    _ = a;
+    m := decls_mod.scope_module(def*.scope)? orelse return null;
+    first := def*.pos.line;
+    last := u32.max;
+    for s: in m*.tree {
+        if s*.pos.line > first and s*.pos.line - 1 < last {
+            last = s*.pos.line - 1;
+        }
+    }
+    _ = program;
+    return Extent{ .def = def, .file = m*.path, .first = first, .last = last };
+};
+
+// The diagnostics of `list` but those the check of an unreached procedure
+// (`spans`) found in its own lines.
+outside := proc(a: Allocator, list: *[]decls_mod.Diagnostic, spans: *[]check.Span, unreached: *[]Extent, errors: bool) -> Result(AllocError, List(decls_mod.Diagnostic)) {
+    out: List(decls_mod.Diagnostic) = .{ };
+    for d: in list, k: usize in 0.. {
+        dropped := false;
+        for sp: in spans {
+            from := sp*.errors if errors else sp*.warnings;
+            to := sp*.errors_end if errors else sp*.warnings_end;
+            if k < from or k >= to {
+                continue;
+            }
+            for x: in unreached {
+                if x*.def == sp*.def and d*.pos.line >= x*.first and d*.pos.line <= x*.last and (d*.file == null or d*.file?.eq(x*.file)) {
+                    dropped = true;
+                }
+            }
+        }
+        if !dropped {
+            try out mut&.append(a, d*);
+        }
+    }
+    return out;
+};
+
+// An error that ended a declaration's check: kept, the next one is checked.
+keep := proc(c: *mut check.Checker, e: check.CheckError, path: *str) -> Result(Error) {
+    switch e {
+        .alloc => failure: do { return Error{ .alloc = failure } }
+        .unsupported, .elsewhere => at: do { try c*.gaps mut&.append(c*.a, .{ .file = path, .pos = c*.failed_at? orelse at }) }
+        .cascade do { }
+        .failed => dg: do {
+            kept := dg;
+            if kept.file == null {
+                kept.file = path;
+            }
+            try c*.errors mut&.append(c*.a, kept);
+        }
+        .load => l: do {
+            if l.failed => dg: {
+                notes: List(*str) = .{ };
+                if (try dg&.note(c*.a))? => note: {
+                    try notes mut&.append(c*.a, note);
+                }
+                try c*.errors mut&.append(c*.a, .{ .problem = .{ .text = try f"{dg&.message()}".allocate(c*.a) }, .pos = dg.pos, .file = dg.file? orelse path, .notes = notes.elems });
+            }
+        }
+    }
+    return .ok;
+};
+
+// Why an import failed to load (a syntax error in the file): an import
+// that no name uses is never evaluated, so the error would otherwise show
+// only as "unused import" (and, for a file that adds methods, as the
+// methods missing where they are called).
+import_failure := proc(a: Allocator, program: *mut modules.Program, m: *mut modules.Module, name: *str) -> Result(Error, ?modules.Diagnostic) {
+    sym := m*.scope*.syms&.get(name)? orelse return null;
+    if sym*.kind.lazy => cd: and cd*.value? => v: and v.kind.call => call: and call*.args.len != 1 {
+        return null; // reported as `'import' takes 1 argument`
+    }
+    d := decls_mod.Decls{ .program = program };
+    switch d mut&.resolve(sym) {
+        .ok do { return null }
+        .err => e: do {
+            switch e {
+                .alloc => failure: do { return Error{ .alloc = failure } }
+                .load => l: do {
+                    if l.failed => dg: {
+                        return dg;
+                    }
+                    if l.alloc => failure: {
+                        return Error{ .alloc = failure };
+                    }
+                }
+                else { }
+            }
+        }
+    }
+    return null;
+};
+
+// An import that no name uses can still bring methods: a module with
+// `with` blocks gives methods to types it doesn't own (`mem :=
+// import("mem.nox");` for `text.starts_with(p)`), and so does one
+// attaching them to a type it imports (`S := a.S; S.two := ...`); stage 0
+// counts it as a use when the file calls a method of that name.
+brings_methods := proc(a: Allocator, program: *mut modules.Program, m: *mut modules.Module, name: *str) -> Result(Error, bool) {
+    sym := m*.scope*.syms&.get(name)? orelse return false;
+    d := decls_mod.Decls{ .program = program };
+    target: *mut modules.Module = undefined;
+    switch d mut&.resolve(sym) {
+        .ok => v: do { target = v.module orelse return false }
+        .err do { return false }
+    }
+    calls: lint.Names = .{ };
+    try lint.nodes(*[]A.Node, m*.tree, proc(n:) -> {
+        if n.kind.call => c: and c*.func.kind.member => mb: and mb*.name.name => called: {
+            _ = try calls mut&.insert(a, called);
+        }
+        return true;
+    });
+    // `S.two := ...` with `S := a.S`: methods for a type of another module
+    aliases: lint.Names = .{ };
+    for st: in target*.tree {
+        if st*.kind.decl => d: and d*.target.kind.name => n: and d*.value? => v: and (v.kind == .member or v.kind == .name) {
+            _ = try aliases mut&.insert(a, n.name);
+        }
+    }
+    for st: in target*.tree {
+        if st*.kind.decl => d: and d*.target.kind.member => mb: and mb*.target.kind.name => owner: and mb*.name.name => attached: {
+            if aliases&.contains(owner.name) and calls&.contains(attached) {
+                return true;
+            }
+        }
+    }
+    entries := program*.generic_methods&.iterator();
+    while entries mut&.next()? => e: {
+        if !calls&.contains(e.key*) {
+            continue;
+        }
+        for g: in e.value**.elems {
+            if decls_mod.scope_module(g*.scope) == target {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+bare_guards := proc(a: Allocator, m: *modules.Module, stmts: *[]A.Node, generic: bool, out: *mut List(Shown)) -> Result(Error) {
+    for s: in stmts {
+        if s*.kind.@"with" => w: and w*.body.kind.block => b: {
+            try bare_guards(a, m, b*.stmts, true, out);
+        } else if generic and s*.kind.expr_stmt => e: and !(e*.expr.kind.call => _) {
+            notes := try a.alloc(*str, 1);
+            notes[0]* = "`require(ok)` stops compilation when `ok` is false; a value on its own is just discarded"&;
+            text := try check.text_of(m*.source, e*.expr);
+            try out.append(a, .{ .file = m*.path, .pos = s*.pos, .severity = "warning"&, .text = try f"this expression does nothing: did you mean `require({text})`?".allocate(a), .notes = notes });
+        }
+    }
+    return .ok;
+};
+
+// What stage 0 checks of a top-level declaration before its value.
+extern_note: [1]*str = ["`extern name: T;` declares a C function or variable defined elsewhere"&];
+
+declaration := proc(a: Allocator, c: *mut check.Checker, table: *mut types.Types, m: *mut modules.Module, decl: *A.Decl, pos: A.Pos) -> Result(Error) {
+    if modules.same_path(m*.path, "lib/builtin.nox"&) {
+        return .ok;                                   // the compiler provides what it doesn't define
+    }
+    fail := proc(text: *str, notes: *[]*str) -> Result(Error) {
+        try c*.errors mut&.append(a, .{ .problem = .{ .text = text }, .pos = pos, .notes = notes, .file = m*.path });
+        return .ok;
+    };
+    if decl*.target.kind.member => mb: and mb*.target.kind.name => owner: and mb*.name.name => attached: {
+        // `T.name := ...`
+        attachable := true;
+        switch c*.d.eval_value(mb*.target, m*.scope) {
+            .ok => v: do { attachable = v.type_value => _ or v == .namespace or v == .module or v == .c_module }
+            .err => e: do { attachable = e != .elsewhere }
+        }
+        if !attachable {
+            return fail(try f"cannot attach '{attached}' to a value of this kind".allocate(a), []&);
+        }
+        t := c*.d.eval_type(mb*.target, m*.scope).ok orelse return .ok;
+        if !mb*.quoted and decls_mod.clashes(t, attached, decl) {
+            // `T.size`: declared again
+            e := try decls_mod.builtin_member(a, t, attached, decl*.target.pos);
+            if e.failed => d: {
+                try c*.errors mut&.append(a, .{ .problem = d.problem, .pos = d.pos, .notes = d.notes, .file = m*.path });
+            }
+            return .ok;
+        }
+        if t*.kind.@"struct" => st: {
+            if c*.d.complete(t).err => _ {
+                return .ok;
+            }
+            for f: in st*.fields {
+                if f*.name.eq(attached) {
+                    notes := try a.alloc(*str, 1);
+                    notes[0]* = "rename one of them"&;
+                    return fail(try f"'{attached}' is a field of '{t.name()}': a declaration attached to it can't have the same name".allocate(a), notes);
+                }
+            }
+        }
+        return .ok;
+    }
+    name := (decl*.target.kind.name orelse return .ok).name;
+    if decl*.value? => value: {
+        if value.kind.call => call: and call*.func.kind.name => f: and f.name.eq("import"&) and call*.args.len != 1 {
+            try c*.errors mut&.append(a, .{ .problem = .{ .text = "'import' takes 1 argument"& }, .pos = value.pos, .file = m*.path });
+        }
+        if value.kind.call => call: and call*.func.kind.name => f: {
+            // a C function runs only when the program does
+            if m*.scope*.syms&.get(f.name)? => callee: and callee*.kind.lazy => cd: and cd*.is_extern and cd*.value == null {
+                notes := try a.alloc(*str, 2);
+                notes[0]* = try f"call to '{f.name}' is not known at compile time".allocate(a);
+                notes[1]* = "no code runs before `main`: compute it there"&;
+                what := "static"& if decl*.is_static else "top-level constant"&;
+                try c*.errors mut&.append(a, .{ .problem = .{ .text = try f"{what} '{name}' must be known at compile time".allocate(a) }, .pos = value.pos, .notes = notes, .file = m*.path });
+            }
+        }
+        if value.kind == .struct_type or value.kind == .union_type {
+            // its members, as a use would find them (`b: str` is an error)
+            if m*.scope*.syms&.get(name)? => sym: and c*.d.resolve(sym).ok => v: and v.type_value => t: {
+                if c*.d.complete(t).err => e: and e.failed => d: {
+                    try c*.errors mut&.append(a, .{ .problem = d.problem, .pos = d.pos, .notes = d.notes, .file = m*.path });
+                }
+            }
+        }
+        if value.kind.struct_type => st: {
+            // a field can't hold an f-string: it points into a frame
+            for f: in st*.fields {
+                t := c*.d.eval_type(f*.type_expr, m*.scope).ok orelse continue;
+                if check.holds_format(t, 0) {
+                    try c*.errors mut&.append(a, .{ .problem = .{ .text = try f"an f-string can't be kept in field '{f*.name}': it points to the values it prints".allocate(a) }, .pos = f*.pos, .notes = check.keep_format_notes&[..], .file = m*.path });
+                }
+            }
+        }
+        if value.kind.proc_lit => lit: and lit*.inline and lit*.noinline {
+            try c*.errors mut&.append(a, .{ .problem = .{ .text = "a procedure is `proc.inline` or `proc.noinline`, not both"& }, .pos = value.pos, .file = m*.path });
+        }
+        if decl*.is_extern and !decl*.is_static and !decl*.is_thread {
+            // `extern name := proc(...) { ... }`: a procedure C code calls as `name`
+            body := "`extern name := ...` defines a C function: its value must be a procedure with a body"&;
+            lit := value.kind.proc_lit orelse return fail(body, extern_note&[..]);
+            if lit*.body == null {
+                return fail(body, extern_note&[..]);
+            }
+            if decl*.@"extern" != null {
+                return fail("an exported procedure has no library name"&, []&);
+            }
+            for p: in lit*.params {
+                te := p*.type_expr? orelse continue;
+                generic := te.kind == .compl_type;
+                if c*.d.eval_type(te, m*.scope).ok => t: {
+                    generic = generic or check.comptime_only(t);
+                }
+                if generic {
+                    return fail("an exported procedure takes no compile-time parameters"&, []&);
+                }
+            }
+            if lit*.inline {
+                return fail("an exported procedure can't be `proc.inline`: C code calls it by its address"&, []&);
+            }
+        }
+        if decl*.is_extern and value.kind.proc_lit => _ {
+            // `extern name := proc ...`: a C symbol of the program's
+            // (the library's own `nox_` hooks, like std's `nox_std_panic`, are its to name)
+            reserved := modules.in_lib(m*.path) == null and (name.starts_with("nox_"&) or name.starts_with("f_"&));
+            taken := name.eq("main"&) or reserved;
+            for k: in grammar.C_KEYWORDS {
+                taken = taken or k.eq(name);
+            }
+            if taken {
+                notes := try a.alloc(*str, 1);
+                notes[0]* = "names starting with `nox_` or `f_`, `main`, C keywords and the C library's macros are taken"&;
+                try fail(try f"'{name}' can't be a C symbol".allocate(a), notes);
+            }
+        }
+        return .ok;
+    }
+    if decl*.is_extern {
+        // `extern f: proc(p: *()) -> ();`: C has no zero-sized types
+        te := decl*.type_expr? orelse return .ok;
+        lit := te.kind.proc_lit orelse return .ok;
+        _ = lit;
+        t := c*.d.eval_type(te, m*.scope).ok orelse return .ok;
+        // (the fields of a struct made by a type function, `atomic.Value(u32)`,
+        // are filled in on the way)
+        if c*.d.complete(t).err => _ {
+            return .ok;
+        }
+        pt := t*.kind.@"proc" orelse return .ok;
+        all: List(types.Type) = .{ };
+        try all mut&.extend(a, pt.params);
+        try all mut&.append(a, pt.ret);
+        for x: in all.elems {
+            inner := x*;
+            if inner*.kind.opt => elem: {
+                inner = elem;
+            }
+            zero := false;
+            switch table.is_zero_ptr(inner) {
+                .ok => z: do { zero = z }
+                .err do { }
+            }
+            if zero {
+                notes := try a.alloc(*str, 1);
+                notes[0]* = "for an untyped C pointer, use `[*]u8` or `[*mut]u8`"&;
+                return fail(try f"'{x*.name()}' points to a zero-sized type and has no bits, so C can't take or give it".allocate(a), notes);
+            }
+        }
+        return .ok;
+    }
+    te := decl*.type_expr? orelse return fail(try f"global '{name}' needs a type or a value".allocate(a), []&);
+    if te.kind.name => n: and n.name.eq("type"&) {
+        return .ok;                                   // `Frog: type;`, filled in later
+    }
+    if decl*.is_static {
+        notes := try a.alloc(*str, 1);
+        notes[0]* = "nothing is zero-initialized implicitly; write `static name: T = value;`"&;
+        return fail(try f"static '{name}' needs a value".allocate(a), notes);
+    }
+    return fail(try f"top-level constant '{name}' needs a value".allocate(a), []&);
+};
+
+Repaired := struct { source: *str, dropped: *[]*str };
+
+// Line by line recovery from syntax errors (stage 0's `repair`): the line
+// of the error, or one of the two before it, is blanked out, the one
+// that lets the parse go furthest; one error per line blanked.
+repair := proc(a: Allocator, source: *str, path: *str, errors: *mut List(Shown)) -> Result(Error, Repaired) {
+    lines: List(*str) = .{ };
+    split := source.split("\n"&);
+    while split mut&.next()? => l: {
+        try lines mut&.append(a, l);
+    }
+    dropped: List(*str) = .{ };
+    seen_lines: List(u32) = .{ };
+    current := source;
+    attempt := try syntax_error(a, current);
+    for _ in 0..50 {
+        err := attempt? orelse break;
+        line := err.pos.line;
+        known := false;
+        for x: in seen_lines.elems {
+            known = known or x* == line;
+        }
+        if !known {
+            try seen_lines mut&.append(a, line);
+            err.file = path;
+            try errors.append(a, err);
+        }
+        best_row: ?usize = null;
+        best_reach: u64 = 0;
+        best_text: *str = ""&;
+        best_error: ?Shown = null;
+        row := i64.from(line) - 1;
+        while row > i64.from(line) - 4 {
+            if row >= 0 and row < i64.from(lines.elems.len) and lines.elems[usize.truncate(row)]*.trim(" \t\r"&).len > 0 {
+                k := usize.truncate(row);
+                saved := lines.elems[k]*;
+                lines.elems[k]* = ""&;
+                text := try lines.elems.join(a, "\n"&);
+                lines.elems[k]* = saved;
+                e := try syntax_error(a, text);
+                reach: u64 = u64.from(lines.elems.len) + 1;
+                if e? => x: {
+                    reach = u64.from(x.pos.line);
+                }
+                if best_row == null or reach > best_reach {
+                    best_row = k;
+                    best_reach = reach;
+                    best_text = text;
+                    best_error = e;
+                }
+                if e == null {
+                    break;
+                }
+            }
+            row -= 1;
+        }
+        r := best_row? orelse break;
+        try dropped mut&.append(a, lines.elems[r]*);
+        lines.elems[r]* = ""&;
+        current = best_text;
+        attempt = best_error;
+    }
+    return Repaired{ .source = current, .dropped = dropped.elems };
+};
+
+// The syntax error of `source`, if any.
+syntax_error := proc(a: Allocator, source: *str) -> Result(Error, ?Shown) {
+    switch parser.parse(a, source) {
+        .ok do { return null }
+        .err => e: do {
+            switch e {
+                .alloc => failure: do { return Error{ .alloc = failure } }
+                .lex => d: do {
+                    return Shown{ .file = ""&, .pos = .{ .line = d.line, .col = d.col }, .severity = "error"&, .text = try f"{d&.message()}".allocate(a), .notes = []& };
+                }
+                .syntax => d: do {
+                    notes: List(*str) = .{ };
+                    if d&.note()? => n: {
+                        try notes mut&.append(a, n);
+                    }
+                    return Shown{ .file = ""&, .pos = d.pos, .severity = "error"&, .text = try f"{d&.message()}".allocate(a), .notes = notes.elems };
+                }
+            }
+        }
+    }
+};
+
+// Whether `word` appears in `text` as a whole word.
+has_word := proc(text: *str, word: *str) -> bool {
+    k: usize = 0;
+    while k + word.len <= text.len {
+        if text[k..k + word.len].eq(word) and (k == 0 or !is_word_byte(text[k - 1]*)) and (k + word.len == text.len or !is_word_byte(text[k + word.len]*)) {
+            return true;
+        }
+        k += 1;
+    }
+    return false;
+};
+
+is_word_byte := proc(b: u8) -> bool {
+    return b == '_' or b >= 'a' and b <= 'z' or b >= 'A' and b <= 'Z' or b >= '0' and b <= '9';
+};

@@ -1,0 +1,299 @@
+// Signals a program asks for (Ctrl+C, a request to stop, ...) as values
+// read through a Stream, instead of handlers that interrupt whatever runs.
+// While they are open their default action (ending the program) is off:
+// the program decides what they mean.
+//
+//   sigs := try signal.Signals.open([.interrupt, .terminate]&);
+//   defer sigs mut&.close();
+//   if (try sigs mut&.next(s, null))? => sig: {     // null: wait as long as it takes
+//       println(f"stopping ({sig.tag_name()})");
+//   }
+//
+// Waiting goes through the Stream (`File.wait_readable`), so with
+// `stream.Evented` a task can wait for Ctrl+C next to the ones serving
+// sockets, and cancel them when it comes. Linux: a handler for each signal
+// writes its number to a pipe (it does nothing else), whichever thread the
+// kernel interrupts. Windows: the console's control handler does the same
+// (Ctrl+C is `.interrupt`, Ctrl+Break `.quit`, closing the console window
+// `.hangup`, logging off or shutting down `.terminate`; for the last three
+// Windows ends the program once the handler returns, so it waits, which
+// gives the program until Windows's own limit, about five seconds).
+// macOS and FreeBSD come next: there `open` says `.unsupported` for now.
+std := import("../std.nox");
+builtin := import("builtin");
+c := import("c");
+os := import("os.nox");
+fs := import("fs.nox");
+linux := import("os/linux.nox");
+Stream := import("stream.nox").Stream;
+
+export { Signal, Signals }
+
+Result := std.Result;
+File := fs.File;
+
+on_linux := builtin.target.os == .linux;
+windows := builtin.target.os == .windows;
+
+// What a signal asks of the program. Unix names: SIGINT, SIGTERM, SIGHUP,
+// SIGQUIT, SIGUSR1, SIGUSR2.
+Signal := union {
+    interrupt:,                  // Ctrl+C
+    terminate:,                  // asked to stop (`kill`, a service manager)
+    hangup:,                     // the terminal went away; daemons: read your settings again
+    quit:,                       // Ctrl+\ (Ctrl+Break on Windows)
+    user1:,                      // the program's own meaning (not on Windows)
+    user2:,
+};
+
+ALL: [6]Signal = [.interrupt, .terminate, .hangup, .quit, .user1, .user2];
+
+// The signals asked for, read through a Stream. One at a time: a second
+// `open` before `close` is `.already_exists`.
+Signals := struct {
+    read: os.Handle,             // where the handler's bytes arrive
+    write: os.Handle,
+    caught: [6]bool = [false, false, false, false, false, false],
+};
+
+// The pipe's write end, for the handlers.
+static writing: os.Handle = -1;
+static open_now: bool = false;
+
+// Starts catching `which`: from now on they arrive through `next`
+// instead of ending the program.
+Signals.open := proc(which: *[]Signal) -> Result(os.Error, Self) {
+    if !supported {
+        return .unsupported;
+    }
+    if open_now {
+        return .already_exists;
+    }
+    sigs: Self = .{ .read = -1, .write = -1 };
+    try make_pipe(sigs mut&);
+    writing = sigs.write;
+    for w: in which {
+        for k: in ALL, i: in 0.. {
+            if w* == k {
+                sigs.caught[i] = true;
+            }
+        }
+    }
+    if on_linux {
+        for k: in ALL, i: in 0.. {
+            if sigs.caught[i] {
+                set_action(linux_number(k), on_signal&);
+            }
+        }
+    } else if windows {
+        if SetConsoleCtrlHandler(on_control&, 1) == 0 {
+            close_pipe(sigs mut&);
+            return .unsupported;
+        }
+        windows_caught = sigs.caught;
+    }
+    open_now = true;
+    return sigs;
+};
+
+// Gives the signals their default actions back (one that came in the
+// meantime and wasn't read is dropped).
+Signals.close := proc(this: *mut Self) {
+    if !open_now {
+        return;
+    }
+    if on_linux {
+        for k: in ALL, i: in 0.. {
+            if this*.caught[i] {
+                set_action(linux_number(k), null);
+            }
+        }
+    } else if windows {
+        windows_caught = [false, false, false, false, false, false];
+        _ = SetConsoleCtrlHandler(on_control&, 0);
+    }
+    writing = -1;
+    windows_write = null;
+    close_pipe(this);
+    open_now = false;
+};
+
+// The next signal, waiting at most `ns` nanoseconds (null: as long as it
+// takes): null if they passed first. `.canceled` if the task is.
+Signals.next := proc(this: *mut Self, s: Stream, ns: ?u64) -> Result(os.Error, ?Signal) {
+    while true {
+        if !(try File{ .handle = this*.read }.wait_readable(s, ns)) {
+            return null;
+        }
+        b: [1]u8 = [0];
+        n := try File{ .handle = this*.read }.read(s, b mut&[..]);
+        if n == 0 {
+            return .broken_pipe;
+        }
+        for k: in ALL {
+            if number_of(k) == b[0] {
+                return k;
+            }
+        }
+        // (a byte for no signal asked for: none is written, but read on)
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ the pipe
+
+supported := on_linux and (builtin.target.arch == .x86_64 or builtin.target.arch == .aarch64 or builtin.target.arch == .riscv64) or windows;
+
+// The byte each signal is written as: its Linux number (Windows too).
+number_of := proc(k: Signal) -> u8 {
+    switch k {
+        .interrupt do { return 2 }
+        .terminate do { return 15 }
+        .hangup do { return 1 }
+        .quit do { return 3 }
+        .user1 do { return 10 }
+        .user2 do { return 12 }
+    }
+};
+
+linux_number := proc(k: Signal) -> usize {
+    return usize.from(number_of(k));
+};
+
+make_pipe := proc(sigs: *mut Signals) -> Result(os.Error) {
+    if on_linux {
+        fds: [2]c.int = [-1, -1];
+        // non-blocking: the handler never waits for room (a byte too many is dropped)
+        r := linux.pipe2(fds mut&, linux.O.CLOEXEC | linux.O.NONBLOCK);
+        if linux.error_of(r)? => e: {
+            return os.Error.from_errno(i32.from(e));
+        }
+        sigs*.read = fds[0];
+        sigs*.write = fds[1];
+    } else if windows {
+        r: ?[*mut]u8 = null;
+        w: ?[*mut]u8 = null;
+        if CreatePipe(r mut&, w mut&, null, 0) == 0 {
+            return .unsupported;
+        }
+        sigs*.read = _open_osfhandle(isize.bitcast(usize.from(r)), 0x8000);    // O_BINARY
+        sigs*.write = _open_osfhandle(isize.bitcast(usize.from(w)), 0x8000);
+        windows_write = w;
+    }
+    return .ok;
+};
+
+close_pipe := proc(sigs: *mut Signals) {
+    os.close(sigs*.read);
+    os.close(sigs*.write);
+    sigs*.read = -1;
+    sigs*.write = -1;
+};
+
+// ------------------------------------------------------------ Linux
+
+// Where a handler returns to on x86-64 without the C library (the
+// kernel's `rt_sigreturn`; std/start/linux.nox). With it, the C library's
+// `sigaction` gives its own; other processors have the kernel's (vDSO).
+extern nox_sigreturn: proc();
+
+// The C library's `sigaction` and its `struct sigaction` (glibc and musl,
+// 64-bit Linux).
+extern sigaction: proc(number: c.int, action: *CAction, old: ?*mut CAction) -> c.int;
+CAction := struct.ordered { handler: usize, mask: [16]u64 = [0].repeat(16), flags: c.int, restorer: usize = 0 };
+
+SA_RESTART := 0x10000000;
+SA_RESTORER := 0x04000000;
+
+// The kernel's `sigaction`: x86-64 and AArch64 have `restorer`, RISC-V not.
+Action := struct.ordered {
+    handler: usize,              // 0: the default action
+    flags: usize,
+    restorer: usize = 0,
+    mask: u64 = 0,
+};
+ActionNoRestorer := struct.ordered { handler: usize, flags: usize, mask: u64 = 0 };
+
+// Writes the signal's number to the pipe: nothing else, so nothing the
+// interrupted code holds (a lock, the heap) is touched.
+on_signal := proc(number: c.int) {
+    if on_linux {
+        b: [1]u8 = [u8.truncate(u32.bitcast(number))];
+        _ = linux.syscall(linux.SYS.write, (usize.from(u32.bitcast(writing)), usize.from(b&), 1));
+    }
+};
+
+// Sets the handler of signal `number` (null: the default action).
+set_action := proc(number: usize, handler: ?*proc(number: c.int)) {
+    if on_linux {
+        set_linux_action(number, handler);
+    }
+};
+
+set_linux_action := proc(number: usize, handler: ?*proc(number: c.int)) {
+    address: usize = 0;
+    if handler? => h: {
+        address = usize.from(h);
+    }
+    // SA_RESTART: calls the signal interrupts in other threads go on
+    if !on_linux {
+        return;
+    } else if builtin.target.libc {
+        sa := CAction{ .handler = address, .flags = c.int.from(SA_RESTART) };
+        _ = sigaction(c.int.truncate(number), sa&, null);
+    } else if builtin.target.arch == .riscv64 {
+        sa := ActionNoRestorer{ .handler = address, .flags = SA_RESTART };
+        _ = linux.syscall(linux.SYS.rt_sigaction, (number, usize.from(sa&), 0, 8));
+    } else if builtin.target.arch == .x86_64 {
+        sa := Action{ .handler = address, .flags = SA_RESTART | SA_RESTORER, .restorer = usize.from(nox_sigreturn&) };
+        _ = linux.syscall(linux.SYS.rt_sigaction, (number, usize.from(sa&), 0, 8));
+    } else {
+        sa := Action{ .handler = address, .flags = SA_RESTART };
+        _ = linux.syscall(linux.SYS.rt_sigaction, (number, usize.from(sa&), 0, 8));
+    }
+};
+
+// ------------------------------------------------------------ Windows
+
+static windows_write: ?[*mut]u8 = null;
+static windows_caught: [6]bool = [false, false, false, false, false, false];
+
+// Runs on a thread of its own that Windows starts for each event.
+on_control := proc.callconv(.winapi)(event: u32) -> i32 {
+    if !windows {
+        return 0;
+    } else {
+        k: Signal = .interrupt;
+        switch event {
+            0 do { k = .interrupt }      // CTRL_C_EVENT
+            1 do { k = .quit }           // CTRL_BREAK_EVENT
+            2 do { k = .hangup }         // CTRL_CLOSE_EVENT
+            5, 6 do { k = .terminate }   // CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+            else { return 0 }
+        }
+        index: usize = 0;
+        for x: in ALL, i: in 0.. {
+            if x == k {
+                index = i;
+            }
+        }
+        if !windows_caught[index] {
+            return 0;                    // the next handler: Windows's default
+        }
+        b: [1]u8 = [number_of(k)];
+        written: u32 = 0;
+        if windows_write? => w: {
+            _ = WriteFile(w, b&, 1, written mut&, null);
+        }
+        if event >= 2 {
+            Sleep(0xffff_ffff);          // Windows ends the program when this returns
+        }
+        return 1;
+    }
+};
+
+extern "kernel32" SetConsoleCtrlHandler: proc.callconv(.winapi)(handler: *proc.callconv(.winapi)(event: u32) -> i32, add: i32) -> i32;
+extern "kernel32" CreatePipe: proc.callconv(.winapi)(read: *mut ?[*mut]u8, write: *mut ?[*mut]u8, attributes: ?[*mut]u8, size: u32) -> i32;
+extern "kernel32" WriteFile: proc.callconv(.winapi)(h: [*mut]u8, bytes: *[1]u8, count: u32, written: *mut u32, overlapped: ?[*mut]u8) -> i32;
+extern "kernel32" Sleep: proc.callconv(.winapi)(ms: u32);
+extern _open_osfhandle: proc(h: isize, flags: c.int) -> c.int;

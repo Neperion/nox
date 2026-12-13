@@ -1,0 +1,207 @@
+# Changelog
+
+Nox follows semantic versioning with the 0.x rule: a minor version
+(0.1 -> 0.2) may break code, a patch version (0.1.0 -> 0.1.1) never does.
+Every breaking change is listed with how to update.
+
+## Unreleased
+
+- JavaScript glue: slices of structs and `js.Object`s reach JavaScript
+  as arrays, a field that is a null optional is left out of its object,
+  and unions cross as the variant's payload or, without one, its name
+  (`.@"triangle-list"` is `"triangle-list"`), so WebGPU's descriptors
+  can be Nox types.
+- `std.jobs`: a pool of worker threads for short jobs, with groups to
+  wait for (`spawn`, `wait`, which runs jobs meanwhile) and `each`, a
+  loop cut into jobs. Without threads, jobs run where they are spawned.
+- The error return trace of debug and safe builds is each thread's own
+  (it was one for the program: threads returning errors at once mixed
+  it up, a data race ThreadSanitizer found).
+- `Key.{ .code = 1 }` is an error: a literal of a named type is
+  `Key{ .code = 1 }` (`.{ ... }` alone takes the type from where it goes).
+  To update: drop the `.` before the brace.
+- Method calls through pointers find the type's own methods before the
+  ones `with` blocks make, at every pointer level: `l mut&.hash()` with
+  `Lexer.hash := ...` calls it, not std's `hash` for every type (which
+  `*mut Lexer` also matched). To update: where a call meant the generic
+  one, give the type's own method another name.
+- Panics, failed checks and error return traces spell a place as compile
+  errors do: the file as given (`src/main.nox:3:7`, it was `main.nox`),
+  library files as `std/mem.nox` (they were the full path or the base name).
+- A field whose default is `undefined` gives its struct no niche: an
+  optional or `Result` around the struct keeps its own tag instead of
+  reading one from bytes nothing wrote (with clang at -O3 a `Result`
+  could take the error path). Such structs can grow by a tag. Nothing is
+  written to such a field by a literal any more (it was a copy of an
+  uninitialized temporary, kilobytes for a buffer; 0xAA in debug and
+  safe builds, as before).
+- Inline assembly: `builtin.assemble(text, inputs, Outputs, changes)` inside
+  a procedure puts the text's instructions in its code. The inputs are a
+  literal of registers (`.dx = port`) and of names the text writes as
+  `%[name]`, in registers the compiler picks; the outputs a struct type,
+  which the call gives; `changes` the other registers it changes, and
+  `.memory = false` when it touches no memory. On every processor but
+  WebAssembly, and in machine code on x86-64 (`--backend native`, also
+  without a C compiler): the compiler's assembler now takes a kernel's
+  instructions (`in`, `out`, `cli`, `rdmsr`, `lgdt`, control registers),
+  SSE2's and 32-bit addresses too. `nox audit` lists each use. To update:
+  `builtin.assemble` inside a procedure used to be an error.
+- Linux system calls are library code: `std.os.linux.syscall(n, (a, b))`,
+  inline assembly for each CPU (x86-64, x86, AArch64, Arm, RISC-V 64), in
+  place of the intrinsic `builtin.syscall`. Its arguments are integers and
+  pointers (a signed integer is widened with its sign, as C passes an `int`
+  where the kernel reads a `long`); a wrong target or argument is an error
+  at the call. `nox audit` lists the calls as before. To update:
+  `builtin.syscall(n, args)` is `std.os.linux.syscall(n, args)`.
+- `.inline`, `.noinline` and `.linksection` on an `extern` procedure are
+  errors: its code is elsewhere (they were silently ignored).
+- Packages: `import("gpu")` (a bare name) loads the package that the
+  nearest `build.nox` names in its `deps` constant: a URL with its
+  SHA-256 (no lock file), a folder (`.path`), or one download per target
+  (`.targets`) for native libraries, with `.include`, `.lib` and `.link`
+  for the C compiler and the linker. Builds fetch what is missing into the
+  cache; `nox fetch` and `nox fetch --save NAME URL [--target T]`
+  (tooling.md, Packages). `import("media/image.nox")` loads another
+  file of the package `media`.
+- `std.archive`: tar (ustar, pax, GNU long names), `.tar.gz` and zip
+  (stored and deflated, ZIP64) readers, and `archive.unpack(s, a, bytes,
+  dir, .{ .strip = 1 })`, which refuses paths that leave `dir`.
+- `js.Object` holds its number as a plain `u32` (still never 0), so the
+  frozen Python compiler can check std again.
+- `builtin.stack_need(f&)` of a procedure named in the call is known at
+  compile time: `static stack: align(8) [builtin.stack_need(run&) + 72]u8`
+  gives a task exactly the stack it can use, with no allocator (a
+  procedure that can recurse is a compile error there). The build
+  measures the program, then makes it again with the answers. A pointer
+  known only at run time still reads the table, as before.
+- `nox stack` and `builtin.stack_need` measure frames with
+  `-fno-stack-protector` where the build uses it (a program without the C
+  library), as the build is made.
+- `std.crypto`, all in Nox: SHA-1/384/512 and BLAKE3 (beside SHA-256),
+  HMAC and HKDF over any of them, ChaCha20-Poly1305, AES-128/256-GCM
+  (bitsliced, constant time), X25519, Ed25519, RSA (PKCS #1 v1.5, PSS) and
+  ECDSA P-256/P-384 verification, DER and X.509 (chains, host names, name
+  constraints), the system's trusted roots (`crypto.Bundle.system`), and
+  `timing_safe.equal`.
+- `std.tls`: TLS 1.3 over any reader/writer pair. `Connection.connect`
+  (a client, checking the server's certificates against the system's
+  roots) and `Connection.accept` (a server, with a certificate chain and an
+  ECDSA or Ed25519 key loaded by `tls.Identity`). ECDSA signing and PEM
+  private keys (`crypto.PrivateKey`) come with it.
+- `std.http`: URLs, request/response heads, chunked bodies, and a client
+  (`http.Client`, `fetch`) for http and https URLs, through
+  `HTTPS_PROXY`/`HTTP_PROXY` when set, following redirects.
+- `std.base64` (RFC 4648, standard and URL alphabets).
+- `std.stream.Evented` sends without blocking its thread (io_uring SEND,
+  IOCP `WSASend`; with `poll` and kqueue it waits for room, then sends
+  without blocking): before, one client slow to read a large answer
+  stopped every task of that loop.
+- `Connection.shutdown(s, .write)` (also `.read`, `.both`; `os.shutdown`):
+  closes one direction of a connection, as a server's lingering close
+  needs. `VTable` has a new field, `net_shutdown`, with a default.
+- `std.stream.Evented` with `poll` on Linux: loops on several threads can
+  accept from one listener (it is made non-blocking; the loop that misses
+  a connection waits again instead of blocking its thread in `accept`).
+- `thread.cpu_count()` on Linux counts the CPUs the process may run on
+  (`taskset`, cgroups' cpusets) with the C library too, as it already did
+  without it; it gave every CPU online.
+- `fs.Stat` (`os.Stat`) has `modified`: when the file's contents last
+  changed, in nanoseconds since 1970 (whole seconds on Windows).
+- `nox build --target wasm32-freestanding --js app.js`: JavaScript glue
+  from the program's imports and exports, in JavaScript's own values;
+  `std.js` (`Object`, `Bytes`), `proc.suspending` imports (they wait for
+  a promise, through JSPI), and nox.js's `Objects` and `suspending(f)`.
+- `std.math.vec`: vector helpers (`dot`, `cross`, `normalize`, ...),
+  `Mat4(T)` (camera, projections, inverse) and `Quat(T)` on `Vec(N, T)`.
+- `c.void(p)`: any pointer as C's `void *` (`[*mut]u8`, or `[*]u8` from a
+  read-only one).
+- A generic parameter's type may be computed from one bound before it:
+  `proc(v: V, k: V.child)` matches `scale(v, 2.0)`.
+- C backend: assigning an item of a vector in memory no longer takes its
+  address (clang refused `&v[i]`).
+- Fuzzing: `std.testing.fuzz(target, options)` in a test runs `target` on
+  its seeds and the inputs kept in `testdata/fuzz/TEST/`; `nox test
+  --fuzz[=TIME]` searches for an input that fails, guided by coverage
+  (the C compiler's `-fsanitize-coverage`), and keeps it there.
+  `builtin.is_fuzz()`.
+- `nox test --coverage[=LCOV]` and `nox run --coverage[=LCOV]`: the lines
+  of the program's files that never ran, and LCOV for editors.
+- Benchmarks: `std.testing.bench(target)` in a test, timed by `nox test
+  --bench[=TIME]`; `std.testing.keep(value)`.
+- `std.unicode`: grapheme clusters (`graphemes`, `grapheme_end`, by UAX
+  #29) and terminal columns (`width`, `grapheme_width`, `text_width`),
+  from Unicode 18.0 tables written by tools/gen_unicode.nox.
+- `std.term`: the terminal in raw mode, its size, and its input as events
+  (keys with modifiers, the mouse, bracketed paste, focus, new sizes)
+  through any Stream, so `stream.Evented` waits on keys next to sockets
+  and timers; output buffered and sent at once. Linux and Windows. A
+  panic gives the terminal back first (`std.panic_cleanup`).
+- `std.time`: calendar dates (`Date`, `Weekday`), `DateTime` with RFC 3339
+  `fmt`/`parse`, and time zones (`Zone`: the IANA database, `TZ` rules,
+  Windows's setting; `offset_at`, `date_time`, `at`).
+- `std.signal`: Ctrl+C and other signals as values read through a Stream
+  (`Signals.open`, `next`, `close`), on Linux and Windows.
+- `File.wait_readable(s, ns)` and `os.file_ready(handle, ms)`: waiting
+  for input with a time limit. `VTable` has a new field,
+  `file_wait_readable`, with a default. `os.Error` has a new variant,
+  `not_a_terminal`, and `std.Error` a new one, `time`: a `switch` over
+  either without `else` needs the new prong.
+- `Stream.wait_while(word, expected, ns)` and `Stream.wake(word, count)`
+  (Zig's `futexWait`/`futexWake`): waiting for a word that another task,
+  a thread or the host changes. `VTable` has the two new fields, with
+  defaults, so Streams made elsewhere keep building.
+- wasm32-freestanding: a program waits by suspending (JSPI) when the page
+  calls it through nox.js's `program.suspending` (or `runMain()`);
+  `sleep` no longer holds the page there. A host with a loader of its own
+  gives the module "nox" three more imports, `can_suspend`, `wait` and
+  `wake` (lib/std/wasm.nox lists them).
+- `std.WindowHandle`: a window's own handles (xcb, Xlib, Wayland, Win32, a
+  Metal layer, a page's canvas), what a window library gives and a GPU
+  library takes.
+- Windows: a program that sleeps or reads a clock no longer needs MinGW's
+  libwinpthread (it failed to link without `-l winpthread`, then needed
+  its DLL): the blocking Stream uses Windows's own clocks, a
+  high-resolution timer to sleep, and `WaitOnAddress` (Windows 8 or later).
+- Programs for Arm and 32-bit RISC-V chips (`arm-freestanding`,
+  `riscv32-freestanding`) keep only the code and data they reach
+  (`-ffunction-sections`, `--gc-sections`): an empty Cortex-M program is
+  0.4 KB. To update: a linker script of your own must KEEP the vector
+  table (as vendors' scripts do) and any section only the script names; a
+  `linksection` static is kept without it.
+- Floats on those chips build with Clang alone: std has the float helpers
+  the C compiler calls (Arm's `__aeabi_*` names, RISC-V's libgcc names),
+  and on Arm the half-float conversions Clang calls, which libgcc lacks.
+- A `c.str` constant passed to C as a plain pointer (a header's
+  `const char *`) keeps its closing 0 byte.
+- A file imported under two spellings of its path (a relative and an
+  absolute one, or `../lib/x.nox` and the library folder's `x.nox`) is one
+  module with one copy of its globals, so the C that `nox c` writes no
+  longer depends on where the checkout is.
+- Memory reached through a volatile many-pointer stays volatile when
+  indexed or sliced: `p[i]*` reads and writes it as volatile, `p[a..b]`
+  is a `*mut volatile []T`.
+- A top-level constant array can be sliced at run-time positions
+  (`FONT[at..at + 16]`).
+- A procedure that only branches pruned for the target use (a Linux-only
+  helper in a build for Windows) isn't checked for that target; one that
+  nothing uses at all still is.
+- `x86_64-freestanding` programs link static and not position-independent,
+  as a kernel's linker script expects.
+- A mistake in the assembly given to `builtin.assemble` is reported with
+  where it was given and the assembler's message, and a failed link as a
+  failed link, instead of as a compiler bug.
+- Zero-sized types: `Allocator.create`, `destroy` and `mem.zeroes` take
+  them (no memory is used), and the C backend writes them through pointers.
+- A generic procedure takes `.{ ... }` for a parameter whose type isn't
+  generic; `T.name(x)` calls T's own `name` before a generic method of that
+  name; `p*&[..]` of a slice held through a pointer builds.
+- `nox stack` names interrupt handlers written in assembly or C as not
+  counted; the size line off chips says "code and constants, data".
+- Clearer errors for: unknown members of builtin types (`str.from`),
+  calling a type (`[?H(null)]`), `(a:, b:) := f()`, `==` on a union with a
+  slice inside, `p&.take()` where `p` already is the pointer, a variant an
+  enum parameter lacks, and a local holding an unsized slice.
+
+## 0.1.0 (date to be set)
+
+The first public release.

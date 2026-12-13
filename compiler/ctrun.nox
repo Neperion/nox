@@ -1,0 +1,1518 @@
+// The compile-time interpreter of the compiler written in Nox: runs
+// checked procedure bodies (compiler/typed.nox) when a value must be known
+// while compiling, as in `SQUARE_7 := square(7);` and `buf: [SQUARE_7]u8`.
+//
+// Integers are checked against their types, as stage 0 does (a value that
+// doesn't fit is an error there). Memory is as in Zig (decided
+// 2026-12-08): every local is a cell, a struct, tuple or array value holds
+// a cell per item, a union value a cell for its payload, so pointers
+// (`x mut&`, `a[i]`, a slice of an array) point at cells and writes
+// through them are seen. Assigning copies. What it doesn't run gives
+// `cannot_run` (`EvalError.elsewhere`): the caller runs the code at run
+// time instead, or says the value isn't known.
+std := import("std.nox");
+builtin := import("builtin");
+using std.prelude;
+types := import("types.nox");
+decls := import("decls.nox");
+T := import("typed.nox");
+BigInt := std.math.big.BigInt;
+
+export { Machine, wrap_int }
+
+Type := types.Type;
+Value := decls.Value;
+ByteRef := decls.ByteRef;
+A := import("ast.nox");
+Pos := A.Pos;
+EvalError := decls.EvalError;
+
+// Where a value is: a cell, or a byte of a string.
+Place := union { cell: *mut Value, byte: ByteRef };
+
+// How a statement ends: on to the next one, or leaving.
+Flow := union { next:, ret: Value, brk: ?*str, cont: ?*str };
+
+Machine := struct {
+    a: Allocator,
+    // the checked body of a procedure (the checker's, given as an address)
+    env: usize,
+    body_of: *proc(env: usize, def: *mut decls.ProcDef) -> Result(EvalError, T.Body),
+    locals: std.HashMap(*T.Local, *mut Value) = .{ },
+    // an expression leaving its statement (`x orelse return 0`, `try f()`):
+    // how, while the error `leaving()` gives goes up to that statement
+    leaving: ?Flow = null,
+    steps: usize = 0,
+    depth: usize = 0,
+    cancelled: List(*str) = .{ },    // labeled defers `break @label` cancelled
+    // `compile_log(message)`: shown by the checker (file: the running
+    // procedure's, null at the top level)
+    log: ?*proc(env: usize, file: ?*str, pos: Pos, text: *str) -> Result(AllocError) = null,
+    // the checked default of field `index` of struct `t` that a literal
+    // leaves out (`.{ }`); without it such a literal can't run
+    default_of: ?*proc(env: usize, t: Type, index: usize, pos: Pos) -> Result(EvalError, *T.Expr) = null,
+    running: ?*mut decls.ProcDef = null,
+};
+
+// What the interpreter doesn't run: the value isn't known while
+// compiling, and the code runs at run time instead (or, where the value
+// must be known, that is an error at the place that needed it).
+// With NOX_GAPS set, where it stopped goes to stderr too (`ct ...`).
+cannot_run := proc(pos: Pos, where: *str = builtin.caller_location()&) -> EvalError {
+    if std.os.getenv("NOX_GAPS"&)? => _ {
+        eprintln(f"ct {pos.line}:{pos.col} at {where}");
+    }
+    return decls.elsewhere(pos);
+};
+
+Machine.leave := proc(this: *mut Self, flow: Flow) -> EvalError {
+    this*.leaving = flow;
+    return EvalError{ .cascade = .{ .line = 0, .col = 0 } };
+};
+
+Machine.cell := proc(this: *mut Self, v: Value) -> Result(AllocError, *mut Value) {
+    c := try this*.a.create(Value);
+    c* = v;
+    return c;
+};
+
+// A value of its own: what it holds by value is copied (pointers aren't
+// followed).
+Machine.copy := proc(this: *mut Self, v: Value) -> Result(AllocError, Value) {
+    switch v {
+        .aggregate => items: do {
+            out := try this*.a.alloc(Value, items.len);
+            for x: in items, k: usize in 0.. {
+                out[k]* = try this.copy(x*);
+            }
+            return Value{ .aggregate = out };
+        }
+        .tag => var: do {
+            if var.payload? => p: {
+                held := try this.cell(try this.copy(p*));
+                return Value{ .tag = .{ .type_of = var.type_of, .name = var.name, .payload = held } };
+            }
+        }
+        else { }
+    }
+    return v;
+};
+
+// The value of a variable declared `undefined`: its items, to be set.
+Machine.blank := proc(this: *mut Self, t: Type) -> Result(AllocError, Value) {
+    switch settle(t)*.kind {
+        .@"struct" => s: do {
+            out := try this*.a.alloc(Value, s*.fields.len);
+            for f: in s*.fields, k: usize in 0.. {
+                out[k]* = try this.blank(f*.type_of);
+            }
+            return Value{ .aggregate = out };
+        }
+        .tuple => elems: do {
+            out := try this*.a.alloc(Value, elems.len);
+            for x: in elems, k: usize in 0.. {
+                out[k]* = try this.blank(x*);
+            }
+            return Value{ .aggregate = out };
+        }
+        .array => arr: do {
+            if arr.len <= 65536 {
+                out := try this*.a.alloc(Value, usize.truncate(arr.len));
+                for k: in 0..out.len {
+                    out[k]* = try this.blank(arr.elem);
+                }
+                return Value{ .aggregate = out };
+            }
+        }
+        else { }
+    }
+    return .void;
+};
+
+// A local's type, decided.
+settle := proc(t: Type) -> Type {
+    if t*.kind.flex => f: and f.root()*.bound? => b: {
+        return settle(b);
+    }
+    return t;
+};
+
+// Runs a call: its arguments' values are given.
+Machine.call := proc(this: *mut Self, def: *mut decls.ProcDef, args: *[]Value, pos: Pos) -> Result(EvalError, Value) {
+    body := try this*.body_of*(this*.env, def);
+    if body.params.len != args.len {
+        return cannot_run(pos);
+    }
+    this*.depth += 1;
+    defer this*.depth -= 1;
+    if this*.depth > 200 {
+        return fault("compile-time evaluation is too deeply nested (infinite recursion?)"&);
+    }
+    // the callee's locals are its own: saved and given back around the call
+    saved := this*.locals;
+    this*.locals = .{ };
+    defer this*.locals = saved;
+    caller := this*.running;
+    this*.running = def;
+    defer this*.running = caller;
+    for p: in body.params, k: usize in 0.. {
+        try this*.locals mut&.put(this*.a, p*, try this.cell(args[k]*));
+    }
+    switch try this.block(body.stmts) {
+        .ret => v: do { return v }
+        .next do { return .void }
+        else { return cannot_run(pos) }
+    }
+};
+
+// A block's statements, then its `defer`s, last first.
+Machine.block := proc(this: *mut Self, stmts: *[]T.Stmt) -> Result(EvalError, Flow) {
+    defers: List(*T.Defer) = .{ };
+    flow: Flow = .next;
+    for s: in stmts {
+        if s*.@"defer" => d: {
+            try defers mut&.append(this*.a, d);
+            continue;
+        }
+        flow = try this.stmt(s);
+        if flow != .next {
+            break;
+        }
+    }
+    k := defers.elems.len;
+    while k > 0 {
+        k -= 1;
+        d := defers.elems[k]*;
+        if d*.label? => label: and this.is_cancelled(label) {
+            continue;
+        }
+        _ = try this.block(d*.body);
+    }
+    // the cancels of this block's labels are spent (several defers may share one)
+    for d: in defers.elems {
+        if d**.label? => label: {
+            this.uncancel(label);
+        }
+    }
+    return flow;
+};
+
+// Whether `break @label` cancelled the labeled defers of that label.
+Machine.is_cancelled := proc(this: *Self, label: *str) -> bool {
+    for x: in this*.cancelled.elems {
+        if x*.eq(label) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Forgets the cancels of `label`.
+Machine.uncancel := proc(this: *mut Self, label: *str) {
+    k: usize = this*.cancelled.elems.len;
+    while k > 0 {
+        k -= 1;
+        if this*.cancelled.elems[k]*.eq(label) {
+            _ = this*.cancelled mut&.swap_remove(k);
+        }
+    }
+};
+
+Machine.tick := proc(this: *mut Self) -> Result(EvalError) {
+    this*.steps += 1;
+    if this*.steps > 1_000_000 {
+        return fault("compile-time loop runs too long (more than a million iterations)"&);
+    }
+    return .ok;
+};
+
+Machine.stmt := proc(this: *mut Self, s: *T.Stmt) -> Result(EvalError, Flow) {
+    try this.tick();
+    done := this.run_stmt(s);
+    if done.err => _ and this*.leaving? => flow: {
+        this*.leaving = null;
+        return flow;
+    }
+    return done;
+};
+
+Machine.run_stmt := proc(this: *mut Self, s: *T.Stmt) -> Result(EvalError, Flow) {
+    switch s* {
+        .local => d: do {
+            v: Value = .void;
+            if d.value? => e: and e*.kind != .@"undefined" {
+                v = try this.expr(e);
+            } else {
+                v = try this.blank(d.local*.type_of);
+            }
+            try this*.locals mut&.put(this*.a, d.local, try this.cell(v));
+        }
+        .assign => asg: do {
+            place := try this.place(asg.target);
+            v := try this.expr(asg.value);
+            if !asg.op.eq("="&) {
+                old := try this.load(place);
+                v = try this.arith(asg.op[..asg.op.len - 1], old, v, asg.target*.type_of, asg.target*.pos);
+            }
+            try this.store(place, v, asg.target*.pos);
+        }
+        .expr => e: do { _ = try this.expr(e) }
+        .block => stmts: do { return this.block(stmts) }
+        .labeled => l: do {
+            flow := try this.block(l*.body);
+            if flow.brk => label: and label? => name: and name.eq(l*.label) {
+                return .next;
+            }
+            return flow;
+        }
+        .@"if" => i: do {
+            if try this.holds(i*.conds) {
+                return this.block(i*.then);
+            }
+            return this.block(i*.else_);
+        }
+        .@"while" => w: do {
+            while try this.holds(w*.conds) {
+                try this.tick();
+                flow := try this.block(w*.body);
+                if (try this.after(flow, w*.label))? => out: {
+                    if out == .next {
+                        break;
+                    }
+                    return out;
+                }
+            }
+        }
+        .loop => l: do { return this.loop(l) }
+        .unrolled => u: do {
+            for step: in u*.steps {
+                flow := try this.block(step*);
+                if (try this.after(flow, u*.label))? => out: {
+                    if out == .next {
+                        break;
+                    }
+                    return out;
+                }
+            }
+        }
+        .@"switch" => sw: do { return this.switch_stmt(sw) }
+        .destructure => d: do { try this.destructure(d) }
+        .@"return" => r: do {
+            if r.value? => e: {
+                return Flow{ .ret = try this.expr(e) };
+            }
+            return Flow{ .ret = .void };
+        }
+        .@"break" => label: do { return Flow{ .brk = label } }
+        .@"continue" => label: do { return Flow{ .cont = label } }
+        .@"defer" do { }
+        .cancel => label: do { try this*.cancelled mut&.append(this*.a, label) }
+        .again => g: do { return cannot_run(g*.value*.pos) }
+    }
+    return .next;
+};
+
+// `(a:, b, _) = value`: the items of a tuple or array.
+Machine.destructure := proc(this: *mut Self, d: *T.Destructure) -> Result(EvalError) {
+    v := try this.expr(d*.value);
+    items := v.aggregate orelse return cannot_run(d*.value*.pos);
+    // a struct's: the fields that hold something
+    at := try types.unpacked_fields(this*.a, settle(d*.value*.type_of));
+    if at.len != d*.targets.len or at.len > 0 and at[at.len - 1]* >= items.len {
+        return cannot_run(d*.value*.pos);
+    }
+    for target: in d*.targets, k: usize in 0.. {
+        item := items[at[k]*]*;
+        switch target* {
+            .ignore do { }
+            .local => local: do { try this*.locals mut&.put(this*.a, local, try this.cell(item)) }
+            .place => p: do { try this.store(try this.place(p), item, p*.pos) }
+        }
+    }
+    return .ok;
+};
+
+// After a loop's body: null to go on looping, `.next` to stop here, or how
+// the loop's statement ends (`return`, a `break` of an outer loop).
+Machine.after := proc(this: *mut Self, flow: Flow, own: ?*str) -> Result(EvalError, ?Flow) {
+    switch flow {
+        .ret do { return flow }
+        .brk => label: do {
+            if leaves(label, own) {
+                return flow;
+            }
+            return NEXT;
+        }
+        .cont => label: do {
+            if leaves(label, own) {
+                return flow;
+            }
+        }
+        .next do { }
+    }
+    return null;
+};
+
+// Whether a `break label` or `continue label` goes past a loop labeled so.
+leaves := proc(label: ?*str, own: ?*str) -> bool {
+    l := label? orelse return false;
+    o := own? orelse return true;
+    return !l.eq(o);
+};
+
+Machine.holds := proc(this: *mut Self, conds: *[]T.Cond) -> Result(EvalError, bool) {
+    for c: in conds {
+        switch c* {
+            .expr => e: do {
+                v := try this.expr(e);
+                if !(v.bool orelse return cannot_run(e*.pos)) {
+                    return false;
+                }
+            }
+            .bind => f: do {
+                if !(try this.matches(f)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+};
+
+// `for i: in a..b, x: in items { }`: in lockstep, as many times as the
+// shortest says.
+Machine.loop := proc(this: *mut Self, l: *T.Loop) -> Result(EvalError, Flow) {
+    a := this*.a;
+    over := try a.alloc(Value, l*.items.len);
+    count: ?BigInt = null;
+    for item: in l*.items, k: usize in 0.. {
+        if item*.step != 1 {
+            return cannot_run(item*.over*.pos);
+        }
+        v := try this.expr(item*.over);
+        n: ?BigInt = null;
+        if item*.is_range {
+            start := v.int orelse return cannot_run(item*.over*.pos);
+            if item*.end? => end_expr: {
+                end := (try this.expr(end_expr)).int orelse return cannot_run(end_expr*.pos);
+                if item*.inclusive {
+                    end = try end.add(a, try BigInt.from(a, 1));
+                }
+                n = try end.sub(a, start);
+            }
+        } else {
+            v = try this.seq(v);
+            n = try BigInt.from(a, (try this.length(v))? orelse return cannot_run(item*.over*.pos));
+        }
+        over[k]* = v;
+        if n? => m: {
+            if count? => c: {
+                if m.order(c) == .less {
+                    count = m;
+                }
+            } else {
+                count = m;
+            }
+        }
+    }
+    i: usize = 0;
+    while true {
+        if count? => c: {
+            if (try BigInt.from(a, i)).order(c) != .less {
+                break;
+            }
+        }
+        try this.tick();
+        for item: in l*.items, k: usize in 0.. {
+            local := item*.local? orelse continue;
+            v: Value = undefined;
+            if item*.is_range {
+                v = Value{ .int = try over[k]*.int.add(a, try BigInt.from(a, i)) };
+            } else {
+                v = try this.item(over[k]*, i, item*.over*.pos);
+            }
+            try this*.locals mut&.put(a, local, try this.cell(v));
+        }
+        flow := try this.block(l*.body);
+        if (try this.after(flow, l*.label))? => out: {
+            if out == .next {
+                break;
+            }
+            return out;
+        }
+        i += 1;
+    }
+    return .next;
+};
+
+Machine.switch_stmt := proc(this: *mut Self, sw: *T.Switch) -> Result(EvalError, Flow) {
+    v: Value = undefined;
+    if sw*.by_ref {
+        v = (try this.cell_of(sw*.subject))*;
+    } else {
+        v = try this.expr(sw*.subject);
+    }
+    for arm: in sw*.arms {
+        matched := arm*.patterns.len == 0;
+        for p: in arm*.patterns {
+            if try this.pattern_holds(p*, v, sw*.subject*.pos) {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            continue;
+        }
+        if arm*.capture? => local: {
+            got := v;
+            if v.@"tag" => var: {
+                held := var.payload? orelse return cannot_run(sw*.subject*.pos);
+                if arm*.by_ref {
+                    got = Value{ .ref = held };
+                } else {
+                    got = try this.copy(held*);
+                }
+            } else if arm*.by_ref {
+                got = Value{ .ref = try this.cell_of(sw*.subject) };
+            }
+            try this*.locals mut&.put(this*.a, local, try this.cell(got));
+        }
+        return this.block(arm*.body);
+    }
+    return .next;
+};
+
+Machine.pattern_holds := proc(this: *mut Self, p: T.Pattern, v: Value, pos: Pos) -> Result(EvalError, bool) {
+    switch p {
+        .variant => name: do {
+            var := v.@"tag" orelse return cannot_run(pos);
+            return var.name.eq(name);
+        }
+        .range => r: do {
+            n := v.int orelse return cannot_run(pos);
+            if r.lo? => lo: {
+                low := (try this.expr(lo)).int orelse return cannot_run(lo*.pos);
+                if n.order(low) == .less {
+                    return false;
+                }
+            }
+            if r.hi? => hi: {
+                high := (try this.expr(hi)).int orelse return cannot_run(hi*.pos);
+                order := n.order(high);
+                if order == .greater or (order == .equal and !r.inclusive) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        .value => e: do { return this.same(v, try this.expr(e), pos) }
+    }
+};
+
+// ------------------------------------------------------------ places
+
+Machine.place := proc(this: *mut Self, e: *T.Expr) -> Result(EvalError, Place) {
+    switch e*.kind {
+        .local => local: do {
+            c := this*.locals&.get(local)? orelse return cannot_run(e*.pos);
+            return Place{ .cell = c };
+        }
+        .global => g: do {
+            if !g*.is_static and g*.init != null {
+                // a constant (`SQUARES[3]`): read from a cell of its value
+                c := try this*.a.create(Value);
+                c* = try this.expr(e);
+                return Place{ .cell = c };
+            }
+        }
+        .deref => target: do {
+            v := try this.expr(target);
+            if v.ref => c: {
+                return Place{ .cell = c };
+            }
+            if v.byte => b: {
+                return Place{ .byte = b };
+            }
+            if v.global_ref => r: and r.len == null and !r.global*.is_static and !r.global*.is_extern and r.global*.init? => init: {
+                c := try this*.a.create(Value);     // a constant: its value
+                c* = try this.expr(init);
+                return Place{ .cell = c };
+            }
+        }
+        .member => m: do {
+            items := (try this.cell_of(m.value))*.aggregate orelse return cannot_run(e*.pos);
+            k := try field_index(m.value*.type_of, m.name, e*.pos);
+            if k < items.len {
+                return Place{ .cell = items[k] };
+            }
+        }
+        .payload => m: do {
+            var := (try this.cell_of(m.value))*.@"tag" orelse return cannot_run(e*.pos);
+            if !var.name.eq(m.name) {
+                return try this.inactive(m.name, var.name);
+            }
+            return Place{ .cell = var.payload? orelse return cannot_run(e*.pos) };
+        }
+        .index => ix: do {
+            if settle(ix.target*.type_of)*.kind == .array {
+                items := (try this.cell_of(ix.target))*.aggregate orelse return cannot_run(e*.pos);
+                k := try this.index_of(ix.index);
+                if k < items.len {
+                    return Place{ .cell = items[k] };
+                }
+                _ = try out_of_bounds(this*.a, k, items.len);
+            }
+        }
+        else { }
+    }
+    return cannot_run(e*.pos);
+};
+
+Machine.cell_of := proc(this: *mut Self, e: *T.Expr) -> Result(EvalError, *mut Value) {
+    return (try this.place(e)).cell orelse cannot_run(e*.pos);
+};
+
+Machine.load := proc(this: *mut Self, p: Place) -> Result(EvalError, Value) {
+    switch p {
+        .cell => c: do { return try this.copy(c*) }
+        .byte => b: do { return Value{ .int = try BigInt.from(this*.a, b.data[b.index]*) } }
+    }
+};
+
+Machine.store := proc(this: *mut Self, p: Place, v: Value, pos: Pos) -> Result(EvalError) {
+    c := p.cell orelse return cannot_run(pos);      // the bytes of a string: read only
+    c* = v;
+    return .ok;
+};
+
+Machine.index_of := proc(this: *mut Self, e: *T.Expr) -> Result(EvalError, usize) {
+    n := (try this.expr(e)).int orelse return cannot_run(e*.pos);
+    return n.to(usize)? orelse cannot_run(e*.pos);
+};
+
+// The access of a variant that isn't the union value's.
+Machine.inactive := proc(this: *mut Self, name: *str, active: *str) -> Result(AllocError, EvalError) {
+    return fault(try f"access of inactive union variant '{name}' (it is .{active}, known at compile time)".allocate(this*.a));
+};
+
+// Which item of a struct or tuple value a field is.
+field_index := proc(t: Type, name: *str, pos: Pos) -> Result(EvalError, usize) {
+    switch settle(t)*.kind {
+        .@"struct" => s: do {
+            for f: in s*.fields, k: usize in 0.. {
+                if f*.name.eq(name) {
+                    return k;
+                }
+            }
+        }
+        .tuple do {
+            k: usize = 0;
+            for ch: in name {
+                if ch* < '0' or ch* > '9' {
+                    return cannot_run(pos);
+                }
+                k = k * 10 + usize.from(ch* - '0');
+            }
+            return k;
+        }
+        else { }
+    }
+    return cannot_run(pos);
+};
+
+// ------------------------------------------------------------ sequences
+
+// What a sequence is: a slice for a pointer to an array.
+Machine.seq := proc(this: *mut Self, v: Value) -> Result(EvalError, Value) {
+    if v.ref => c: and c*.aggregate => items: {
+        return Value{ .slice = items };
+    }
+    if v.global_ref => r: and r.len == null and settle(r.global*.type_of)*.kind.array => arr: {
+        return Value{ .global_ref = .{ .global = r.global, .len = arr.len } };
+    }
+    return v;
+};
+
+Machine.length := proc(this: *mut Self, v: Value) -> Result(EvalError, ?usize) {
+    switch v {
+        .str => data: do { return data.len }
+        .slice => items: do { return items.len }
+        .aggregate => items: do { return items.len }
+        .ref => c: do {
+            if c*.aggregate => items: {
+                return items.len;
+            }
+        }
+        .raw_ptr => r: do {
+            if r.len? => n: {
+                return usize.truncate(n);
+            }
+        }
+        .global_ref => r: do {
+            if r.len? => n: {
+                return usize.truncate(n);
+            }
+        }
+        else { }
+    }
+    return null;
+};
+
+// The `k`th item: of a slice, a pointer to it; of an array value, a copy.
+Machine.item := proc(this: *mut Self, v: Value, k: usize, pos: Pos) -> Result(EvalError, Value) {
+    switch try this.seq(v) {
+        .str => data: do {
+            if k < data.len {
+                return Value{ .byte = .{ .data = data, .index = k } };
+            }
+            return out_of_bounds(this*.a, k, data.len);
+        }
+        .slice => items: do {
+            if k < items.len {
+                return Value{ .ref = items[k] };
+            }
+            return out_of_bounds(this*.a, k, items.len);
+        }
+        .aggregate => items: do {
+            if k < items.len {
+                return try this.copy(items[k]*);
+            }
+            return out_of_bounds(this*.a, k, items.len);
+        }
+        else { }
+    }
+    return cannot_run(pos);
+};
+
+// An index past the end: the program would panic there, so an error
+// (with the panic's words).
+out_of_bounds := proc(a: Allocator, k: usize, n: usize) -> Result(EvalError, Value) {
+    return fault(try f"index out of bounds: index {k}, length {n}".allocate(a));
+};
+
+// ------------------------------------------------------------ `?`, `orelse`, `=>`
+
+// What a fallible expression gives, or null when it gives nothing.
+Machine.open := proc(this: *mut Self, f: *T.Fallible) -> Result(EvalError, ?Value) {
+    pos := f*.subject*.pos;
+    switch f*.how {
+        .optional do {
+            if f*.by_ref {
+                c := try this.cell_of(f*.subject);
+                if c* == .@"null" {
+                    return null;
+                }
+                return Value{ .ref = c };
+            }
+            v := try this.expr(f*.subject);
+            if v == .@"null" {
+                return null;
+            }
+            return v;
+        }
+        .variant => name: do {
+            c: *mut Value = undefined;
+            if f*.by_ref {
+                c = try this.cell_of(f*.subject);
+            } else {
+                v := try this.expr(f*.subject);
+                if v.ref => r: {
+                    c = r;               // through a pointer to the union
+                } else {
+                    c = try this.cell(v);
+                }
+            }
+            var := c*.@"tag" orelse return cannot_run(pos);
+            if !var.name.eq(name) {
+                return null;
+            }
+            held := var.payload? orelse return VOID;
+            if f*.by_ref {
+                return Value{ .ref = held };
+            }
+            return try this.copy(held*);
+        }
+        .item do {
+            v := try this.seq(try this.expr(f*.subject));
+            k := try this.index_of(f*.index? orelse return cannot_run(pos));
+            n := (try this.length(v))? orelse return cannot_run(pos);
+            if k >= n {
+                return null;
+            }
+            return try this.item(v, k, pos);
+        }
+    }
+};
+
+// `x => v`: whether it gave a value (`v` set then).
+Machine.matches := proc(this: *mut Self, f: *T.Fallible) -> Result(EvalError, bool) {
+    got := (try this.open(f))? orelse return false;
+    if f*.capture? => local: {
+        try this*.locals mut&.put(this*.a, local, try this.cell(got));
+        if f*.unpack? => d: {
+            try this.destructure(d);
+        }
+        if f*.assign? => asg: {
+            store := T.Stmt{ .assign = asg* };
+            _ = try this.run_stmt(store&);
+        }
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ expressions
+
+Machine.expr := proc(this: *mut Self, e: *T.Expr) -> Result(EvalError, Value) {
+    if e*.kind.call => c: and c*.callee.intrinsic => name: and name.eq("compile_time"&) {
+        return Value{ .bool = true };          // (the checker folds it to false: code that runs)
+    }
+    if e*.value? => c: {
+        // known while checking
+        if c.enum_lit => name: and settle(e*.type_of)*.kind == .@"union" {
+            return Value{ .tag = .{ .type_of = settle(e*.type_of), .name = name } };
+        }
+        return c;
+    }
+    if e*.place {
+        switch e*.kind {
+            .local, .deref, .member, .payload, .index do {
+                v := try this.load(try this.place(e));
+                if v == .void and settle(e*.type_of)*.kind != .void {
+                    // still `undefined` (Machine.blank)
+                    return fault("value is not initialized at compile time"&);
+                }
+                return v;
+            }
+            else { }
+        }
+    }
+    a := this*.a;
+    switch e*.kind {
+        .global => g: do {
+            if !g*.is_static and g*.init? => init: {
+                return this.expr(init);
+            }
+        }
+        .address => target: do {
+            if target*.kind.global => g: and !g*.is_thread {
+                if g*.is_static or g*.is_extern {
+                    return Value{ .global_ref = .{ .global = g } };  // `buffer mut&`
+                }
+                if g*.init != null and settle(g*.type_of)*.kind != .array {
+                    // `plain&` of a constant: the constant itself (one address), read through here
+                    return Value{ .global_ref = .{ .global = g } };
+                }
+            }
+            // `"banana"&`
+            if target*.value? => c: and c.str => text: {
+                return Value{ .str = text };
+            }
+            // `tick&`: the procedure itself is the pointer to it (data only:
+            // nothing calls through it here), so a constant can hold it
+            if target*.value? => c: {
+                switch c {
+                    .@"proc", .extern_proc do { return c }
+                    else { }
+                }
+            }
+            if target*.kind.slice => s: {
+                return this.slice(s, e*.pos);    // `arr[a..b]&`
+            }
+            if settle(target*.type_of)*.kind == .unsized {
+                if target*.kind.deref => p: {
+                    return this.expr(p);         // `s*&`
+                }
+                return cannot_run(e*.pos);
+            }
+            if target*.place {
+                switch try this.place(target) {
+                    .cell => c: do { return Value{ .ref = c } }
+                    .byte => b: do { return Value{ .byte = b } }
+                }
+            }
+            // `T{ ... }&`: a pointer to a value of its own
+            return Value{ .ref = try this.cell(try this.expr(target)) };
+        }
+        .ptr_of => target: do {
+            // `table[&]` of a global array (C's `table` in a static's
+            // initializer): its address, which C sets
+            x := target;
+            if x*.kind.deref => p: and settle(p*.type_of)*.kind.ptr => _ {
+                x = p;                           // `ptr_to_array[&]`
+                if x*.kind.address => inner: {
+                    x = inner;
+                }
+            }
+            if x*.kind.global => g: and !g*.is_thread and settle(g*.type_of)*.kind.array => _ {
+                if g*.is_static or g*.is_extern or g*.init != null {
+                    return Value{ .global_ref = .{ .global = g } };
+                }
+            }
+            v := try this.expr(target);
+            switch v {
+                .str => bytes: do { return Value{ .byte = .{ .data = bytes, .index = 0 } } }    // `"text"&.ptr`
+                .global_ref => r: do { return Value{ .global_ref = .{ .global = r.global } } }    // `buffer[..].ptr`
+                .raw_ptr => r: do { return Value{ .raw_ptr = .{ .at = r.at } } }
+                else { return cannot_run(e*.pos) }
+            }
+        }
+        .convert => cv: do { return this.convert(cv, e) }
+        .len => target: do {
+            v := try this.expr(target);
+            if target*.kind.deref => p: and settle(target*.type_of)*.kind == .unsized {
+                v = try this.expr(p);
+            }
+            if (try this.length(try this.seq(v)))? => n: {
+                return Value{ .int = try BigInt.from(a, n) };
+            }
+        }
+        .index => ix: do {
+            // of a slice or pointer: a pointer to the item
+            v := try this.expr(ix.target);
+            k := try this.index_of(ix.index);
+            switch try this.seq(v) {
+                .str => data: do {
+                    if k < data.len {
+                        return Value{ .byte = .{ .data = data, .index = k } };
+                    }
+                    return out_of_bounds(a, k, data.len);
+                }
+                .slice => items: do {
+                    if k < items.len {
+                        return Value{ .ref = items[k] };
+                    }
+                    return out_of_bounds(a, k, items.len);
+                }
+                .aggregate => items: do {
+                    if k < items.len {
+                        return items[k]*;        // of an array value
+                    }
+                    return out_of_bounds(a, k, items.len);
+                }
+                else { }
+            }
+            return cannot_run(e*.pos);
+        }
+        .slice => s: do { return this.slice(s, e*.pos) }
+        .deref => target: do {
+            v := try this.expr(target);
+            if v.byte => r: {
+                return Value{ .int = try BigInt.from(a, r.data[r.index]*) };
+            }
+            if v.ref => c: {
+                return try this.copy(c*);
+            }
+        }
+        .member => m: do {
+            v := try this.expr(m.value);
+            items := v.aggregate orelse return cannot_run(e*.pos);
+            k := try field_index(m.value*.type_of, m.name, e*.pos);
+            if k < items.len {
+                return items[k]*;
+            }
+        }
+        .payload => m: do {
+            v := try this.expr(m.value);
+            var := v.@"tag" orelse return cannot_run(e*.pos);
+            if !var.name.eq(m.name) {
+                return try this.inactive(m.name, var.name);
+            }
+            held := var.payload? orelse return VOID;
+            return held*;
+        }
+        .is_variant => m: do {
+            v := try this.expr(m.value);
+            if v.ref => c: {
+                v = c*;
+            }
+            var := v.@"tag" orelse return cannot_run(e*.pos);
+            return Value{ .bool = var.name.eq(m.name) };
+        }
+        .tag => target: do {
+            v := try this.expr(target);
+            var := v.@"tag" orelse return cannot_run(e*.pos);
+            u := settle(var.type_of)*.kind.@"union" orelse return cannot_run(e*.pos);
+            for item: in u*.variants {
+                if item*.name.eq(var.name) {
+                    return Value{ .int = try BigInt.from(a, item*.tag) };
+                }
+            }
+        }
+        .unary => u: do {
+            v := try this.expr(u.operand);
+            if u.op.eq("!"&) {
+                return Value{ .bool = !(v.bool orelse return cannot_run(e*.pos)) };
+            }
+            if u.op.eq("-"&) {
+                n := v.int orelse return cannot_run(e*.pos);
+                return Value{ .int = try fits(try n.neg(a), e*.type_of, e*.pos) };
+            }
+            if u.op.eq("~"&) {
+                n := try (v.int orelse return cannot_run(e*.pos)).bit_not(a);
+                if settle(e*.type_of)*.kind.int => i: {
+                    n = try wrap_int(a, n, i);
+                }
+                return Value{ .int = n };
+            }
+        }
+        .binary => b: do { return this.binary(b, e) }
+        .if_expr => i: do {
+            c := (try this.expr(i*.cond)).bool orelse return cannot_run(e*.pos);
+            return this.expr(i*.then if c else i*.else_);
+        }
+        .literal => items: do { return this.literal(items, e) }
+        .matches => f: do { return Value{ .bool = try this.matches(f) } }
+        .or_else => o: do {
+            if (try this.open(o*.value))? => v: {
+                return v;
+            }
+            return this.expr(o*.default);
+        }
+        .unwrap => target: do {
+            v := try this.expr(target);
+            if v != .@"null" {
+                return v;
+            }
+        }
+        .@"try" => target: do {
+            v := try this.expr(target);
+            var := v.@"tag" orelse return cannot_run(e*.pos);
+            if !var.name.eq("ok"&) {
+                return this.leave(Flow{ .ret = v });     // the error, into the same-named variant
+            }
+            held := var.payload? orelse return VOID;
+            return held*;
+        }
+        .exit => s: do {
+            flow := try this.stmt(s);
+            if flow == .next {
+                return cannot_run(e*.pos);
+            }
+            return this.leave(flow);
+        }
+        .call => c: do { return this.call_expr(c, e) }
+        .@"undefined" do { return try this.blank(e*.type_of) }   // (a field's default: `held: [8]Freed = undefined`)
+        else { }
+    }
+    return cannot_run(e*.pos);
+};
+
+Machine.call_expr := proc(this: *mut Self, c: *T.Call, e: *T.Expr) -> Result(EvalError, Value) {
+    switch c*.callee {
+        .intrinsic => name: do {
+            if name.eq("unreachable"&) or name.eq("trap"&) {
+                return fault("reached unreachable code"&);
+            }
+            if name.eq("compile_time"&) {
+                return Value{ .bool = true };
+            }
+            if name.eq("assemble"&) and c*.assembly != null {
+                return cannot_run(e*.pos);     // inline assembly: only in the program
+            }
+            if name.eq("assemble"&) {
+                return .void;       // global assembly: the backend emits it
+            }
+            if name.eq("branch_hint"&) {
+                return .void;       // only the layout of compiled code
+            }
+            if name.eq("set_runtime_safety"&) {
+                return .void;       // at a file's top level: the checker kept it
+            }
+            if name.eq("compile_log"&) and c*.args.len == 1 {
+                arg := c*.args[0]*;
+                while arg*.kind.convert => cv: {
+                    arg = cv.value;
+                }
+                text := (try this.expr(arg)).str orelse return cannot_run(arg*.pos);
+                if this*.log? => show: {
+                    file: ?*str = null;
+                    if this*.running? => def: and decls.scope_module(def*.scope)? => m: {
+                        file = m*.path;
+                    }
+                    try show*(this*.env, file, e*.pos, text);
+                }
+                return .void;
+            }
+            if name.eq("compile_error"&) and c*.args.len == 1 {
+                // `compile_error(message)`: the message, as the error
+                arg := c*.args[0]*;
+                while arg*.kind.convert => cv: {
+                    arg = cv.value;
+                }
+                text := (try this.expr(arg)).str orelse return cannot_run(arg*.pos);
+                return fault(text);
+            }
+        }
+        .arith => ar: do {
+            args := try this.args(c);
+            if args.len == 2 {
+                return this.mode_arith(ar, args[0]*, args[1]*, e);
+            }
+        }
+        .@"proc" => def: do {
+            v := try this.call(def, try this.args(c), e*.pos);
+            // an error a `try` returned as it came (`ParseIntError` in a
+            // `Result(Error, u32)`): into the procedure's own error type
+            if v.@"tag" => tag: and settle(tag.type_of) != settle(e*.type_of) {
+                return this.retag(v, settle(e*.type_of), e*.pos, 0);
+            }
+            return v;
+        }
+        else { }
+    }
+    return cannot_run(e*.pos);
+};
+
+// A union value as one of type `t`, as a returned error converts
+// (Gen.convert_error): the same variant, its payload converted; or
+// the payload of a variant of `t` that holds that type.
+Machine.retag := proc(this: *mut Self, v: Value, t: Type, pos: Pos, depth: usize) -> Result(EvalError, Value) {
+    tag := v.@"tag" orelse return cannot_run(pos);
+    s := settle(tag.type_of);
+    if s == t {
+        return v;
+    }
+    u := t*.kind.@"union" orelse return cannot_run(pos);
+    if depth > 8 {
+        return cannot_run(pos);
+    }
+    for var: in u*.variants {
+        if var*.payload? => pt: and settle(pt) == s {
+            return Value{ .@"tag" = .{ .type_of = t, .name = var*.name, .payload = try this.cell(v) } };
+        }
+    }
+    for var: in u*.variants {
+        if var*.name.eq(tag.name) {
+            payload: ?*mut Value = null;
+            if tag.payload? => cell: and var*.payload? => pt: {
+                inner := cell*;
+                if inner.@"tag" => _ {
+                    inner = try this.retag(inner, settle(pt), pos, depth + 1);
+                }
+                payload = try this.cell(inner);
+            }
+            return Value{ .@"tag" = .{ .type_of = t, .name = var*.name, .payload = payload } };
+        }
+    }
+    return cannot_run(pos);
+};
+
+Machine.args := proc(this: *mut Self, c: *T.Call) -> Result(EvalError, *[]Value) {
+    args := try this*.a.alloc(Value, c*.args.len);
+    for arg: in c*.args, k: usize in 0.. {
+        args[k]* = try this.expr(arg*);
+    }
+    return args;
+};
+
+// A pointer known while compiling whose address C (or the linker) sets.
+is_address := proc(v: Value) -> bool {
+    switch v {
+        .byte do { return true }
+        .global_ref => r: do { return r.len == null }
+        .raw_ptr => r: do { return r.len == null }
+        .@"proc", .extern_proc do { return true }     // a procedure's address
+        else { return false }
+    }
+};
+
+Machine.convert := proc(this: *mut Self, cv: T.Convert, e: *T.Expr) -> Result(EvalError, Value) {
+    t := settle(e*.type_of);
+    if cv.how.variant => name: and cv.value*.value? => c: and c == .enum_lit {
+        // `.high` into a union: a variant without payload
+        return Value{ .tag = .{ .type_of = t, .name = name } };
+    }
+    v := try this.expr(cv.value);
+    switch cv.how {
+        .number, .explicit do {
+            if v == .str and t*.kind == .format {
+                return v;                // a string is a Format
+            }
+            if is_address(v) and (t*.kind.many_ptr => _ or t*.kind.ptr => _ or t*.kind.opt => _) {
+                return v;                // `(?[*]u8).from(p)`: the same address
+            }
+            if v.int => n: and (t*.kind.many_ptr => _ or t*.kind.ptr => _ or t*.kind.opt => _) {
+                if n.to(u64)? => at: and t*.kind.opt => _ and at == 0 {
+                    return .@"null";
+                }
+                return Value{ .raw_ptr = .{ .at = n.to(u64)? orelse return cannot_run(e*.pos) } };
+            }
+            if v.float => x: and t*.kind.int => _ {
+                // `i32.from(4.0)`: toward zero, and it must fit
+                n := (try x.trunc(this*.a))? orelse return cannot_run(e*.pos);
+                return Value{ .int = try fits(n, t, e*.pos) };
+            }
+            n := v.int orelse return cannot_run(e*.pos);
+            return Value{ .int = try fits(n, t, e*.pos) };
+        }
+        .unconst do {
+            if is_address(v) or v == .ref or v == .@"null" {
+                return v;                // the same address, writable
+            }
+        }
+        .truncate do {
+            n := v.int orelse return cannot_run(e*.pos);
+            i := t*.kind.int orelse return cannot_run(e*.pos);
+            return Value{ .int = try this.wrap(n, i) };
+        }
+        .wrap do {
+            if v != .@"null" {
+                return v;                // (an optional of an optional isn't told apart)
+            }
+        }
+        .@"null" do { return .@"null" }
+        .splat do {
+            vt := t*.kind.vec orelse return cannot_run(e*.pos);
+            items := try this*.a.alloc(Value, usize.truncate(vt.len));
+            for k: in 0..items.len {
+                items[k]* = v;
+            }
+            return Value{ .aggregate = items };
+        }
+        .ptr do {
+            switch v {
+                .str, .byte, .ref, .slice, .global_ref, .raw_ptr do { return v }
+                else { }
+            }
+        }
+        .slice do { return try this.seq(v) }
+        .variant => name: do {
+            return Value{ .tag = .{ .type_of = t, .name = name, .payload = try this.cell(v) } };
+        }
+        .from_tag do {
+            // a named value only: an unnamed one has no compile-time form
+            n := (v.int orelse return cannot_run(e*.pos)).to(u64)? orelse return cannot_run(e*.pos);
+            u := t*.kind.@"union" orelse return cannot_run(e*.pos);
+            for var: in u*.variants {
+                if var*.tag == n {
+                    return Value{ .tag = .{ .type_of = t, .name = var*.name } };
+                }
+            }
+        }
+        else { }
+    }
+    return cannot_run(e*.pos);
+};
+
+// `x[lo..hi]`: of a slice, or a part of an array place.
+Machine.slice := proc(this: *mut Self, s: *T.Slice, pos: Pos) -> Result(EvalError, Value) {
+    // from the start of a global (`buffer[..] mut&`) or of a pointer made
+    // from a number: C's addresses
+    if s*.lo == null or (try this.index_of(s*.lo?)) == 0 {
+        if s*.target*.kind.global => g: and !g*.is_thread and (g*.is_static or g*.is_extern) and settle(g*.type_of)*.kind.array => arr: {
+            hi := arr.len;
+            if s*.hi? => x: {
+                hi = u64.from(try this.index_of(x)) + (1 if s*.inclusive else 0);
+            }
+            if hi > arr.len {
+                return cannot_run(pos);
+            }
+            return Value{ .global_ref = .{ .global = g, .len = hi } };
+        }
+        if settle(s*.target*.type_of)*.kind.many_ptr => _ and s*.hi != null {
+            p := try this.expr(s*.target);
+            if p.raw_ptr => r: and r.len == null {
+                hi := u64.from(try this.index_of(s*.hi?)) + (1 if s*.inclusive else 0);
+                return Value{ .raw_ptr = .{ .at = r.at, .len = hi } };
+            }
+        }
+    }
+    v: Value = undefined;
+    if settle(s*.target*.type_of)*.kind == .array {
+        items := (try this.cell_of(s*.target))*.aggregate orelse return cannot_run(pos);
+        v = Value{ .slice = items };
+    } else {
+        v = try this.seq(try this.expr(s*.target));
+    }
+    n := (try this.length(v))? orelse return cannot_run(pos);
+    lo: usize = 0;
+    hi := n;
+    if s*.lo? => x: {
+        lo = try this.index_of(x);
+    }
+    if s*.hi? => x: {
+        hi = try this.index_of(x);
+        if s*.inclusive {
+            hi += 1;
+        }
+    }
+    if lo > hi or hi > n {
+        return cannot_run(pos);         // out of bounds: an error in stage 0
+    }
+    switch v {
+        .str => data: do { return Value{ .str = data[lo..hi] } }
+        .slice => items: do { return Value{ .slice = items[lo..hi] } }
+        else { return cannot_run(pos) }
+    }
+};
+
+// A struct, tuple or array value, item by item.
+Machine.literal := proc(this: *mut Self, items: *[]T.Item, e: *T.Expr) -> Result(EvalError, Value) {
+    t := settle(e*.type_of);
+    if t*.kind.@"struct" => s: {
+        out := try this*.a.alloc(Value, s*.fields.len);
+        given := try this*.a.alloc(bool, s*.fields.len);
+        for k: in 0..given.len {
+            given[k]* = false;
+        }
+        for item: in items, j: usize in 0.. {
+            k := j;
+            if item*.name? => name: {
+                k = try field_index(t, name, e*.pos);
+            }
+            if k >= out.len {
+                return cannot_run(e*.pos);
+            }
+            out[k]* = try this.expr(item*.value);
+            given[k]* = true;
+        }
+        for g: in given, k: usize in 0.. {
+            if !g* {
+                // a field left out: its default
+                default_of := this*.default_of? orelse return cannot_run(e*.pos);
+                out[k]* = try this.expr(try default_of*(this*.env, t, k, e*.pos));
+            }
+        }
+        return Value{ .aggregate = out };
+    }
+    out := try this*.a.alloc(Value, items.len);
+    for item: in items, k: usize in 0.. {
+        out[k]* = try this.expr(item*.value);
+    }
+    return Value{ .aggregate = out };
+};
+
+// Whether two values are equal (`==`): numbers, bools, null, variants
+// without payload.
+Machine.same := proc(this: *mut Self, l: Value, r: Value, pos: Pos) -> Result(EvalError, bool) {
+    if l.int => x: and r.int => y: {
+        return x.order(y) == .equal;
+    }
+    if l.bool => x: and r.bool => y: {
+        return x == y;
+    }
+    if l == .@"null" or r == .@"null" {
+        return l == .@"null" and r == .@"null";
+    }
+    if l.@"tag" => x: and r.@"tag" => y: and x.payload == null and y.payload == null {
+        return x.name.eq(y.name);
+    }
+    if l.type_value => x: and r.type_value => y: {
+        return settle(x) == settle(y);
+    }
+    return cannot_run(pos);
+};
+
+Machine.binary := proc(this: *mut Self, b: T.Binary, e: *T.Expr) -> Result(EvalError, Value) {
+    if b.op.eq("and"&) or b.op.eq("or"&) {
+        l := (try this.expr(b.left)).bool orelse return cannot_run(e*.pos);
+        if l == b.op.eq("or"&) {
+            return Value{ .bool = l };         // decided by the left
+        }
+        return Value{ .bool = (try this.expr(b.right)).bool orelse return cannot_run(e*.pos) };
+    }
+    l := try this.expr(b.left);
+    r := try this.expr(b.right);
+    if settle(e*.type_of)*.kind.vec => vt: and l.aggregate => xs: and r.aggregate => ys: and xs.len == ys.len {
+        // `ONES + 1`: item by item
+        out := try this*.a.alloc(Value, xs.len);
+        for k: in 0..xs.len {
+            out[k]* = try this.arith(b.op, xs[k]*, ys[k]*, vt.elem, e*.pos);
+        }
+        return Value{ .aggregate = out };
+    }
+    if b.op.eq("=="&) or b.op.eq("!="&) {
+        return Value{ .bool = (try this.same(l, r, e*.pos)) == b.op.eq("=="&) };
+    }
+    x := l.int orelse return cannot_run(e*.pos);
+    y := r.int orelse return cannot_run(e*.pos);
+    order := x.order(y);
+    for c: in [("<"&, order == .less), ("<="&, order != .greater), (">"&, order == .greater), (">="&, order != .less)] {
+        if b.op.eq(c.0) {
+            return Value{ .bool = c.1 };
+        }
+    }
+    return this.arith(b.op, l, r, e*.type_of, e*.pos);
+};
+
+// `x op y` on integers of type `t`. A result that doesn't fit is an
+// error naming the values, as the checker's folding words it.
+Machine.arith := proc(this: *mut Self, op: *str, l: Value, r: Value, t: Type, pos: Pos) -> Result(EvalError, Value) {
+    value := try this.exact(op, l, r, pos);
+    if t*.kind.int => i: {
+        if fits_bits(value, usize.from(i.bits), i.signed, pos) == .err {
+            return try this.overflow(op, l, r, value, t, i);
+        }
+    }
+    return Value{ .int = try fits(value, t, pos) };
+};
+
+// `integer overflow: 200 + 100 = 300 does not fit in 'u8' (0..255)`
+Machine.overflow := proc(this: *mut Self, op: *str, l: Value, r: Value, value: BigInt, t: Type, i: types.Int) -> Result(EvalError, Value) {
+    a := this*.a;
+    x := l.int orelse return cannot_run(.{ .line = 0, .col = 0 });
+    y := r.int orelse return cannot_run(.{ .line = 0, .col = 0 });
+    shown := "+"& if op.eq("add"&) else "-"& if op.eq("sub"&) else "*"& if op.eq("mul"&) else op;
+    one := try BigInt.from(a, 1);
+    bits := usize.from(i.bits) - (1 if i.signed else 0);
+    max := try (try one.shl(a, bits)).sub(a, one);
+    min := try BigInt.from(a, 0);
+    if i.signed {
+        min = try (try one.shl(a, bits)).neg(a);
+    }
+    return fault(try f"integer overflow: {x&.fmt()} {shown} {y&.fmt()} = {value&.fmt()} does not fit in '{t.name()}' ({min&.fmt()}..{max&.fmt()})".allocate(a));
+};
+
+// `x op y`, not yet fitted to a type.
+Machine.exact := proc(this: *mut Self, op: *str, l: Value, r: Value, pos: Pos) -> Result(EvalError, BigInt) {
+    a := this*.a;
+    x := l.int orelse return cannot_run(pos);
+    y := r.int orelse return cannot_run(pos);
+    if op.eq("+"&) or op.eq("add"&) {
+        return try x.add(a, y);
+    }
+    if op.eq("-"&) or op.eq("sub"&) {
+        return try x.sub(a, y);
+    }
+    if op.eq("*"&) or op.eq("mul"&) {
+        return try x.mul(a, y);
+    }
+    if op.eq("/"&) or op.eq("%"&) {
+        if y.is_zero() {
+            return fault("division by zero"&);
+        }
+        (q:, m:) = try x.div_floor(a, y);
+        return q if op.eq("/"&) else m;
+    }
+    if op.eq("&"&) {
+        return try x.bit_and(a, y);
+    }
+    if op.eq("|"&) {
+        return try x.bit_or(a, y);
+    }
+    if op.eq("^"&) {
+        return try x.bit_xor(a, y);
+    }
+    if op.eq("<<"&) or op.eq(">>"&) {
+        k := y.to(usize)? orelse return cannot_run(pos);
+        return try (x.shl(a, k) if op.eq("<<"&) else x.shr(a, k));
+    }
+    return cannot_run(pos);
+};
+
+// `T.checked.add(x, y)` (null when it doesn't fit), `T.wrapping.mul(x, y)`,
+// `T.saturating.sub(x, y)`.
+Machine.mode_arith := proc(this: *mut Self, ar: T.Arith, l: Value, r: Value, e: *T.Expr) -> Result(EvalError, Value) {
+    a := this*.a;
+    t := settle(e*.type_of);
+    if t*.kind.opt => inner: {
+        t = settle(inner);
+    }
+    i := t*.kind.int orelse return cannot_run(e*.pos);
+    if !(ar.op.eq("add"&) or ar.op.eq("sub"&) or ar.op.eq("mul"&)) {
+        return cannot_run(e*.pos);
+    }
+    n := try this.exact(ar.op, l, r, e*.pos);
+    bits := usize.from(i.bits);
+    if fits_bits(n, bits, i.signed, e*.pos).ok => fitted: {
+        return Value{ .int = fitted };
+    }
+    if ar.mode.eq("checked"&) {
+        return .@"null";
+    }
+    if ar.mode.eq("wrapping"&) {
+        return Value{ .int = try this.wrap(n, i) };
+    }
+    if ar.mode.eq("saturating"&) {
+        one := try BigInt.from(a, 1);
+        if n.sign() < 0 {
+            if !i.signed {
+                return Value{ .int = try BigInt.from(a, 0) };
+            }
+            return Value{ .int = try (try one.shl(a, bits - 1)).neg(a) };
+        }
+        return Value{ .int = try (try one.shl(a, bits - (1 if i.signed else 0))).sub(a, one) };
+    }
+    return cannot_run(e*.pos);
+};
+
+// The low bits of `n`, as a value of the integer type.
+Machine.wrap := proc(this: *mut Self, n: BigInt, i: types.Int) -> Result(AllocError, BigInt) {
+    return wrap_int(this*.a, n, i);
+};
+
+wrap_int := proc(a: Allocator, n: BigInt, i: types.Int) -> Result(AllocError, BigInt) {
+    bits := usize.from(i.bits);
+    modulus := try (try BigInt.from(a, 1)).shl(a, bits);
+    (_, m:) = try n.div_floor(a, modulus);
+    if i.signed and m.bit_len() >= bits {
+        return m.sub(a, modulus);
+    }
+    return m;
+};
+
+// A program error found while running (`unreachable()`, a failed
+// assertion): shown at the call that started the run.
+fault := proc(text: *str) -> EvalError {
+    return EvalError{ .failed = .{ .problem = .{ .text = text }, .pos = .{ .line = 0, .col = 0 } } };
+};
+
+// `n` as a value of `t`: one that doesn't fit is an error in stage 0.
+fits := proc(n: BigInt, t: Type, pos: Pos) -> Result(EvalError, BigInt) {
+    switch t*.kind {
+        .untyped_int do { return n }
+        .int => i: do { return fits_bits(n, usize.from(i.bits), i.signed, pos) }
+        .niched => nd: do {
+            // `NonZero(u32).from(k)`: k fits the inner type, and isn't the value it goes without
+            k := try fits(n, nd.inner, pos);
+            i := nd.inner*.kind.int orelse return cannot_run(pos);
+            if nd.without == .zero and k.is_zero() {
+                return fault("value is 0, which a 'NonZero' never is"&);
+            }
+            if nd.without == .max and k.sign() > 0 {
+                bits := u32.from(i.bits - 1 if i.signed else i.bits);
+                top := u64.max if bits == 64 else (u64.from(1) << bits) - 1;
+                if k.to(u64)? => u: and u == top {
+                    return fault("value is the type's max, which a 'NonMax' never is"&);
+                }
+            }
+            return k;
+        }
+        .flex => f: do {
+            // a local's type decided by its uses, or `i32`
+            if f.root()*.bound? => b: {
+                return fits(n, b, pos);
+            }
+            return fits_bits(n, 32, true, pos);
+        }
+        else { return cannot_run(pos) }
+    }
+};
+
+fits_bits := proc(n: BigInt, bits: usize, signed: bool, pos: Pos) -> Result(EvalError, BigInt) {
+    if signed {
+        if n.sign() < 0 {
+            if n.bit_len() >= bits and !(n.bit_len() == bits and is_power_of_two(n)) {
+                return cannot_run(pos);
+            }
+        } else if n.bit_len() >= bits {
+            return cannot_run(pos);
+        }
+    } else if n.sign() < 0 or n.bit_len() > bits {
+        return cannot_run(pos);
+    }
+    return n;
+};
+
+// Whether `|n|` is a power of two (`-128` fits in an `i8`).
+is_power_of_two := proc(n: BigInt) -> bool {
+    m := n.to(i128)? orelse return false;
+    if m < 0 {
+        m = -m;
+    }
+    return m > 0 and m & (m - 1) == 0;
+};
+
+// (`return .void;` into `?Value` needs the type)
+VOID: Value = .void;
+NEXT: Flow = .next;

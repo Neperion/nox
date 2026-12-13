@@ -1,0 +1,1673 @@
+// TLS 1.3 (RFC 8446): an encrypted, authenticated connection over any
+// transport (usually a TCP connection), client or server side.
+//
+// A client checks the server against trusted root certificates:
+//
+//   conn := try net.connect_host(s, a, "example.com"&, 443);
+//   defer conn.close(s);
+//   roots := try crypto.Bundle.system(s, a);
+//   defer roots mut&.drop(a);
+//   input := conn.reader(s, in_buffer mut&);
+//   output := conn.writer(s, out_buffer mut&);
+//   tls_conn := try tls.Connection.connect(a, input.reader mut&, output.writer mut&,
+//       .{ .host = "example.com"&, .roots = roots&.roots() });
+//   defer tls_conn mut&.drop(a);
+//   try tls_conn mut&.write_all("GET / HTTP/1.1\r\n..."&);
+//   n := try tls_conn mut&.read(buffer mut&[..]);
+//
+// A server shows a certificate chain and proves it holds the key:
+//
+//   id := try tls.Identity.from_files(s, a, "fullchain.pem"&, "key.pem"&);
+//   defer id mut&.drop(a);
+//   ...for each accepted TCP connection:
+//   tls_conn := try tls.Connection.accept(a, input.reader mut&, output.writer mut&, id&.options());
+//
+// Both sides: X25519 key exchange; AES-128-GCM, AES-256-GCM and
+// ChaCha20-Poly1305; SNI and ALPN. Clients check certificates with RSA
+// (PSS, and PKCS #1 in certificates), ECDSA P-256/P-384 or Ed25519 keys;
+// servers sign with ECDSA P-256/P-384 or Ed25519 keys (not RSA yet), and
+// ask a client that sent no X25519 share for one (HelloRetryRequest).
+// What it doesn't do (yet): TLS 1.2, other key-exchange groups (a server
+// that insists on one fails with `unsupported_group`), session
+// resumption and 0-RTT, client certificates. Session tickets from a
+// server are read and dropped; a server here sends none.
+//
+// `conn.reader(buffer)` and `conn.writer(buffer)` give an `io.Reader`
+// and `io.Writer`; when they fail with `.failed = .input_output`,
+// `conn.err` says what happened.
+
+export { Connection, Options, ServerOptions, Identity, TlsError, Suite }
+
+std := import("../std.nox");
+mem := import("mem.nox");
+io := import("io/reader_writer.nox");
+os := import("os.nox");
+crypto := import("crypto.nox");
+x509 := crypto.x509;
+PrivateKey := crypto.PrivateKey;
+fs := import("fs.nox");
+List := import("list.nox").List;
+time := import("time.nox");
+stream := import("stream.nox");
+
+Result := std.Result;
+Allocator := mem.Allocator;
+AllocError := mem.AllocError;
+Sha256 := crypto.Sha256;
+Sha384 := crypto.Sha384;
+Certificate := x509.Certificate;
+
+TlsError := union {
+    transport: os.Error,            // the socket (or whatever carries TLS) failed
+    alloc: AllocError,
+    alert: u8,                      // the server sent this fatal alert
+    certificate: x509.CertificateError,
+    bad_record_mac:,                // a record that doesn't decrypt
+    decode_error:,                  // a message that doesn't parse
+    unexpected_message:,
+    illegal_parameter:,             // a value the server shouldn't pick
+    protocol_version:,              // the server doesn't speak TLS 1.3
+    unsupported_group:,             // the server wants a key exchange we don't do
+    handshake_failure:,             // a signature or Finished that doesn't match
+    no_shared_parameters:,          // the peer offers no version, suite, group or signature we have
+    no_application_protocol:,       // the client's ALPN protocols are none of ours
+    record_overflow:,
+    closed:,                        // the connection was closed (close_notify)
+    truncated:,                     // the transport ended without close_notify
+};
+
+TlsError.describe := proc(self: Self) -> *str {
+    switch self {
+        .transport => e: do { return e.describe() }
+        .alloc => e: do { return e.describe() }
+        .alert do { return "TLS alert from the peer"& }
+        .certificate => e: do { return e.describe() }
+        .bad_record_mac do { return "TLS record failed authentication"& }
+        .decode_error do { return "malformed TLS message"& }
+        .unexpected_message do { return "unexpected TLS message"& }
+        .illegal_parameter do { return "illegal TLS parameter"& }
+        .protocol_version do { return "peer does not support TLS 1.3"& }
+        .unsupported_group do { return "unsupported TLS key exchange group"& }
+        .handshake_failure do { return "TLS handshake failed"& }
+        .no_shared_parameters do { return "TLS peer supports nothing we do"& }
+        .no_application_protocol do { return "no common TLS application protocol"& }
+        .record_overflow do { return "TLS record too large"& }
+        .closed do { return "TLS connection closed"& }
+        .truncated do { return "TLS connection closed without close_notify"& }
+    }
+};
+
+// Alert numbers (RFC 8446, 6).
+ALERT_CLOSE_NOTIFY: u8 = 0;
+ALERT_UNEXPECTED_MESSAGE: u8 = 10;
+ALERT_BAD_RECORD_MAC: u8 = 20;
+ALERT_RECORD_OVERFLOW: u8 = 22;
+ALERT_HANDSHAKE_FAILURE: u8 = 40;
+ALERT_BAD_CERTIFICATE: u8 = 42;
+ALERT_UNSUPPORTED_CERTIFICATE: u8 = 43;
+ALERT_CERTIFICATE_EXPIRED: u8 = 45;
+ALERT_UNKNOWN_CA: u8 = 48;
+ALERT_NO_APPLICATION_PROTOCOL: u8 = 120;
+ALERT_DECODE_ERROR: u8 = 50;
+ALERT_DECRYPT_ERROR: u8 = 51;
+ALERT_PROTOCOL_VERSION: u8 = 70;
+ALERT_ILLEGAL_PARAMETER: u8 = 47;
+
+alert_for := proc(e: TlsError) -> u8 {
+    switch e {
+        .bad_record_mac do { return ALERT_BAD_RECORD_MAC }
+        .decode_error do { return ALERT_DECODE_ERROR }
+        .unexpected_message do { return ALERT_UNEXPECTED_MESSAGE }
+        .illegal_parameter do { return ALERT_ILLEGAL_PARAMETER }
+        .protocol_version do { return ALERT_PROTOCOL_VERSION }
+        .unsupported_group do { return ALERT_HANDSHAKE_FAILURE }
+        .handshake_failure do { return ALERT_DECRYPT_ERROR }
+        .no_application_protocol do { return ALERT_NO_APPLICATION_PROTOCOL }
+        .record_overflow do { return ALERT_RECORD_OVERFLOW }
+        .certificate => c: do {
+            switch c {
+                .expired, .not_yet_valid do { return ALERT_CERTIFICATE_EXPIRED }
+                .unknown_issuer do { return ALERT_UNKNOWN_CA }
+                .unsupported_algorithm do { return ALERT_UNSUPPORTED_CERTIFICATE }
+                else { return ALERT_BAD_CERTIFICATE }
+            }
+        }
+        else { return ALERT_HANDSHAKE_FAILURE }
+    }
+};
+
+// What to connect to and how to check it.
+Options := struct {
+    host: *str,                       // sent as SNI, and checked against the certificate
+    roots: *[]Certificate,            // trusted roots (see crypto.Bundle.system)
+    skip_verification: bool = false,  // accept any chain and host name: tests only, never in real use
+    alpn: *[]*str = no_protocols&,    // application protocols, in order of preference
+    now: ?i64 = null,                 // seconds since 1970 for certificate dates (default: the clock)
+};
+
+no_protocols: [0]*str = [];
+
+// ------------------------------------------------------------ suites
+
+Suite := union {
+    aes_128_gcm_sha256:,
+    aes_256_gcm_sha384:,
+    chacha20_poly1305_sha256:,
+};
+
+Suite.code := proc(self: Self) -> u16 {
+    switch self {
+        .aes_128_gcm_sha256 do { return 0x1301 }
+        .aes_256_gcm_sha384 do { return 0x1302 }
+        .chacha20_poly1305_sha256 do { return 0x1303 }
+    }
+};
+
+Suite.key_length := proc(self: Self) -> usize {
+    return 16 if self == .aes_128_gcm_sha256 else 32;
+};
+
+Suite.hash_length := proc(self: Self) -> usize {
+    return 48 if self == .aes_256_gcm_sha384 else 32;
+};
+
+suite_of := proc(code: u16) -> ?Suite {
+    switch code {
+        0x1301 do { return .aes_128_gcm_sha256 }
+        0x1302 do { return .aes_256_gcm_sha384 }
+        0x1303 do { return .chacha20_poly1305_sha256 }
+        else { return null }
+    }
+};
+
+// ------------------------------------------------------------ key schedule
+
+// A secret, as long as the suite's hash (32 or 48 bytes).
+Secret := struct { bytes: [48]u8 = [0].repeat(48), len: usize = 0 };
+
+Secret.slice := proc(self: *Self) -> *[]u8 {
+    return self*.bytes&[0..self*.len];
+};
+
+// The running hash of the handshake messages.
+Transcript := union { sha256: Sha256, sha384: Sha384 };
+
+Transcript.update := proc(this: *mut Self, data: *[]u8) {
+    switch this* {
+        .sha256 mut& => h: do { h.update(data) }
+        .sha384 mut& => h: do { h.update(data) }
+    }
+};
+
+// The hash of the messages so far (the transcript goes on).
+Transcript.current := proc(self: *Self) -> Secret {
+    out := Secret{ };
+    switch self* {
+        .sha256 => h: do {
+            copy := h;
+            d := copy mut&.final();
+            out.bytes[0..32] = d;
+            out.len = 32;
+        }
+        .sha384 => h: do {
+            copy := h;
+            d := copy mut&.final();
+            out.bytes[0..48] = d;
+            out.len = 48;
+        }
+    }
+    return out;
+};
+
+// HKDF-Expand-Label (RFC 8446, 7.1).
+expand_label := proc(suite: Suite, out: *mut []u8, secret: *[]u8, label: *str, context: *[]u8) {
+    info: [2 + 1 + 6 + 32 + 1 + 64]u8 = undefined;
+    u16.from(out.len).write(info mut&[0..2], .big);
+    info[2] = u8.from(6 + label.len);
+    prefix := "tls13 ";
+    for b: in prefix&, i: in 0.. { info[3 + i] = b* }
+    for b: in label, i: in 0.. { info[9 + i] = b* }
+    at := 9 + label.len;
+    info[at] = u8.from(context.len);
+    for b: in context, i: in 0.. { info[at + 1 + i] = b* }
+    n := at + 1 + context.len;
+    if suite.hash_length() == 48 {
+        crypto.Hkdf(Sha384).expand(out, info&[0..n], secret);
+    } else {
+        crypto.Hkdf(Sha256).expand(out, info&[0..n], secret);
+    }
+};
+
+derive_secret := proc(suite: Suite, secret: *Secret, label: *str, transcript_hash: *Secret) -> Secret {
+    out := Secret{ .len = suite.hash_length() };
+    expand_label(suite, out.bytes mut&[0..out.len], secret.slice(), label, transcript_hash.slice());
+    return out;
+};
+
+extract := proc(suite: Suite, salt: *[]u8, ikm: *[]u8) -> Secret {
+    out := Secret{ .len = suite.hash_length() };
+    if out.len == 48 {
+        out.bytes = crypto.Hkdf(Sha384).extract(salt, ikm);
+    } else {
+        d := crypto.Hkdf(Sha256).extract(salt, ikm);
+        out.bytes[0..32] = d;
+    }
+    return out;
+};
+
+hmac := proc(suite: Suite, key: *[]u8, data: *[]u8) -> Secret {
+    out := Secret{ .len = suite.hash_length() };
+    if out.len == 48 {
+        out.bytes = crypto.Hmac(Sha384).mac(key, data);
+    } else {
+        d := crypto.Hmac(Sha256).mac(key, data);
+        out.bytes[0..32] = d;
+    }
+    return out;
+};
+
+empty_hash := proc(suite: Suite) -> Secret {
+    t: Transcript = .{ .sha256 = .{ } };
+    if suite.hash_length() == 48 {
+        t = .{ .sha384 = .{ } };
+    }
+    return t&.current();
+};
+
+// The key, nonce base and record number of one direction.
+Keys := struct {
+    key: [32]u8 = [0].repeat(32),
+    iv: [12]u8 = [0].repeat(12),
+    seq: u64 = 0,
+};
+
+keys_from := proc(suite: Suite, secret: *Secret) -> Keys {
+    k := Keys{ };
+    expand_label(suite, k.key mut&[0..suite.key_length()], secret.slice(), "key"&, no_bytes&);
+    expand_label(suite, k.iv mut&[..], secret.slice(), "iv"&, no_bytes&);
+    return k;
+};
+
+no_bytes: [0]u8 = [];
+
+nonce_of := proc(k: *Keys) -> [12]u8 {
+    n := k*.iv;
+    s: [8]u8 = undefined;
+    k*.seq.write(s mut&, .big);
+    for i: in 0..8 {
+        n[4 + i] ^= s[i];
+    }
+    return n;
+};
+
+key16 := proc(k: *Keys) -> [16]u8 {
+    return k*.key[0..16];
+};
+
+seal := proc(suite: Suite, k: *mut Keys, out: *mut []u8, plain: *[]u8, ad: *[]u8) -> [16]u8 {
+    nonce := nonce_of(k);
+    k*.seq += 1;
+    switch suite {
+        .aes_128_gcm_sha256 do { return crypto.Aes128Gcm.encrypt(out, plain, ad, nonce, key16(k)) }
+        .aes_256_gcm_sha384 do { return crypto.Aes256Gcm.encrypt(out, plain, ad, nonce, k*.key) }
+        .chacha20_poly1305_sha256 do { return crypto.ChaCha20Poly1305.encrypt(out, plain, ad, nonce, k*.key) }
+    }
+};
+
+open := proc(suite: Suite, k: *mut Keys, out: *mut []u8, cipher: *[]u8, tag: [16]u8, ad: *[]u8) -> bool {
+    nonce := nonce_of(k);
+    k*.seq += 1;
+    switch suite {
+        .aes_128_gcm_sha256 do { return crypto.Aes128Gcm.decrypt(out, cipher, tag, ad, nonce, key16(k)) == .ok }
+        .aes_256_gcm_sha384 do { return crypto.Aes256Gcm.decrypt(out, cipher, tag, ad, nonce, k*.key) == .ok }
+        .chacha20_poly1305_sha256 do { return crypto.ChaCha20Poly1305.decrypt(out, cipher, tag, ad, nonce, k*.key) == .ok }
+    }
+};
+
+// ------------------------------------------------------------ records
+
+CONTENT_CHANGE_CIPHER_SPEC: u8 = 20;
+CONTENT_ALERT: u8 = 21;
+CONTENT_HANDSHAKE: u8 = 22;
+CONTENT_APPLICATION_DATA: u8 = 23;
+
+MAX_PLAIN := 16384;
+MAX_CIPHER := 16384 + 256;
+RECORD_BUFFER := 5 + MAX_CIPHER;
+
+HS_CLIENT_HELLO: u8 = 1;
+HS_SERVER_HELLO: u8 = 2;
+HS_NEW_SESSION_TICKET: u8 = 4;
+HS_ENCRYPTED_EXTENSIONS: u8 = 8;
+HS_CERTIFICATE: u8 = 11;
+HS_CERTIFICATE_VERIFY: u8 = 15;
+HS_FINISHED: u8 = 20;
+HS_KEY_UPDATE: u8 = 24;
+
+// SHA-256 of "HelloRetryRequest": a ServerHello with this random asks again.
+hello_retry_random: [32]u8 = [
+    0xcf,
+    0x21,
+    0xad,
+    0x74,
+    0xe5,
+    0x9a,
+    0x61,
+    0x11,
+    0xbe,
+    0x1d,
+    0x8c,
+    0x02,
+    0x1e,
+    0x65,
+    0xb8,
+    0x91,
+    0xc2,
+    0xa2,
+    0x11,
+    0x16,
+    0x7a,
+    0xbb,
+    0x8c,
+    0x5e,
+    0x07,
+    0x9e,
+    0x09,
+    0xe2,
+    0xc8,
+    0xa8,
+    0x33,
+    0x9c,
+];
+
+Connection := struct {
+    input: *mut io.Reader,            // the transport
+    output: *mut io.Writer,
+    suite: Suite = .aes_128_gcm_sha256,
+    read_keys: Keys = .{ },
+    write_keys: Keys = .{ },
+    encrypted: bool = false,          // records are protected (after the ServerHello)
+    record: *mut []u8,                // a record read, then its plaintext
+    send: *mut []u8,                  // a record being written
+    plain_start: usize = 0,           // application data not handed out yet
+    plain_end: usize = 0,
+    handshake: List(u8) = .{ },       // handshake bytes read
+    consumed: usize = 0,              // of which the last message handed out
+    read_secret: Secret = .{ },
+    write_secret: Secret = .{ },
+    alpn_len: ?u8 = null,             // the protocol chosen by ALPN is alpn_name[0..alpn_len]
+    alpn_name: [255]u8 = undefined,
+    sni_len: ?u8 = null,              // server side: the host name the client asked for
+    sni_name: [255]u8 = undefined,
+    received_close: bool = false,
+    sent_close: bool = false,
+    err: ?TlsError = null,            // why the reader or writer failed
+};
+
+// Frees what the connection holds (it doesn't close the transport).
+Connection.drop := proc(this: *mut Self, a: Allocator) {
+    a.free(this*.record);
+    a.free(this*.send);
+    this*.handshake mut&.drop(a);
+};
+
+// Remembers an error, sends the matching alert (if we can), returns it.
+Connection.fail := proc(this: *mut Self, e: TlsError) -> TlsError {
+    if this*.err == null {
+        this*.err = e;
+    }
+    if e != .transport and e != .alert and e != .closed and e != .truncated and !this*.sent_close {
+        this*.sent_close = true;
+        alert := [2, alert_for(e)];
+        _ = this.write_record(CONTENT_ALERT, alert&[..]);
+    }
+    return e;
+};
+
+// Writes one record (encrypted once the handshake keys are set) and flushes.
+Connection.write_record := proc(this: *mut Self, content: u8, data: *[]u8) -> Result(TlsError) {
+    out := this*.send;
+    if !this*.encrypted or (content == CONTENT_CHANGE_CIPHER_SPEC) {
+        out[0]* = content;
+        out[1]* = 3;
+        out[2]* = 1 if content == CONTENT_HANDSHAKE and this*.write_keys.seq == 0 and !this*.encrypted else 3;
+        u16.from(data.len).write(out[3..5], .big);
+        mem.copy(out[5..5 + data.len], data);
+        if this*.output.write_all(out[0..5 + data.len]).err => e: { return write_failed(e) }
+    } else {
+        // TLSInnerPlaintext: data, its type; then the tag
+        n := data.len + 1;
+        mem.copy(out[5..5 + data.len], data);
+        out[5 + data.len]* = content;
+        out[0]* = CONTENT_APPLICATION_DATA;
+        out[1]* = 3;
+        out[2]* = 3;
+        u16.from(n + 16).write(out[3..5], .big);
+        header: [5]u8 = undefined;
+        mem.copy(header mut&[..], out[0..5]);
+        tag := seal(this*.suite, this*.write_keys mut&, out[5..5 + n], out[5..5 + n], header&[..]);
+        mem.copy(out[5 + n..5 + n + 16], tag&[..]);
+        if this*.output.write_all(out[0..5 + n + 16]).err => e: { return write_failed(e) }
+    }
+    if this*.output.flush().err => e: {
+        return write_failed(e);
+    }
+    return .ok;
+};
+
+// The transport's errors, as TLS errors: one OS error for both sides
+// keeps `TlsError` small enough for `std.Error`.
+read_failed := proc(e: io.ReadError) -> TlsError {
+    switch e {
+        .end_of_stream do { return .truncated }
+        .too_long do { return .record_overflow }
+        .failed => oe: do { return .{ .transport = oe } }
+    }
+};
+
+write_failed := proc(e: io.WriteError) -> TlsError {
+    switch e {
+        .no_space do { return .{ .transport = .no_space_left } }
+        .failed => oe: do { return .{ .transport = oe } }
+    }
+};
+
+// Reads the next record; its content type, with the plaintext in
+// `record[0..len]`.
+Connection.read_record := proc(this: *mut Self) -> Result(TlsError, (u8, usize)) {
+    while true {
+        header := this*.input.take(5);
+        if header.err => e: { return read_failed(e) }
+        h := header.ok;
+        content := h[0]*;
+        length := usize.from(u16.read(h[3..5], .big));
+        // not TLS at all (say, plain HTTP to a TLS port): fail now rather
+        // than wait for a body that never comes
+        if content < CONTENT_CHANGE_CIPHER_SPEC or content > CONTENT_APPLICATION_DATA or h[1]* != 3 {
+            return .unexpected_message;
+        }
+        if length > MAX_CIPHER {
+            return .record_overflow;
+        }
+        ad: [5]u8 = undefined;
+        mem.copy(ad mut&[..], h);
+        body := this*.record[0..length];
+        if this*.input.read_exact(body).err => e: { return read_failed(e) }
+        if content == CONTENT_CHANGE_CIPHER_SPEC {
+            // compatibility only (RFC 8446, D.4): one byte 1, ignored
+            if length != 1 or body[0]* != 1 {
+                return .unexpected_message;
+            }
+            continue;
+        }
+        if !this*.encrypted {
+            if length > MAX_PLAIN {
+                return .record_overflow;
+            }
+            return (content, length);
+        }
+        if content != CONTENT_APPLICATION_DATA or length < 17 {
+            return .unexpected_message;
+        }
+        tag: [16]u8 = undefined;
+        mem.copy(tag mut&[..], body[length - 16..length]);
+        n := length - 16;
+        if !open(this*.suite, this*.read_keys mut&, body[0..n], body[0..n], tag, ad&[..]) {
+            return .bad_record_mac;
+        }
+        // the type is the last byte that isn't padding
+        end := n;
+        while end > 0 and body[end - 1]* == 0 {
+            end -= 1;
+        }
+        if end == 0 {
+            return .unexpected_message;
+        }
+        if end - 1 > MAX_PLAIN {
+            return .record_overflow;
+        }
+        return (body[end - 1]*, end - 1);
+    }
+};
+
+// Handles an alert record; returns the error it means.
+Connection.on_alert := proc(this: *mut Self, len: usize) -> TlsError {
+    if len != 2 {
+        return .decode_error;
+    }
+    description := this*.record[1]*;
+    if description == ALERT_CLOSE_NOTIFY {
+        this*.received_close = true;
+        return .closed;
+    }
+    return .{ .alert = description };
+};
+
+// The next handshake message (its type and body; the body is valid until
+// the next call), reading records as needed; added to `transcript`.
+Connection.next_message := proc(this: *mut Self, a: Allocator, transcript: *mut Transcript) -> Result(TlsError, (u8, *[]u8)) {
+    if this*.consumed > 0 {
+        hs := this*.handshake.elems;
+        rest := hs.len - this*.consumed;
+        mem.copy(hs[0..rest], hs[this*.consumed..]);
+        this*.handshake mut&.truncate(rest);
+        this*.consumed = 0;
+    }
+    while true {
+        hs := this*.handshake.elems;
+        if hs.len >= 4 {
+            body_len := (usize.from(hs[1]*) << 16) | (usize.from(hs[2]*) << 8) | hs[3]*;
+            if body_len > 1 << 17 {
+                return .decode_error;
+            }
+            if hs.len >= 4 + body_len {
+                transcript.update(hs[0..4 + body_len]);
+                this*.consumed = 4 + body_len;
+                return (hs[0]*, hs[4..4 + body_len]);
+            }
+        }
+        (content:, len:) = try this.read_record();
+        if content == CONTENT_ALERT {
+            return this.on_alert(len);
+        }
+        if content != CONTENT_HANDSHAKE {
+            return .unexpected_message;
+        }
+        if this*.handshake mut&.extend(a, this*.record[0..len]).err => e: {
+            return .{ .alloc = e };
+        }
+    }
+};
+
+// ------------------------------------------------------------ messages
+
+// Reading a message: each call fails with `decode_error` past the end.
+Cursor := struct { rest: *[]u8 };
+
+Cursor.take := proc(this: *mut Self, n: usize) -> Result(TlsError, *[]u8) {
+    if n > this*.rest.len {
+        return .decode_error;
+    }
+    out := this*.rest[0..n];
+    this*.rest = this*.rest[n..];
+    return out;
+};
+
+Cursor.int := proc(this: *mut Self, n: usize) -> Result(TlsError, usize) {
+    b := try this.take(n);
+    v: usize = 0;
+    for x: in b {
+        v = (v << 8) | x*;
+    }
+    return v;
+};
+
+// A vector with an `n`-byte length.
+Cursor.vector := proc(this: *mut Self, n: usize) -> Result(TlsError, *[]u8) {
+    len := try this.int(n);
+    return try this.take(len);
+};
+
+Cursor.done := proc(self: *Self) -> Result(TlsError) {
+    if self*.rest.len != 0 {
+        return .decode_error;
+    }
+    return .ok;
+};
+
+// Writing a message into a fixed buffer.
+Out := struct { buffer: *mut []u8, len: usize = 0 };
+
+Out.bytes := proc(this: *mut Self, data: *[]u8) {
+    mem.copy(this*.buffer[this*.len..this*.len + data.len], data);
+    this*.len += data.len;
+};
+
+Out.int := proc(this: *mut Self, n: usize, v: usize) {
+    for i: in 0..n {
+        this*.buffer[this*.len + i]* = u8.truncate(v >> (8 * (n - 1 - i)));
+    }
+    this*.len += n;
+};
+
+// Starts a vector with an `n`-byte length; `end` fills it in.
+Out.begin := proc(this: *mut Self, n: usize) -> usize {
+    at := this*.len;
+    this.int(n, 0);
+    return at;
+};
+
+Out.end := proc(this: *mut Self, at: usize, n: usize) {
+    v := this*.len - at - n;
+    for i: in 0..n {
+        this*.buffer[at + i]* = u8.truncate(v >> (8 * (n - 1 - i)));
+    }
+};
+
+EXT_SERVER_NAME: usize = 0;
+EXT_SUPPORTED_GROUPS: usize = 10;
+EXT_SIGNATURE_ALGORITHMS: usize = 13;
+EXT_ALPN: usize = 16;
+EXT_SUPPORTED_VERSIONS: usize = 43;
+EXT_KEY_SHARE: usize = 51;
+
+GROUP_X25519: usize = 0x001d;
+
+// Signature schemes we can check, in order of preference.
+schemes: [9]u16 = [
+    0x0403,     // ecdsa_secp256r1_sha256
+    0x0503,     // ecdsa_secp384r1_sha384
+    0x0807,     // ed25519
+    0x0804,     // rsa_pss_rsae_sha256
+    0x0805,     // rsa_pss_rsae_sha384
+    0x0806,     // rsa_pss_rsae_sha512
+    0x0401,     // rsa_pkcs1_sha256 (certificates only)
+    0x0501,     // rsa_pkcs1_sha384
+    0x0601,     // rsa_pkcs1_sha512
+];
+
+client_hello := proc(out: *mut Out, random: *[32]u8, session_id: *[32]u8, key_share: *[32]u8, options: *Options) {
+    out.int(1, HS_CLIENT_HELLO);
+    body := out.begin(3);
+    out.int(2, 0x0303);
+    out.bytes(random[..]);
+    out.int(1, 32);
+    out.bytes(session_id[..]);
+    out.int(2, 6);
+    out.int(2, 0x1301);
+    out.int(2, 0x1303);
+    out.int(2, 0x1302);
+    out.int(1, 1);
+    out.int(1, 0);
+    exts := out.begin(2);
+    // server_name: a host name (not an address)
+    if os.Address.parse(options*.host, 0) == null and options*.host.len > 0 {
+        out.int(2, EXT_SERVER_NAME);
+        e := out.begin(2);
+        list := out.begin(2);
+        out.int(1, 0);
+        out.int(2, options*.host.len);
+        out.bytes(options*.host);
+        out.end(list, 2);
+        out.end(e, 2);
+    }
+    out.int(2, EXT_SUPPORTED_VERSIONS);
+    out.int(2, 3);
+    out.int(1, 2);
+    out.int(2, 0x0304);
+    out.int(2, EXT_SUPPORTED_GROUPS);
+    out.int(2, 4);
+    out.int(2, 2);
+    out.int(2, GROUP_X25519);
+    out.int(2, EXT_SIGNATURE_ALGORITHMS);
+    sa := out.begin(2);
+    sl := out.begin(2);
+    for scheme: in schemes {
+        out.int(2, scheme);
+    }
+    out.end(sl, 2);
+    out.end(sa, 2);
+    out.int(2, EXT_KEY_SHARE);
+    ks := out.begin(2);
+    kl := out.begin(2);
+    out.int(2, GROUP_X25519);
+    out.int(2, 32);
+    out.bytes(key_share[..]);
+    out.end(kl, 2);
+    out.end(ks, 2);
+    if options*.alpn.len > 0 {
+        out.int(2, EXT_ALPN);
+        e := out.begin(2);
+        list := out.begin(2);
+        for p: in options*.alpn {
+            out.int(1, p*.len);
+            out.bytes(p*);
+        }
+        out.end(list, 2);
+        out.end(e, 2);
+    }
+    out.end(exts, 2);
+    out.end(body, 3);
+};
+
+// What the server's CertificateVerify signs (RFC 8446, 4.4.3).
+verify_content := proc(out: *mut [200]u8, transcript_hash: *Secret) -> usize {
+    for i: in 0..64 {
+        out*[i] = 0x20;
+    }
+    label := "TLS 1.3, server CertificateVerify";
+    for b: in label&, i: in 0.. {
+        out*[64 + i] = b*;
+    }
+    out*[64 + label.len] = 0;
+    at := 65 + label.len;
+    for b: in transcript_hash.slice(), i: in 0.. {
+        out*[at + i] = b*;
+    }
+    return at + transcript_hash*.len;
+};
+
+// Checks the server's CertificateVerify signature with its certificate's key.
+check_certificate_verify := proc(scheme: u16, signature: *[]u8, content: *[]u8, key: x509.PublicKey) -> Result(TlsError) {
+    algorithm: x509.SignatureAlgorithm = .unsupported;
+    switch scheme {
+        0x0403 do {
+            if key.ecdsa => k: {
+                if k.curve != .p256 { return .illegal_parameter }
+            }
+            algorithm = .{ .ecdsa = .sha256 };
+        }
+        0x0503 do {
+            if key.ecdsa => k: {
+                if k.curve != .p384 { return .illegal_parameter }
+            }
+            algorithm = .{ .ecdsa = .sha384 };
+        }
+        0x0807 do { algorithm = .ed25519 }
+        0x0804 do { algorithm = .{ .rsa_pss = .sha256 } }
+        0x0805 do { algorithm = .{ .rsa_pss = .sha384 } }
+        0x0806 do { algorithm = .{ .rsa_pss = .sha512 } }
+        else { return .illegal_parameter }       // PKCS #1 isn't allowed here
+    }
+    r := x509.verify_signature(algorithm, content, signature, key);
+    if r.err => e: {
+        if e == .bad_signature {
+            return .handshake_failure;
+        }
+        return .{ .certificate = e };
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ the handshake
+
+// Runs the handshake over a transport; on success the client is ready to
+// read and write application data. Free it with `drop` (also after an
+// error: nothing is left to free then).
+Connection.connect := proc(a: Allocator, input: *mut io.Reader, output: *mut io.Writer, options: Options) -> Result(TlsError, Self) {
+    record := try try_alloc(a.alloc(u8, RECORD_BUFFER));
+    send := a.alloc(u8, RECORD_BUFFER);
+    if send.err => e: {
+        a.free(record);
+        return .{ .alloc = e };
+    }
+    client := Self{ .input = input, .output = output, .record = record, .send = send.ok };
+    r := client mut&.handshake_with(a, options&);
+    if r.err => e: {
+        _ = client mut&.fail(e);
+        client mut&.drop(a);
+        return e;
+    }
+    // the handshake buffer isn't needed any more
+    client.handshake mut&.drop(a);
+    client.handshake = .{ };
+    client.consumed = 0;
+    return client;
+};
+
+try_alloc := proc(r: Result(AllocError, *mut []u8)) -> Result(TlsError, *mut []u8) {
+    if r.err => e: {
+        return .{ .alloc = e };
+    }
+    return r.ok;
+};
+
+Connection.handshake_with := proc(this: *mut Self, a: Allocator, options: *Options) -> Result(TlsError) {
+    secrets: [96]u8 = undefined;
+    os.random_bytes(secrets mut&[..]);
+    random: [32]u8 = secrets[0..32];
+    session_id: [32]u8 = secrets[32..64];
+    pair := crypto.x25519.KeyPair.from_secret(secrets[64..96]);
+    hello_buffer: [1024]u8 = undefined;
+    hello := Out{ .buffer = hello_buffer mut&[..] };
+    client_hello(hello mut&, random&, session_id&, pair.public_key&, options);
+    try this.write_record(CONTENT_HANDSHAKE, hello_buffer&[0..hello.len]);
+
+    // ServerHello: read in the clear, before the hash is known
+    transcript: Transcript = .{ .sha256 = .{ } };
+    (kind:, body:) = try this.next_message(a, transcript mut&);
+    if kind != HS_SERVER_HELLO {
+        return .unexpected_message;
+    }
+    c := Cursor{ .rest = body };
+    version := try c mut&.int(2);
+    server_random := try c mut&.take(32);
+    echo := try c mut&.vector(1);
+    suite := suite_of(u16.from(try c mut&.int(2)))? orelse return .illegal_parameter;
+    if try c mut&.int(1) != 0 {
+        return .illegal_parameter;
+    }
+    if version != 0x0303 or !echo.eq(session_id&[..]) {
+        return .illegal_parameter;
+    }
+    if server_random.eq(hello_retry_random&[..]) {
+        return .unsupported_group;        // a HelloRetryRequest: it wants another group
+    }
+    exts := Cursor{ .rest = try c mut&.vector(2) };
+    try c&.done();
+    selected: usize = 0;
+    shared: ?[32]u8 = null;
+    while exts.rest.len > 0 {
+        kind_e := try exts mut&.int(2);
+        data := Cursor{ .rest = try exts mut&.vector(2) };
+        if kind_e == EXT_SUPPORTED_VERSIONS {
+            selected = try data mut&.int(2);
+        } else if kind_e == EXT_KEY_SHARE {
+            group := try data mut&.int(2);
+            key := try data mut&.vector(2);
+            if group != GROUP_X25519 or key.len != 32 {
+                return .illegal_parameter;
+            }
+            their: [32]u8 = undefined;
+            mem.copy(their mut&[..], key);
+            s := crypto.x25519.scalarmult(pair.secret_key, their);
+            if s.err => _ {
+                return .illegal_parameter;
+            }
+            shared = s.ok;
+        }
+    }
+    if selected != 0x0304 {
+        return .protocol_version;
+    }
+    secret := shared? orelse return .illegal_parameter;
+    this*.suite = suite;
+    // the transcript so far, with the suite's hash
+    t: Transcript = .{ .sha256 = .{ } };
+    if suite.hash_length() == 48 {
+        t = .{ .sha384 = .{ } };
+    }
+    t mut&.update(hello_buffer&[0..hello.len]);
+    t mut&.update(this*.handshake.elems[0..this*.consumed]);
+    transcript = t;
+
+    // the handshake secrets
+    zeros: [48]u8 = [0].repeat(48);
+    hl := suite.hash_length();
+    early := extract(suite, zeros&[0..hl], zeros&[0..hl]);
+    empty := empty_hash(suite);
+    derived := derive_secret(suite, early&, "derived"&, empty&);
+    handshake_secret := extract(suite, derived&.slice(), secret&[..]);
+    hello_hash := transcript&.current();
+    client_hs := derive_secret(suite, handshake_secret&, "c hs traffic"&, hello_hash&);
+    server_hs := derive_secret(suite, handshake_secret&, "s hs traffic"&, hello_hash&);
+    this*.read_keys = keys_from(suite, server_hs&);
+    this*.write_keys = keys_from(suite, client_hs&);
+    this*.encrypted = true;
+
+    // EncryptedExtensions
+    (kind_ee:, body_ee:) = try this.next_message(a, transcript mut&);
+    if kind_ee != HS_ENCRYPTED_EXTENSIONS {
+        return .unexpected_message;
+    }
+    ce := Cursor{ .rest = body_ee };
+    ee := Cursor{ .rest = try ce mut&.vector(2) };
+    try ce&.done();
+    while ee.rest.len > 0 {
+        kind_e := try ee mut&.int(2);
+        data := Cursor{ .rest = try ee mut&.vector(2) };
+        if kind_e == EXT_ALPN {
+            list := Cursor{ .rest = try data mut&.vector(2) };
+            name := try list mut&.vector(1);
+            try list&.done();
+            found := false;
+            for p: in options*.alpn {
+                if p*.eq(name) {
+                    found = true;
+                }
+            }
+            if !found {
+                return .illegal_parameter;
+            }
+            mem.copy(this*.alpn_name mut&[0..name.len], name);
+            this*.alpn_len = u8.truncate(name.len);
+        }
+    }
+
+    // Certificate (CertificateRequest is refused: no client certificates)
+    (kind_c:, body_c:) = try this.next_message(a, transcript mut&);
+    if kind_c != HS_CERTIFICATE {
+        return .unexpected_message;
+    }
+    // the certificates point into the message: keep a copy of it while
+    // they're needed (the handshake buffer moves)
+    kept := try try_alloc(a.dupe(body_c));
+    defer a.free(kept);
+    cc := Cursor{ .rest = kept };
+    if (try cc mut&.vector(1)).len != 0 {
+        return .illegal_parameter;
+    }
+    entries := Cursor{ .rest = try cc mut&.vector(3) };
+    try cc&.done();
+    chain: [10]Certificate = undefined;
+    count: usize = 0;
+    while entries.rest.len > 0 {
+        cert_der := try entries mut&.vector(3);
+        _ = try entries mut&.vector(2);         // its extensions
+        if count == chain.len {
+            return .{ .certificate = .path_too_long };
+        }
+        parsed := Certificate.parse(cert_der);
+        if parsed.err => e: {
+            if count == 0 {
+                return .{ .certificate = e };
+            }
+            continue;                           // an extra certificate we can't read: skip it
+        }
+        chain[count] = parsed.ok;
+        count += 1;
+    }
+    if count == 0 {
+        return .decode_error;
+    }
+    if !options*.skip_verification {
+        now := options*.now? orelse time.timestamp(stream.Stream.blocking());
+        if x509.verify_chain(chain&[0..count], options*.roots, options*.host, now).err => e: {
+            return .{ .certificate = e };
+        }
+    }
+    cert_hash := transcript&.current();
+
+    // CertificateVerify: the server owns the key
+    (kind_v:, body_v:) = try this.next_message(a, transcript mut&);
+    if kind_v != HS_CERTIFICATE_VERIFY {
+        return .unexpected_message;
+    }
+    cv := Cursor{ .rest = body_v };
+    scheme := u16.from(try cv mut&.int(2));
+    signature := try cv mut&.vector(2);
+    try cv&.done();
+    content: [200]u8 = undefined;
+    n := verify_content(content mut&, cert_hash&);
+    try check_certificate_verify(scheme, signature, content&[0..n], chain[0].key);
+
+    // Finished from the server
+    finished_hash := transcript&.current();
+    (kind_f:, body_f:) = try this.next_message(a, transcript mut&);
+    if kind_f != HS_FINISHED {
+        return .unexpected_message;
+    }
+    server_finished_key := Secret{ .len = hl };
+    expand_label(suite, server_finished_key.bytes mut&[0..hl], server_hs&.slice(), "finished"&, no_bytes&);
+    expected := hmac(suite, server_finished_key&.slice(), finished_hash&.slice());
+    if !crypto.timing_safe.equal(expected&.slice(), body_f) {
+        return .handshake_failure;
+    }
+
+    // the application secrets, from everything up to the server's Finished
+    server_done := transcript&.current();
+    derived2 := derive_secret(suite, handshake_secret&, "derived"&, empty&);
+    master := extract(suite, derived2&.slice(), zeros&[0..hl]);
+    this*.write_secret = derive_secret(suite, master&, "c ap traffic"&, server_done&);
+    this*.read_secret = derive_secret(suite, master&, "s ap traffic"&, server_done&);
+
+    // our Finished (after a compatibility ChangeCipherSpec)
+    ccs := [1];
+    try this.write_record(CONTENT_CHANGE_CIPHER_SPEC, ccs&[..]);
+    client_finished_key := Secret{ .len = hl };
+    expand_label(suite, client_finished_key.bytes mut&[0..hl], client_hs&.slice(), "finished"&, no_bytes&);
+    verify := hmac(suite, client_finished_key&.slice(), server_done&.slice());
+    fin: [52]u8 = undefined;
+    fin[0] = HS_FINISHED;
+    fin[1] = 0;
+    fin[2] = 0;
+    fin[3] = u8.from(hl);
+    mem.copy(fin mut&[4..4 + hl], verify&.slice());
+    try this.write_record(CONTENT_HANDSHAKE, fin&[0..4 + hl]);
+
+    this*.read_keys = keys_from(suite, this*.read_secret&);
+    this*.write_keys = keys_from(suite, this*.write_secret&);
+    return .ok;
+};
+
+// ------------------------------------------------------------ the server side
+
+// What a server needs: its certificate chain and the key of its first
+// certificate (see `Identity` to load them from PEM files).
+ServerOptions := struct {
+    certificates: *[]*[]u8,           // DER, the server's own first
+    key: *PrivateKey,
+    alpn: *[]*str = no_protocols&,    // application protocols we speak, in order of preference
+};
+
+// Runs the server's side of the handshake over a transport (a client that
+// just connected). Free the connection with `drop` (also after an error).
+Connection.accept := proc(a: Allocator, input: *mut io.Reader, output: *mut io.Writer, options: ServerOptions) -> Result(TlsError, Self) {
+    record := try try_alloc(a.alloc(u8, RECORD_BUFFER));
+    send := a.alloc(u8, RECORD_BUFFER);
+    if send.err => e: {
+        a.free(record);
+        return .{ .alloc = e };
+    }
+    conn := Self{ .input = input, .output = output, .record = record, .send = send.ok };
+    r := conn mut&.serve_handshake(a, options&);
+    if r.err => e: {
+        _ = conn mut&.fail(e);
+        conn mut&.drop(a);
+        return e;
+    }
+    conn.handshake mut&.drop(a);
+    conn.handshake = .{ };
+    conn.consumed = 0;
+    return conn;
+};
+
+// The host name the client asked for (SNI), on the server side.
+Connection.server_name := proc(self: *Self) -> ?*[]u8 {
+    n := self*.sni_len? orelse return null;
+    return self*.sni_name&[0..n];
+};
+
+// What a ClientHello offers that we need.
+Hello := struct {
+    session_id: [32]u8 = undefined,
+    session_id_len: usize = 0,
+    suite: ?Suite = null,
+    share: ?[32]u8 = null,            // the client's X25519 key share
+    x25519: bool = false,             // offered in supported_groups
+    tls13: bool = false,
+    scheme_ok: bool = false,          // our key's signature scheme is accepted
+    alpn_offered: bool = false,
+    alpn: ?usize = null,              // the index in our list of the protocol chosen
+    sni: ?*[]u8 = null,
+};
+
+// Server preference: ChaCha20 first (AES here has no hardware help).
+server_suites: [3]u16 = [0x1303, 0x1301, 0x1302];
+
+parse_client_hello := proc(body: *[]u8, scheme: u16, options: *ServerOptions) -> Result(TlsError, Hello) {
+    h: Hello = .{ };
+    c := Cursor{ .rest = body };
+    _ = try c mut&.int(2);                    // legacy_version
+    _ = try c mut&.take(32);                  // random
+    sid := try c mut&.vector(1);
+    if sid.len > 32 {
+        return .decode_error;
+    }
+    mem.copy(h.session_id mut&[0..sid.len], sid);
+    h.session_id_len = sid.len;
+    suites := try c mut&.vector(2);
+    for want: in server_suites {
+        if h.suite == null {
+            sc := Cursor{ .rest = suites };
+            while sc.rest.len >= 2 {
+                if try sc mut&.int(2) == usize.from(want) {
+                    h.suite = suite_of(want);
+                }
+            }
+        }
+    }
+    compression := try c mut&.vector(1);
+    if compression.len != 1 or compression[0]* != 0 {
+        return .illegal_parameter;
+    }
+    exts := Cursor{ .rest = try c mut&.vector(2) };
+    try c&.done();
+    while exts.rest.len > 0 {
+        kind := try exts mut&.int(2);
+        data := Cursor{ .rest = try exts mut&.vector(2) };
+        if kind == EXT_SUPPORTED_VERSIONS {
+            list := Cursor{ .rest = try data mut&.vector(1) };
+            while list.rest.len > 0 {
+                if try list mut&.int(2) == 0x0304 {
+                    h.tls13 = true;
+                }
+            }
+        } else if kind == EXT_SUPPORTED_GROUPS {
+            list := Cursor{ .rest = try data mut&.vector(2) };
+            while list.rest.len > 0 {
+                if try list mut&.int(2) == GROUP_X25519 {
+                    h.x25519 = true;
+                }
+            }
+        } else if kind == EXT_KEY_SHARE {
+            list := Cursor{ .rest = try data mut&.vector(2) };
+            while list.rest.len > 0 {
+                group := try list mut&.int(2);
+                key := try list mut&.vector(2);
+                if group == GROUP_X25519 and h.share == null {
+                    if key.len != 32 {
+                        return .illegal_parameter;
+                    }
+                    k: [32]u8 = undefined;
+                    mem.copy(k mut&[..], key);
+                    h.share = k;
+                }
+            }
+        } else if kind == EXT_SIGNATURE_ALGORITHMS {
+            list := Cursor{ .rest = try data mut&.vector(2) };
+            while list.rest.len > 0 {
+                if try list mut&.int(2) == usize.from(scheme) {
+                    h.scheme_ok = true;
+                }
+            }
+        } else if kind == EXT_SERVER_NAME {
+            list := Cursor{ .rest = try data mut&.vector(2) };
+            while list.rest.len > 0 {
+                name_type := try list mut&.int(1);
+                name := try list mut&.vector(2);
+                if name_type == 0 and name.len > 0 and name.len <= 255 {
+                    h.sni = name;
+                }
+            }
+        } else if kind == EXT_ALPN {
+            h.alpn_offered = true;
+            offered := try data mut&.vector(2);
+            for p: in options*.alpn, i: in 0.. {
+                if h.alpn == null {
+                    list := Cursor{ .rest = offered };
+                    while list.rest.len > 0 {
+                        if (try list mut&.vector(1)).eq(p*) {
+                            h.alpn = i;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return h;
+};
+
+// The signature scheme of a key (RFC 8446, 4.2.3).
+scheme_of := proc(key: *PrivateKey) -> u16 {
+    switch key* {
+        .ed25519 do { return 0x0807 }
+        .ecdsa => k: do { return 0x0403 if k.curve == .p256 else 0x0503 }
+    }
+};
+
+// Signs the CertificateVerify content; the signature's length in `out`.
+sign_content := proc(key: *PrivateKey, content: *[]u8, out: *mut []u8) -> usize {
+    switch key* {
+        .ed25519 => k: do {
+            sig := k&.sign(content);
+            mem.copy(out[0..64], sig&[..]);
+            return 64;
+        }
+        .ecdsa => k: do {
+            if k.curve == .p256 {
+                d := crypto.sha256.hash(content);
+                return k&.sign(d&[..], out);
+            }
+            d := crypto.sha512.hash384(content);
+            return k&.sign(d&[..], out);
+        }
+    }
+};
+
+// Writes handshake messages, in as many records as they need.
+Connection.write_handshake := proc(this: *mut Self, data: *[]u8) -> Result(TlsError) {
+    done: usize = 0;
+    while done < data.len {
+        n := data.len - done;
+        if n > MAX_PLAIN {
+            n = MAX_PLAIN;
+        }
+        try this.write_record(CONTENT_HANDSHAKE, data[done..done + n]);
+        done += n;
+    }
+    return .ok;
+};
+
+// A ServerHello (or, with the special random, a HelloRetryRequest).
+server_hello := proc(out: *mut Out, random: *[]u8, hello: *Hello, suite: Suite, share: ?*[32]u8) {
+    out.int(1, HS_SERVER_HELLO);
+    body := out.begin(3);
+    out.int(2, 0x0303);
+    out.bytes(random);
+    out.int(1, hello*.session_id_len);
+    out.bytes(hello*.session_id&[0..hello*.session_id_len]);
+    out.int(2, usize.from(suite.code()));
+    out.int(1, 0);
+    exts := out.begin(2);
+    out.int(2, EXT_SUPPORTED_VERSIONS);
+    out.int(2, 2);
+    out.int(2, 0x0304);
+    out.int(2, EXT_KEY_SHARE);
+    if share? => key: {
+        out.int(2, 36);
+        out.int(2, GROUP_X25519);
+        out.int(2, 32);
+        out.bytes(key[..]);
+    } else {
+        out.int(2, 2);                        // HelloRetryRequest: the group we want
+        out.int(2, GROUP_X25519);
+    }
+    out.end(exts, 2);
+    out.end(body, 3);
+};
+
+Connection.serve_handshake := proc(this: *mut Self, a: Allocator, options: *ServerOptions) -> Result(TlsError) {
+    if options*.certificates.len == 0 {
+        return .no_shared_parameters;
+    }
+    scheme := scheme_of(options*.key);
+    // ClientHello, read before the hash is known: kept whole
+    scratch: Transcript = .{ .sha256 = .{ } };
+    (kind:, body:) = try this.next_message(a, scratch mut&);
+    if kind != HS_CLIENT_HELLO {
+        return .unexpected_message;
+    }
+    hello := try parse_client_hello(body, scheme, options);
+    if !hello.tls13 {
+        return .protocol_version;
+    }
+    suite := hello.suite? orelse return .no_shared_parameters;
+    if !hello.scheme_ok or !hello.x25519 {
+        return .no_shared_parameters;
+    }
+    transcript: Transcript = .{ .sha256 = .{ } };
+    if suite.hash_length() == 48 {
+        transcript = .{ .sha384 = .{ } };
+    }
+    hl := suite.hash_length();
+    sent_ccs := false;
+    message: [600]u8 = undefined;
+    if hello.share == null {
+        // HelloRetryRequest: the transcript starts with the hash of the
+        // first ClientHello (RFC 8446, 4.4.1)
+        first: Transcript = transcript;
+        first mut&.update(this*.handshake.elems[0..this*.consumed]);
+        first_hash := first&.current();
+        header := [254, 0, 0, u8.from(hl)];
+        transcript mut&.update(header&[..]);
+        transcript mut&.update(first_hash&.slice());
+        out := Out{ .buffer = message mut&[..] };
+        server_hello(out mut&, hello_retry_random&[..], hello&, suite, null);
+        transcript mut&.update(message&[0..out.len]);
+        try this.write_record(CONTENT_HANDSHAKE, message&[0..out.len]);
+        ccs := [1];
+        try this.write_record(CONTENT_CHANGE_CIPHER_SPEC, ccs&[..]);
+        sent_ccs = true;
+        (kind2:, body2:) = try this.next_message(a, scratch mut&);
+        if kind2 != HS_CLIENT_HELLO {
+            return .unexpected_message;
+        }
+        again := try parse_client_hello(body2, scheme, options);
+        if again.suite != suite or again.share == null or !again.session_id&[0..again.session_id_len].eq(hello.session_id&[0..hello.session_id_len]) {
+            return .illegal_parameter;
+        }
+        hello = again;
+    }
+    transcript mut&.update(this*.handshake.elems[0..this*.consumed]);
+    if hello.sni? => name: {
+        mem.copy(this*.sni_name mut&[0..name.len], name);
+        this*.sni_len = u8.truncate(name.len);
+    }
+    if hello.alpn? => i: {
+        name := options*.alpn[i]*;
+        if name.len == 0 or name.len > 255 {
+            return .no_application_protocol;
+        }
+        mem.copy(this*.alpn_name mut&[0..name.len], name);
+        this*.alpn_len = u8.truncate(name.len);
+    } else if hello.alpn_offered and options*.alpn.len > 0 {
+        return .no_application_protocol;
+    }
+
+    // ServerHello and the key exchange
+    secrets: [64]u8 = undefined;
+    os.random_bytes(secrets mut&[..]);
+    pair := crypto.x25519.KeyPair.from_secret(secrets[32..64]);
+    shared := crypto.x25519.scalarmult(pair.secret_key, hello.share?);
+    if shared.err => _ {
+        return .illegal_parameter;
+    }
+    out := Out{ .buffer = message mut&[..] };
+    server_hello(out mut&, secrets&[0..32], hello&, suite, pair.public_key&);
+    transcript mut&.update(message&[0..out.len]);
+    try this.write_record(CONTENT_HANDSHAKE, message&[0..out.len]);
+    if !sent_ccs {
+        ccs := [1];
+        try this.write_record(CONTENT_CHANGE_CIPHER_SPEC, ccs&[..]);
+    }
+    this*.suite = suite;
+    zeros: [48]u8 = [0].repeat(48);
+    early := extract(suite, zeros&[0..hl], zeros&[0..hl]);
+    empty := empty_hash(suite);
+    derived := derive_secret(suite, early&, "derived"&, empty&);
+    shared_secret := shared.ok;
+    handshake_secret := extract(suite, derived&.slice(), shared_secret&[..]);
+    hello_hash := transcript&.current();
+    client_hs := derive_secret(suite, handshake_secret&, "c hs traffic"&, hello_hash&);
+    server_hs := derive_secret(suite, handshake_secret&, "s hs traffic"&, hello_hash&);
+    this*.read_keys = keys_from(suite, client_hs&);
+    this*.write_keys = keys_from(suite, server_hs&);
+    this*.encrypted = true;
+
+    // EncryptedExtensions, Certificate, CertificateVerify, Finished: one flight
+    size: usize = 1024 + crypto.ecdsa.max_signature_length;
+    for cert: in options*.certificates {
+        size += cert*.len + 5;
+    }
+    flight_buffer := try try_alloc(a.alloc(u8, size));
+    defer a.free(flight_buffer);
+    flight := Out{ .buffer = flight_buffer };
+    flight mut&.int(1, HS_ENCRYPTED_EXTENSIONS);
+    ee := flight mut&.begin(3);
+    ee_exts := flight mut&.begin(2);
+    if this.protocol()? => name: {
+        flight mut&.int(2, EXT_ALPN);
+        e := flight mut&.begin(2);
+        list := flight mut&.begin(2);
+        flight mut&.int(1, name.len);
+        flight mut&.bytes(name);
+        flight mut&.end(list, 2);
+        flight mut&.end(e, 2);
+    }
+    flight mut&.end(ee_exts, 2);
+    flight mut&.end(ee, 3);
+    flight mut&.int(1, HS_CERTIFICATE);
+    cm := flight mut&.begin(3);
+    flight mut&.int(1, 0);                    // no request context
+    entries := flight mut&.begin(3);
+    for cert: in options*.certificates {
+        flight mut&.int(3, cert*.len);
+        flight mut&.bytes(cert*);
+        flight mut&.int(2, 0);
+    }
+    flight mut&.end(entries, 3);
+    flight mut&.end(cm, 3);
+    transcript mut&.update(flight_buffer[0..flight.len]);
+    cert_hash := transcript&.current();
+    content: [200]u8 = undefined;
+    n := verify_content(content mut&, cert_hash&);
+    signature: [crypto.ecdsa.max_signature_length]u8 = undefined;
+    sl := sign_content(options*.key, content&[0..n], signature mut&[..]);
+    cv_at := flight.len;
+    flight mut&.int(1, HS_CERTIFICATE_VERIFY);
+    cv := flight mut&.begin(3);
+    flight mut&.int(2, usize.from(scheme));
+    flight mut&.int(2, sl);
+    flight mut&.bytes(signature&[0..sl]);
+    flight mut&.end(cv, 3);
+    transcript mut&.update(flight_buffer[cv_at..flight.len]);
+    finished_hash := transcript&.current();
+    server_finished_key := Secret{ .len = hl };
+    expand_label(suite, server_finished_key.bytes mut&[0..hl], server_hs&.slice(), "finished"&, no_bytes&);
+    verify := hmac(suite, server_finished_key&.slice(), finished_hash&.slice());
+    fin_at := flight.len;
+    flight mut&.int(1, HS_FINISHED);
+    flight mut&.int(3, hl);
+    flight mut&.bytes(verify&.slice());
+    transcript mut&.update(flight_buffer[fin_at..flight.len]);
+    try this.write_handshake(flight_buffer[0..flight.len]);
+
+    // the application secrets, from everything up to our Finished
+    server_done := transcript&.current();
+    derived2 := derive_secret(suite, handshake_secret&, "derived"&, empty&);
+    master := extract(suite, derived2&.slice(), zeros&[0..hl]);
+    this*.read_secret = derive_secret(suite, master&, "c ap traffic"&, server_done&);
+    this*.write_secret = derive_secret(suite, master&, "s ap traffic"&, server_done&);
+    this*.write_keys = keys_from(suite, this*.write_secret&);
+
+    // the client's Finished (no client certificates: we didn't ask)
+    (kind_f:, body_f:) = try this.next_message(a, transcript mut&);
+    if kind_f != HS_FINISHED {
+        return .unexpected_message;
+    }
+    client_finished_key := Secret{ .len = hl };
+    expand_label(suite, client_finished_key.bytes mut&[0..hl], client_hs&.slice(), "finished"&, no_bytes&);
+    expected := hmac(suite, client_finished_key&.slice(), server_done&.slice());
+    if !crypto.timing_safe.equal(expected&.slice(), body_f) {
+        return .handshake_failure;
+    }
+    if this*.handshake.elems.len != this*.consumed {
+        return .unexpected_message;           // more handshake data after Finished, in the same keys
+    }
+    this*.read_keys = keys_from(suite, this*.read_secret&);
+    return .ok;
+};
+
+// ------------------------------------------------------------ identities
+
+// A certificate chain and its key, loaded from PEM text, for servers:
+//
+//   id := try tls.Identity.from_pem(a, chain_text, key_text);
+//   defer id mut&.drop(a);
+//   conn := try tls.Connection.accept(a, input, output, id&.options());
+Identity := struct {
+    der: List(*mut []u8) = .{ },        // the certificates, the server's own first
+    certificates: ?*mut []*[]u8 = null,
+    key: PrivateKey = undefined,
+};
+
+Identity.from_pem := proc(a: Allocator, chain: *[]u8, key: *[]u8) -> Result(std.Error, Self) {
+    id: Self = .{ };
+    if id mut&.load(a, chain, key).err => e: {
+        id mut&.drop(a);
+        return e;
+    }
+    return id;
+};
+
+Identity.load := proc(this: *mut Self, a: Allocator, chain: *[]u8, key: *[]u8) -> Result(std.Error) {
+    id := this;
+    blocks := crypto.pem.Blocks{ .rest = chain };
+    while blocks mut&.next()? => block: {
+        if block.label.eq("CERTIFICATE"&) {
+            bytes := try block&.decode_alloc(a);
+            if id*.der mut&.append(a, bytes).err => e: {
+                a.free(bytes);
+                return .{ .alloc = e };
+            }
+        }
+    }
+    if id*.der.elems.len == 0 {
+        return .{ .certificate = .bad_encoding };
+    }
+    list := try a.alloc(*[]u8, id*.der.elems.len);
+    for d: in id*.der.elems, i: in 0.. {
+        list[i]* = d*;
+    }
+    id*.certificates = list;
+    parsed := Certificate.parse(id*.der.elems[0]*);
+    if parsed.err => e: {
+        return .{ .certificate = e };
+    }
+    id*.key = try PrivateKey.parse_pem(key);
+    if !id*.key&.matches(parsed.ok.key) {
+        return .{ .private_key = .mismatch };
+    }
+    return .ok;
+};
+
+// Reads both PEM files (they may be the same file).
+Identity.from_files := proc(s: stream.Stream, a: Allocator, chain_path: *str, key_path: *str) -> Result(std.Error, Self) {
+    chain := try fs.read_file(s, a, chain_path);
+    defer a.free(chain);
+    key := try fs.read_file(s, a, key_path);
+    defer {
+        mem.set(key, 0);
+        a.free(key);
+    }
+    return Self.from_pem(a, chain, key);
+};
+
+Identity.drop := proc(this: *mut Self, a: Allocator) {
+    for d: in this*.der.elems {
+        a.free(d*);
+    }
+    if this*.certificates? => list: {
+        a.free(list);
+    }
+    this*.certificates = null;
+    this*.der mut&.drop(a);
+    this*.der = .{ };
+};
+
+// Server options with this identity.
+Identity.options := proc(self: *Self) -> ServerOptions {
+    return .{ .certificates = self*.certificates?, .key = self*.key& };
+};
+
+// ------------------------------------------------------------ application data
+
+// Handles a post-handshake message held in `record[0..len]`.
+Connection.post_handshake := proc(this: *mut Self, len: usize) -> Result(TlsError) {
+    c := Cursor{ .rest = this*.record[0..len] };
+    while c.rest.len > 0 {
+        kind := (try c mut&.take(1))[0]*;
+        body := Cursor{ .rest = try c mut&.vector(3) };
+        if kind == HS_NEW_SESSION_TICKET {
+            // no resumption: dropped
+        } else if kind == HS_KEY_UPDATE {
+            request := try body mut&.int(1);
+            try body&.done();
+            next := Secret{ .len = this*.suite.hash_length() };
+            expand_label(this*.suite, next.bytes mut&[0..next.len], this*.read_secret&.slice(), "traffic upd"&, no_bytes&);
+            this*.read_secret = next;
+            this*.read_keys = keys_from(this*.suite, next&);
+            if request == 1 {
+                update := [HS_KEY_UPDATE, 0, 0, 1, 0];
+                try this.write_record(CONTENT_HANDSHAKE, update&[..]);
+                mine := Secret{ .len = this*.suite.hash_length() };
+                expand_label(this*.suite, mine.bytes mut&[0..mine.len], this*.write_secret&.slice(), "traffic upd"&, no_bytes&);
+                this*.write_secret = mine;
+                this*.write_keys = keys_from(this*.suite, mine&);
+            } else if request != 0 {
+                return .illegal_parameter;
+            }
+        } else {
+            return .unexpected_message;
+        }
+    }
+    return .ok;
+};
+
+// Reads application data into `dest`; 0 once the server has closed the
+// connection (with a close_notify alert).
+Connection.read := proc(this: *mut Self, dest: *mut []u8) -> Result(TlsError, usize) {
+    if this*.err? => e: {
+        return e;
+    }
+    while this*.plain_start == this*.plain_end {
+        if this*.received_close {
+            return 0;
+        }
+        got := this.read_record();
+        if got.err => e: {
+            if e == .closed and this*.received_close {
+                return 0;
+            }
+            return this.fail(e);
+        }
+        (content:, len:) = got.ok;
+        if content == CONTENT_APPLICATION_DATA {
+            this*.plain_start = 0;
+            this*.plain_end = len;
+        } else if content == CONTENT_HANDSHAKE {
+            if this.post_handshake(len).err => e: {
+                return this.fail(e);
+            }
+        } else if content == CONTENT_ALERT {
+            e := this.on_alert(len);
+            if e == .closed {
+                return 0;
+            }
+            return this.fail(e);
+        } else {
+            return this.fail(.unexpected_message);
+        }
+    }
+    n := this*.plain_end - this*.plain_start;
+    if n > dest.len {
+        n = dest.len;
+    }
+    mem.copy(dest[0..n], this*.record[this*.plain_start..this*.plain_start + n]);
+    this*.plain_start += n;
+    return n;
+};
+
+// Sends all of `data`, in records of at most 16 KiB.
+Connection.write_all := proc(this: *mut Self, data: *[]u8) -> Result(TlsError) {
+    if this*.err? => e: {
+        return e;
+    }
+    if this*.sent_close {
+        return .closed;
+    }
+    done: usize = 0;
+    while done < data.len {
+        n := data.len - done;
+        if n > MAX_PLAIN {
+            n = MAX_PLAIN;
+        }
+        if this.write_record(CONTENT_APPLICATION_DATA, data[done..done + n]).err => e: {
+            return this.fail(e);
+        }
+        done += n;
+    }
+    return .ok;
+};
+
+// Tells the server we're done writing (a close_notify alert). Reading
+// can go on until the server closes too.
+Connection.close := proc(this: *mut Self) -> Result(TlsError) {
+    if this*.sent_close or this*.err != null {
+        return .ok;
+    }
+    this*.sent_close = true;
+    alert := [1, ALERT_CLOSE_NOTIFY];
+    return this.write_record(CONTENT_ALERT, alert&[..]);
+};
+
+// The application protocol the server chose by ALPN, if any.
+Connection.protocol := proc(self: *Self) -> ?*[]u8 {
+    n := self*.alpn_len? orelse return null;
+    return self*.alpn_name&[0..n];
+};
+
+// ------------------------------------------------------------ io adapters
+
+// A buffered reader of the application data, read through `cr.reader mut&`
+// (keep it in place).
+Connection.Reader := struct.ordered {
+    reader: io.Reader,
+    client: *mut Connection,
+};
+
+Connection.reader := proc(this: *mut Self, buffer: *mut []u8) -> Self.Reader {
+    return .{ .reader = .{ .vtable = reader_vtable&, .buffer = buffer }, .client = this };
+};
+
+reader_read := proc(r: *mut io.Reader, dest: *mut []u8) -> Result(io.ReadError, usize) {
+    cr := (*mut Connection.Reader).from(r);
+    n := cr*.client.read(dest);
+    if n.err => e: {
+        if e.transport => oe: {
+            return .{ .failed = oe };
+        }
+        return .{ .failed = .input_output };
+    }
+    return n.ok;
+};
+
+reader_vtable := io.ReaderVTable{ .read = reader_read& };
+
+// A buffered writer of application data, through `cw.writer mut&`; `flush`
+// sends what is buffered.
+Connection.Writer := struct.ordered {
+    writer: io.Writer,
+    client: *mut Connection,
+};
+
+Connection.writer := proc(this: *mut Self, buffer: *mut []u8) -> Self.Writer {
+    return .{ .writer = .{ .vtable = writer_vtable&, .buffer = buffer }, .client = this };
+};
+
+writer_drain := proc(w: *mut io.Writer, data: *[]u8) -> Result(io.WriteError, usize) {
+    cw := (*mut Connection.Writer).from(w);
+    for part: in [w*.buffer[0..w*.end], data] {
+        if cw*.client.write_all(part).err => e: {
+            if e.transport => oe: {
+                return .{ .failed = oe };
+            }
+            return .{ .failed = .input_output };
+        }
+    }
+    w*.end = 0;
+    return data.len;
+};
+
+writer_vtable := io.WriterVTable{ .drain = writer_drain& };

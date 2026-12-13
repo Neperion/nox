@@ -1,0 +1,690 @@
+// The checker (compiler/check.nox): lifetimes, the addresses of locals
+// that must not outlive them (stored, returned, moved containers).
+std := import("std.nox");
+using std.prelude;
+A := import("ast.nox");
+T := import("typed.nox");
+lint := import("lint.nox");
+check := import("check.nox");
+using check;
+export { Checker }
+
+Checker := check.Checker;
+
+// The names a piece of syntax may change: targets of assignments and of
+// `mut&`, through fields and elements (stage 0's written_names).
+written_names := proc(a: Allocator, body: *A.Block, out: *mut lint.Names) -> Result(AllocError) {
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        target: ?Node = null;
+        if n.kind.assign => asg: {
+            target = asg*.target;
+        } else if n.kind.addr_of => ad: and ad*.@"mut" {
+            target = ad*.target;
+        } else if n.kind.many_ptr_of => mp: and mp*.@"mut" {
+            target = mp*.target;
+        }
+        while target? => t: {
+            if t.kind.member => m: {
+                target = m*.target;
+            } else if t.kind.index => i: {
+                target = i*.target;
+            } else {
+                if t.kind.name => x: {
+                    _ = try out.insert(a, x.name);
+                }
+                break;
+            }
+        }
+        return true;
+    });
+    return .ok;
+};
+
+// The local a name stands for here, if it is one.
+Checker.local_named := proc(this: *mut Self, name: *str) -> ?*mut Local {
+    f: ?*mut Frame = this*.frame;
+    while f? => frame: {
+        if frame*.names&.get(name)? => b: {
+            if b.local => l: {
+                return l;
+            }
+            return null;
+        }
+        f = frame*.parent;
+    }
+    return null;
+};
+
+// Closures given in a call: never to a procedure with `noalias`
+// parameters, and no other argument may point into a local that a closure
+// changes (the callee could use the pointer while the closure changes or
+// moves the local: stage 0's check_exclusive).
+Checker.closure_args := proc(this: *mut Self, def: *mut ProcDef, c: *A.Call, pos: Pos) -> Result(CheckError) {
+    a := this*.a;
+    written: lint.Names = .{ };
+    captures := false;
+    for arg: in c*.args {
+        pl := arg*.kind.proc_lit orelse continue;
+        body := pl*.body? orelse continue;
+        try written_names(a, body, written mut&);
+        try lint.nodes(*A.Block, body, proc(n:) -> {
+            if n.kind.name => x: and this.local_named(x.name) != null {
+                captures = true;
+            }
+            return true;
+        });
+    }
+    if captures {
+        for p: in def*.lit*.params {
+            if p*.@"noalias" {
+                return fail_with(pos, try f"'{def*.name}' has `noalias` parameters, so it can't be given a closure".allocate(a), closure_noalias_note&[..]);
+            }
+        }
+    }
+    for arg: in c*.args {
+        x := arg*;
+        pointer := false;
+        while true {
+            if x.kind.addr_of => ad: {
+                pointer = true;
+                x = ad*.target;
+            } else if x.kind.many_ptr_of => mp: {
+                pointer = true;
+                x = mp*.target;
+            } else if x.kind.member => m: {
+                x = m*.target;
+            } else if x.kind.index => i: {
+                x = i*.target;
+            } else {
+                break;
+            }
+        }
+        root := x.kind.name orelse continue;
+        if pointer and written&.contains(root.name) and this.local_named(root.name) != null {
+            notes := try this.note1(try f"the procedure could be using the pointer while the closure changes (or moves) '{root.name}': pass one or the other, or copy what the procedure needs first".allocate(a));
+            return fail_with(arg*.pos, try f"'{root.name}' is changed by a closure given in this call, so it can't also be passed by pointer to the same call".allocate(a), notes);
+        }
+    }
+    return .ok;
+};
+
+// The local whose memory `e` is the address of: `x&`, `x.f&`, `arr&[a..b]`,
+// a local that holds such an address and is never reassigned (`q :=
+// x&;`), or a call returning a pointer it got from such an argument
+// (`id(x&)`: see `pointer_sources`).
+Checker.local_address := proc(this: *mut Self, e: *Expr) -> Result(CheckError, ?*mut Local) {
+    x := through(e);
+    if x*.kind.call => _ {
+        // `id(x&)`: a call returning a pointer it got from such an argument
+        from := this*.returns_from&.get(x)? orelse return null;
+        held: ?*mut Local = null;
+        for g: in from.given {
+            h := (try this.local_address(g*))? orelse return null;
+            if held == null {
+                held = h;
+            }
+        }
+        return held;
+    }
+    if x*.kind.slice => sl: {
+        x = sl*.target;                          // `arr&[a..b]`: a slice of `arr`
+    }
+    if x*.kind.local => l: {
+        return this*.flow.holds&.get(l);
+    }
+    inner := x*.kind.address orelse return null;
+    return this.local_storage(inner);
+};
+
+// The local variable whose own memory `e` is (`x`, `x.field`, `x[i]` or
+// `x[a..b]` of an array), or null when the memory may be elsewhere.
+Checker.local_storage := proc(this: *mut Self, e: *Expr) -> Result(CheckError, ?*mut Local) {
+    x := e;
+    while true {
+        if x*.kind.member => m: {
+            x = m.value;
+        } else if x*.kind.index => i: and settle(i.target*.type_of)*.kind.array => _ {
+            x = i.target;
+        } else if x*.kind.slice => sl: and settle(sl*.target*.type_of)*.kind.array => _ {
+            x = sl*.target;
+        } else {
+            break;
+        }
+    }
+    l := x*.kind.local orelse return null;
+    t := settle(l*.type_of);
+    if t*.kind.@"struct" => _ or t*.kind.tuple => _ {
+        if try this.zero_ptr(try this.types().get(.{ .ptr = .{ .elem = t, .is_mut = false } })) {
+            return null;                         // zero-sized: its address is static
+        }
+    }
+    return l;
+};
+
+// `return x&;` with `x` a local: its memory is gone once the procedure
+// returns. Only what is certain is an error.
+Checker.escaping_address := proc(this: *mut Self, e: *Expr, pos: Pos) -> Result(CheckError) {
+    x := e;
+    while x*.kind.convert => c: {
+        x = c.value;
+    }
+    items: ?*[]T.Item = null;
+    if x*.kind.literal => it: {
+        items = it;
+    } else if x*.kind.anon => it: {
+        items = it;
+    }
+    if items? => list: {
+        for it: in list {
+            try this.escaping_address(it*.value, it*.value*.pos);
+        }
+        return .ok;
+    }
+    if x*.kind.array_anon => list: {
+        for v: in list {
+            try this.escaping_address(v*, v**.pos);
+        }
+        return .ok;
+    }
+    if x*.kind.tuple_anon => list: {
+        for v: in list {
+            try this.escaping_address(v*, v**.pos);
+        }
+        return .ok;
+    }
+    if x*.kind.address => inner: and !inner*.place and inner*.value == null and !try this.zero_ptr(x*.type_of) {
+        // `return f()&;`: the value was in a temporary of this procedure
+        a := this*.a;
+        def := this*.def*.name;
+        if is_literal_kind(inner) {
+            // a literal known whole at compile time is static (`return [1, 2]&;`)
+            writable := false;
+            if settle(x*.type_of)*.kind.ptr => p: {
+                writable = p.is_mut;
+            }
+            if writable {
+                return fail_with(pos, try f"returns the address of a writable literal (`mut&`), a temporary that is gone once '{def}' returns".allocate(a), writable_literal_notes&[..]);
+            }
+            if try this.constant_literal(through(inner)) {
+                return .ok;
+            }
+            return fail_with(pos, try f"returns the address of a literal holding values known only at run time, a temporary that is gone once '{def}' returns".allocate(a), runtime_literal_notes&[..]);
+        }
+        return fail_with(pos, try f"returns the address of a temporary value, which is gone once '{def}' returns".allocate(a), allocate_note&[..]);
+    }
+    l := (try this.local_address(x))? orelse return .ok;
+    a := this*.a;
+    who := "parameter"& if l*.is_param else "local variable"&;
+    notes: List(*str) = .{ };
+    if x*.kind.local => q: {
+        try notes mut&.append(a, try f"'{q*.name}' holds the address of '{l*.name}' (and is never reassigned)".allocate(a));
+    }
+    if this*.returns_from&.get(through(x))? => from: {
+        try notes mut&.append(a, try f"'{from.name}' returns a pointer into what its argument points to, here '{l*.name}'".allocate(a));
+    }
+    try notes mut&.append(a, "allocate it instead (`p := try a.create(T); p* = ...; return p;`), or have the caller pass a pointer to fill"&);
+    return fail_with(pos, try f"returns the address of {who} '{l*.name}', which is gone once '{this*.def*.name}' returns".allocate(a), notes.elems);
+};
+
+static allocate_note: [1]*str = ["allocate it instead (`p := try a.create(T); p* = ...; return p;`), or have the caller pass a pointer to fill"&];
+static writable_literal_notes: [2]*str = [
+    "without `mut`, a literal known whole at compile time is static, read-only memory"&,
+    "allocate it instead (`p := try a.create(T); p* = ...; return p;`), or have the caller pass a pointer to fill"&,
+];
+static runtime_literal_notes: [2]*str = [
+    "only a literal known whole at compile time is static (`return [1, 2]&;`)"&,
+    "allocate it instead (`p := try a.create(T); p* = ...; return p;`), or have the caller pass a pointer to fill"&,
+];
+
+// A literal: `.{ ... }`, `[...]`, `(...)`, `T{ ... }`.
+is_literal_kind := proc(e: *Expr) -> bool {
+    x := e;
+    while x*.kind.convert => c: {
+        x = c.value;
+    }
+    return x*.kind == .literal or x*.kind == .anon or x*.kind == .array_anon or x*.kind == .tuple_anon;
+};
+
+// `e` without the conversions and unwraps around it.
+through := proc(e: *Expr) -> *Expr {
+    x := e;
+    while true {
+        if x*.kind.convert => c: {
+            x = c.value;
+        } else if x*.kind.unwrap => u: {
+            x = u;
+        } else {
+            return x;
+        }
+    }
+};
+
+// A pointer parameter: its name and its place in the parameter list.
+Source := struct { name: *str, index: usize };
+
+// The pointer parameters (by place in the parameter list) the pointer
+// `def` returns can only come from: every `return` gives one of them
+// (`return p;`), a part of what it points to (`p[1..]`, `p[i]`, `p*.f&`)
+// or `null`, and none of them is assigned in the body. The lifetime rules
+// then see through a call one step, with no annotations: `id(x&)` is
+// `x`'s address. Null when a `return` gives anything else (a pointer read
+// from memory, a call, a cast).
+Checker.pointer_sources := proc(this: *mut Self, def: *mut ProcDef, sig: Sig) -> Result(CheckError, ?*[]usize) {
+    a := this*.a;
+    if this*.sources&.get(def)? => known: {
+        return known if known.len > 0 else null;
+    }
+    none := try a.alloc(usize, 0);
+    try this*.sources mut&.put(a, def, none);
+    body := def*.lit*.body? orelse return null;
+    if !(try this.holds_pointer(sig.ret, 0)) {
+        return null;
+    }
+    assigned := try assigned_names(a, body);
+    ptrs: List(Source) = .{ };
+    for j: usize in 0..sig.params.len {
+        k := sig.index[j]*;
+        name := def*.lit*.params[k]*.name? orelse continue;
+        t := settle(sig.params[j]*);
+        if t*.kind.opt => elem: {
+            t = settle(elem);
+        }
+        if (t*.kind == .ptr or t*.kind == .many_ptr) and !assigned&.contains(name) {
+            try ptrs mut&.append(a, .{ .name = name, .index = k });
+        }
+    }
+    returns: List(?A.Node) = .{ };
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        if n.kind.@"return" => r: {
+            try returns mut&.append(a, r*.value);
+        }
+        return n.kind != .proc_lit;              // a closure's returns are its own
+    });
+    found: List(usize) = .{ };
+    for r: in returns.elems {
+        v := r*? orelse return null;
+        if !(try derived_from(a, v, ptrs.elems, found mut&)) {
+            return null;
+        }
+    }
+    try this*.sources mut&.put(a, def, found.elems);
+    return found.elems if found.elems.len > 0 else null;
+};
+
+// Whether `n` points into what parameters among `ptrs` point to (added
+// to `out`), or `null`; false when it may point anywhere else.
+derived_from := proc(a: Allocator, n: A.Node, ptrs: *[]Source, out: *mut List(usize)) -> Result(AllocError, bool) {
+    if n.kind == .null_lit {
+        return true;
+    }
+    if n.kind.name => nm: {
+        return source(a, nm.name, ptrs, out);
+    }
+    if n.kind.unwrap => u: {
+        return derived_from(a, u*.target, ptrs, out);
+    }
+    if n.kind.index => i: {
+        // `p[i]`, `p[a..b]`: an element or a part of it
+        nm := i*.target.kind.name orelse return false;
+        return source(a, nm.name, ptrs, out);
+    }
+    if n.kind.addr_of => ad: {
+        // `p*.f&`, `p*[i]&`
+        t := ad*.target;
+        while true {
+            if t.kind.member => m: {
+                t = m*.target;
+            } else if t.kind.index => i: {
+                t = i*.target;
+            } else {
+                break;
+            }
+        }
+        d := t.kind.deref orelse return false;
+        nm := d*.target.kind.name orelse return false;
+        return source(a, nm.name, ptrs, out);
+    }
+    if n.kind.if_expr => ie: {
+        if !(try derived_from(a, ie*.then, ptrs, out)) {
+            return false;
+        }
+        return derived_from(a, ie*.else_, ptrs, out);
+    }
+    return false;
+};
+
+source := proc(a: Allocator, name: *str, ptrs: *[]Source, out: *mut List(usize)) -> Result(AllocError, bool) {
+    for p: in ptrs {
+        if p*.name.eq(name) {
+            for k: in out*.elems {
+                if k* == p*.index {
+                    return true;
+                }
+            }
+            try out.append(a, p*.index);
+            return true;
+        }
+    }
+    return false;
+};
+
+// `h*.next = x&;` with `h` a pointer parameter and `x` a local: the
+// caller's memory keeps the address of memory that is gone once the
+// procedure returns. Only what is certain: nothing that could run after
+// the store mentions `h` again (a later statement, the loop it is in, a
+// `defer`), so nothing can put something else there.
+Checker.param_store := proc(this: *mut Self, asg: *A.Assign, value: *Expr) -> Result(CheckError) {
+    if this*.flow.in_defer or this*.inside != null or !asg*.op.eq("="&) {
+        return .ok;
+    }
+    root := asg*.target;
+    reached := false;                            // through a pointer
+    while true {
+        if root.kind.member => m: {
+            root = m*.target;
+        } else if root.kind.index => i: {
+            root = i*.target;
+            reached = true;
+        } else if root.kind.deref => d: {
+            root = d*.target;
+            reached = true;
+        } else {
+            break;
+        }
+    }
+    nm := root.kind.name orelse return .ok;
+    if !reached or this*.flow.assigned&.contains(nm.name) {
+        return .ok;
+    }
+    p := this.local_named(nm.name)? orelse return .ok;
+    if !p*.is_param {
+        return .ok;
+    }
+    x := value;
+    while x*.kind.convert => c: {
+        x = c.value;
+    }
+    items: ?*[]T.Item = null;
+    if x*.kind.literal => it: {
+        items = it;
+    } else if x*.kind.anon => it: {
+        items = it;
+    }
+    held: ?*mut Local = null;
+    if items? => list: {
+        for it: in list {
+            if held == null {
+                held = try this.local_address(it*.value);
+            }
+        }
+    } else {
+        held = try this.local_address(x);
+    }
+    l := held? orelse return .ok;
+    body := this*.def*.lit*.body? orelse return .ok;
+    a := this*.a;
+    if try mentioned_after(a, body, asg, nm.name) {
+        return .ok;
+    }
+    name := this*.def*.name;
+    return fail_with(asg*.value.pos, try f"stores the address of '{l*.name}' through the parameter '{nm.name}', where it outlives '{name}'".allocate(a), try this.note1(try f"'{l*.name}' is gone once '{name}' returns, and nothing after this changes what '{nm.name}' points to; allocate it, or put something else there before returning".allocate(a)));
+};
+
+// Whether `name` appears where it could run after the statement `asg`:
+// later in a block around it, anywhere in a loop around it (or a labeled
+// `switch`, which `continue` repeats), or in any `defer` of the procedure.
+mentioned_after := proc(a: Allocator, body: *A.Block, asg: *A.Assign, name: *str) -> Result(AllocError, bool) {
+    deferred := false;
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        if n.kind.@"defer" => d: and try mentions(d*.body, name) {
+            deferred = true;
+        }
+        return n.kind != .proc_lit;
+    });
+    if deferred {
+        return true;
+    }
+    later := false;
+    if !(try runs_after(a, A.Node{ .pos = body*.pos, .kind = .{ .block = body } }, asg, name, later mut&)) {
+        return true;
+    }
+    return later;
+};
+
+// Whether `n` holds the statement `asg`; `later` is set when `name` is
+// mentioned after it, in `n`.
+runs_after := proc(a: Allocator, n: A.Node, asg: *A.Assign, name: *str, later: *mut bool) -> Result(AllocError, bool) {
+    if n.kind.assign => x: and x == asg {
+        return true;
+    }
+    if n.kind == .proc_lit {
+        return false;
+    }
+    if n.kind.block => b: {
+        for k: usize in 0..b*.stmts.len {
+            if try runs_after(a, b*.stmts[k]*, asg, name, later) {
+                for st: in b*.stmts[k + 1..] {
+                    if try mentions(st*, name) {
+                        later* = true;
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    for c: in try children(a, n) {
+        if try runs_after(a, c*, asg, name, later) {
+            repeats := n.kind == .@"while" or n.kind == .@"for";
+            if n.kind.@"switch" => sw: and sw*.label != null {
+                repeats = true;
+            }
+            if repeats and try mentions(n, name) {
+                later* = true;
+            }
+            return true;
+        }
+    }
+    return false;
+};
+
+// The nodes right under `n`.
+children := proc(a: Allocator, n: A.Node) -> Result(AllocError, *[]A.Node) {
+    out: List(A.Node) = .{ };
+    first := true;
+    try lint.nodes(A.Node, n, proc(c:) -> {
+        if first {
+            first = false;
+            return true;
+        }
+        try out mut&.append(a, c);
+        return false;
+    });
+    return out.elems;
+};
+
+mentions := proc(n: A.Node, name: *str) -> Result(AllocError, bool) {
+    found := false;
+    try lint.nodes(A.Node, n, proc(c:) -> {
+        if c.kind.name => nm: and nm.name.eq(name) {
+            found = true;
+        }
+        return !found;
+    });
+    return found;
+};
+
+// `g = x&;` with `g` a global or static: it outlives the local.
+Checker.stored_address := proc(this: *mut Self, target: *Expr, value: *Expr) -> Result(CheckError) {
+    root := target;
+    while true {
+        if root*.kind.member => m: {
+            root = m.value;
+        } else if root*.kind.index => i: {
+            root = i.target;
+        } else {
+            break;
+        }
+    }
+    g := root*.kind.global orelse return .ok;
+    x := value;
+    while x*.kind.convert => c: {
+        x = c.value;
+    }
+    items: ?*[]T.Item = null;
+    if x*.kind.literal => it: {
+        items = it;
+    } else if x*.kind.anon => it: {
+        items = it;
+    }
+    if items? => list: {
+        for it: in list {
+            try this.stored_in(g, it*.value);
+        }
+        return .ok;
+    }
+    return this.stored_in(g, x);
+};
+
+Checker.stored_in := proc(this: *mut Self, g: *T.Global, v: *Expr) -> Result(CheckError) {
+    l := (try this.local_address(v))? orelse return .ok;
+    what := "static"& if g*.is_static else "global"&;
+    return fail_with(v*.pos, try f"stores the address of '{l*.name}' in the {what} '{g*.name}', which outlives it".allocate(this*.a), try this.note1(try f"'{l*.name}' is gone once '{this*.def*.name}' returns; allocate it, or make it a `static` too".allocate(this*.a)));
+};
+
+// `p = x&;` with `x` declared in a block that `p` outlives: once that
+// block ends, reading `p` reads memory that is gone.
+Checker.inner_address := proc(this: *mut Self, p: *mut Local, value: *Expr, at: Pos) -> Result(CheckError) {
+    held := (try this.local_address(value))? orelse return .ok;
+    held_frame: ?*Frame = null;
+    f: ?*mut Frame = this*.frame;
+    while f? => frame: {
+        if held_frame == null and frame*.names&.get(held*.name)? => b: and b.local => x: and x == held {
+            held_frame = frame;
+        }
+        if frame*.names&.get(p*.name)? => b: and b.local => x: and x == p {
+            if held_frame? => hf: and hf != frame {
+                try this*.flow.inner mut&.append(this*.a, .{ .p = p, .held = held, .frame = hf, .at = at });
+            }
+            return .ok;
+        }
+        f = frame*.parent;
+    }
+    return .ok;
+};
+
+// `p := c&.get_ptr(k);` (a method of the local container `c` giving a
+// pointer, or a value holding pointers) or `p := c.elems;`: `p` points
+// into `c`'s memory, which a call that may reallocate `c` moves.
+Checker.note_borrow := proc(this: *mut Self, p: *mut Local, value: Node) -> Result(CheckError) {
+    if !(try this.holds_pointer(p*.type_of, 0)) {
+        return .ok;
+    }
+    node := value;
+    if node.kind.unwrap => u: {
+        node = u*.target;
+    }
+    if node.kind.call => c: and c*.func.kind.member => m: {
+        node = m*.target;
+    } else if node.kind.member => m: and m*.name.name => mn: and mn.eq("elems"&) {
+        // `c.elems`
+    } else {
+        return .ok;
+    }
+    while true {
+        if node.kind.addr_of => ad: {
+            node = ad*.target;
+        } else if node.kind.member => m: {
+            node = m*.target;
+        } else {
+            break;
+        }
+    }
+    n := node.kind.name orelse return .ok;
+    b := this.frame_lookup(n.name)? orelse return .ok;
+    c := b.local orelse return .ok;
+    if settle(c*.type_of)*.kind.@"struct" => _ {
+        try this*.flow.borrows mut&.append(this*.a, .{ .p = p, .container = c });
+    }
+    return .ok;
+};
+
+// Whether a value of type `t` holds a pointer, looking 3 levels into
+// optionals and struct fields (structs cached: it runs for every local
+// that takes an address).
+Checker.holds_pointer := proc(this: *mut Self, t: Type, depth: u32) -> Result(CheckError, bool) {
+    if depth > 3 {
+        return false;
+    }
+    s := settle(t);
+    if depth == 0 and s*.kind == .@"struct" {
+        if this*.pointer_holders&.get(s)? => known: {
+            return known;
+        }
+        holds := try this.holds_pointer_in(s, depth);
+        try this*.pointer_holders mut&.put(this*.a, s, holds);
+        return holds;
+    }
+    return this.holds_pointer_in(s, depth);
+};
+
+Checker.holds_pointer_in := proc(this: *mut Self, s: Type, depth: u32) -> Result(CheckError, bool) {
+    switch s*.kind {
+        .ptr, .many_ptr, .ended do { return true }
+        .opt => elem: do { return this.holds_pointer(elem, depth + 1) }
+        .@"struct" => st: do {
+            try this*.d.complete(s);
+            for f: in st*.fields {
+                if try this.holds_pointer(f*.type_of, depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        else { return false }
+    }
+};
+
+// After `c mut&.m(a, ...)` with an Allocator among `m`'s parameters (it
+// may reallocate `c`): pointers taken from `c` earlier may point to freed
+// memory.
+Checker.moved_container := proc(this: *mut Self, def: *ProcDef, sig: Sig, c: *A.Call, pos: Pos) -> Result(CheckError) {
+    if this*.flow.borrows.elems.len == 0 or this*.flow.in_defer {
+        return .ok;
+    }
+    allocator := false;
+    for pt: in sig.params {
+        if settle(pt*)*.kind.@"struct" => st: and st*.name.eq("Allocator"&) {
+            allocator = true;
+        }
+    }
+    if !allocator {
+        return .ok;
+    }
+    m := c*.func.kind.member orelse return .ok;
+    ad := m*.target.kind.addr_of orelse return .ok;
+    if !ad*.@"mut" {
+        return .ok;
+    }
+    n := ad*.target.kind.name orelse return .ok;
+    b := this.frame_lookup(n.name)? orelse return .ok;
+    container := b.local orelse return .ok;
+    called := def*.name;
+    if m*.name.name => mn: {
+        called = mn;
+    }
+    owner := ""&;
+    if sig.params.len > 0 and settle(sig.params[0]*)*.kind.ptr => rp: {
+        owner = try f"{rp.elem.name()}.".allocate(this*.a);
+    }
+    at := try this.location(pos);
+    for x: in this*.flow.borrows.elems {
+        if x*.container == container {
+            p := x*.p;
+            text := try f"'{p*.name}' may point to memory '{n.name}' no longer has".allocate(this*.a);
+            note := try f"'{p*.name}' points into '{n.name}', and '{owner}{called}' at {at} may have moved '{n.name}'s memory (it takes an allocator); get the pointer again after it".allocate(this*.a);
+            try this.set_stale(.{ .local = p, .text = text, .notes = try this.note1(note) });
+        }
+    }
+    return .ok;
+};

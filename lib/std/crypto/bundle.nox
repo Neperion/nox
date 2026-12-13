@@ -1,0 +1,183 @@
+// A set of trusted root certificates: the operating system's, or your own.
+//
+//   roots := try Bundle.system(s, a);        // what the OS trusts
+//   defer roots mut&.drop(a);
+//   try roots mut&.add_pem(a, my_ca_pem);    // and more
+//
+// Where the system's roots come from:
+//   Linux, BSD    the first file found among the usual bundle paths
+//                 (`SSL_CERT_FILE` first, as OpenSSL does)
+//   macOS         /etc/ssl/cert.pem (the system's roots, kept by Apple)
+//   Windows       the "ROOT" store of CryptoAPI (crypt32)
+// Certificates the library can't use (keys it doesn't handle) are skipped.
+
+export { Bundle, BundleError }
+
+std := import("../../std.nox");
+builtin := import("builtin");
+mem := import("../mem.nox");
+os := import("../os.nox");
+fs := import("../fs.nox");
+stream := import("../stream.nox");
+base64 := import("../base64.nox");
+x509 := import("x509.nox");
+List := import("../list.nox").List;
+c := import("c");
+
+Result := std.Result;
+Allocator := mem.Allocator;
+AllocError := mem.AllocError;
+Stream := stream.Stream;
+Certificate := x509.Certificate;
+
+BundleError := union {
+    alloc: AllocError,
+    no_system_roots:,         // none of the places the OS keeps them
+};
+
+BundleError.describe := proc(self: Self) -> *str {
+    switch self {
+        .alloc => e: do { return e.describe() }
+        .no_system_roots do { return "no system root certificates found"& }
+    }
+};
+
+Bundle := struct {
+    certificates: List(Certificate) = .{ },
+    memory: List(*mut []u8) = .{ },     // the DER bytes the certificates point into
+};
+
+Bundle.drop := proc(this: *mut Self, a: Allocator) {
+    for m: in this*.memory.elems {
+        a.free(m*);
+    }
+    this*.memory mut&.drop(a);
+    this*.certificates mut&.drop(a);
+};
+
+// The roots, to give to `x509.verify_chain`.
+Bundle.roots := proc(self: *Self) -> *[]Certificate {
+    return self*.certificates.elems;
+};
+
+// Adds one certificate (its DER bytes are copied); false if it couldn't
+// be used.
+Bundle.add_der := proc(this: *mut Self, a: Allocator, bytes: *[]u8) -> Result(AllocError, bool) {
+    copy := try a.dupe(bytes);
+    parsed := Certificate.parse(copy);
+    if parsed.err => _ {
+        a.free(copy);
+        return false;
+    }
+    if this*.memory mut&.append(a, copy).err => e: {
+        a.free(copy);
+        return e;
+    }
+    try this*.certificates mut&.append(a, parsed.ok);
+    return true;
+};
+
+// Adds every certificate of PEM text; the number added.
+Bundle.add_pem := proc(this: *mut Self, a: Allocator, text: *[]u8) -> Result(AllocError, usize) {
+    begin := "-----BEGIN CERTIFICATE-----"&;
+    end := "-----END CERTIFICATE-----"&;
+    rest := text;
+    added: usize = 0;
+    while rest.index_of(begin)? => i: {
+        rest = rest[i + begin.len..];
+        j := rest.index_of(end)? orelse break;
+        body := rest[0..j];
+        rest = rest[j + end.len..];
+        buffer := try a.alloc(u8, base64.standard.decoded_length(body.len));
+        defer a.free(buffer);
+        n := base64.standard.decode(buffer, body);
+        if n.ok => len: {
+            if try this.add_der(a, buffer[0..len]) {
+                added += 1;
+            }
+        }
+    }
+    return added;
+};
+
+// Adds the certificates of a PEM file; the number added.
+Bundle.add_pem_file := proc(this: *mut Self, s: Stream, a: Allocator, path: *str) -> Result(std.Error, usize) {
+    text := try fs.read_file(s, a, path);
+    defer a.free(text);
+    return try this.add_pem(a, text);
+};
+
+// Where Unix systems keep their bundle, most common first.
+unix_paths := [
+    "/etc/ssl/certs/ca-certificates.crt"&,     // Debian, Ubuntu, Arch, Gentoo
+    "/etc/pki/tls/certs/ca-bundle.crt"&,       // Fedora, RHEL
+    "/etc/ssl/ca-bundle.pem"&,                 // openSUSE
+    "/etc/pki/tls/cacert.pem"&,                // OpenELEC
+    "/etc/ssl/cert.pem"&,                      // Alpine, macOS, OpenBSD
+    "/usr/local/share/certs/ca-root-nss.crt"&, // FreeBSD
+    "/etc/certs/ca-certificates.crt"&,         // Solaris 11
+];
+
+// The roots the operating system trusts.
+Bundle.system := proc(s: Stream, a: Allocator) -> Result(std.Error, Self) {
+    out := Self{ };
+    if builtin.target.os == .windows {
+        if load_windows(out mut&, a).err => e: {
+            out mut&.drop(a);
+            return .{ .alloc = e };
+        }
+    } else {
+        if os.getenv("SSL_CERT_FILE"&)? => path: {
+            if out mut&.add_pem_file(s, a, path).err => e: {
+                out mut&.drop(a);
+                return e;
+            }
+        } else {
+            for path: in unix_paths {
+                if fs.exists(s, path) {
+                    if out mut&.add_pem_file(s, a, path).err => e: {
+                        out mut&.drop(a);
+                        return e;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if out.certificates.elems.len == 0 {
+        out mut&.drop(a);
+        return .{ .bundle = .no_system_roots };
+    }
+    return out;
+};
+
+// ------------------------------------------------------------ Windows
+
+CertContext := struct.ordered {
+    encoding: u32,
+    encoded: [*]u8,
+    length: u32,
+    info: usize,
+    store: usize,
+};
+
+extern "crypt32" CertOpenSystemStoreA: proc.callconv(.winapi)(provider: usize, name: [*]u8) -> ?*mut u8;
+extern "crypt32" CertEnumCertificatesInStore: proc.callconv(.winapi)(store: *mut u8, previous: ?*CertContext) -> ?*CertContext;
+extern "crypt32" CertCloseStore: proc.callconv(.winapi)(store: *mut u8, flags: u32) -> c.int;
+
+load_windows := proc(out: *mut Bundle, a: Allocator) -> Result(AllocError) {
+    if builtin.target.os != .windows {
+        return .ok;
+    } else {
+        store := CertOpenSystemStoreA(0, "ROOT\x00"&.ptr)? orelse return .ok;
+        defer _ = CertCloseStore(store, 0);
+        ctx: ?*CertContext = null;
+        while CertEnumCertificatesInStore(store, ctx)? => cert: {
+            ctx = cert;
+            if cert*.encoding & 1 != 0 { // X509_ASN_ENCODING
+                _ = try out.add_der(a, cert*.encoded[0..usize.from(cert*.length)]);
+            }
+        }
+        return .ok;
+    }
+};

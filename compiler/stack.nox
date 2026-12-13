@@ -1,0 +1,1778 @@
+// `nox stack FILE`: the most stack a program can use, for small targets
+// (docs/reference/safety.md, U9), as stage 0's bootstrap/noxc/stack.py.
+//
+// The C compiler knows each function's frame once it has optimized the
+// code, so the frames come from it: `-fstack-usage` (gcc and Clang) writes
+// every function it compiled with its frame size. The calls come from the
+// generated C itself, read after the preprocessor (`cc -E -C`, so the
+// runtime's macros are expanded), as written: a call the C compiler turns
+// into a loop still counts as recursion. What C can't say is where a call
+// through a procedure pointer goes: the code generator records it
+// (cgen.StackInfo), the procedures used as pointers of each C type, and a
+// marker comment in front of each call through a pointer saying the type.
+//
+// Recursion makes the stack unbounded: the report names the cycle and what
+// each round of it costs. Calls into C libraries aren't counted, and
+// neither are procedures only C code calls (a thread's entry, a callback),
+// listed with their own worst case.
+std := import("std.nox");
+using std.prelude;
+cgen := import("cgen.nox");
+modules := import("modules.nox");
+g := import("grammar.nox");
+fs := std.fs;
+process := std.process;
+
+export { report, needs, Need, c_graph, measured_graph, frames_for, Frames, targets, CallGraph }
+
+StackInfo := cgen.StackInfo;
+
+INDIRECT := "__indirect_call"&;      // a call through a pointer
+MARKER := "/*nox-call "&;
+
+// A function of gcc's call graph. `frame` null: not compiled here (C's).
+Node := struct {
+    title: *str,
+    name: *str,
+    frame: ?u64 = null,
+    dynamic: bool = false,       // alloca or a variable-length array
+    calls: List(*str) = .{ },    // titles: direct calls
+    pcalls: List(*str) = .{ },   // titles: calls through pointers, by their type
+    inlined: bool = false,       // in its callers' frames (an optimized build)
+};
+
+// `keys`: a call through a pointer of these types (its marker).
+Edge := struct { source: *str, target: *str, loc: ?*str, keys: ?*[]usize = null };
+
+// The program's functions by title (their C names), in their order, and
+// the calls (scan_c).
+CallGraph := struct {
+    nodes: std.HashMap(*str, *mut Node) = .{ },
+    order: List(*str) = .{ },
+    edges: List(Edge) = .{ },
+};
+
+// `f_walk.constprop.0` (a copy gcc made of `f_walk`): `f_walk`.
+base_cname := proc(name: *str) -> *str {
+    return name[..name.index_of_scalar('.')? orelse name.len];
+};
+
+// The C name of a title (`out.c:f_walk`: static functions have their file).
+cname_of := proc(title: *str) -> *str {
+    if title.last_index_of_scalar(':')? => at: {
+        return title[at + 1..];
+    }
+    return title;
+};
+
+base_title := proc(a: Allocator, title: *str) -> Result(AllocError, *str) {
+    name := cname_of(title);
+    return try f"{title[..title.len - name.len]}{base_cname(name)}".allocate(a);
+};
+
+// What a call through pointer type number `k` can reach: C names.
+targets := proc(a: Allocator, info: *StackInfo, k: usize) -> Result(AllocError, List(*str)) {
+    out: List(*str) = .{ };
+    seen: std.HashSet(usize) = .{ };
+    todo: List(usize) = .{ };
+    try todo mut&.append(a, k);
+    while todo.elems.len > 0 {
+        n := todo.elems[todo.elems.len - 1]*;
+        todo.elems = todo.elems[..todo.elems.len - 1];
+        if !(try seen mut&.insert(a, n)) {
+            continue;
+        }
+        for t: in info*.taken.elems {
+            if t*.key == n and !contains(out.elems, t*.cname) {
+                try out mut&.append(a, t*.cname);
+            }
+        }
+        for al: in info*.aliases.elems {
+            if al*.key == n {
+                try todo mut&.append(a, al*.source);
+            }
+        }
+    }
+    return out;
+};
+
+contains := proc(items: *[]*str, text: *str) -> bool {
+    for item: in items {
+        if item*.eq(text) {
+            return true;
+        }
+    }
+    return false;
+};
+
+add_new := proc(a: Allocator, list: *mut List(*str), text: *str) -> Result(AllocError) {
+    if !contains(list*.elems, text) {
+        try list.append(a, text);
+    }
+    return .ok;
+};
+
+// Every procedure a Format can run, with the C functions that make such
+// Formats (null: made outside any).
+FormatProc := struct { cname: *str, makers: List(?*str) = .{ } };
+
+format_procs := proc(a: Allocator, info: *StackInfo) -> Result(AllocError, List(FormatProc)) {
+    out: List(FormatProc) = .{ };
+    for cr: in info*.creators.elems {
+        found := false;
+        for fp: in out.elems {
+            if fp*.cname.eq(cr*.cname) {
+                found = true;
+                try fp*.makers mut&.append(a, cr*.maker);
+            }
+        }
+        if !found {
+            fp := FormatProc{ .cname = cr*.cname };
+            try fp.makers mut&.append(a, cr*.maker);
+            try out mut&.append(a, fp);
+        }
+    }
+    for fa: in info*.format_aliases.elems {
+        for cname: in (try targets(a, info, fa*.key)).elems {
+            fp := FormatProc{ .cname = cname* };
+            try fp.makers mut&.append(a, fa*.maker);
+            try out mut&.append(a, fp);
+        }
+    }
+    return out;
+};
+
+// ------------------------------------------------------------ the calls as written
+
+// The C of the program after the preprocessor (`cc -E -C`: macros
+// expanded, comments kept for the markers), read for its functions and
+// the calls each makes. Only the lines of the program's own file count
+// (`# 12 "out.c"`): headers declare what C provides. A function's frame
+// comes later (`.su`); here it is 0, meaning "compiled here".
+scan_c := proc(a: Allocator, text: *[]u8, file: *str) -> Result(AllocError, CallGraph) {
+    out := CallGraph{ };
+    toks := try c_tokens(a, text, file);
+    t := toks.elems;
+    depth: usize = 0;                    // braces
+    decl_start: usize = 0;               // the tokens of the declaration at depth 0
+    current: ?*mut Node = null;
+    parens: usize = 0;                   // inside the current function's body
+    marked: ?usize = null;               // the paren depth of a `/*nox-call N*/`
+    marked_key: usize = 0;
+    k: usize = 0;
+    while k < t.len {
+        tok := t[k]*;
+        if tok.marker? => key: {
+            if current != null {
+                marked = parens;
+                marked_key = key;
+            }
+            k += 1;
+            continue;
+        }
+        if tok.text.eq("{"&) {
+            if depth == 0 {
+                if function_name(t[decl_start..k])? => name: {
+                    node := try a.create(Node);
+                    node* = Node{ .title = name, .name = name, .frame = 0 };
+                    if out.nodes&.get(name)? => before: {
+                        node = before;              // called before (or defined in another `#if` branch)
+                        if node*.frame == null {
+                            node*.frame = 0;
+                            try out.order mut&.append(a, name);
+                        }
+                    } else {
+                        try out.order mut&.append(a, name);
+                        try out.nodes mut&.put(a, name, node);
+                    }
+                    current = node;
+                    parens = 0;
+                    marked = null;
+                }
+            }
+            depth += 1;
+        } else if tok.text.eq("}"&) {
+            if depth > 0 {
+                depth -= 1;
+            }
+            if depth == 0 {
+                current = null;
+                decl_start = k + 1;
+            }
+        } else if tok.text.eq(";"&) and depth == 0 {
+            decl_start = k + 1;
+        } else if current? => node: {
+            if tok.text.eq("("&) {
+                if k > 0 and (t[k - 1]*.ident or t[k - 1]*.text.eq(")"&)) {
+                    // a call: through a pointer when a marker is at this depth
+                    if marked == parens {
+                        try add_call(a, out mut&, node, INDIRECT, marked_key);
+                        marked = null;
+                    } else if t[k - 1]*.ident and !member_before(t, k - 1) and !not_a_call(t[k - 1]*.text) {
+                        try add_call(a, out mut&, node, t[k - 1]*.text, null);
+                    }
+                }
+                parens += 1;
+            } else if tok.text.eq(")"&) and parens > 0 {
+                parens -= 1;
+            }
+        }
+        k += 1;
+    }
+    return out;
+};
+
+CToken := struct { text: *str, ident: bool = false, marker: ?usize = null };
+
+add_call := proc(a: Allocator, g: *mut CallGraph, from: *mut Node, target: *str, key: ?usize) -> Result(AllocError) {
+    if key? => n: {
+        keys := try a.alloc(usize, 1);
+        keys[0]* = n;
+        return g*.edges mut&.append(a, .{ .source = from*.title, .target = INDIRECT, .loc = null, .keys = keys });
+    }
+    for e: in g*.edges.elems {
+        if e*.source.eq(from*.title) and e*.target.eq(target) {
+            return .ok;
+        }
+    }
+    if !g*.nodes&.contains(target) {
+        node := try a.create(Node);
+        node* = Node{ .title = target, .name = target };    // C's, until defined here
+        try g*.nodes mut&.put(a, target, node);
+    }
+    return g*.edges mut&.append(a, .{ .source = from*.title, .target = target, .loc = null });
+};
+
+// `x.f(` and `p->f(`: a call through a member, not of a function `f`.
+member_before := proc(t: *[]CToken, k: usize) -> bool {
+    if k == 0 {
+        return false;
+    }
+    p := t[k - 1]*.text;
+    return p.eq("."&) or p.eq(">"&) and k >= 2 and t[k - 2]*.text.eq("-"&);
+};
+
+// Words followed by `(` that aren't calls.
+not_a_call := proc(name: *str) -> bool {
+    for w: in ["if"&, "while"&, "for"&, "switch"&, "return"&, "sizeof"&, "_Alignof"&, "alignof"&, "__alignof__"&, "_Alignas"&, "typeof"&, "__typeof__"&, "__typeof"&, "__attribute__"&, "__attribute"&, "__extension__"&, "_Generic"&, "__asm__"&, "asm"&, "__asm"&, "_Static_assert"&, "__volatile__"&, "volatile"&, "__declspec"&] {
+        if name.eq(w) {
+            return true;
+        }
+    }
+    return name.starts_with("__builtin_"&) or name.starts_with("__atomic_"&) or name.starts_with("__sync_"&);
+};
+
+// The function a declaration defines, when its `{` opens a body: the name
+// before its parameters, past any `__attribute__((...))` after them.
+function_name := proc(t: *[]CToken) -> ?*str {
+    k := t.len;
+    while k > 0 {
+        if !t[k - 1]*.text.eq(")"&) {
+            return null;                 // `struct S {`, `x = {`
+        }
+        // the matching `(`
+        level: usize = 0;
+        j := k;
+        while j > 0 {
+            j -= 1;
+            if t[j]*.text.eq(")"&) {
+                level += 1;
+            } else if t[j]*.text.eq("("&) {
+                level -= 1;
+                if level == 0 {
+                    break;
+                }
+            }
+        }
+        if j == 0 or !t[j - 1]*.ident {
+            return null;
+        }
+        name := t[j - 1]*.text;
+        if name.eq("__attribute__"&) or name.eq("__attribute"&) or name.eq("__asm__"&) or name.eq("asm"&) or name.eq("__declspec"&) {
+            k = j - 1;
+            continue;
+        }
+        return name;
+    }
+    return null;
+};
+
+// The tokens of the lines of `file` (and of the Nox files its `#line`s
+// name) in preprocessed C: words, single
+// characters, and the markers; strings, characters and other comments
+// left out.
+c_tokens := proc(a: Allocator, text: *[]u8, file: *str) -> Result(AllocError, List(CToken)) {
+    out: List(CToken) = .{ };
+    mine := true;
+    in_comment := false;
+    with lines := text.split("\n"&) while lines mut&.next()? => line: {
+        if line.starts_with("# "&) or line.starts_with("#line "&) {
+            // `# 12 "out.c" 1`: the lines that follow are of that file
+            if line.index_of_scalar('"')? => q: {
+                name := line[q + 1..];
+                end := name.last_index_of_scalar('"')? orelse name.len;
+                // the C file, or the Nox lines its `#line`s name; not a header
+                mine = same_file(name[..end], file) or !name[..end].ends_with(".h"&) and !name[..end].starts_with("<"&);
+            }
+            continue;
+        }
+        if !mine or line.starts_with("#"&) {
+            continue;                    // `#pragma`
+        }
+        try line_tokens(a, line, out mut&, in_comment mut&);
+    }
+    return out;
+};
+
+// A linemarker's name and the file given to the C compiler: the same last
+// part (Windows writes `C:\\Users\\...\\out.c`).
+same_file := proc(name: *str, file: *str) -> bool {
+    return last_name(name).eq(last_name(file));
+};
+
+last_name := proc(path: *str) -> *str {
+    k := path.len;
+    while k > 0 and path[k - 1]* != '/' and path[k - 1]* != '\\' {
+        k -= 1;
+    }
+    return path[k..];
+};
+
+line_tokens := proc(a: Allocator, line: *str, out: *mut List(CToken), in_comment: *mut bool) -> Result(AllocError) {
+    k: usize = 0;
+    while k < line.len {
+        ch := line[k]*;
+        if in_comment* {
+            end := line[k..].index_of("*/"&)? orelse return .ok;
+            in_comment* = false;
+            k += end + 2;
+            continue;
+        }
+        if ch == '/' and k + 1 < line.len and line[k + 1]* == '*' {
+            rest := line[k..];
+            if rest.starts_with(MARKER) {
+                close := rest.index_of("*/"&)? orelse return .ok;
+                if usize.parse(rest[MARKER.len..close]).ok => key: {
+                    try out.append(a, .{ .text = ""&, .marker = key });
+                }
+                k += close + 2;
+                continue;
+            }
+            in_comment* = true;
+            k += 2;
+            continue;
+        }
+        if ch == '/' and k + 1 < line.len and line[k + 1]* == '/' {
+            return .ok;
+        }
+        if ch == '"' or ch == '\'' {
+            k += 1;
+            while k < line.len and line[k]* != ch {
+                k += 2 if line[k]* == '\\' else 1;
+            }
+            k += 1;
+            continue;
+        }
+        if std.ascii.is_alpha(ch) or ch == '_' {
+            start := k;
+            while k < line.len and (std.ascii.is_alnum(line[k]*) or line[k]* == '_') {
+                k += 1;
+            }
+            try out.append(a, .{ .text = line[start..k], .ident = true });
+            continue;
+        }
+        if std.ascii.is_digit(ch) {
+            while k < line.len and (std.ascii.is_alnum(line[k]*) or line[k]* == '.' or line[k]* == '_') {
+                k += 1;
+            }
+            continue;
+        }
+        if ch != ' ' and ch != '\t' and ch != '\r' {
+            try out.append(a, .{ .text = line[k..k + 1] });
+        }
+        k += 1;
+    }
+    return .ok;
+};
+
+// A `-fstack-usage` file (`out.c:12:13:f_walk	48	static`, Clang
+// without the column): each function's frame, as `real_frames` reads them.
+parse_su := proc(a: Allocator, text: *str) -> Result(AllocError, CallGraph) {
+    out := CallGraph{ };
+    with lines := text.split("\n"&) while lines mut&.next()? => line: {
+        tab := line.index_of_scalar('\t')? orelse continue;
+        place := line[..tab];
+        name := place[(place.last_index_of_scalar(':')? orelse return out) + 1..];
+        rest := line[tab + 1..];
+        tab2 := rest.index_of_scalar('\t')? orelse rest.len;
+        bytes := u64.parse(rest[..tab2].trim(" "&)).ok orelse continue;
+        kinds := rest[tab2..];
+        node := try a.create(Node);
+        node* = Node{ .title = name, .name = name, .frame = bytes, .dynamic = kinds.contains("dynamic"&) and !kinds.contains("bounded"&) };
+        if out.nodes&.get(name)? => before: {
+            if bytes > before*.frame? orelse 0 {
+                before*.frame = bytes;
+            }
+            continue;
+        }
+        try out.order mut&.append(a, name);
+        try out.nodes mut&.put(a, name, node);
+    }
+    return out;
+};
+
+// ------------------------------------------------------------ the graph
+
+// A function as it runs: `panicking` (what a panic calls runs while it
+// panics, and a panic then stops at once: its own frame only), and `made`
+// for an f-string's procedure: 0, or 1 + whether its maker was panicking.
+State := struct { title: *str, panicking: bool, made: u8 };
+
+Have := struct { cname: *str, at: bool };       // a Format procedure in a frame, made while panicking or not
+Extra := struct { title: *str, made: u8 };       // a Format procedure a state runs
+
+StateData := struct {
+    s: State,
+    calls: List(usize) = .{ },
+    direct: List(usize) = .{ },
+    built: bool = false,
+    extra: List(Extra) = .{ },
+    avail: List(Have) = .{ },
+};
+
+// Format facts: Format procedures made in each function, made anywhere,
+// the makers of each f-string procedure, the functions that take a Format
+// and that run one, and the titles of each Format procedure.
+Formats := struct {
+    made: std.HashMap(*str, List(*str)) = .{ },
+    anywhere: List(*str) = .{ },
+    makers: std.HashMap(*str, List(*str)) = .{ },
+    takes_format: std.HashSet(*str) = .{ },
+    runs: std.HashSet(*str) = .{ },
+    titles: std.HashMap(*str, List(*str)) = .{ },
+};
+
+// The call graph from some roots, with each function's worst case (its
+// frame plus its deepest call) and its cycles (strongly connected
+// components). Calls that run a Format are added by state: a Format can't
+// be kept, it only goes down the stack, so the Formats a function can run
+// are those in its frame: the ones it makes, and its callers' when it takes
+// a Format parameter. Each new call can bring Formats to more functions, so
+// this repeats until nothing changes.
+Graph := struct {
+    a: Allocator,
+    nodes: *std.HashMap(*str, *mut Node),
+    panics: *std.HashSet(*str),
+    states: List(StateData) = .{ },
+    index: std.HashMap(*str, usize) = .{ },
+    order: List(usize) = .{ },               // the states built, in order
+    scc_of: List(usize) = .{ },              // state -> component
+    sccs: List(List(usize)) = .{ },          // callees first
+    cyclic: List(bool) = .{ },
+    recursive: List(bool) = .{ },            // a cycle of direct calls
+    recursive_states: std.HashSet(usize) = .{ },
+    worst: List(u64) = .{ },                 // component -> bytes (a cycle: each member once)
+    unbounded: List(bool) = .{ },
+    next: List(?usize) = .{ },               // component -> the call on its deepest path
+};
+
+Graph.state := proc(this: *mut Self, s: State) -> Result(AllocError, usize) {
+    key := try f"{s.made}{1 if s.panicking else 0}{s.title}".allocate(this*.a);
+    if this*.index&.get(key)? => k: {
+        return k;
+    }
+    k := this*.states.elems.len;
+    try this*.states mut&.append(this*.a, .{ .s = s });
+    try this*.index mut&.put(this*.a, key, k);
+    return k;
+};
+
+Graph.data := proc(this: *mut Self, k: usize) -> *mut StateData {
+    return this*.states.elems[k];
+};
+
+Graph.frame := proc(this: *mut Self, k: usize) -> u64 {
+    return this*.nodes*&.get(this.data(k)*.s.title)?*.frame? orelse 0;
+};
+
+Graph.analyze := proc(this: *mut Self, roots: *[]usize, formats: ?*Formats) -> Result(AllocError) {
+    while true {
+        try this.build(roots);
+        f := formats? orelse break;
+        if !(try this.add_formats(f)) {
+            break;
+        }
+    }
+    a := this*.a;
+    comps := try this.find_sccs(false);
+    this*.scc_of = comps.scc_of;
+    this*.sccs = comps.sccs;
+    this*.cyclic = comps.cyclic;
+    // recursion: a cycle of direct calls (one that needs a call through a
+    // pointer may well not happen: an arena on an arena)
+    direct := try this.find_sccs(true);
+    for k: in this*.order.elems {
+        if direct.cyclic.elems[direct.scc_of.elems[k*]*]* {
+            _ = try this*.recursive_states mut&.insert(a, k*);
+        }
+    }
+    for comp: in this*.sccs.elems {
+        r := false;
+        for k: in comp*.elems {
+            r = r or this*.recursive_states&.contains(k*);
+        }
+        try this*.recursive mut&.append(a, r);
+    }
+    this.measure();
+    return .ok;
+};
+
+Graph.build := proc(this: *mut Self, roots: *[]usize) -> Result(AllocError) {
+    a := this*.a;
+    for d: in this*.states.elems {
+        d*.calls.elems = d*.calls.elems[..0];
+        d*.direct.elems = d*.direct.elems[..0];
+        d*.built = false;
+    }
+    this*.order.elems = this*.order.elems[..0];
+    todo: List(usize) = .{ };
+    try todo mut&.extend(a, roots);
+    while todo.elems.len > 0 {
+        k := todo.elems[todo.elems.len - 1]*;
+        todo.elems = todo.elems[..todo.elems.len - 1];
+        if this.data(k)*.built {
+            continue;
+        }
+        this.data(k)*.built = true;
+        try this*.order mut&.append(a, k);
+        s := this.data(k)*.s;
+        if s.panicking and this*.panics*&.contains(s.title) {
+            continue;
+        }
+        inner := s.panicking or this*.panics*&.contains(s.title);
+        node := this*.nodes*&.get(s.title)?;
+        for w: in node*.calls.elems {
+            n := try this.state(.{ .title = w*, .panicking = inner, .made = 0 });
+            try this.data(k)*.direct mut&.append(a, n);
+            try this.data(k)*.calls mut&.append(a, n);
+        }
+        for w: in node*.pcalls.elems {
+            if !contains(node*.calls.elems, w*) {
+                n := try this.state(.{ .title = w*, .panicking = inner, .made = 0 });
+                try this.data(k)*.calls mut&.append(a, n);
+            }
+        }
+        extra: List(Extra) = .{ };
+        try extra mut&.extend(a, this.data(k)*.extra.elems);
+        try std.sort.stable_sort_by(a, extra.elems, proc(x:, y:) -> {
+            if !x.title.eq(y.title) {
+                return x.title.order(y.title) == .less;
+            }
+            return made_rank(x.made) < made_rank(y.made);
+        });
+        for e: in extra.elems {
+            n := try this.state(.{ .title = e*.title, .panicking = inner, .made = e*.made });
+            try this.data(k)*.calls mut&.append(a, n);
+        }
+        try todo mut&.extend(a, this.data(k)*.calls.elems);
+    }
+    return .ok;
+};
+
+// (stage 0 sorts them as Python prints them: False, None, True)
+made_rank := proc(made: u8) -> u8 {
+    if made == 1 {
+        return 0;
+    }
+    return 1 if made == 0 else 2;
+};
+
+// One round of the Formats each state can run; whether calls were added.
+Graph.add_formats := proc(this: *mut Self, f: *Formats) -> Result(AllocError, bool) {
+    a := this*.a;
+    callers := try a.alloc(List(usize), this*.states.elems.len);
+    for c: in callers {
+        c* = .{ };
+    }
+    for k: in this*.order.elems {
+        for w: in this.data(k*)*.calls.elems {
+            if w* < callers.len {
+                try callers[w*]* mut&.append(a, k*);
+            }
+        }
+    }
+    for k: in this*.order.elems {
+        d := this.data(k*);
+        d*.avail.elems = d*.avail.elems[..0];
+        if f*.made&.get(d*.s.title)? => made: {
+            for c: in made.elems {
+                try add_have(a, d*.avail mut&, .{ .cname = c*, .at = d*.s.panicking });
+            }
+        }
+        for c: in f*.anywhere.elems {
+            try add_have(a, d*.avail mut&, .{ .cname = c*, .at = d*.s.panicking });
+        }
+    }
+    changed := true;
+    while changed {
+        changed = false;
+        for k: in this*.order.elems {
+            d := this.data(k*);
+            n := d*.avail.elems.len;
+            if f*.takes_format&.contains(d*.s.title) and k* < callers.len {
+                for caller: in callers[k*]*.elems {
+                    for h: in this.data(caller*)*.avail.elems {
+                        try add_have(a, d*.avail mut&, h*);
+                    }
+                }
+            }
+            if d*.s.made != 0 {
+                own := base_cname(cname_of(d*.s.title));
+                if f*.makers&.get(d*.s.title)? => makers: {
+                    for m: in makers.elems {
+                        key := try f"0{d*.s.made - 1}{m*}".allocate(a);
+                        ms := this*.index&.get(key)? orelse continue;
+                        if !this.data(ms)*.built {
+                            continue;
+                        }
+                        for h: in this.data(ms)*.avail.elems {
+                            if !h*.cname.eq(own) {
+                                try add_have(a, d*.avail mut&, h*);
+                            }
+                        }
+                    }
+                }
+            }
+            if d*.avail.elems.len != n {
+                changed = true;
+            }
+        }
+    }
+    added := false;
+    for k: in this*.order.elems {
+        d := this.data(k*);
+        t := d*.s.title;
+        if !f*.runs&.contains(t) or d*.s.panicking and this*.panics*&.contains(t) {
+            continue;
+        }
+        own := base_cname(cname_of(t));
+        for h: in d*.avail.elems {
+            if h*.cname.eq(own) {
+                continue;
+            }
+            titles := f*.titles&.get(h*.cname)? orelse continue;
+            for w: in titles.elems {
+                made: u8 = 0;
+                if f*.makers&.contains(w*) {
+                    made = 2 if h*.at else 1;
+                }
+                found := false;
+                for e: in d*.extra.elems {
+                    found = found or e*.title.eq(w*) and e*.made == made;
+                }
+                if !found {
+                    try d*.extra mut&.append(a, .{ .title = w*, .made = made });
+                    added = true;
+                }
+            }
+        }
+    }
+    return added;
+};
+
+add_have := proc(a: Allocator, list: *mut List(Have), h: Have) -> Result(AllocError) {
+    for x: in list*.elems {
+        if x*.at == h.at and x*.cname.eq(h.cname) {
+            return .ok;
+        }
+    }
+    try list.append(a, h);
+    return .ok;
+};
+
+Components := struct { scc_of: List(usize), sccs: List(List(usize)), cyclic: List(bool) };
+
+// Tarjan's algorithm, without recursion (call chains are long): each
+// state's component, the components (callees first), and whether each is
+// a cycle.
+Graph.find_sccs := proc(this: *mut Self, direct: bool) -> Result(AllocError, Components) {
+    a := this*.a;
+    n := this*.states.elems.len;
+    none := usize.max;
+    index := try a.alloc(usize, n);
+    low := try a.alloc(usize, n);
+    on := try a.alloc(bool, n);
+    out := Components{ .scc_of = .{ }, .sccs = .{ }, .cyclic = .{ } };
+    for k: in 0..n {
+        index[k]* = none;
+        low[k]* = 0;
+        on[k]* = false;
+        try out.scc_of mut&.append(a, none);
+    }
+    stack: List(usize) = .{ };
+    counter: usize = 0;
+    Work := struct { v: usize, i: usize };
+    for root: in this*.order.elems {
+        if index[root*]* != none {
+            continue;
+        }
+        work: List(Work) = .{ };
+        try work mut&.append(a, .{ .v = root*, .i = 0 });
+        while work.elems.len > 0 {
+            top := work.elems[work.elems.len - 1]*;
+            work.elems = work.elems[..work.elems.len - 1];
+            v := top.v;
+            i := top.i;
+            if i == 0 {
+                index[v]* = counter;
+                low[v]* = counter;
+                counter += 1;
+                try stack mut&.append(a, v);
+                on[v]* = true;
+            }
+            calls := this.data(v)*.direct.elems if direct else this.data(v)*.calls.elems;
+            done := true;
+            while i < calls.len {
+                w := calls[i]*;
+                i += 1;
+                if index[w]* == none {
+                    try work mut&.append(a, .{ .v = v, .i = i });
+                    try work mut&.append(a, .{ .v = w, .i = 0 });
+                    done = false;
+                    break;
+                }
+                if on[w]* {
+                    low[v]* = std.math.min(low[v]*, index[w]*);
+                }
+            }
+            if !done {
+                continue;
+            }
+            if low[v]* == index[v]* {
+                comp: List(usize) = .{ };
+                while true {
+                    w := stack.elems[stack.elems.len - 1]*;
+                    stack.elems = stack.elems[..stack.elems.len - 1];
+                    on[w]* = false;
+                    out.scc_of.elems[w]* = out.sccs.elems.len;
+                    try comp mut&.append(a, w);
+                    if w == v {
+                        break;
+                    }
+                }
+                self_call := false;
+                for w: in calls {
+                    self_call = self_call or w* == v;
+                }
+                try out.cyclic mut&.append(a, comp.elems.len > 1 or self_call);
+                try out.sccs mut&.append(a, comp);
+            }
+            if work.elems.len > 0 {
+                u := work.elems[work.elems.len - 1]*.v;
+                low[u]* = std.math.min(low[u]*, low[v]*);
+            }
+        }
+    }
+    return out;
+};
+
+Graph.measure := proc(this: *mut Self) {
+    a := this*.a;
+    // Tarjan numbers the components callees first
+    for comp: in this*.sccs.elems, c: usize in 0.. {
+        own: u64 = 0;
+        for k: in comp*.elems {
+            own += this.frame(k*);
+        }
+        best: u64 = 0;
+        best_s: ?usize = null;
+        unbounded := this*.recursive.elems[c]*;
+        for k: in comp*.elems {
+            for w: in this.data(k*)*.calls.elems {
+                d := this*.scc_of.elems[w*]*;
+                if d == c {
+                    continue;
+                }
+                unbounded = unbounded or this*.unbounded.elems[d]*;
+                if best_s == null or this*.worst.elems[d]* > best {
+                    best = this*.worst.elems[d]*;
+                    best_s = w*;
+                }
+            }
+        }
+        // (an allocation failure here only shortens the report)
+        _ = this*.worst mut&.append(a, own + best);
+        _ = this*.next mut&.append(a, best_s);
+        _ = this*.unbounded mut&.append(a, unbounded);
+    }
+};
+
+Graph.worst_of := proc(this: *mut Self, k: usize) -> u64 {
+    return this*.worst.elems[this*.scc_of.elems[k]*]*;
+};
+
+Graph.unbounded_of := proc(this: *mut Self, k: usize) -> bool {
+    return this*.unbounded.elems[this*.scc_of.elems[k]*]*;
+};
+
+// The states on the deepest path from `k` (one round of a cycle).
+Graph.deepest := proc(this: *mut Self, k: usize) -> Result(AllocError, List(usize)) {
+    a := this*.a;
+    path: List(usize) = .{ };
+    seen: std.HashSet(usize) = .{ };
+    at: ?usize = k;
+    while at? => s: and !seen&.contains(s) {
+        c := this*.scc_of.elems[s]*;
+        if this*.cyclic.elems[c]* {
+            for w: in (try this.cycle(s, false)).elems {
+                try path mut&.append(a, w*);
+                _ = try seen mut&.insert(a, w*);
+            }
+        } else {
+            try path mut&.append(a, s);
+            _ = try seen mut&.insert(a, s);
+        }
+        at = this*.next.elems[c]*;
+    }
+    return path;
+};
+
+// A shortest round from `start` back to itself (through direct calls only).
+Graph.cycle := proc(this: *mut Self, start: usize, direct: bool) -> Result(AllocError, List(usize)) {
+    a := this*.a;
+    c := this*.scc_of.elems[start]*;
+    prev: std.HashMap(usize, ?usize) = .{ };
+    try prev mut&.put(a, start, null);
+    todo: List(usize) = .{ };
+    try todo mut&.append(a, start);
+    while todo.elems.len > 0 {
+        nxt: List(usize) = .{ };
+        for v: in todo.elems {
+            calls := this.data(v*)*.direct.elems if direct else this.data(v*)*.calls.elems;
+            for w: in calls {
+                if this*.scc_of.elems[w*]* != c {
+                    continue;
+                }
+                if w* == start {
+                    back: List(usize) = .{ };
+                    try back mut&.append(a, v*);
+                    while prev&.get(back.elems[back.elems.len - 1]*)? => p: and p? => before: {
+                        try back mut&.append(a, before);
+                    }
+                    back.elems.reverse();
+                    return back;
+                }
+                if !prev&.contains(w*) {
+                    try prev mut&.put(a, w*, v*);
+                    try nxt mut&.append(a, w*);
+                }
+            }
+        }
+        todo = nxt;
+    }
+    out: List(usize) = .{ };
+    try out mut&.append(a, start);
+    return out;
+};
+
+// The first state of a recursion met going down from `k` along the
+// deepest unbounded calls.
+Graph.first_cycle := proc(this: *mut Self, k: usize) -> Result(AllocError, ?usize) {
+    seen: std.HashSet(usize) = .{ };
+    at: ?usize = k;
+    while at? => s: and !seen&.contains(s) {
+        _ = try seen mut&.insert(this*.a, s);
+        if this*.recursive_states&.contains(s) {
+            return s;
+        }
+        best: ?usize = null;
+        for w: in this.data(s)*.calls.elems {
+            if this.unbounded_of(w*) and (best == null or this.worst_of(w*) > this.worst_of(best?)) {
+                best = w*;
+            }
+        }
+        at = best;
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ the report
+
+// A file as the report shows it: below the library directory, or as given.
+shown_path := proc(path: *str) -> *str {
+    return modules.shown(path);
+};
+
+Label := struct { name: *str, where: *str };
+
+Report := struct {
+    a: Allocator,
+    info: *mut StackInfo,
+    nodes: *std.HashMap(*str, *mut Node),
+};
+
+Report.label := proc(this: *Self, title: *str) -> Result(AllocError, Label) {
+    a := this*.a;
+    cname := base_cname(cname_of(title));
+    if title.eq("main"&) {
+        return .{ .name = "main (C entry)"&, .where = ""& };
+    }
+    named := this*.info*.names&.get(cname)? orelse return .{ .name = try f"{cname} (runtime)".allocate(a), .where = ""& };
+    if named.file.len == 0 {
+        return .{ .name = named.name, .where = ""& };
+    }
+    return .{ .name = named.name, .where = try f"{shown_path(named.file)}:{named.line}".allocate(a) };
+};
+
+// `text` padded with spaces to `width`.
+pad := proc(a: Allocator, text: *str, width: usize) -> Result(AllocError, *str) {
+    if text.len >= width {
+        return text;
+    }
+    out: List(u8) = .{ };
+    try out mut&.extend(a, text);
+    for _ in text.len..width {
+        try out mut&.append(a, ' ');
+    }
+    return out.elems;
+};
+
+right := proc(a: Allocator, text: *str, width: usize) -> Result(AllocError, *str) {
+    if text.len >= width {
+        return text;
+    }
+    out: List(u8) = .{ };
+    for _ in text.len..width {
+        try out mut&.append(a, ' ');
+    }
+    try out mut&.extend(a, text);
+    return out.elems;
+};
+
+// `nox stack`: compiles the C of the program (`code`, made with `info`)
+// with gcc twice (the calls as written, then the frames of the real
+// build) and prints the report; 1 on errors, or when `limit` is exceeded
+// (or the stack has no limit).
+report := proc(a: Allocator, code: *[]u8, info: *mut StackInfo, path: *str, mode: *str, compiler: *[]*str, extra: Frames, limit: ?u64, show_all: bool) -> Result(Error, u8) {
+    s := std.Stream.blocking();
+    tmp := try fs.TempDir.create(s, a, "nox-stack-"&);
+    defer tmp mut&.drop(s, a);
+    src := try tmp&.join(a, "out.c"&);
+    try fs.write_file(s, src, code);
+    // the target's C compiler as `nox build` runs it (`--target=`, `-mcpu`, `--cflag`s)
+    base: List(*str) = .{ };
+    try base mut&.extend(a, compiler[1..]);
+    try base mut&.extend(a, g.CC_FLAGS&[..]);
+    flags: List(*str) = .{ };
+    for m: in g.MODES {
+        if m.name.eq(mode) {
+            for f: in m.flags {
+                if !f*.eq("-s"&) and !f*.eq("-g"&) {
+                    try flags mut&.append(a, f*);
+                }
+            }
+        }
+    }
+    built := (try c_graph(a, s, src, compiler[0]*, base.elems, flags.elems, extra, true))? orelse return 1;
+    graph := built.graph mut&;
+    return report_on(a, graph, code, info, path, mode, limit, show_all);
+};
+
+// The call graph of `code` with the C compiler's frames, as `nox stack`
+// measures it (in `tmp`), or null when the C compiler can't tell
+// (no `-fstack-usage`); `compiler` with its flags, as for report.
+measured_graph := proc(a: Allocator, s: std.Stream, tmp: *fs.TempDir, code: *[]u8, mode: *str, compiler: *[]*str, extra: Frames) -> Result(Error, ?CallGraph) {
+    src := try tmp.join(a, "needs.c"&);
+    try fs.write_file(s, src, code);
+    base: List(*str) = .{ };
+    try base mut&.extend(a, compiler[1..]);
+    try base mut&.extend(a, g.CC_FLAGS&[..]);
+    flags: List(*str) = .{ };
+    for m: in g.MODES {
+        if m.name.eq(mode) {
+            for f: in m.flags {
+                if !f*.eq("-s"&) and !f*.eq("-g"&) {
+                    try flags mut&.append(a, f*);
+                }
+            }
+        }
+    }
+    built := (try c_graph(a, s, src, compiler[0]*, base.elems, flags.elems, extra, false))? orelse return null;
+    return built.graph;
+};
+
+report_on := proc(a: Allocator, graph: *mut CallGraph, code: *[]u8, info: *mut StackInfo, path: *str, mode: *str, limit: ?u64, show_all: bool) -> Result(Error, u8) {
+    loops: std.HashSet(*str) = .{ };
+    pr := try prepare(a, graph, code, info, loops&);
+    known := pr.known;
+    order := pr.order;
+    by_cname := pr.by_cname;
+    c_targets := pr.c_targets;
+    unknown := pr.unknown;
+    formats := pr.formats;
+    panics := pr.panics;
+    r := Report{ .a = a, .info = info, .nodes = known& };
+    shown := shown_path(path);
+    // the C entry: `main`, or without an OS the reset handler
+    entry := "main"&;
+    if !known&.contains(entry) and known&.contains("Reset_Handler"&) {
+        entry = "Reset_Handler"&;
+    }
+    if !known&.contains(entry) {
+        eprintln(f"error: no main in the C of {shown}");
+        return 1;
+    }
+    gr := Graph{ .a = a, .nodes = known&, .panics = panics& };
+    root := try gr mut&.state(.{ .title = entry, .panicking = false, .made = 0 });
+    // interrupt handlers: the procedures in the vector table (a Cortex-M's
+    // `options.interrupts`), which run on the same stack
+    handlers: List(*str) = .{ };
+    with lines := code.split("\n"&) while lines mut&.next()? => line: {
+        if line.contains("section(\".vector_table\")"&) {
+            with words := line.split(" "&) while words mut&.next()? => word: {
+                name := word.trim_end(",}; "&);
+                if name.starts_with("f_"&) and known&.contains(name) {
+                    try add_new(a, handlers mut&, name);
+                }
+            }
+        }
+    }
+    // handlers `options.interrupts` names that are assembly or C (`extern
+    // roost_pendsv: proc();`): listed, their stack use unknown here
+    foreign_handlers: List(*str) = .{ };
+    with option_lines := code.split("\n"&) while option_lines mut&.next()? => line: {
+        at := line.index_of(".interrupts = {"&)? orelse continue;
+        rest := line[at..];
+        rest = rest[..rest.index_of("}"&)? orelse rest.len];
+        with words := rest.split(" "&) while words mut&.next()? => word: {
+            name := word.trim_end(",}; "&);
+            if name.starts_with("nox_ext_"&) {
+                try add_new(a, foreign_handlers mut&, name["nox_ext_".len..]);
+            }
+        }
+    }
+    // what only C code calls: thread entries, atexit procedures, callbacks
+    to_c: List(*str) = .{ };
+    for k: in info*.to_c.elems {
+        for cname: in (try targets(a, info, k*)).elems {
+            try add_new(a, to_c mut&, cname*);
+        }
+    }
+    entries: List(*str) = .{ };
+    for t: in order.elems {
+        if !t*.eq("main"&) and contains(to_c.elems, base_cname(cname_of(t*))) {
+            try entries mut&.append(a, t*);
+        }
+    }
+    roots: List(usize) = .{ };
+    try roots mut&.append(a, root);
+    for t: in entries.elems {
+        try roots mut&.append(a, try gr mut&.state(.{ .title = t*, .panicking = false, .made = 0 }));
+    }
+    for t: in handlers.elems {
+        try roots mut&.append(a, try gr mut&.state(.{ .title = t*, .panicking = false, .made = 0 }));
+    }
+    if show_all {
+        for t: in order.elems {
+            try roots mut&.append(a, try gr mut&.state(.{ .title = t*, .panicking = false, .made = 0 }));
+        }
+    }
+    try gr mut&.analyze(roots.elems, formats&);
+
+    out: List(*str) = .{ };
+    worst := gr mut&.worst_of(root);
+    over := false;
+    if gr mut&.unbounded_of(root) {
+        try out mut&.append(a, try f"{shown}, {mode} build: no limit: it recurses".allocate(a));
+        first := (try gr mut&.first_cycle(root))? orelse root;
+        cyc := try gr mut&.cycle(first, true);
+        names: List(u8) = .{ };
+        bytes: u64 = 0;
+        for k: in cyc.elems {
+            try names mut&.extend(a, (try r&.label(gr mut&.data(k*)*.s.title)).name);
+            try names mut&.extend(a, " -> "&);
+            bytes += gr mut&.frame(k*);
+        }
+        head := try r&.label(gr mut&.data(cyc.elems[0]*)*.s.title);
+        try names mut&.extend(a, head.name);
+        where := try f" ({head.where})".allocate(a) if head.where.len > 0 else ""&;
+        try out mut&.append(a, try f"  {names.elems}: {bytes} bytes a round{where}".allocate(a));
+        try out mut&.append(a, try f"with each recursive procedure active once: at most {worst} bytes from {entry}".allocate(a));
+        over = limit != null;
+    } else {
+        try out mut&.append(a, try f"{shown}, {mode} build: at most {worst} bytes of stack from {entry}".allocate(a));
+        if limit? => most: {
+            over = worst > most;
+        }
+    }
+    try out mut&.append(a, "deepest calls (bytes, procedure):"&);
+    try r&.table(out mut&, try gr mut&.deepest(root), gr mut&);
+    reached: List(usize) = .{ };
+    seen: std.HashSet(usize) = .{ };
+    todo: List(usize) = .{ };
+    try todo mut&.append(a, root);
+    while todo.elems.len > 0 {
+        k := todo.elems[todo.elems.len - 1]*;
+        todo.elems = todo.elems[..todo.elems.len - 1];
+        if try seen mut&.insert(a, k) {
+            try reached mut&.append(a, k);
+            try todo mut&.extend(a, gr mut&.data(k)*.calls.elems);
+        }
+    }
+    try r&.rounds(out mut&, gr mut&, reached.elems);
+    dynamic := false;
+    for k: in reached.elems {
+        dynamic = dynamic or known&.get(gr mut&.data(k*)*.s.title)?*.dynamic;
+    }
+    if dynamic {
+        out_line := "+: the frame also grows at run time (alloca or a variable-length array): not counted"&;
+        try out mut&.append(a, out_line);
+    }
+    // calls into C
+    callees: std.HashMap(*str, List(*str)) = .{ };
+    for e: in graph*.edges.elems {
+        cr := try callees mut&.get_or_put(a, e*.source);
+        if !cr.found_existing {
+            cr.value* = .{ };
+        }
+        try add_new(a, cr.value, e*.target);
+    }
+    c_calls: List(*str) = .{ };
+    reached_titles: std.HashSet(*str) = .{ };
+    for k: in reached.elems {
+        t := gr mut&.data(k*)*.s.title;
+        if !(try reached_titles mut&.insert(a, t)) {
+            continue;
+        }
+        if c_targets&.get(t)? => cs: {
+            for c: in cs.elems {
+                try add_new(a, c_calls mut&, c_name(info, c*));
+            }
+        }
+        if callees&.get(t)? => ds: {
+            for d: in ds.elems {
+                name := cname_of(d*).trim_start("*"&);
+                if !d*.eq(INDIRECT) and !known&.contains(d*) and by_cname&.get(name) == null {
+                    // an `extern` as the program declares it: the C function's own name
+                    try add_new(a, c_calls mut&, name["nox_ext_".len..] if name.starts_with("nox_ext_"&) else name);
+                }
+            }
+        }
+    }
+    try std.sort.stable_sort_by(a, c_calls.elems, proc(x:, y:) -> { return x.order(y) == .less });
+    if c_calls.elems.len > 0 {
+        listed: List(u8) = .{ };
+        for c: in c_calls.elems[..std.math.min(c_calls.elems.len, 12)], k: usize in 0.. {
+            if k > 0 {
+                try listed mut&.extend(a, ", "&);
+            }
+            try listed mut&.extend(a, c*);
+        }
+        if c_calls.elems.len > 12 {
+            try listed mut&.extend(a, try f" and {c_calls.elems.len - 12} more".allocate(a));
+        }
+        try out mut&.append(a, try f"not counted: calls into C ({listed.elems}): their own stack use comes on top".allocate(a));
+    }
+    lost: usize = 0;
+    for t: in unknown.elems {
+        if reached_titles&.contains(t*) {
+            lost += 1;
+        }
+    }
+    if lost > 0 {
+        try out mut&.append(a, try f"not counted: {lost} call{"s"& if lost > 1 else ""&} through procedure pointers that come from C".allocate(a));
+    }
+    if handlers.elems.len > 0 {
+        // each on top of what it interrupts, with the registers the
+        // hardware saves (8 words; 26 with the FPU's)
+        deepest: u64 = 0;
+        endless := false;
+        for t: in handlers.elems {
+            k := try gr mut&.state(.{ .title = t*, .panicking = false, .made = 0 });
+            endless = endless or gr mut&.unbounded_of(k);
+            deepest = std.math.max(deepest, gr mut&.worst_of(k));
+        }
+        try out mut&.append(a, "interrupt handlers, on the same stack on top of what they interrupt, at most:"&);
+        try r&.summary(out mut&, gr mut&, handlers.elems, false);
+        if !endless and !gr mut&.unbounded_of(root) {
+            total := worst + deepest + 32;
+            try out mut&.append(a, try f"with the deepest one on top (and 32 bytes the processor saves): {total} bytes; more when interrupts nest or with the FPU's registers".allocate(a));
+            if limit? => most: {
+                over = total > most;
+            }
+        } else if limit != null {
+            over = true;
+        }
+    }
+    if foreign_handlers.elems.len > 0 {
+        listed := try foreign_handlers.elems.join(a, ", "&);
+        try out mut&.append(a, try f"not counted: interrupt handlers in assembly or C ({listed}): their own stack use comes on top".allocate(a));
+    }
+    if entries.elems.len > 0 {
+        try out mut&.append(a, "given to C code (thread entries, atexit procedures, callbacks), not counted above, at most:"&);
+        try r&.summary(out mut&, gr mut&, entries.elems, false);
+    }
+    if show_all {
+        try out mut&.append(a, "every procedure (most stack from it, its own frame):"&);
+        try r&.summary(out mut&, gr mut&, order.elems, true);
+    }
+    if limit? => most: {
+        if over {
+            try out mut&.append(a, try f"over the limit of {most} bytes".allocate(a));
+        } else {
+            try out mut&.append(a, try f"within the limit of {most} bytes".allocate(a));
+        }
+    }
+    for line: in out.elems {
+        println(f"{line*}");
+    }
+    return 1 if over else 0;
+};
+
+// What a C compiler's frame sizes leave out, added to each frame:
+// Clang's for x86-64 count neither the return address nor, in a function
+// that calls nothing, the red zone below the stack pointer (128 bytes,
+// not on Windows). gcc counts both.
+Frames := struct { each: u64 = 0, leaf: u64 = 0 };
+
+// The frames to add for `compiler` building for `arch` (x86_64, ...) on `os`.
+frames_for := proc(a: Allocator, compiler: *str, arch: *str, os: *str) -> Result(Error, Frames) {
+    if !arch.eq("x86_64"&) {
+        return Frames{ };
+    }
+    s := std.Stream.blocking();
+    res := process.run(s, a, [compiler, "--version"&]&[..], .{ }).ok orelse return Frames{ };
+    if !res.stdout.contains("clang"&) {
+        return Frames{ };
+    }
+    return Frames{ .each = 8, .leaf = 0 if os.eq("windows"&) else 128 };
+};
+
+Built := struct { graph: CallGraph };
+
+// The program's call graph as written (`cc -E -C`: the C after the
+// preprocessor, with the markers) and the frames of the real build
+// (`-fstack-usage`, which gcc and Clang both have). Null after an error
+// it printed (`say`) or kept quiet about.
+c_graph := proc(a: Allocator, s: std.Stream, src: *str, compiler: *str, base: *[]*str, flags: *[]*str, extra: Frames, say: bool) -> Result(Error, ?Built) {
+    argv: List(*str) = .{ };
+    try argv mut&.append(a, compiler);
+    try argv mut&.extend(a, base);
+    try argv mut&.extend(a, flags);
+    n := argv.elems.len;
+    try argv mut&.extend(a, ["-E"&, "-C"&, src]&[..]);
+    ran := process.run(s, a, argv.elems, .{ });
+    if ran.err => _ {
+        // no such C compiler (a machine-only build has none)
+        if say {
+            eprintln(f"error: no C compiler to measure stacks with: '{compiler}' can't be run");
+        }
+        return null;
+    }
+    pre := ran.ok;
+    if pre.term != .{ .exited = 0 } {
+        if say {
+            failed(pre.stderr);
+        }
+        return null;
+    }
+    argv.elems = argv.elems[..n];
+    stem := src[..src.len - 2];          // `.../needs.c`: `needs.o`, `needs.su`
+    obj := try f"{stem}.o".allocate(a);
+    try argv mut&.extend(a, ["-fstack-usage"&, "-c"&, src, "-o"&, obj]&[..]);
+    res := try process.run(s, a, argv.elems, .{ });
+    su := try f"{stem}.su".allocate(a);
+    if res.term != .{ .exited = 0 } or !fs.exists(s, su) {
+        if say {
+            if res.stderr.contains("stack-usage"&) {
+                eprintln(f"error: nox stack needs a C compiler with -fstack-usage (gcc, or Clang 13 and later): '{compiler}' doesn't have it");
+                eprintln("note: name one with --cc (a cross compiler for other targets, e.g. arm-none-eabi-gcc)");
+            } else {
+                failed(res.stderr);
+            }
+        }
+        return null;
+    }
+    graph := try scan_c(a, pre.stdout, src);
+    frames := try parse_su(a, try fs.read_file(s, a, su));
+    try real_frames(a, graph mut&, frames&);
+    if extra.each > 0 or extra.leaf > 0 {
+        // functions that call something (not counting what the C compiler
+        // may write inline: then the caller may be a leaf after all)
+        calling: std.HashSet(*str) = .{ };
+        for e: in graph.edges.elems {
+            if !contains(["memcpy"&, "memmove"&, "memset"&, "memcmp"&, "strlen"&]&[..], e*.target) {
+                _ = try calling mut&.insert(a, e*.source);
+            }
+        }
+        for t: in graph.order.elems {
+            node := graph.nodes&.get(t*)?;
+            node*.frame = (node*.frame? orelse 0) + extra.each + (0 if calling&.contains(t*) else extra.leaf);
+        }
+    }
+    return Built{ .graph = graph };
+};
+
+failed := proc(stderr: *str) {
+    eprintln("error: the C compiler failed on the generated code:");
+    text := stderr;
+    if text.len > 4000 {
+        text = text[text.len - 4000..];
+    }
+    eprint(f"{text}");
+};
+
+// `builtin.stack_need(p)`: for each procedure a pointer of one of the C
+// types `ctypes` can go to, the most stack a call to it uses, from the
+// program's call graph (`c_graph`, of `code`). Left out: a procedure that recurses, whose frames grow
+// at run time (alloca), or that calls through a pointer C gave it.
+Need := struct { cname: *str, bytes: u64 };
+
+needs := proc(a: Allocator, graph: CallGraph, code: *[]u8, info: *mut StackInfo, ctypes: *[]*str) -> Result(AllocError, List(Need)) {
+    loops: std.HashSet(*str) = .{ };
+    pr := try prepare(a, graph mut&, code, info, loops&);
+    known := pr.known;
+    gr := Graph{ .a = a, .nodes = known&, .panics = pr.panics& };
+    wanted: List(*str) = .{ };          // gcc's titles
+    for ct: in ctypes {
+        k := info*.keys&.get(ct*)? orelse continue;
+        for cname: in (try targets(a, info, k)).elems {
+            titles := pr.by_cname&.get(cname*)? orelse continue;
+            for t: in titles.elems {
+                if known&.contains(t*) {
+                    try add_new(a, wanted mut&, t*);
+                }
+            }
+        }
+    }
+    roots: List(usize) = .{ };
+    for t: in wanted.elems {
+        try roots mut&.append(a, try gr mut&.state(.{ .title = t*, .panicking = false, .made = 0 }));
+    }
+    try gr mut&.analyze(roots.elems, pr.formats&);
+    out: List(Need) = .{ };
+    for root: in roots.elems {
+        if gr mut&.unbounded_of(root*) {
+            continue;
+        }
+        sure := true;
+        seen: std.HashSet(usize) = .{ };
+        todo: List(usize) = .{ };
+        try todo mut&.append(a, root*);
+        while todo.elems.len > 0 {
+            k := todo.elems[todo.elems.len - 1]*;
+            todo.elems = todo.elems[..todo.elems.len - 1];
+            if !(try seen mut&.insert(a, k)) {
+                continue;
+            }
+            t := gr mut&.data(k)*.s.title;
+            if contains(pr.unknown.elems, t) or known&.get(t)?*.dynamic {
+                sure = false;
+            }
+            try todo mut&.extend(a, gr mut&.data(k)*.calls.elems);
+        }
+        if !sure {
+            continue;
+        }
+        cname := base_cname(cname_of(gr mut&.data(root*)*.s.title));
+        bytes := gr mut&.worst_of(root*);
+        found := false;
+        for n: in out.elems {
+            if n*.cname.eq(cname) {
+                found = true;
+                if bytes > n*.bytes {
+                    n*.bytes = bytes;
+                }
+            }
+        }
+        if !found {
+            try out mut&.append(a, .{ .cname = cname, .bytes = bytes });
+        }
+    }
+    return out;
+};
+
+// gcc's call graph of `code` made ready to measure: the calls through
+// pointers resolved from the markers, calls into C left out.
+Prepared := struct {
+    known: std.HashMap(*str, *mut Node) = .{ },     // the functions compiled here, by title
+    order: List(*str) = .{ },
+    by_cname: std.HashMap(*str, List(*str)) = .{ },
+    c_targets: std.HashMap(*str, List(*str)) = .{ },  // function -> C procedures it calls through pointers
+    unknown: List(*str) = .{ },                      // functions with calls through pointers that have no marker
+    formats: Formats = .{ },
+    panics: std.HashSet(*str) = .{ },
+};
+
+prepare := proc(a: Allocator, graph: *mut CallGraph, code: *[]u8, info: *mut StackInfo, loops: *std.HashSet(*str)) -> Result(AllocError, Prepared) {
+    try add_machine(a, graph, info);
+    nodes := graph*.nodes mut&;
+    // C names -> gcc's nodes (static functions are "file:name", copies "name.isra.0")
+    by_cname: std.HashMap(*str, List(*str)) = .{ };
+    for t: in graph*.order.elems {
+        if nodes*&.get(t*)?*.frame != null {
+            r := try by_cname mut&.get_or_put(a, cname_of(t*));
+            if !r.found_existing {
+                r.value* = .{ };
+            }
+            try r.value.append(a, t*);
+        }
+    }
+    unknown: List(*str) = .{ };          // functions with calls through pointers that have no marker
+    c_targets: std.HashMap(*str, List(*str)) = .{ };   // function -> C procedures it calls through pointers
+    format_calls: std.HashSet(*str) = .{ };            // functions that run a Format
+    format_key := info*.keys&.get(cgen.FORMAT_KEY);
+    for e: in graph*.edges.elems {
+        node := nodes*&.get(e*.source)? orelse continue;
+        if node*.frame == null {
+            continue;
+        }
+        if e*.target.eq(INDIRECT) {
+            keys: List(usize) = .{ };
+            if e*.keys? => marked: {
+                try keys mut&.extend(a, marked);
+            }
+            if keys.elems.len == 0 {
+                try unknown mut&.append(a, e*.source);
+                continue;
+            }
+            reach: List(*str) = .{ };
+            for k: in keys.elems {
+                if format_key? => fk: and fk == k* {
+                    _ = try format_calls mut&.insert(a, e*.source);
+                    continue;
+                }
+                for cname: in (try targets(a, info, k*)).elems {
+                    try add_new(a, reach mut&, cname*);
+                }
+            }
+            try std.sort.stable_sort_by(a, reach.elems, proc(x:, y:) -> { return x.order(y) == .less });
+            for cname: in reach.elems {
+                if by_cname&.get(cname*)? => titles: {
+                    for t: in titles.elems {
+                        try add_new(a, node*.pcalls mut&, t*);
+                    }
+                } else {
+                    r := try c_targets mut&.get_or_put(a, e*.source);
+                    if !r.found_existing {
+                        r.value* = .{ };
+                    }
+                    try add_new(a, r.value, cname*);
+                }
+            }
+            continue;
+        }
+        target := e*.target;
+        dst := nodes*&.get(target);
+        if dst? => d: and d*.frame == null {
+            // declared for Nox with another C name
+            if by_cname&.get(d*.name.trim_start("*"&))? => same: and same.elems.len > 0 {
+                target = same.elems[0]*;
+                dst = nodes*&.get(target);
+            }
+        }
+        if target.eq(e*.source) and loops.contains(target) {
+            continue;
+        }
+        if dst? => d: and d*.frame != null {
+            try add_new(a, node*.calls mut&, target);
+        }
+    }
+    formats := Formats{ };
+    for fp: in (try format_procs(a, info)).elems {
+        titles := by_cname&.get(fp*.cname)? orelse continue;
+        if titles.elems.len == 0 {
+            continue;
+        }
+        try formats.titles mut&.put(a, fp*.cname, titles);
+        for maker: in fp*.makers.elems {
+            if maker*? => m: {
+                if by_cname&.get(m)? => mt: {
+                    for t: in mt.elems {
+                        r := try formats.made mut&.get_or_put(a, t*);
+                        if !r.found_existing {
+                            r.value* = .{ };
+                        }
+                        try add_new(a, r.value, fp*.cname);
+                    }
+                }
+            }
+            if maker* == null or by_cname&.get(maker*?) == null {
+                try add_new(a, formats.anywhere mut&, fp*.cname);
+            }
+        }
+        if fp*.cname.starts_with("nox_fs"&) {
+            makers: List(*str) = .{ };
+            for maker: in fp*.makers.elems {
+                if maker*? => m: and by_cname&.get(m)? => mt: {
+                    try makers mut&.extend(a, mt.elems);
+                }
+            }
+            for t: in titles.elems {
+                try formats.makers mut&.put(a, t*, makers);
+            }
+        }
+    }
+    for t: in graph*.order.elems {
+        if info*.format_params&.contains(base_cname(cname_of(t*))) {
+            _ = try formats.takes_format mut&.insert(a, t*);
+        }
+    }
+    formats.runs = format_calls;
+    // calls into C have no frame we know: they stay out of the graph
+    order: List(*str) = .{ };
+    for t: in graph*.order.elems {
+        if nodes*&.get(t*)?*.frame != null {
+            try order mut&.append(a, t*);
+        }
+    }
+    known: std.HashMap(*str, *mut Node) = .{ };
+    for t: in order.elems {
+        try known mut&.put(a, t*, nodes*&.get(t*)?);
+    }
+    for t: in order.elems {
+        n := known&.get(t*)?;
+        n*.calls.elems = try kept(a, n*.calls.elems, known&);
+        n*.pcalls.elems = try kept(a, n*.pcalls.elems, known&);
+    }
+    panics: std.HashSet(*str) = .{ };
+    for t: in order.elems {
+        // the runtime's panic and std's, which a failed check goes through
+        // when std is in the program (prelude.c, `NOX_STD_PANIC`)
+        cname := base_cname(cname_of(t*));
+        if cname.eq("nox_panic"&) or cname.eq("nox_std_panic"&) {
+            _ = try panics mut&.insert(a, t*);
+        }
+        if info*.names&.get(cname)? => named: {
+            if named.name.eq("panic"&) and named.file.len > 0 and shown_path(named.file).eq("std.nox"&) {
+                _ = try panics mut&.insert(a, t*);
+            }
+        }
+    }
+    return Prepared{ .known = known, .order = order, .by_cname = by_cname, .c_targets = c_targets, .unknown = unknown, .formats = formats, .panics = panics };
+};
+
+// The procedures written as machine code (`--backend native`), which the
+// C declares at most: their frames as the native code generator laid them
+// out, the calls their code makes by name, and their calls through
+// pointers.
+add_machine := proc(a: Allocator, graph: *mut CallGraph, info: *StackInfo) -> Result(AllocError) {
+    for p: in info*.machine.elems {
+        node: *mut Node = undefined;
+        if graph*.nodes&.get(p*.name)? => known: {
+            node = known;                   // called by the C (scan_c), which only declares it
+            if node*.frame == null {
+                try graph*.order mut&.append(a, p*.name);
+            }
+        } else {
+            node = try a.create(Node);
+            node* = Node{ .title = p*.name, .name = p*.name };
+            try graph*.nodes mut&.put(a, p*.name, node);
+            try graph*.order mut&.append(a, p*.name);
+        }
+        node*.frame = p*.frame;
+        for c: in p*.calls {
+            try graph*.edges mut&.append(a, .{ .source = p*.name, .target = c*, .loc = null });
+        }
+        for k: in p*.keys {
+            keys: ?*[]usize = null;
+            if k*? => key: {
+                one := try a.alloc(usize, 1);
+                one[0]* = key;
+                keys = one;
+            }
+            try graph*.edges mut&.append(a, .{ .source = p*.name, .target = INDIRECT, .loc = null, .keys = keys });
+        }
+    }
+    return .ok;
+};
+
+// The titles of `titles` that are in `known`.
+kept := proc(a: Allocator, titles: *[]*str, known: *std.HashMap(*str, *mut Node)) -> Result(AllocError, *mut []*str) {
+    out: List(*str) = .{ };
+    for t: in titles {
+        if known*&.contains(t*) {
+            try out mut&.append(a, t*);
+        }
+    }
+    return out.elems;
+};
+
+c_name := proc(info: *StackInfo, cname: *str) -> *str {
+    if info*.names&.get(cname)? => named: {
+        return named.name.trim_start("*"&);
+    }
+    return cname;
+};
+
+// The deepest calls, one line each: bytes (`+` when the frame grows at run
+// time), procedure, place.
+Report.table := proc(this: *Self, out: *mut List(*str), path: List(usize), gr: *mut Graph) -> Result(AllocError) {
+    a := this*.a;
+    rows: List(Label) = .{ };
+    width: usize = 0;
+    for k: in path.elems {
+        l := try this.label(gr.data(k*)*.s.title);
+        try rows mut&.append(a, l);
+        width = std.math.max(width, l.name.len);
+    }
+    width = std.math.min(width, 32);
+    for k: in path.elems, i: usize in 0.. {
+        node := this*.nodes*&.get(gr.data(k*)*.s.title)?;
+        more := "+"& if node*.dynamic else " "&;
+        frame := "inlined"& if node*.inlined else try f"{node*.frame? orelse 0}".allocate(a);
+        row := rows.elems[i]*;
+        line := try f"{try right(a, frame, 8)}{more} {try pad(a, row.name, width)}  {row.where}".allocate(a);
+        try out.append(a, line.trim_end(" "&));
+    }
+    return .ok;
+};
+
+// Cycles through pointers (not recursion) among the states reached.
+Round := struct { bytes: u64, text: *str, where: *str };
+
+Report.rounds := proc(this: *Self, out: *mut List(*str), gr: *mut Graph, reached: *[]usize) -> Result(AllocError) {
+    a := this*.a;
+    comps: List(usize) = .{ };
+    for k: in reached {
+        c := gr*.scc_of.elems[k*]*;
+        if gr*.cyclic.elems[c]* and !gr*.recursive.elems[c]* {
+            found := false;
+            for x: in comps.elems {
+                found = found or x* == c;
+            }
+            if !found {
+                try comps mut&.append(a, c);
+            }
+        }
+    }
+    if comps.elems.len == 0 {
+        return .ok;
+    }
+    try out.append(a, "counted once: calls through pointers that could go round again (an arena on an arena), each round adding:"&);
+    rows: List(Round) = .{ };
+    for c: in comps.elems {
+        // the member with a place first, then by name
+        start: ?usize = null;
+        best := Label{ .name = ""&, .where = ""& };
+        for k: in gr*.sccs.elems[c*]*.elems {
+            l := try this.label(gr.data(k*)*.s.title);
+            if start == null or before(l, best) {
+                start = k*;
+                best = l;
+            }
+        }
+        cyc := try gr.cycle(start?, false);
+        names: List(u8) = .{ };
+        bytes: u64 = 0;
+        for k: in cyc.elems {
+            try names mut&.extend(a, (try this.label(gr.data(k*)*.s.title)).name);
+            try names mut&.extend(a, " -> "&);
+            bytes += gr.frame(k*);
+        }
+        head := try this.label(gr.data(cyc.elems[0]*)*.s.title);
+        try names mut&.extend(a, head.name);
+        row := Round{ .bytes = bytes, .text = names.elems, .where = head.where };
+        found := false;
+        for x: in rows.elems {
+            found = found or x*.bytes == row.bytes and x*.text.eq(row.text) and x*.where.eq(row.where);
+        }
+        if !found {
+            try rows mut&.append(a, row);
+        }
+    }
+    try std.sort.stable_sort_by(a, rows.elems, proc(x:, y:) -> {
+        if x.bytes != y.bytes {
+            return x.bytes > y.bytes;
+        }
+        return x.text.order(y.text) == .less;
+    });
+    for row: in rows.elems[..std.math.min(rows.elems.len, 8)] {
+        where := try f"  ({row*.where})".allocate(a) if row*.where.len > 0 else ""&;
+        try out.append(a, try f"{try right(a, try f"{row*.bytes}".allocate(a), 8)}  {row*.text}{where}".allocate(a));
+    }
+    if rows.elems.len > 8 {
+        try out.append(a, try f"          and {rows.elems.len - 8} more".allocate(a));
+    }
+    return .ok;
+};
+
+// Stage 0's order of the members of a cycle: those with a place first,
+// then by name and place.
+before := proc(x: Label, y: Label) -> bool {
+    if (x.where.len == 0) != (y.where.len == 0) {
+        return x.where.len > 0;
+    }
+    if !x.name.eq(y.name) {
+        return x.name.order(y.name) == .less;
+    }
+    return x.where.order(y.where) == .less;
+};
+
+SummaryRow := struct { unbounded: bool, worst: u64, frame: u64, name: *str, where: *str };
+
+// The procedures given to C code (or every one, with its own frame):
+// the most stack used from each, the deepest first.
+Report.summary := proc(this: *Self, out: *mut List(*str), gr: *mut Graph, titles: *[]*str, frames: bool) -> Result(AllocError) {
+    a := this*.a;
+    rows: List(SummaryRow) = .{ };
+    width: usize = 0;
+    for t: in titles {
+        k := try gr.state(.{ .title = t*, .panicking = false, .made = 0 });
+        l := try this.label(t*);
+        node := this*.nodes*&.get(t*)?;
+        try rows mut&.append(a, .{ .unbounded = gr.unbounded_of(k), .worst = gr.worst_of(k), .frame = node*.frame? orelse 0, .name = l.name, .where = l.where });
+        width = std.math.max(width, l.name.len);
+    }
+    width = std.math.min(width, 32);
+    try std.sort.stable_sort_by(a, rows.elems, proc(x:, y:) -> {
+        if x.unbounded != y.unbounded {
+            return x.unbounded;
+        }
+        if x.worst != y.worst {
+            return x.worst > y.worst;
+        }
+        return x.name.order(y.name) == .less;
+    });
+    for row: in rows.elems {
+        most := "no limit"& if row*.unbounded else try f"{row*.worst}".allocate(a);
+        frame := try f" {try right(a, try f"{row*.frame}".allocate(a), 7)}".allocate(a) if frames else " "&;
+        line := try f"  {try right(a, most, 8)}{frame}  {try pad(a, row*.name, width)}  {row*.where}".allocate(a);
+        try out.append(a, line.trim_end(" "&));
+    }
+    return .ok;
+};
+
+// Puts the frames of the optimized build (`built`) on the functions as
+// written (`graph`, from an unoptimized build): a function gcc inlined
+// everywhere has none (its locals are in its callers' frames); a copy
+// (`f.constprop.0`) may be called in its place, so the larger counts; a
+// part split off (`f.part.0`) is called by it, so it adds.
+real_frames := proc(a: Allocator, graph: *mut CallGraph, built: *CallGraph) -> Result(AllocError) {
+    whole: std.HashMap(*str, u64) = .{ };
+    parts: std.HashMap(*str, u64) = .{ };
+    dynamic: std.HashSet(*str) = .{ };
+    for t: in built*.order.elems {
+        n := built*.nodes&.get(t*)?;
+        frame := n*.frame? orelse continue;
+        base := try base_title(a, t*);
+        table := parts mut& if cname_of(t*).contains(".part."&) else whole mut&;
+        r := try table.get_or_put(a, base);
+        if !r.found_existing or r.value* < frame {
+            r.value* = frame;
+        }
+        if n*.dynamic {
+            _ = try dynamic mut&.insert(a, base);
+        }
+    }
+    for t: in graph*.order.elems {
+        n := graph*.nodes&.get(t*)?;
+        if n*.frame == null {
+            continue;
+        }
+        n*.frame = (whole&.get(t*)? orelse 0) + (parts&.get(t*)? orelse 0);
+        n*.dynamic = dynamic&.contains(t*);
+        n*.inlined = !whole&.contains(t*) and !parts&.contains(t*);
+    }
+    return .ok;
+};

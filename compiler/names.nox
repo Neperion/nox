@@ -1,0 +1,1733 @@
+// Name resolution for editors: what each name in a source file refers to
+// (the port of stage 0's bootstrap/noxc/semantic.py). `Analysis.new(a,
+// source, path)` resolves every identifier of a file to an `Entity`: a
+// declaration with a kind (an LSP semantic token type), a position and
+// members (fields, variants, methods, what a namespace holds). It is the
+// base of the semantic tokens and of the editor queries (compiler/ide.nox:
+// definition, references, hover, outline, completion, rename).
+//
+// It works from the syntax tree, not from the checker, so it also works on
+// code that doesn't check yet, and inside generic code:
+//
+// * declarations are classified by their value (`struct`, `union`, `proc`,
+//   `proc(...) -> type`, `namespace`, `import(...)`, a type expression, or
+//   an alias of another declaration); imported files are read the same way;
+// * bodies are walked with their scopes (parameters, locals, captures), so
+//   a local variable that shadows a type is a variable;
+// * `a.b.c` is resolved member by member when `a` names a declaration;
+//   `.name` with nothing before the dot is a union variant (or a field in
+//   `.{ .x = 1 }`), resolved when only one union has that variant.
+//
+// A file that doesn't parse (while it is being edited) is read with the
+// lines that don't parse blanked out (`parse_leniently`), so most of it
+// can still be analyzed.
+std := import("std.nox");
+using std.prelude;
+A := import("ast.nox");
+g := import("grammar.nox");
+lexer := import("lexer.nox");
+parser := import("parser.nox");
+lint := import("lint.nox");
+modules := import("modules.nox");
+cheader := import("cheader.nox");
+target := import("target.nox");
+
+export {
+    Kind,
+    Entity,
+    Table,
+    Analysis,
+    Local,
+    Tok,
+    is_builtin_type,
+    is_import,
+    split_lines,
+    parse_leniently,
+    utf16_len,
+    col_byte,
+    byte_col,
+    children,
+    SemanticToken,
+}
+
+Node := A.Node;
+Pos := A.Pos;
+
+// What a name is: the semantic token types of the LSP (and `alias`, a
+// declaration whose kind is that of what it names, settled on first use).
+Kind := union {
+    namespace:,
+    @"type":,
+    @"struct":,
+    @"enum":,
+    type_parameter:,
+    function:,
+    method:,
+    property:,
+    enum_member:,
+    variable:,
+    parameter:,
+    modifier:,
+    alias:,
+};
+
+// The LSP's name of a kind (`typeParameter`, `enumMember`, ...).
+Kind.lsp_name := proc(self: Self) -> *str {
+    switch self {
+        .type_parameter do { return "typeParameter"& }
+        .enum_member do { return "enumMember"& }
+        .alias do { return "variable"& }
+        else { return self.tag_name() }
+    }
+};
+
+Kind.is_type := proc(self: Self) -> bool {
+    return self == .@"type" or self == .@"struct" or self == .@"enum" or self == .type_parameter;
+};
+
+Kind.is_value := proc(self: Self) -> bool {
+    return self == .variable or self == .parameter or self == .property;
+};
+
+// A declaration, or a name the compiler provides (`file` null).
+Entity := struct {
+    kind: Kind,
+    name: *str = ""&,
+    file: ?*str = null,              // where it is declared (null: builtin)
+    line: u32 = 0,                   // the declared name's position, from 1
+    col: u32 = 0,
+    members: ?*mut Table = null,
+    local: bool = false,             // a local variable or parameter (no semantic color)
+    is_static: bool = false,         // `static x: T = v` (a global that changes)
+    node: ?Node = null,              // an alias's target, resolved on first use
+    scope: ?*mut Table = null,
+    aliased: ?*mut Entity = null,    // what an alias resolved to
+    type_node: ?Node = null,         // values: their declared type, resolved in `type_scope`
+    type_scope: ?*mut Table = null,
+    vtype: ?*mut Entity = null,      // values: the type, once known
+    self_type: ?*mut Entity = null,
+    receiver: bool = false,          // the first parameter of a method, of type Self, *Self, ?Self, ...
+};
+
+// A top-level or namespace value that isn't `static`: it never changes.
+Entity.is_constant := proc(this: *Self) -> bool {
+    return this*.kind == .variable and !this*.local and !this*.is_static;
+};
+
+// Names in order, each with its entity (Python's dict): a module's or a
+// namespace's declarations, or what a type or namespace holds.
+Table := struct {
+    keys: List(*str) = .{ },
+    map: std.HashMap(*str, *mut Entity) = .{ },
+    parent: ?*mut Table = null,      // a namespace sees its enclosing declarations
+};
+
+Table.get := proc(this: *Self, name: *str) -> ?*mut Entity {
+    return this*.map&.get(name);
+};
+
+Table.set := proc(this: *mut Self, a: Allocator, name: *str, e: *mut Entity) -> Result(AllocError) {
+    if this*.map&.get(name) == null {
+        try this*.keys mut&.append(a, name);
+    }
+    try this*.map mut&.put(a, name, e);
+    return .ok;
+};
+
+Table.set_default := proc(this: *mut Self, a: Allocator, name: *str, e: *mut Entity) -> Result(AllocError) {
+    if this*.map&.get(name) == null {
+        try this.set(a, name, e);
+    }
+    return .ok;
+};
+
+// A local of a body, and the lines of the top-level declaration it is in
+// (completion offers it there).
+Local := struct { e: *mut Entity, first: u32, last: u32 };
+
+// An identifier, string or symbol of the file, its f-strings' insides
+// spliced in: what the token walk below needs of `lexer.Token`.
+Tok := struct { kind: lexer.Kind, line: u32, col: u32, text: *str };
+
+Tok.is_ident := proc(this: *Self) -> bool {
+    return this*.kind == .ident;
+};
+
+Tok.ident := proc(this: *Self) -> *str {
+    return this*.kind.ident orelse ""&;
+};
+
+Tok.is_symbol := proc(this: *Self, text: *str) -> bool {
+    return this*.kind == .symbol and this*.text.eq(text);
+};
+
+Tok.is_keyword := proc(this: *Self, text: *str) -> bool {
+    return this*.kind == .keyword and this*.text.eq(text);
+};
+
+key := proc(line: u32, col: u32) -> u64 {
+    return u64.from(line) << 32 | u64.from(col);
+};
+
+// What a name at a position stands for (`e` null: a name nobody declares
+// that the walk still saw, as a member of a value of unknown type).
+Occ := struct { e: ?*mut Entity };
+
+Analysis := struct {
+    a: Allocator,
+    path: *str,
+    lib: *str,                                        // lib/ (builtin.nox, std.nox)
+    sources: std.HashMap(*str, *[]*str) = .{ },       // path -> lines
+    modules: std.HashMap(*str, *mut Table) = .{ },
+    exports: std.HashMap(*str, *mut lint.Names) = .{ },   // file -> the names its `export { }` lists
+    loading: std.HashMap(*str, *mut List(*mut Table)) = .{ },   // file being read -> imports of it to fill in when done
+    variants: std.HashMap(*str, *mut List(*mut Entity)) = .{ },  // union variants and fields by name
+    fields: std.HashMap(*str, *mut List(*mut Entity)) = .{ },
+    table: *mut Table = undefined,
+    type_members: Table = .{ },                        // what every type has: `T.size`, `with T: type { T.f := }`
+    occ: std.HashMap(u64, Occ) = .{ },
+    decl_sites: std.HashSet(u64) = .{ },
+    tokens: *[]Tok = std.mem.empty(Tok),
+    tree: *[]Node = std.mem.empty(Node),
+    locals: List(Local) = .{ },
+    loaded_builtin: bool = false,
+};
+
+// The analysis of `source`, the text of the file at `path`.
+Analysis.new := proc(a: Allocator, source: *str, path: *str) -> Result(AllocError, *mut Self) {
+    an := try a.create(Self);
+    full := try std.path.normalize(a, path);
+    lib := "lib"&;
+    if modules.lib_dirs(a).ok => dirs: and dirs.len > 0 {
+        lib = dirs[0]*;
+    }
+    an* = .{ .a = a, .path = full, .lib = lib };
+    an*.table = try a.create(Table);
+    an*.table* = .{ };
+    try an*.sources mut&.put(a, full, try split_lines(a, source));
+    try an*.modules mut&.put(a, full, an*.table);
+    an*.tree = try parse_leniently(a, source);
+    try an.declare_all(an*.tree, an*.table, full, std.mem.empty(*str));
+    walker := Scopes{ .an = an };
+    try walker.stack mut&.append(a, an*.table);
+    try walker mut&.module(an*.tree);
+    an*.tokens = try file_tokens(a, an*.sources&.get(full)?);
+    try an.resolve_tokens();
+    return an;
+};
+
+// The lines of `text` (without their `\n`).
+split_lines := proc(a: Allocator, text: *str) -> Result(AllocError, *[]*str) {
+    out: List(*str) = .{ };
+    parts := text.split("\n"&);
+    while parts mut&.next()? => line: {
+        try out mut&.append(a, line);
+    }
+    return out.elems;
+};
+
+// The tokens of each line that lexes, f-strings' insides spliced in.
+file_tokens := proc(a: Allocator, lines: *[]*str) -> Result(AllocError, *[]Tok) {
+    out: List(Tok) = .{ };
+    for line: in lines, k: u32 in 1.. {
+        switch lexer.tokenize(a, line*) {
+            .ok => toks: do { try flatten(a, toks, k, out mut&) }
+            .err => e: do {
+                if e.alloc => failure: {
+                    return failure;
+                }
+            }
+        }
+    }
+    return out.elems;
+};
+
+flatten := proc(a: Allocator, toks: *[]lexer.Token, line: u32, out: *mut List(Tok)) -> Result(AllocError) {
+    for t: in toks {
+        if t*.kind.fstring => parts: {
+            for p: in parts {
+                if p*.interp => i: {
+                    try flatten(a, i.tokens, line, out);
+                }
+            }
+        } else if t*.kind != .eof {
+            try out.append(a, .{ .kind = t*.kind, .line = line, .col = t*.col, .text = t*.text });
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ positions
+
+// The byte index of a column (from 1, in code points) of `text`.
+col_byte := proc(text: *str, col: u32) -> usize {
+    i: usize = 0;
+    n: u32 = 1;
+    while i < text.len and n < col {
+        i += 1;
+        while i < text.len and text[i]* & 0xC0 == 0x80 {
+            i += 1;
+        }
+        n += 1;
+    }
+    return i;
+};
+
+// The column (from 1, in code points) of a byte index of `text`.
+byte_col := proc(text: *str, at: usize) -> u32 {
+    n: u32 = 1;
+    for b: in text[..std.math.min(at, text.len)] {
+        if b* & 0xC0 != 0x80 {
+            n += 1;
+        }
+    }
+    return n;
+};
+
+// The length of `text` in UTF-16 units (LSP positions count those).
+utf16_len := proc(text: *str) -> u32 {
+    n: u32 = 0;
+    for b: in text {
+        if b* & 0xC0 != 0x80 {
+            n += 2 if b* >= 0xF0 else 1;
+        }
+    }
+    return n;
+};
+
+// The column of `name` at or after `col` on line `line` (`using x`,
+// `Type.x`), else `col`.
+name_pos := proc(lines: ?*[]*str, line: u32, col: u32, name: *str) -> u32 {
+    ls := lines? orelse return col;
+    if line == 0 or line > ls.len {
+        return col;
+    }
+    text := ls[line - 1]*;
+    start := col_byte(text, col);
+    if text[start..].index_of(name)? => k: {
+        return byte_col(text, start + k);
+    }
+    return col;
+};
+
+// ------------------------------------------------------------ parsing
+
+// `source` parsed; while it has a syntax error, the line (among the
+// error's and the two before it) whose removal gets the parse furthest is
+// blanked out, so a half-typed line costs only that line.
+parse_leniently := proc(a: Allocator, source: *str) -> Result(AllocError, *[]Node) {
+    lines: List(*str) = .{ };
+    try lines mut&.extend(a, try split_lines(a, source));
+    current := source;
+    for _ in 0..50 {
+        line := (try syntax_line(a, current))? orelse return try parsed(a, current);
+        best_row: ?usize = null;
+        best_reach: u64 = 0;
+        best_text := current;
+        row := i64.from(line) - 1;
+        while row > i64.from(line) - 4 {
+            if row >= 0 and row < i64.from(lines.elems.len) and lines.elems[usize.truncate(row)]*.trim(" \t\r"&).len > 0 {
+                k := usize.truncate(row);
+                saved := lines.elems[k]*;
+                lines.elems[k]* = ""&;
+                text := try lines.elems.join(a, "\n"&);
+                lines.elems[k]* = saved;
+                failed := try syntax_line(a, text);
+                reach: u64 = u64.from(lines.elems.len) + 1;
+                if failed? => at: {
+                    reach = u64.from(at);
+                }
+                if best_row == null or reach > best_reach {
+                    best_row = k;
+                    best_reach = reach;
+                    best_text = text;
+                }
+                if failed == null {
+                    break;
+                }
+            }
+            row -= 1;
+        }
+        r := best_row? orelse break;
+        lines.elems[r]* = ""&;
+        current = best_text;
+    }
+    return try parsed(a, current);
+};
+
+// The line of the syntax error of `source`, if any.
+syntax_line := proc(a: Allocator, source: *str) -> Result(AllocError, ?u32) {
+    switch parser.parse(a, source) {
+        .ok do { return null }
+        .err => e: do {
+            switch e {
+                .alloc => failure: do { return failure }
+                .lex => d: do { return d.line }
+                .syntax => d: do { return d.pos.line }
+            }
+        }
+    }
+};
+
+parsed := proc(a: Allocator, source: *str) -> Result(AllocError, *[]Node) {
+    switch parser.parse(a, source) {
+        .ok => tree: do { return tree }
+        .err => e: do {
+            if e.alloc => failure: {
+                return failure;
+            }
+            return std.mem.empty(Node);
+        }
+    }
+};
+
+// The child nodes of a node (statements, expressions, blocks), in order.
+children := proc(a: Allocator, n: Node) -> Result(AllocError, *[]Node) {
+    if n.kind.block => b: {
+        return b*.stmts;
+    }
+    out: List(Node) = .{ };
+    first := true;
+    try lint.nodes(Node, n, proc(c:) -> {
+        if first {
+            first = false;
+            return true;             // `n` itself: look under it
+        }
+        try out mut&.append(a, c);   // a block under it comes as one node
+        return false;
+    });
+    return out.elems;
+};
+
+// `import("...")` with a literal path.
+is_import := proc(n: Node) -> bool {
+    c := n.kind.call orelse return false;
+    return modules.import_path(c) != null;
+};
+
+// Whether a type expression is `type`.
+names_type := proc(n: ?Node) -> bool {
+    if n? => t: and t.kind.name => tn: {
+        return tn.name.eq("type"&);
+    }
+    return false;
+};
+
+import_path := proc(n: Node) -> *str {
+    c := n.kind.call orelse return ""&;
+    return modules.import_path(c)? orelse ""&;
+};
+
+// The builtin types: integers, floats, `bool`, `type`, `str`, `Self`,
+// `int`, and `namespace` (a keyword too: `namespace { ... }`).
+is_builtin_type := proc(name: *str) -> bool {
+    for t: in g.INTEGERS& {
+        if t*.name.eq(name) {
+            return true;
+        }
+    }
+    for t: in g.FLOATS& {
+        if t*.name.eq(name) {
+            return true;
+        }
+    }
+    for h: in g.HIGHLIGHT& {
+        if h*.group.eq("extra_types"&) and h*.word.eq(name) {
+            return true;
+        }
+    }
+    return name.eq("namespace"&);
+};
+
+// ------------------------------------------------------------ declarations
+
+Analysis.entity := proc(this: *mut Self, kind: Kind, name: *str, path: ?*str, pos: ?Pos) -> Result(AllocError, *mut Entity) {
+    e := try this*.a.create(Entity);
+    e* = .{ .kind = kind, .name = name };
+    if pos? => p: {
+        e*.file = path;
+        e*.line = p.line;
+        lines: ?*[]*str = null;
+        if path? => file: {
+            lines = this*.sources&.get(file);
+        }
+        e*.col = name_pos(lines, p.line, p.col, name);
+    }
+    return e;
+};
+
+Analysis.members := proc(this: *mut Self, e: *mut Entity) -> Result(AllocError, *mut Table) {
+    if e*.members? => m: {
+        return m;
+    }
+    m := try this*.a.create(Table);
+    m* = .{ };
+    e*.members = m;
+    return m;
+};
+
+Analysis.load_module := proc(this: *mut Self, path: *str) -> Result(AllocError, *mut Table) {
+    a := this*.a;
+    full := try std.path.normalize(a, path);
+    if this*.modules&.get(full)? => t: {
+        return t;
+    }
+    table := try a.create(Table);
+    table* = .{ };
+    try this*.modules mut&.put(a, full, table);       // before parsing: import cycles
+    source := std.fs.read_file(std.Stream.blocking(), a, full).ok orelse return table;
+    try this*.sources mut&.put(a, full, try split_lines(a, source));
+    tree := try parse_leniently(a, source);
+    names := try a.create(lint.Names);
+    names* = .{ };
+    for s: in tree {
+        if s*.kind.@"export" => ex: {
+            for n: in ex*.names {
+                if n*.kind.name => nm: {
+                    _ = try names.insert(a, nm.name);
+                }
+            }
+        }
+    }
+    try this*.exports mut&.put(a, full, names);
+    waiting := try a.create(List(*mut Table));
+    waiting* = .{ };
+    try this*.loading mut&.put(a, full, waiting);
+    try this.declare_all(tree, table, full, std.mem.empty(*str));
+    // imports made while this file was loading (an import cycle, as std
+    // and its prelude): they get its names now that they are all known
+    _ = this*.loading mut&.remove(full);
+    for w: in waiting*.elems {
+        try this.fill_exported(full, table, w*);
+    }
+    return table;
+};
+
+// What `import` of a file gives: only the names its `export { }` lists.
+Analysis.exported := proc(this: *mut Self, path: *str) -> Result(AllocError, *mut Table) {
+    a := this*.a;
+    full := try std.path.normalize(a, path);
+    table := try this.load_module(full);
+    result := try a.create(Table);
+    result* = .{ };
+    try this.fill_exported(full, table, result);
+    if this*.loading&.get(full)? => waiting: {
+        try waiting.append(a, result);
+    }
+    return result;
+};
+
+Analysis.fill_exported := proc(this: *mut Self, full: *str, table: *mut Table, out: *mut Table) -> Result(AllocError) {
+    names := this*.exports&.get(full)? orelse return .ok;
+    for name: in table*.keys.elems {
+        if names.contains(name*) {
+            try out.set(this*.a, name*, table.get(name*)?);
+        }
+    }
+    return .ok;
+};
+
+Analysis.declare_all := proc(this: *mut Self, stmts: *[]Node, table: *mut Table, path: *str, params: *[]*str) -> Result(AllocError) {
+    a := this*.a;
+    attached: List(*A.Decl) = .{ };
+    for s: in stmts {
+        if s*.kind.@"with" => w: {
+            inner: List(*str) = .{ };
+            try inner mut&.extend(a, params);
+            for it: in w*.items {
+                if it*.kind.decl => d: and d*.target.kind.name => n: {
+                    try inner mut&.append(a, n.name);
+                }
+            }
+            body := [w*.body]&[..];
+            if w*.body.kind.block => b: {
+                body = b*.stmts;
+            }
+            try this.declare_all(body, table, path, inner.elems);
+        } else if s*.kind.decl => d: {
+            if d*.target.kind.name => n: {
+                try table.set(a, n.name, try this.classify(d, table, path));
+            } else if d*.target.kind.member => _ {
+                try attached mut&.append(a, d);
+            }
+        }
+    }
+    for d: in attached.elems {
+        // Type.name := ... / List(T).name := ...
+        mb := d**.target.kind.member orelse continue;
+        name := mb*.name.name orelse continue;
+        owner := mb*.target;
+        if owner.kind.name => on: and contains_name(params, on.name) {
+            // `with T: type { T.name := ... }` (or, in lib/builtin.nox,
+            // `T.size: int;`): what every type has
+            m := try this.classify(d*, table, path);
+            if m*.kind == .function {
+                m*.kind = .method;
+            } else if d**.value == null {
+                m*.kind = .property;
+            }
+            try this.attach_name(m, name, d**.target.pos, path);
+            try this*.type_members mut&.set_default(a, name, m);
+            continue;
+        }
+        if owner.kind.call => c: {
+            owner = c*.func;
+        }
+        if (try this.resolve(owner, table, 0, path))? => e: {
+            m := try this.classify(d*, table, path);
+            if m*.kind == .function {
+                m*.kind = .method;
+            }
+            try this.attach_name(m, name, d**.target.pos, path);
+            try (try this.members(e)).set(a, name, m);
+        }
+    }
+    for s: in stmts {
+        // `using std.prelude;`: its names, here
+        if s*.kind.@"using" => u: {
+            if (try this.resolve(u*.value, table, 0, path))? => ns: {
+                if ns*.members? => m: {
+                    for name: in m*.keys.elems {
+                        try table.set_default(a, name*, m.get(name*)?);
+                    }
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// The position of the name of `Type.name :=`: after the dot.
+Analysis.attach_name := proc(this: *mut Self, m: *mut Entity, name: *str, dot: Pos, path: *str) -> Result(AllocError) {
+    m*.name = name;
+    m*.line = dot.line;
+    m*.col = name_pos(this*.sources&.get(path), dot.line, dot.col + 1, name);
+    return .ok;
+};
+
+contains_name := proc(names: *[]*str, name: *str) -> bool {
+    for n: in names {
+        if n*.eq(name) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The entity a declaration makes, by its value.
+Analysis.classify := proc(this: *mut Self, d: *A.Decl, table: *mut Table, path: *str) -> Result(AllocError, *mut Entity) {
+    a := this*.a;
+    name := ""&;
+    if d*.target.kind.name => n: {
+        name = n.name;
+    } else if d*.target.kind.member => mb: and mb*.name.name => n: {
+        name = n;
+    }
+    pos := d*.target.pos;
+    v := d*.value? orelse return try this.classify_bare(d, name, table, path);
+    if v.kind.struct_type => st: {
+        e := try this.entity(.@"struct", name, path, pos);
+        m := try this.members(e);
+        for f: in st*.fields {
+            fe := try this.member_entity(.property, f*.name, path, f*.pos, f*.type_expr, table, false);
+            try m.set(a, f*.name, fe);
+        }
+        return e;
+    }
+    if v.kind.union_type => ut: {
+        e := try this.entity(.@"enum", name, path, pos);
+        m := try this.members(e);
+        for x: in ut*.variants {
+            fe := try this.member_entity(.enum_member, x*.name, path, x*.pos, x*.type_expr, table, true);
+            try m.set(a, x*.name, fe);
+        }
+        return e;
+    }
+    if v.kind.proc_lit => lit: {
+        if !names_type(lit*.ret) {
+            return try this.entity(.function, name, path, pos);
+        }
+        // a type function: its members are those of the structs and unions it returns
+        e := try this.entity(.@"type", name, path, pos);
+        m := try this.members(e);
+        body := lit*.body? orelse return e;
+        try this.returned_members(Node{ .pos = body*.pos, .kind = .{ .block = body } }, m, path, table);
+        return e;
+    }
+    if v.kind.namespace_lit => ns: {
+        e := try this.entity(.namespace, name, path, pos);
+        m := try this.members(e);
+        m*.parent = table;
+        try this.declare_all(ns*.body, m, path, std.mem.empty(*str));
+        return e;
+    }
+    if is_import(v) {
+        e := try this.entity(.namespace, name, path, pos);
+        e*.members = try this.import_table(import_path(v), path);
+        return e;
+    }
+    switch v.kind {
+        .ptr_type, .many_ptr_type, .slice_type, .array_type, .opt_type do {
+            return try this.entity(.@"type", name, path, pos);
+        }
+        .name, .member, .call do {
+            e := try this.entity(.alias, name, path, pos);
+            e*.node = v;
+            e*.scope = table;
+            e*.type_node = d*.type_expr;
+            e*.type_scope = table;
+            return e;
+        }
+        else { }
+    }
+    e := try this.entity(.variable, name, path, pos);
+    e*.type_node = d*.type_expr if d*.type_expr != null else literal_type(v);
+    e*.type_scope = table;
+    e*.is_static = d*.is_static;
+    return e;
+};
+
+// The entity a declaration without a value makes: `extern f: proc(...) -> R;`, `T: type;`, `x: T;`.
+Analysis.classify_bare := proc(this: *mut Self, d: *A.Decl, name: *str, table: *mut Table, path: *str) -> Result(AllocError, *mut Entity) {
+    pos := d*.target.pos;
+    te := d*.type_expr;
+    if te? => t: and t.kind == .proc_lit {
+        return try this.entity(.function, name, path, pos);
+    }
+    if te? => t: and t.kind.name => tn: and tn.name.eq("type"&) {
+        return try this.entity(.@"type", name, path, pos);
+    }
+    e := try this.entity(.variable, name, path, pos);
+    e*.type_node = te;
+    e*.type_scope = table;
+    e*.is_static = d*.is_static;
+    return e;
+};
+
+// The members of the structs and unions a type function returns.
+Analysis.returned_members := proc(this: *mut Self, n: Node, m: *mut Table, path: *str, table: *mut Table) -> Result(AllocError) {
+    a := this*.a;
+    for c: in try children(a, n) {
+        if c*.kind.@"return" => r: and r*.value? => v: {
+            if v.kind.struct_type => st: {
+                for f: in st*.fields {
+                    try m.set(a, f*.name, try this.member_entity(.property, f*.name, path, f*.pos, f*.type_expr, table, false));
+                }
+            } else if v.kind.union_type => ut: {
+                for x: in ut*.variants {
+                    try m.set(a, x*.name, try this.member_entity(.enum_member, x*.name, path, x*.pos, x*.type_expr, table, true));
+                }
+            }
+        }
+        try this.returned_members(c*, m, path, table);
+    }
+    return .ok;
+};
+
+Analysis.member_entity := proc(this: *mut Self, kind: Kind, name: *str, path: *str, pos: Pos, type_node: ?Node, table: *mut Table, variant: bool) -> Result(AllocError, *mut Entity) {
+    a := this*.a;
+    e := try this.entity(kind, name, path, pos);
+    e*.type_node = type_node;
+    e*.type_scope = table;
+    index := this*.variants mut& if variant else this*.fields mut&;
+    list: *mut List(*mut Entity) = undefined;
+    if index.get(name)? => l: {
+        list = l;
+    } else {
+        list = try a.create(List(*mut Entity));
+        list* = .{ };
+        try index.put(a, name, list);
+    }
+    try list.append(a, e);
+    return e;
+};
+
+// The type a literal value names: `Point{ ... }` is a Point.
+literal_type := proc(v: Node) -> ?Node {
+    if v.kind.typed_lit => t: {
+        return t*.type_expr;
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ types of values
+
+// The type of a variable, parameter or field, when its declaration says it.
+Analysis.value_type := proc(this: *mut Self, e: *mut Entity) -> Result(AllocError, ?*mut Entity) {
+    if e*.vtype? => t: {
+        return t;
+    }
+    if e*.aliased? => target: and target*.kind.is_value() {
+        e*.vtype = try this.value_type(target);
+    } else if e*.type_node? => n: and e*.type_scope? => sc: {
+        e*.vtype = try this.type_in_table(n, sc, e*.self_type);
+    }
+    return e*.vtype;
+};
+
+// The type entity a type expression names through pointers and
+// optionals (members are reached through them), resolved in `table`.
+Analysis.type_in_table := proc(this: *mut Self, node: Node, table: *mut Table, self_type: ?*mut Entity) -> Result(AllocError, ?*mut Entity) {
+    n := strip_type(node);
+    if n.kind.name => nm: and nm.name.eq("Self"&) {
+        return self_type;
+    }
+    if n.kind != .name and n.kind != .member and n.kind != .call {
+        return null;
+    }
+    t := (try this.resolve(n, table, 0, null))? orelse return null;
+    return t if t*.kind == .@"struct" or t*.kind == .@"enum" or t*.kind == .@"type" else null;
+};
+
+strip_type := proc(node: Node) -> Node {
+    n := node;
+    while true {
+        if n.kind.ptr_type => p: {
+            n = p*.elem;
+        } else if n.kind.opt_type => o: {
+            n = o*.elem;
+        } else {
+            return n;
+        }
+    }
+    unreachable();
+};
+
+// What `e.` can be followed by. A type also has what every type has
+// (`T.size`, the methods of `with T: type` blocks), and so has a type
+// parameter (`T: type`), whose type is known only per use.
+Analysis.members_of := proc(this: *mut Self, entity: ?*mut Entity) -> Result(AllocError, *mut Table) {
+    a := this*.a;
+    e := entity? orelse return try empty_table(a);
+    is_type_value := e*.kind.is_value() and names_type(e*.type_node);
+    if e*.kind == .type_parameter or is_type_value {
+        return try this.every_type();
+    }
+    if e*.kind == .@"struct" or e*.kind == .@"enum" or e*.kind == .@"type" {
+        out := try empty_table(a);
+        every := try this.every_type();
+        for name: in every*.keys.elems {
+            try out.set(a, name*, every.get(name*)?);
+        }
+        if e*.members? => m: {
+            for name: in m*.keys.elems {
+                try out.set(a, name*, m.get(name*)?);
+            }
+        }
+        return out;
+    }
+    if e*.kind.is_value() {
+        t := (try this.value_type(e))? orelse return try empty_table(a);
+        return t*.members? orelse try empty_table(a);
+    }
+    return e*.members? orelse try empty_table(a);
+};
+
+empty_table := proc(a: Allocator) -> Result(AllocError, *mut Table) {
+    t := try a.create(Table);
+    t* = .{ };
+    return t;
+};
+
+Analysis.every_type := proc(this: *mut Self) -> Result(AllocError, *mut Table) {
+    if !this*.loaded_builtin {
+        this*.loaded_builtin = true;
+        _ = try this.load_module(try std.path.join(this*.a, [this*.lib, "builtin.nox"&]&[..]));     // the builtin properties
+    }
+    return this*.type_members mut&;
+};
+
+// What `import("name")` written in `path` gives.
+Analysis.import_table := proc(this: *mut Self, name: *str, path: *str) -> Result(AllocError, *mut Table) {
+    a := this*.a;
+    if name.eq("builtin"&) or name.eq("builtin.nox"&) {
+        // the compiler's procedures and lib/builtin.nox
+        return try this.exported(try std.path.join(a, [this*.lib, "builtin.nox"&]&[..]));
+    }
+    if name.eq("c"&) or name.eq("c.nox"&) {
+        out := try empty_table(a);
+        for t: in g.C_TYPES& {
+            try out.set(a, t*.name, try this.entity(.@"type", t*.name, null, null));
+        }
+        try out.set(a, "str"&, try this.entity(.@"type", "str"&, null, null));   // `Ended(u8, 0)`
+        return out;
+    }
+    if name.ends_with(".h"&) {
+        return try this.c_header_table(name, path);
+    }
+    file := name if name.ends_with(".nox"&) else try f"{name}.nox".allocate(a);
+    for dir: in [std.path.parent(path)? orelse "."&, this*.lib] {
+        p := try std.path.join(a, [dir, file]&[..]);
+        if std.fs.exists(std.Stream.blocking(), p) {
+            return try this.exported(p);
+        }
+    }
+    return try empty_table(a);
+};
+
+// The names of a C header (its Nox translation, compiler/cheader.nox),
+// for completion, hover and definition: the translation is written once
+// to the temporary directory (`nox-headers/`). Nothing if no C compiler
+// can read it.
+static header_files: ?*mut std.HashMap(*str, *str) = null;      // `#include` text -> translation
+
+Analysis.c_header_table := proc(this: *mut Self, name: *str, path: *str) -> Result(AllocError, *mut Table) {
+    a := this*.a;
+    s := std.Stream.blocking();
+    dir := std.path.parent(path)? orelse "."&;
+    local := try std.path.normalize(a, try std.path.join(a, [dir, name]&[..]));
+    include := try f"<{name}>".allocate(a);
+    if std.fs.exists(s, local) {
+        include = try f"\"{local}\"".allocate(a);
+    }
+    c := std.heap.allocator;                      // kept while the process runs
+    if header_files == null {
+        header_files = try c.create(std.HashMap(*str, *str));
+        header_files?* = .{ };
+    }
+    known := header_files?;
+    if known.get(include)? => file: {
+        return try this.exported(file);
+    }
+    r := try target.resolve(a, null, null);
+    words := r.cc? orelse return try empty_table(a);
+    argv: List(*str) = .{ };
+    try argv mut&.extend(a, words);
+    try argv mut&.extend(a, ["-E"&, "-dD"&, "-P"&, "-x"&, "c"&, "-"&]&[..]);
+    input := try f"#include {include}\n".allocate(a);
+    text: *str = ""&;
+    switch std.process.run(s, a, argv.elems, .{ .stdin = input }) {
+        .ok => res: do {
+            if res.term != .{ .exited = 0 } {
+                return try empty_table(a);
+            }
+            text = try without_cr(a, res.stdout);
+        }
+        .err => e: do {
+            if e.alloc => failure: {
+                return failure;
+            }
+            return try empty_table(a);
+        }
+    }
+    machine := cheader.Machine{ .windows = r.target.name.ends_with("-windows"&), .sizes = r.target.sizes };
+    translated := try cheader.translate(a, text, machine);
+    cache_dir := try std.path.join(a, [std.fs.temp_dir(), "nox-headers"&]&[..]);
+    _ = std.fs.make_dir(s, cache_dir);
+    file := try f"{std.hash.bytes(translated.source)#016x}.nox".allocate(a);
+    parts: [2]*str = [cache_dir, file];
+    cache := try std.path.join(c, parts&[..]);
+    if !std.fs.exists(s, cache) {
+        switch std.fs.write_file(s, cache, translated.source) {
+            .ok do { }
+            .err do { return try empty_table(a) }
+        }
+    }
+    try known.put(c, try c.dupe(include), cache);
+    return try this.exported(cache);
+};
+
+// `text` without its `\r`s (a C preprocessor on Windows ends lines with `\r\n`).
+without_cr := proc(a: Allocator, text: *str) -> Result(AllocError, *str) {
+    if text.index_of_scalar('\r') == null {
+        return text;
+    }
+    out: List(u8) = .{ };
+    for c: in text {
+        if c* != '\r' {
+            try out mut&.append(a, c*);
+        }
+    }
+    return out.elems;
+};
+
+// The entity an expression names (`std.mem.Allocator`, `List(i32)`,
+// `import("std").math`); `path` is the file it is written in.
+Analysis.resolve := proc(this: *mut Self, node: Node, table: *mut Table, depth: u32, path: ?*str) -> Result(AllocError, ?*mut Entity) {
+    if depth > 20 {
+        return null;
+    }
+    if is_import(node) {
+        return try this.module_entity(node, path? orelse this*.path);
+    }
+    if node.kind.name => n: {
+        if is_builtin_type(n.name) {
+            return try this.entity(.@"type", n.name, null, null);
+        }
+        t: ?*mut Table = table;
+        while t? => tt: {
+            if tt.get(n.name)? => e: {
+                return try this.settle(e, depth);
+            }
+            t = tt*.parent;
+        }
+        return null;
+    }
+    if node.kind.member => m: {
+        name := m*.name.name orelse return null;
+        base := (try this.resolve(m*.target, table, depth + 1, path))? orelse return null;
+        members := base*.members? orelse return null;
+        return try this.settle(members.get(name), depth);
+    }
+    if node.kind.call => c: {
+        f := (try this.resolve(c*.func, table, depth + 1, path))? orelse return null;
+        return f if f*.kind == .@"type" else null;       // List(i32): List's members
+    }
+    return null;
+};
+
+// The namespace `import("...")` gives, wherever it is written.
+Analysis.module_entity := proc(this: *mut Self, node: Node, path: *str) -> Result(AllocError, *mut Entity) {
+    e := try this.entity(.namespace, ""&, null, null);
+    e*.members = try this.import_table(import_path(node), path);
+    return e;
+};
+
+// Resolves an alias (`Result := std.Result`) to the kind of its target.
+Analysis.settle := proc(this: *mut Self, entity: ?*mut Entity, depth: u32 = 0) -> Result(AllocError, ?*mut Entity) {
+    e := entity? orelse return null;
+    if e*.kind == .alias {
+        e*.kind = .variable;            // (meanwhile: an alias of itself is a variable)
+        target := try this.resolve(e*.node?, e*.scope?, depth + 1, e*.file);
+        if target? => t: {
+            e*.kind = t*.kind;
+            e*.members = t*.members;
+        }
+        e*.aliased = target;
+        e*.node = null;
+        e*.scope = null;
+    }
+    return e;
+};
+
+// ------------------------------------------------------------ tokens
+
+// Resolves the names the scoped walk can't see: members (`a.b`) and
+// `.variant` literals.
+Analysis.resolve_tokens := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    toks := this*.tokens;
+    for t: in toks, i: usize in 0.. {
+        if !t.is_ident() or this*.occ&.get(key(t*.line, t*.col)) != null {
+            continue;
+        }
+        if i == 0 or !toks[i - 1].is_symbol("."&) or toks[i - 1]*.line != t*.line {
+            continue;
+        }
+        name := t.ident();
+        if name.eq("ones_clear"&) and i >= 4 and toks[i - 2].is_ident() and toks[i - 2].ident().eq("packed"&) and toks[i - 3].is_symbol("."&) and toks[i - 4].is_keyword("struct"&) {
+            try this*.occ mut&.put(a, key(t*.line, t*.col), .{ .e = try this.entity(.modifier, name, null, null) });   // struct.packed.ones_clear
+            continue;
+        }
+        if i >= 2 and toks[i - 2]*.kind.keyword => kw: {
+            modifier := false;
+            for m: in g.MODIFIERS& {
+                modifier = modifier or m*.keyword == kw and m*.word.eq(name);
+            }
+            if modifier {
+                try this*.occ mut&.put(a, key(t*.line, t*.col), .{ .e = try this.entity(.modifier, name, null, null) });   // struct.packed
+                continue;
+            }
+        }
+        if i >= 2 and toks[i - 2]*.line == t*.line and operand_end(toks[i - 2]) {
+            try this*.occ mut&.put(a, key(t*.line, t*.col), .{ .e = try this.member_at(i) });
+        } else {
+            is_field := i + 1 < toks.len and toks[i + 1].is_symbol("="&);
+            index := this*.fields& if is_field else this*.variants&;
+            found: ?*mut Entity = null;
+            if index.get(name)? => list: and list*.elems.len == 1 {
+                found = list*.elems[0]*;
+            }
+            if found == null {
+                found = try this.entity(.property if is_field else .enum_member, name, null, null);
+            }
+            try this*.occ mut&.put(a, key(t*.line, t*.col), .{ .e = found });
+        }
+    }
+    return .ok;
+};
+
+// Whether a token ends an operand, so that a `.` after it is a member
+// access: a name, a string, a character, `)`, `]`, `}`, `*`, `&`, `?`.
+operand_end := proc(t: *Tok) -> bool {
+    switch t*.kind {
+        .ident, .string, .char, .fstring do { return true }
+        .symbol do {
+            for s: in [")"&, "]"&, "}"&, "*"&, "&"&, "?"&] {
+                if t*.text.eq(s) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        else { return false }
+    }
+};
+
+// `a.b.c`: the entity of the name at token i, through the names before it.
+Analysis.member_at := proc(this: *mut Self, i: usize) -> Result(AllocError, *mut Entity) {
+    a := this*.a;
+    toks := this*.tokens;
+    chain: List(*Tok) = .{ };
+    try chain mut&.append(a, toks[i]);
+    k := i64.from(i) - 1;
+    while k >= 1 and toks[usize.from(k)].is_symbol("."&) and toks[usize.from(k - 1)].is_ident() {
+        try chain mut&.insert(a, 0, toks[usize.from(k - 1)]);
+        k -= 2;
+    }
+    name := toks[i].ident();
+    fallback: Kind = .property;
+    if this.declares_proc(i) {
+        fallback = .method;                     // Type.name := proc / List(T).name := proc
+    } else if i + 1 < toks.len and toks[i + 1].is_symbol("("&) {
+        fallback = .method;
+    }
+    e: ?*mut Entity = null;
+    tk := proc(j: i64) -> *Tok { return toks[usize.from(j)] };
+    if chain.elems.len == 1 and k >= 1 and tk(k).is_symbol("."&) {
+        k -= 1;                                 // the token before the dot: `)`, `&`, `*`, `?`
+    }
+    if chain.elems.len > 1 and !(k >= 1 and tk(k).is_symbol("."&) and !tk(k - 1).is_symbol(")"&)) {
+        // `a.b.c`, or `f(x).b.c` whose `b` is already resolved
+        first := chain.elems[0]*;
+        if this*.occ&.get(key(first*.line, first*.col))? => o: {
+            e = o.e;
+        }
+    } else if chain.elems.len == 1 and k >= 0 and (tk(k).is_symbol("&"&) or tk(k).is_symbol("*"&) or tk(k).is_symbol("?"&)) {
+        // `x mut&.f`, `p*.f`, `o?.f`: the members of x's type
+        j := k;
+        while j >= 0 and (tk(j).is_symbol("&"&) or tk(j).is_symbol("*"&) or tk(j).is_symbol("?"&) or tk(j).is_keyword("mut"&)) {
+            j -= 1;
+        }
+        if j >= 0 and tk(j).is_ident() and tk(j)*.line == toks[i]*.line {
+            chain.elems = chain.elems[..0];
+            try chain mut&.append(a, tk(j));
+            try chain mut&.append(a, toks[i]);
+            if this*.occ&.get(key(tk(j)*.line, tk(j)*.col))? => o: {
+                e = o.e;
+            }
+        }
+    } else if chain.elems.len == 1 and k >= 0 and tk(k).is_symbol(")"&) {
+        // `List(T).name`: the members of what is called
+        depth: i32 = 0;
+        j := k;
+        while j >= 0 {
+            if tk(j).is_symbol(")"&) {
+                depth += 1;
+            } else if tk(j).is_symbol("("&) {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            j -= 1;
+        }
+        if j >= 1 and tk(j - 1).is_ident() and tk(j - 1).ident().eq("import"&) and k == j + 2 and tk(j + 1)*.kind.string => text: {
+            // `import("std").math`: the members of the module
+            chain.elems = chain.elems[..0];
+            try chain mut&.append(a, tk(j - 1));
+            try chain mut&.append(a, toks[i]);
+            module := try this.entity(.namespace, ""&, null, null);
+            module*.members = try this.import_table(text, this*.path);
+            e = module;
+        } else if j >= 1 and tk(j - 1).is_ident() {
+            if this*.occ&.get(key(tk(j - 1)*.line, tk(j - 1)*.col))? => o: and o.e? => f: and f*.kind == .@"type" {
+                chain.elems = chain.elems[..0];
+                try chain mut&.append(a, tk(j - 1));
+                try chain mut&.append(a, toks[i]);
+                e = f;
+            }
+        }
+    }
+    if e != null {
+        e = try this.settle(e);                 // `is := std.is`: the namespace it names
+        for t: in chain.elems[1..chain.elems.len - 1] {
+            x := e? orelse break;
+            e = try this.settle((try this.members_of(x)).get(t*.ident()));
+        }
+        if (try this.settle((try this.members_of(e)).get(name)))? => m: {
+            return m;
+        }
+    }
+    return try this.entity(fallback, name, null, null);
+};
+
+// Whether token i is the name in `name := proc` (`:=` is two tokens).
+Analysis.declares_proc := proc(this: *Self, i: usize) -> bool {
+    t := this*.tokens;
+    return i + 3 < t.len and t[i + 1].is_symbol(":"&) and t[i + 2].is_symbol("="&) and t[i + 3].is_keyword("proc"&);
+};
+
+// The entity of the identifier covering a (line, col) from 1, and its token.
+Analysis.entity_at := proc(this: *Self, line: u32, col: u32) -> (?*mut Entity, ?*Tok) {
+    for t: in this*.tokens {
+        if t.is_ident() and t*.line == line and t*.col <= col and col <= t*.col + u32.truncate(t*.text.len) {
+            found: ?*mut Entity = null;
+            if this*.occ&.get(key(t*.line, t*.col))? => o: {
+                found = o.e;
+            }
+            return (found, t);
+        }
+    }
+    return (null, null);
+};
+
+// The entity recorded at a token.
+Analysis.at_token := proc(this: *Self, t: *Tok) -> ?*mut Entity {
+    if this*.occ&.get(key(t*.line, t*.col))? => o: {
+        return o.e;
+    }
+    return null;
+};
+
+// Identifier tokens of this file that refer to `target`.
+Analysis.occurrences := proc(this: *Self, target: *Entity) -> Result(AllocError, *[]*Tok) {
+    out: List(*Tok) = .{ };
+    for t: in this*.tokens {
+        if t.is_ident() and same(this.at_token(t), target) {
+            try out mut&.append(this*.a, t);
+        }
+    }
+    return out.elems;
+};
+
+same := proc(x: ?*Entity, y: *Entity) -> bool {
+    e := x? orelse return false;
+    if e == y {
+        return true;
+    }
+    f := e*.file? orelse return false;
+    g := y*.file? orelse return false;
+    return f.eq(g) and e*.line == y*.line and e*.col == y*.col;
+};
+
+// ------------------------------------------------------------ semantic tokens
+
+// A token for the editor: where (from 0, the column in UTF-16 units), its
+// kind and modifiers (`declaration`, `readonly`, `defaultLibrary`).
+SemanticToken := struct { line: u32, col: u32, len: u32, kind: *str, declaration: bool, readonly: bool, library: bool };
+
+Analysis.semantic_tokens := proc(this: *mut Self) -> Result(AllocError, *[]SemanticToken) {
+    a := this*.a;
+    lines := this*.sources&.get(this*.path)?;
+    out: List(SemanticToken) = .{ };
+    for t: in this*.tokens {
+        if !t.is_ident() {
+            continue;
+        }
+        k := key(t*.line, t*.col);
+        decl := this*.decl_sites&.contains(k);
+        tok := SemanticToken{ .line = t*.line - 1, .col = 0, .len = utf16_len(t*.text), .kind = "type"&, .declaration = decl, .readonly = false, .library = false };
+        if this.at_token(t)? => e: {
+            if e*.local and e*.kind == .variable and !decl {
+                continue;                       // plain local variables keep the grammar's color
+            }
+            tok.kind = e*.kind.lsp_name();
+            tok.readonly = e.is_constant();      // constants (top level and in namespaces)
+            tok.library = e*.file == null and (e*.kind == .@"type" or e*.kind == .function);   // `u8`, `import`
+            if e*.receiver {
+                tok.kind = "selfParameter"&;     // a parameter themes color like Python's `self`
+            }
+        } else if is_builtin_type(t.ident()) {
+            tok.library = true;
+        } else {
+            continue;
+        }
+        line := lines[t*.line - 1]*;
+        tok.col = utf16_len(line[..col_byte(line, t*.col)]);
+        try out mut&.append(a, tok);
+    }
+    return out.elems;
+};
+
+// ------------------------------------------------------------ the walk
+
+// Walks a module with its scopes, recording in `an.occ` what each name
+// refers to.
+Scopes := struct {
+    an: *mut Analysis,
+    stack: List(*mut Table) = .{ },
+    self_type: ?*mut Entity = null,          // the type of `Self` (in Type.method := ...)
+    method: ?*A.ProcLit = null,              // the procedure of `Type.method := proc(...)` being walked
+    first: u32 = 0,                          // lines of the top-level declaration being walked
+    last: u32 = 0,
+};
+
+Scopes.lookup := proc(this: *mut Self, name: *str) -> Result(AllocError, ?*mut Entity) {
+    an := this*.an;
+    k := this*.stack.elems.len;
+    while k > 0 {
+        k -= 1;
+        if this*.stack.elems[k]*.get(name)? => e: {
+            return try an.settle(e);
+        }
+    }
+    if is_builtin_type(name) {
+        return try an.entity(.@"type", name, null, null);
+    }
+    if name.eq("import"&) {
+        return try an.entity(.function, name, null, null);
+    }
+    return null;
+};
+
+Scopes.push := proc(this: *mut Self, table: ?*mut Table = null) -> Result(AllocError) {
+    t := table? orelse try empty_table(this*.an*.a);
+    try this*.stack mut&.append(this*.an*.a, t);
+    return .ok;
+};
+
+Scopes.pop := proc(this: *mut Self) {
+    this*.stack.elems = this*.stack.elems[..this*.stack.elems.len - 1];
+};
+
+// A use (or the declaration) of `name` at `pos`.
+Scopes.use := proc(this: *mut Self, pos: Pos, name: *str, decl: bool = false) -> Result(AllocError) {
+    an := this*.an;
+    try an*.occ mut&.put(an*.a, key(pos.line, pos.col), .{ .e = try this.lookup(name) });
+    if decl {
+        _ = try an*.decl_sites mut&.insert(an*.a, key(pos.line, pos.col));
+    }
+    return .ok;
+};
+
+Scopes.define := proc(this: *mut Self, name: *str, kind: Kind, pos: Pos, local: bool = true, type_node: ?Node = null) -> Result(AllocError, *mut Entity) {
+    an := this*.an;
+    a := an*.a;
+    e := try an.entity(kind, name, an*.path, pos);
+    e*.local = local;
+    if type_node? => t: {
+        e*.vtype = try this.type_of(t);
+    }
+    try this*.stack.elems[this*.stack.elems.len - 1]*.set(a, name, e);
+    try an*.locals mut&.append(a, .{ .e = e, .first = this*.first, .last = this*.last });
+    try an*.occ mut&.put(a, key(e*.line, e*.col), .{ .e = e });
+    _ = try an*.decl_sites mut&.insert(a, key(e*.line, e*.col));
+    return e;
+};
+
+// `Self`, `*Self`, `*mut Self`, `?Self`, ... or the same through the
+// type's own name (`T` in `with T: type { T.f := proc(x: *T) }`).
+Scopes.is_receiver_type := proc(this: *mut Self, node: Node) -> Result(AllocError, bool) {
+    n := strip_type(node);
+    if n.kind.name => nm: and nm.name.eq("Self"&) {
+        return true;
+    }
+    if n.kind.call => c: {
+        n = c*.func;
+    }
+    if n.kind.name => _ and this*.self_type? => st: {
+        return (try this.resolve(n)) == st;
+    }
+    return false;
+};
+
+Scopes.type_of := proc(this: *mut Self, node: Node) -> Result(AllocError, ?*mut Entity) {
+    n := strip_type(node);
+    if n.kind.name => nm: and nm.name.eq("Self"&) {
+        return this*.self_type;
+    }
+    if n.kind != .name and n.kind != .member and n.kind != .call {
+        return null;
+    }
+    t := (try this.resolve(n))? orelse return null;
+    return t if t*.kind == .@"struct" or t*.kind == .@"enum" or t*.kind == .@"type" else null;
+};
+
+// ---- declarations and statements
+
+Scopes.module := proc(this: *mut Self, body: *[]Node) -> Result(AllocError) {
+    total := u32.truncate(this*.an*.sources&.get(this*.an*.path)?.len);
+    for s: in body, k: usize in 0.. {
+        this*.first = s*.pos.line;
+        this*.last = body[k + 1]*.pos.line - 1 if k + 1 < body.len else total;
+        if s*.kind.@"with" => w: {
+            try this.generic_block(w);
+        } else {
+            try this.stmt(s*, true);
+        }
+    }
+    return .ok;
+};
+
+Scopes.generic_block := proc(this: *mut Self, w: *A.With) -> Result(AllocError) {
+    try this.push();
+    for it: in w*.items {
+        if it*.kind.decl => d: and d*.target.kind.name => n: {
+            _ = try this.define(n.name, .type_parameter, d*.target.pos, false);
+            try this.expr(d*.type_expr);
+        }
+    }
+    body := [w*.body]&[..];
+    if w*.body.kind.block => b: {
+        body = b*.stmts;
+    }
+    for s: in body {
+        if s*.kind.@"with" => inner: {
+            try this.generic_block(inner);
+        } else {
+            try this.stmt(s*, true);
+        }
+    }
+    this.pop();
+    return .ok;
+};
+
+Scopes.declare_local := proc(this: *mut Self, d: *A.Decl, name: *str) -> Result(AllocError) {
+    an := this*.an;
+    a := an*.a;
+    top := this*.stack.elems[this*.stack.elems.len - 1]*;
+    e := try an.classify(d, top, an*.path);
+    if e*.kind == .alias {
+        // `a := std.heap.allocator`: resolved now
+        target := try this.resolve(e*.node?);
+        e*.kind = .variable;
+        if target? => t: and !t*.kind.is_value() {
+            e*.kind = t*.kind;                  // a copy of a value (`x := n`, `n` a parameter or field) is a variable
+        }
+        if target? => t: {
+            e*.members = t*.members;
+        }
+        e*.aliased = target;
+        e*.node = null;
+        e*.scope = null;
+    }
+    e*.local = e*.kind == .variable;
+    try an*.locals mut&.append(a, .{ .e = e, .first = this*.first, .last = this*.last });
+    if e*.local {
+        tn := d*.type_expr;
+        if tn == null and d*.value? => v: {
+            tn = literal_type(v);
+        }
+        if tn? => t: {
+            e*.vtype = try this.type_of(t);
+        }
+        if e*.vtype == null and e*.aliased? => t: and t*.kind.is_value() {
+            e*.vtype = try an.value_type(t);
+        }
+    }
+    try top.set(a, name, e);
+    return .ok;
+};
+
+// Like `Analysis.resolve`, but through the scopes of the walk.
+Scopes.resolve := proc(this: *mut Self, node: Node) -> Result(AllocError, ?*mut Entity) {
+    an := this*.an;
+    if is_import(node) {
+        return try an.module_entity(node, an*.path);
+    }
+    if node.kind.name => n: {
+        return try this.lookup(n.name);
+    }
+    if node.kind.member => m: {
+        name := m*.name.name orelse return null;
+        base := (try this.resolve(m*.target))? orelse return null;
+        members := base*.members? orelse return null;
+        return try an.settle(members.get(name));
+    }
+    if node.kind.call => c: {
+        f := (try this.resolve(c*.func))? orelse return null;
+        return f if f*.kind == .@"type" else null;
+    }
+    return null;
+};
+
+Scopes.stmts := proc(this: *mut Self, body: *[]Node) -> Result(AllocError) {
+    for s: in body {
+        try this.stmt(s*, false);
+    }
+    return .ok;
+};
+
+Scopes.block := proc(this: *mut Self, b: *A.Block) -> Result(AllocError) {
+    try this.push();
+    try this.stmts(b*.stmts);
+    this.pop();
+    return .ok;
+};
+
+Scopes.stmt := proc(this: *mut Self, s: Node, top: bool) -> Result(AllocError) {
+    an := this*.an;
+    a := an*.a;
+    switch s.kind {
+        .decl => d: do {
+            try this.expr(d*.type_expr);
+            if d*.target.kind.name => n: {
+                if top {
+                    try this.use(d*.target.pos, n.name, true);
+                    if d*.value? => v: and v.kind.namespace_lit => ns: {
+                        e := try this.lookup(n.name);
+                        members: ?*mut Table = null;
+                        if e? => x: {
+                            members = x*.members;
+                        }
+                        try this.namespace(ns, members);
+                    } else {
+                        try this.expr(d*.value);
+                    }
+                } else {
+                    // the value first: in `x := x + 1` the `x` on the right is
+                    // the outer one; types and procedures may refer to themselves
+                    recursive := false;
+                    if d*.value? => v: {
+                        recursive = v.kind == .proc_lit or v.kind == .struct_type or v.kind == .union_type;
+                    }
+                    if recursive {
+                        try this.declare_local(d, n.name);
+                    }
+                    try this.expr(d*.value);
+                    if !recursive {
+                        try this.declare_local(d, n.name);
+                    }
+                    try this.use(d*.target.pos, n.name, true);
+                }
+            } else {
+                try this.expr(d*.target);
+                saved := this*.self_type;
+                saved_method := this*.method;
+                this*.method = null;
+                if d*.target.kind.member => m: {
+                    // Type.method := proc(self: Self)
+                    owner := m*.target;
+                    if owner.kind.call => c: {
+                        owner = c*.func;
+                    }
+                    this*.self_type = try this.resolve(owner);
+                    _ = try an*.decl_sites mut&.insert(a, key(d*.target.pos.line, d*.target.pos.col + 1));
+                    if d*.value? => v: and v.kind.proc_lit => lit: {
+                        this*.method = lit;
+                    }
+                }
+                try this.expr(d*.value);
+                this*.self_type = saved;
+                this*.method = saved_method;
+            }
+        }
+        .assign => asg: do {
+            if asg*.target.kind.tuple_lit => tl: {
+                try this.expr(asg*.value);
+                for el: in tl*.elems {
+                    if el*.kind.decl => d: and d*.target.kind.name => n: {
+                        try this.expr(d*.type_expr);
+                        _ = try this.define(n.name, .variable, d*.target.pos, true, d*.type_expr);
+                    } else {
+                        try this.expr(el*);
+                    }
+                }
+            } else {
+                try this.expr_children(s);
+            }
+        }
+        .block => b: do { try this.block(b) }
+        .@"if" => x: do {
+            try this.push();
+            try this.condition(x*.cond);
+            try this.block(x*.then);
+            this.pop();
+            if x*.else_? => e: {
+                try this.stmt(e, false);
+            }
+        }
+        .@"while" => x: do {
+            try this.push();
+            try this.condition(x*.cond);
+            try this.block(x*.body);
+            this.pop();
+        }
+        .@"for" => x: do {
+            try this.push();
+            for it: in x*.items {
+                try this.expr(it*.iterable);
+                try this.expr(it*.step);
+                try this.expr(it*.capture_type);
+                try this.capture_of(it*.capture, it*.pos);
+            }
+            try this.block(x*.body);
+            this.pop();
+        }
+        .@"switch" => x: do {
+            try this.expr(x*.subject);
+            for arm: in x*.arms {
+                try this.push();
+                for p: in arm*.patterns {
+                    try this.expr(p*);
+                }
+                try this.capture(arm*.capture);
+                try this.block(arm*.body);
+                this.pop();
+            }
+        }
+        .@"with" => w: do {
+            try this.push();
+            for it: in w*.items {
+                try this.stmt(it*, false);
+            }
+            try this.stmt(w*.body, false);
+            this.pop();
+        }
+        .expr_stmt => e: do { try this.expr(e*.expr) }
+        else {
+            for c: in try children(a, s) {
+                if is_statement(c*) {
+                    try this.stmt(c*, false);
+                } else {
+                    try this.expr(c*);
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// The names a `for` item declares (`x:`, `(a:, b)`), or uses (`x`).
+Scopes.capture_of := proc(this: *mut Self, c: A.Capture, pos: Pos) -> Result(AllocError) {
+    switch c {
+        .ignore do { }
+        .declare => name: do { _ = try this.define(name, .variable, pos) }
+        .assign => n: do { try this.expr(n) }        // `for n in`: assigns an existing `n`
+        .destructure => parts: do {
+            for p: in parts {
+                try this.capture_of(p*, pos);
+            }
+        }
+    }
+    return .ok;
+};
+
+is_statement := proc(n: Node) -> bool {
+    switch n.kind {
+        .decl, .assign, .block, .@"if", .@"while", .@"for", .@"switch", .@"with", .expr_stmt, .@"return", .@"break", .@"continue", .@"defer", .@"using", .@"export" do { return true }
+        else { return false }
+    }
+};
+
+Scopes.condition := proc(this: *mut Self, cond: Node) -> Result(AllocError) {
+    if cond.kind.bind => b: {
+        try this.expr(b*.value);
+        try this.capture(b*.capture);
+    } else {
+        try this.expr(cond);
+    }
+    return .ok;
+};
+
+Scopes.capture := proc(this: *mut Self, cap: ?Node) -> Result(AllocError) {
+    c := cap? orelse return .ok;
+    if c.kind.decl => d: and d*.target.kind.name => n: {
+        try this.expr(d*.type_expr);
+        _ = try this.define(n.name, .variable, d*.target.pos, true, d*.type_expr);
+    } else {
+        try this.expr(c);
+    }
+    return .ok;
+};
+
+Scopes.namespace := proc(this: *mut Self, ns: *A.NamespaceLit, members: ?*mut Table) -> Result(AllocError) {
+    try this.push(members);
+    for s: in ns*.body {
+        if s*.kind.@"with" => w: {
+            try this.generic_block(w);
+        } else {
+            try this.stmt(s*, true);
+        }
+    }
+    this.pop();
+    return .ok;
+};
+
+// ---- expressions
+
+Scopes.expr_children := proc(this: *mut Self, n: Node) -> Result(AllocError) {
+    for c: in try children(this*.an*.a, n) {
+        try this.expr(c*);
+    }
+    return .ok;
+};
+
+Scopes.expr := proc(this: *mut Self, node: ?Node) -> Result(AllocError) {
+    an := this*.an;
+    a := an*.a;
+    n := node? orelse return .ok;
+    switch n.kind {
+        .name => nm: do { try this.use(n.pos, nm.name) }
+        .proc_lit => lit: do {
+            try this.push();
+            for p: in lit*.params, k: usize in 0.. {
+                try this.expr(p*.type_expr);
+                try this.expr(p*.default);
+                name := p*.name? orelse continue;
+                is_type := false;
+                if p*.type_expr? => t: {
+                    is_type = t.kind == .compl_type or names_type(t);
+                }
+                pos := p*.pos;
+                if p*.@"noalias" {
+                    // `noalias name: T`: the parameter's position is `noalias`'s
+                    if an*.sources&.get(an*.path)? => lines: and pos.line >= 1 and pos.line <= lines.len {
+                        text := lines[pos.line - 1]*;
+                        i := col_byte(text, pos.col) + "noalias".len;
+                        while i < text.len and (text[i]* == ' ' or text[i]* == '\t') {
+                            i += 1;
+                        }
+                        pos.col = byte_col(text, i);
+                    }
+                }
+                d := try this.define(name, .type_parameter if is_type else .parameter, pos, !is_type, null if is_type else p*.type_expr);
+                if k == 0 and this*.method == lit and p*.type_expr? => t: {
+                    d*.receiver = try this.is_receiver_type(t);
+                }
+                d*.type_node = null if is_type else p*.type_expr;
+                d*.type_scope = this*.stack.elems[0]*;
+            }
+            try this.expr(lit*.ret);
+            if lit*.body? => b: {
+                try this.stmts(b*.stmts);
+            }
+            this.pop();
+        }
+        .struct_type => st: do {
+            for f: in st*.fields {
+                try this.member_decl(f*.name, f*.pos, false);
+                try this.expr(f*.type_expr);
+                try this.expr(f*.default);
+            }
+        }
+        .union_type => ut: do {
+            for v: in ut*.variants {
+                try this.member_decl(v*.name, v*.pos, true);
+                try this.expr(v*.type_expr);
+                try this.expr(v*.value);
+            }
+        }
+        .namespace_lit => ns: do { try this.namespace(ns, null) }
+        .bind => b: do {
+            try this.expr(b*.value);
+            try this.capture(b*.capture);
+        }
+        else { try this.expr_children(n) }
+    }
+    _ = a;
+    return .ok;
+};
+
+// A field or variant where it is declared.
+Scopes.member_decl := proc(this: *mut Self, name: *str, pos: Pos, variant: bool) -> Result(AllocError) {
+    an := this*.an;
+    a := an*.a;
+    col := name_pos(an*.sources&.get(an*.path), pos.line, pos.col, name);
+    index := an*.variants& if variant else an*.fields&;
+    found: ?*mut Entity = null;
+    if index.get(name)? => list: {
+        for m: in list*.elems {
+            if m**.file? => f: and f.eq(an*.path) and m**.line == pos.line and m**.col == col {
+                found = m*;
+            }
+        }
+    }
+    if found == null {
+        found = try an.entity(.enum_member if variant else .property, name, an*.path, Pos{ .line = pos.line, .col = col });
+    }
+    try an*.occ mut&.put(a, key(pos.line, col), .{ .e = found });
+    _ = try an*.decl_sites mut&.insert(a, key(pos.line, col));
+    return .ok;
+};

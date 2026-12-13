@@ -1,0 +1,3019 @@
+// The checker (compiler/check.nox): calls of procedures, methods,
+// builtins, C functions and generics, and their instances.
+std := import("std.nox");
+using std.prelude;
+A := import("ast.nox");
+types := import("types.nox");
+decls := import("decls.nox");
+modules := import("modules.nox");
+T := import("typed.nox");
+ctfloat := import("ctfloat.nox");
+ctrun := import("ctrun.nox");
+lint := import("lint.nox");
+G := import("grammar.nox");
+cformat := import("cformat.nox");
+inline_asm := import("inline_asm.nox");
+BigInt := std.math.big.BigInt;
+check := import("check.nox");
+using check;
+export { Checker }
+
+Checker := check.Checker;
+
+// ------------------------------------------------------------ calls
+
+// `T.from(x)` and `T.truncate(x)` on numbers and pointers (stage 0's
+// `call_type_method`).
+Checker.type_conversion := proc(this: *mut Self, t: Type, name: *str, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    if c*.args.len != 1 {
+        return fail_with(pos, try f"'{t.name()}.{name}' takes exactly one argument".allocate(this*.a));
+    }
+    // `t` types untyped literals; an `if` takes its arms' own types
+    // (`usize.truncate(a if c else b)` converts whatever they give)
+    hint: ?Type = t;
+    arg := c*.args[0]*;
+    if arg.kind.choice => ch: {
+        arg = ch*.deref;                 // `f?*(x) if c else 0`: the `if` is inside
+    }
+    if arg.kind == .if_expr {
+        hint = null;
+    }
+    v := try this.expr(c*.args[0]*, hint);
+    s := settle(v*.type_of);
+    if s*.kind == .flex {
+        s = try this.deep_settle(s, true);       // an untyped local's default type (stage 0's settle_default)
+    }
+    if s*.kind.niched => n: {
+        // `u32.from(id)`, `id: NonZero(u32)`: its number, which always fits the inner type
+        v = try this.converted(v, n.inner, .number);
+        s = n.inner;
+    }
+    if name.eq("truncate"&) {
+        if !(s*.kind == .int or s*.kind == .untyped_int) or t*.kind != .int {
+            return fail_with(pos, try f"'{t.name()}.truncate' expects an integer, found '{s.name()}'".allocate(this*.a));
+        }
+        if v*.value? => cv: {
+            // known: its low bits, now
+            n := cv.int orelse (cv.typed_int orelse return unsupported(pos)).value;
+            low := try ctrun.wrap_int(this*.a, n, t*.kind.int orelse return unsupported(pos));
+            return this.make(Expr{ .pos = pos, .type_of = t, .kind = .{ .convert = .{ .how = .truncate, .value = v } }, .value = .{ .int = low } });
+        }
+        return this.converted(v, t, .truncate);
+    }
+    if v*.value? => cv: {
+        if cv.int => n: {
+            if t*.kind.int => ti: {
+                if !fits(n, ti) {
+                    return fail_with(pos, try f"value {n&.fmt()} does not fit in '{t.name()}' ({try this.int_range(ti)}); use {t.name()}.truncate(x) to keep the low bits".allocate(this*.a));
+                }
+                return this.make(Expr{ .pos = pos, .type_of = t, .kind = .{ .convert = .{ .how = .explicit, .value = v, .at = pos } }, .value = cv });
+            }
+        }
+        if t*.kind.float => tf: {
+            // folded, rounded to the type: `f32.from(0.1)`
+            f := (try this.ct_float(cv))? orelse return unsupported(pos);
+            rounded := try f.to(this*.a, ctfloat.precision_of(u32.from(tf.bits)));
+            return this.make(Expr{ .pos = pos, .type_of = t, .kind = .{ .convert = .{ .how = .explicit, .value = v, .at = pos } }, .value = .{ .float = rounded } });
+        }
+        if t*.kind.int => ti: and cv.float => f: {
+            n := (try f.trunc(this*.a))? orelse return unsupported(pos);
+            if !fits(n, ti) {
+                return fail_with(pos, try f"value {try f.show(this*.a)} does not fit in '{t.name()}' ({try this.int_range(ti)}); use {t.name()}.truncate(x) to keep the low bits".allocate(this*.a));
+            }
+            return this.make(Expr{ .pos = pos, .type_of = t, .kind = .{ .convert = .{ .how = .explicit, .value = v, .at = pos } }, .value = .{ .int = n } });
+        }
+        if t*.kind == .int or t*.kind == .float {
+            return unsupported(pos);             // folded by stage 0
+        }
+        if cv.int => n: and (t*.kind == .ptr or t*.kind == .many_ptr) {
+            if n.is_zero() {
+                // a pointer is never null (`?*T` is the one that may be)
+                return fail_with(pos, try f"'{t.name()}' is never null: convert to '?{t.name()}'".allocate(this*.a));
+            }
+            // nor misaligned (`(*mut u32).from(0x4000_0002)`): checked now,
+            // so a top-level constant's C initializer needs no checks
+            want: u64 = 1;
+            if t*.kind.ptr => p: and !(p.elem*.kind == .@"proc") {
+                want = try this.ptr_alignment(p);
+            } else if t*.kind.many_ptr => p: {
+                want = try this.ptr_alignment(p);
+            }
+            if n.to(u64)? => at: and at % want != 0 {
+                return fail_with(pos, try f"address 0x{at#x} is not a multiple of {want}, the alignment '{t.name()}' needs".allocate(this*.a));
+            }
+        }
+    }
+    if s == t {
+        return this.converted(v, t, .explicit, false, pos);
+    }
+    for side: in [s, t] {
+        if is_scalar_pointer(side) and try this.zero_ptr(pointer_of(side)) {
+            return fail_with(pos, try f"a pointer to a zero-sized type ('{side.name()}') has no address to convert: it has no bits at all".allocate(this*.a), zero_note&[..]);
+        }
+    }
+    numeric := s*.kind == .int or s*.kind == .float;
+    if numeric and t*.kind == .int or (numeric or s*.kind == .bool) and t*.kind == .float {
+        return this.converted(v, t, .explicit, false, pos);
+    }
+    if s*.kind == .bool and t*.kind == .int {
+        return this.converted(v, t, .explicit, false, pos);
+    }
+    if is_scalar_pointer(s) and t*.kind.int => ti: {
+        if ti.bits >= ty*.target&.pointer_bits() {
+            return this.converted(v, t, .explicit, false, pos);
+        }
+        return unsupported(pos);
+    }
+    if (s*.kind == .int or s*.kind == .untyped_int) and is_scalar_pointer(t) {
+        return this.converted(v, t, .explicit, false, pos);
+    }
+    if is_scalar_pointer(s) and is_scalar_pointer(t) {
+        if (try this.zero_ptr(pointer_of(s))) or (try this.zero_ptr(pointer_of(t))) {
+            return unsupported(pos);
+        }
+        sp := pointer_of(s)*.kind;
+        tp := pointer_of(t)*.kind;
+        s_mut := false;
+        t_mut := false;
+        s_vol := false;
+        t_vol := false;
+        s_elem: ?Type = null;
+        t_elem: ?Type = null;
+        switch sp {
+            .ptr, .many_ptr => p: do {
+                s_mut = p.is_mut;
+                s_vol = p.is_volatile;
+                s_elem = p.elem;
+            }
+            else { }
+        }
+        switch tp {
+            .ptr, .many_ptr => p: do {
+                t_mut = p.is_mut;
+                t_vol = p.is_volatile;
+                t_elem = p.elem;
+            }
+            else { }
+        }
+        tn := call_name(this*.a, t);
+        if t_mut and !s_mut and s_elem != null {
+            how := try f"`{tn}.unconst(p)`".allocate(this*.a);
+            if (try this.with_mut(s, true)) != t {
+                plain := (try this.with_mut(t, false))?;
+                how = try f"`{tn}.unconst({call_name(this*.a, plain)}.from(p))`".allocate(this*.a);
+            }
+            return fail_with(pos, try f"'{tn}.from' can't make the read-only '{s.name()}' writable".allocate(this*.a), try this.note1(try f"use {how}; writing memory that is really read-only (a string literal, a constant) is undefined behaviour".allocate(this*.a)));
+        }
+        if s_vol and !t_vol {
+            // safety.md U11: the compiler may merge, reorder or drop accesses through the plain pointer
+            try this.warn(pos, try f"'{tn}.from' drops 'volatile' from '{s.name()}': reads and writes through the result may be merged, reordered or removed".allocate(this*.a), try this.note1(try f"keep the pointer volatile; if the memory really is plain, go through its address: `{tn}.from(usize.from(p))`".allocate(this*.a)));
+        }
+        if s_elem? => se: {
+            if t_elem? => te: {
+                if !(try this.no_niche_cast(se, te)) {
+                    return fail_with(pos, try f"'{tn}.from' can't turn a pointer to '{se.name()}' into one to '{te.name()}': '{te.name()}' has invalid bit patterns, which a '{se.name()}' may hold".allocate(this*.a), try this.note1(try f"go through bytes if the memory really holds a '{te.name()}': `{tn}.from(([*]u8).from(p))`".allocate(this*.a)));
+                }
+            }
+        }
+        return this.converted(v, t, .explicit, false, pos);
+    }
+    if is_slice(s) and is_slice(t) {
+        // `(*align(16) []f32).from(s)`: gains an alignment (checked at run time)
+        sp := s*.kind.ptr orelse return unsupported(pos);
+        tp := t*.kind.ptr orelse return unsupported(pos);
+        if sp.elem == tp.elem and (sp.is_mut or !tp.is_mut) and sp.is_volatile == tp.is_volatile and tp.alignment != sp.alignment {
+            return this.converted(v, t, .explicit, false, pos);
+        }
+    }
+    return unsupported(pos);
+};
+
+// `NonZero(u32).from(x)`: `x` as the inner type (`u32.from(x)`), checked
+// not to be the value the type goes without (an error for a constant, a
+// panic at run time; `X.new(x)` gives null instead).
+Checker.niched_from := proc(this: *mut Self, t: Type, n: types.Niched, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    if c*.args.len != 1 {
+        return fail_with(pos, try f"'{t.name()}.from' takes exactly one argument".allocate(this*.a));
+    }
+    v := try this.type_conversion(n.inner, "from"&, c, pos);
+    if v*.value != null {
+        return (try this.conversion(v, t, pos, false))? orelse unsupported(pos);
+    }
+    return this.converted(v, t, .explicit, false, pos);
+};
+
+// `c.str.from(p)`: a `[*]T` taken on trust to end with the sentinel
+// (`nox audit` lists it); `Ended(T, s).within(items)` checks.
+Checker.ended_from := proc(this: *mut Self, t: Type, en: types.Ended, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    if c*.args.len != 1 {
+        return fail_with(pos, try f"'{t.name()}.from' takes exactly one argument".allocate(this*.a));
+    }
+    mp := try this.types().get(.{ .many_ptr = .{ .elem = en.elem } });
+    v := try this.expr(c*.args[0]*, mp);
+    s := settle(v*.type_of);
+    if s == t {
+        return this.converted(v, t, .explicit, false, pos);
+    }
+    inner := (try this.conversion(v, mp, pos, false))? orelse return fail_with(pos, try f"'{t.name()}.from' takes a '{mp.name()}', not '{s.name()}'".allocate(this*.a));
+    return this.converted(inner, t, .explicit, false, pos);
+};
+
+// `T.bitcast(x)`: the same bits seen as a `T` (Zig's `@bitCast`); both
+// types have a fixed layout and the same size in bits (stage 0: bitcast).
+Checker.@"bitcast" := proc(this: *mut Self, t: Type, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    v := try this.expr(c*.args[0]*, null);
+    s := try this.deep_settle(v*.type_of, true);
+    if is_untyped(s) or is_literal(v) and !(v*.kind.array_anon => _) {
+        return fail_with(pos, try f"'{t.name()}.bitcast' needs a value of a sized type, not a literal: give it one first (`x: f32 = 1.5; {t.name()}.bitcast(x)`)".allocate(this*.a));
+    }
+    sides := [(s, "from"&), (t, "to"&)];
+    for side: in sides&[..] {
+        if (try this.bit_layout(side*.0, pos)) == null {
+            x := side*.0;
+            pointer := x*.kind == .ptr or x*.kind == .many_ptr;
+            if x*.kind.opt => inner: {
+                pointer = inner*.kind == .ptr or inner*.kind == .many_ptr;
+            }
+            why := "pointers convert with `T.from`"& if pointer else "its memory layout is not fixed (use `struct.ordered` or `struct.packed`)"&;
+            return fail_with(c*.args[0]*.pos, try f"cannot bitcast {side*.1} '{x.name()}': {why}".allocate(this*.a));
+        }
+    }
+    bits := (try this.bit_layout(s, pos))?;
+    target_bits := (try this.bit_layout(t, pos))?;
+    if bits != target_bits {
+        return fail_with(c*.args[0]*.pos, try f"'{s.name()}' has {bits} bits and '{t.name()}' has {target_bits}: a bitcast keeps the size".allocate(this*.a));
+    }
+    if v*.value? => cv: and scalar(s) and scalar(t) {
+        // a number known at compile time: its bits, now
+        return this.constant(pos, t, try this.ct_bitcast(cv, s, t, pos));
+    }
+    return this.converted(v, t, .bitcast);
+};
+
+// The types whose compile-time values `bitcast` folds.
+scalar := proc(t: Type) -> bool {
+    switch t*.kind {
+        .int, .bool do { return true }
+        .float => f: do { return f.bits == 16 or f.bits == 32 or f.bits == 64 }
+        else { return false }
+    }
+};
+
+// A number's bits (stage 0: ct_bitcast), seen as a `t`.
+Checker.ct_bitcast := proc(this: *mut Self, v: Value, s: Type, t: Type, pos: Pos) -> Result(CheckError, Value) {
+    a := this*.a;
+    raw: BigInt = undefined;
+    switch s*.kind {
+        .float => f: do { raw = try (v.float).to_bits(a, u32.from(f.bits)) }
+        .bool do { raw = try BigInt.from(a, 1 if v.bool else 0) }
+        .int => i: do {
+            n := v.int orelse (v.typed_int orelse return unsupported(pos)).value;
+            raw = n;
+            if n.sign() < 0 {
+                raw = try n.add(a, try (try BigInt.from(a, 1)).shl(a, usize.from(i.bits)));
+            }
+        }
+        else { return unsupported(pos) }
+    }
+    switch t*.kind {
+        .float => f: do { return Value{ .float = try ctfloat.from_bits(a, raw, u32.from(f.bits)) } }
+        .bool do { return Value{ .bool = !raw.is_zero() } }
+        .int => i: do {
+            n := raw;
+            top := try (try BigInt.from(a, 1)).shl(a, usize.from(i.bits));
+            if i.signed and (try n.shl(a, 1)).order(top) != .less {
+                n = try n.sub(a, top);           // the sign bit set
+            }
+            return Value{ .int = n };
+        }
+        else { return unsupported(pos) }
+    }
+};
+
+// The size in bits of a type with a fixed memory layout (numbers, bool,
+// `struct.packed`, `struct.ordered`, `union.raw`, arrays of those), else null.
+Checker.bit_layout := proc(this: *mut Self, t: Type, pos: Pos) -> Result(CheckError, ?u64) {
+    switch t*.kind {
+        .int => i: do { return u64.from(i.bits) }
+        .float => f: do { return u64.from(f.bits) }
+        .bool do { return 1 }
+        .array => arr: do {
+            n := (try this.bit_layout(arr.elem, pos))? orelse return null;
+            size := (this.layout(arr.elem, pos)? orelse return null).size;
+            if n != size * 8 {
+                return null;
+            }
+            return n * arr.len;
+        }
+        .@"struct" => st: do {
+            try this*.d.resolve_members(t);
+            if !st*.packed and !st*.ordered {
+                return null;
+            }
+            sum: u64 = 0;
+            for f: in st*.fields {
+                sum += (try this.bit_layout(f*.type_of, pos))? orelse return null;
+            }
+            if st*.packed {
+                return sum;
+            }
+            return (this.layout(t, pos)? orelse return null).size * 8;
+        }
+        .@"union" => u: do {
+            try this*.d.resolve_members(t);
+            if !u*.raw {
+                return null;
+            }
+            for var: in u*.variants {
+                if this.types().payload(var*)? => p: {
+                    _ = (try this.bit_layout(p, pos))? orelse return null;
+                }
+            }
+            return (this.layout(t, pos)? orelse return null).size * 8;
+        }
+        else { return null }
+    }
+};
+
+// A pointer, many-item pointer (not a slice), procedure, or an optional of
+// those: one C scalar.
+is_scalar_pointer := proc(t: Type) -> bool {
+    e := t*.kind.opt orelse t;
+    switch e*.kind {
+        .ptr do { return !is_slice(e) }
+        .many_ptr, .@"proc" do { return true }
+        else { return false }
+    }
+};
+
+pointer_of := proc(t: Type) -> Type {
+    return t*.kind.opt orelse t;
+};
+
+// Whether a pointer to `s` may become one to `t` (stage 0's
+// `no_niche_cast`, cautiously): the same type, bytes, or a type with no
+// invalid bit patterns.
+Checker.no_niche_cast := proc(this: *mut Self, s: Type, t: Type) -> Result(CheckError, bool) {
+    if s == t or s*.kind == .@"proc" or t*.kind == .@"proc" {
+        return true;
+    }
+    if s*.kind.int => si: {
+        if si.bits == 8 {
+            return true;
+        }
+    }
+    if s*.kind == .unsized or t*.kind == .unsized {
+        return true;
+    }
+    if (try this.starts_with(t, s)) or (try this.starts_with(s, t)) {
+        return true;         // a struct.ordered and its first field (`(*mut File.Writer).from(w)`)
+    }
+    try this*.d.complete(t);
+    switch this.types().niche(t) {
+        .ok => n: do { return n == null }
+        .err => e: do {
+            if e.alloc => failure: {
+                return CheckError{ .alloc = failure };
+            }
+            return false;
+        }
+    }
+};
+
+// Whether `inner` is the first field of the `struct.ordered` `outer` (or
+// of its first field, and so on): both start at the same address.
+Checker.starts_with := proc(this: *mut Self, outer: Type, inner: Type) -> Result(CheckError, bool) {
+    t := outer;
+    while t*.kind.@"struct" => st: and st*.ordered {
+        try this*.d.resolve_members(t);
+        if st*.fields.len == 0 {
+            return false;
+        }
+        t = st*.fields[0]*.type_of;
+        if t == inner {
+            return true;
+        }
+    }
+    return false;
+};
+
+// A call through a procedure value: `p*(x)` for a `p: *proc(...)`.
+Checker.call_pointer := proc(this: *mut Self, callee: *Expr, recv: ?*Expr, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    ct := settle(callee*.type_of);
+    if ct*.kind.ptr => p: and p.elem*.kind == .@"proc" {
+        return fail_with(pos, try f"cannot call a procedure pointer ('{ct.name()}'): dereference it, `f*(...)`".allocate(this*.a));
+    }
+    pt := ct*.kind.@"proc" orelse return unsupported(pos);
+    if recv != null or pt.variadic or pt.callconv != null {
+        return unsupported(pos);
+    }
+    if c*.args.len != pt.params.len {
+        n := pt.params.len;
+        plural := ""& if n == 1 else "s"&;
+        return fail_with(pos, try f"expected {n} argument{plural}, found {c*.args.len}".allocate(this*.a));
+    }
+    args := try this*.a.alloc(*Expr, pt.params.len);
+    for arg: in c*.args, k: usize in 0.. {
+        t := pt.params[k]*;
+        args[k]* = try this.convert(try this.expr(arg*, t), t, arg*.pos);
+    }
+    call := try this*.a.create(T.Call);
+    call* = T.Call{ .callee = .{ .pointer = callee }, .args = args };
+    return this.make(Expr{ .pos = pos, .type_of = pt.ret, .kind = .{ .call = call } });
+};
+
+// A call of a C function (or another `extern` procedure).
+Checker.call_extern := proc(this: *mut Self, sym: *mut modules.Sym, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    try this.note_extern(sym);
+    d := sym*.kind.lazy orelse return unsupported(pos);
+    te := d*.type_expr? orelse return unsupported(pos);
+    evaluated := this*.d.eval_type(te, sym*.scope);
+    pt := (try evaluated)*.kind.@"proc" orelse return unsupported(pos);
+    if c*.args.len < pt.params.len or c*.args.len > pt.params.len and !pt.variadic {
+        return unsupported(pos);
+    }
+    args := try this*.a.alloc(*Expr, c*.args.len);
+    given: List(Type) = .{ };                    // the `..` arguments' types, for printf formats
+    for arg: in c*.args, k: usize in 0.. {
+        if k >= pt.params.len {
+            e := try this.expr(arg*, null);
+            try given mut&.append(this*.a, settle(e*.type_of));
+            args[k]* = try this.c_vararg(e, arg*.pos);
+            continue;
+        }
+        t := pt.params[k]*;
+        args[k]* = try this.convert(try this.expr(arg*, t), t, arg*.pos);
+    }
+    call := try this*.a.create(T.Call);
+    if pt.variadic and pt.params.len <= c*.args.len {
+        if (try cformat.check_call(this*.a, sym*.name, c*.args, given.elems, pos))? => found: {
+            return fail_with(found.pos, found.text);
+        }
+    }
+    call* = T.Call{ .callee = .{ .extern_proc = sym }, .args = args };
+    return this.make(Expr{ .pos = pos, .type_of = pt.ret, .kind = .{ .call = call } });
+};
+
+// An argument for the `..` of a C function: a number, bool or pointer
+// (an untyped number as an `i32` or `f64`; C's promotions apply).
+Checker.c_vararg := proc(this: *mut Self, e: *Expr, pos: Pos) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    t := settle(e*.type_of);
+    switch t*.kind {
+        .untyped_int do { return this.convert(e, (try ty.builtin("i32"&))?, pos) }
+        .untyped_float do { return this.convert(e, (try ty.builtin("f64"&))?, pos) }
+        .int => i: do {
+            if i.bits > 64 {
+                return fail_with(pos, try f"a '{t.name()}' can't be passed to C's `..`".allocate(this*.a));
+            }
+            return e;
+        }
+        .float, .bool, .many_ptr, .ended do { return e }      // (`c.str` for `%s`)
+        .ptr do {
+            if try this.zero_ptr(t) {
+                return fail_with(pos, try f"a pointer to a zero-sized type ('{t.name()}') can't be passed to C: it has no bits".allocate(this*.a));
+            }
+            if types.is_slice(t) {
+                return fail_with(pos, try f"a slice ('{t.name()}') can't be passed to C's `..`: pass its `.ptr` (and its `.len`)".allocate(this*.a), c_string_note&[..]);
+            }
+            return e;
+        }
+        .@"struct", .@"union", .array, .tuple do {
+            return fail_with(pos, try f"a '{t.name()}' can't be passed to C's `..`: only numbers, bools and pointers".allocate(this*.a));
+        }
+        .opt => elem: do {
+            switch elem*.kind {
+                .ptr, .many_ptr do {
+                    if !types.is_slice(elem) {
+                        return e;
+                    }
+                }
+                else { }
+            }
+            return unsupported(pos);
+        }
+        else { return unsupported(pos) }
+    }
+};
+
+// A call of a procedure the compiler provides (stage 0's `intrinsic_*`):
+// those whose result is known here give it as a constant.
+Checker.intrinsic := proc(this: *mut Self, sym: *mut modules.Sym, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    name := sym*.name;
+    if sym*.kind.lazy => d: and d*.type_expr? => te: and te.kind.proc_lit => lit: and c*.args.len != lit*.params.len {
+        // as many arguments as lib/builtin.nox gives it parameters
+        n := lit*.params.len;
+        s := ""& if n == 1 else "s"&;
+        return fail_with(pos, try f"'{name}' takes {n} argument{s}".allocate(this*.a));
+    }
+    if name.starts_with("atomic_"&) {
+        return this.atomic(name, c, pos);
+    }
+    if name.eq("compile_log"&) and c*.args.len == 1 {
+        // `compile_log(message)`: a warning where it is compiled, or each
+        // time it runs while compiling (ctrun.nox)
+        args := try this*.a.alloc(*Expr, 1);
+        if !this*.compile_time and !this*.probing {
+            text := try this.ct_str(c*.args[0]*, "compile_log"&);
+            try this.log(this.file(), pos, text);
+            args[0]* = try this.constant(c*.args[0]*.pos, try ty.get(.{ .unsized = ty*.u8_type }), .{ .str = text });
+        } else {
+            args[0]* = try this.expr(c*.args[0]*, null);
+        }
+        call := try this*.a.create(T.Call);
+        call* = T.Call{ .callee = .{ .intrinsic = name }, .args = args };
+        return this.make(Expr{ .pos = pos, .type_of = ty*.void_type, .kind = .{ .call = call } });
+    }
+    if name.eq("compile_error"&) and c*.args.len == 1 {
+        // `compile_error(message)`: an error when it runs while compiling
+        // (a `str` or, from `panic`, a Format)
+        arg := try this.expr(c*.args[0]*, null);
+        at := settle(arg*.type_of);
+        if !(at*.kind == .format or at*.kind == .unsized or is_slice(at)) {
+            return unsupported(pos);
+        }
+        if !this*.compile_time and !this*.probing {
+            // in code the program runs (a branch not pruned): the error now
+            try this*.compile_errors mut&.append(this*.a, .{ .from = this*.referrer, .pos = pos });
+            if arg*.value? => v: and v.str => text: {
+                return fail_with(pos, text);
+            }
+            if at*.kind.unsized => _ {
+                return fail_with(c*.args[0]*.pos, "the argument of 'compile_error' must be known at compile time"&);
+            }
+            return fail_with(c*.args[0]*.pos, try f"'compile_error' takes a str, not '{at.name()}'".allocate(this*.a));
+        }
+        args := try this*.a.alloc(*Expr, 1);
+        args[0]* = arg;
+        call := try this*.a.create(T.Call);
+        call* = T.Call{ .callee = .{ .intrinsic = name }, .args = args };
+        return this.make(Expr{ .pos = pos, .type_of = try ty.get(.never), .kind = .{ .call = call } });
+    }
+    if name.eq("call"&) and c*.args.len == 2 {
+        return this.call_with_tuple(c, pos);
+    }
+    if name.eq("sqrt"&) {
+        return this.sqrt_call(c, pos);
+    }
+    if name.eq("stack_need"&) and c*.args.len == 1 {
+        // `stack_need(p)`: bytes, filled in once the C compiler has built
+        // the program (driver.nox, stack.nox)
+        arg := try this.expr(c*.args[0]*, null);
+        at := settle(arg*.type_of);
+        pointee := at*.kind.ptr orelse return fail_with(c*.args[0]*.pos, try f"'stack_need' takes a procedure pointer, not '{at.name()}'".allocate(this*.a));
+        if pointee.elem*.kind != .@"proc" {
+            return fail_with(c*.args[0]*.pos, try f"'stack_need' takes a procedure pointer, not '{at.name()}'".allocate(this*.a));
+        }
+        if arg*.kind.address => inner: and inner*.value? => v: and v.@"proc" => def: {
+            // a procedure named here (`stack_need(run&)`): known at compile time
+            return this.stack_need_known(def, at, pos);
+        }
+        args := try this*.a.alloc(*Expr, 1);
+        args[0]* = arg;
+        call := try this*.a.create(T.Call);
+        call* = T.Call{ .callee = .{ .intrinsic = name }, .args = args };
+        return this.make(Expr{ .pos = pos, .type_of = (try ty.builtin("usize"&))?, .kind = .{ .call = call } });
+    }
+    if name.eq("assemble"&) and this*.def*.lit*.body != null {
+        return this.inline_assembly(c, pos);       // inside a procedure
+    }
+    if name.eq("assemble"&) {
+        if c*.args.len == 1 {
+            // at the top level: global assembly, emitted as written
+            text := try this.ct_str(c*.args[0]*, "assemble"&);
+            try this*.assembly mut&.append(this*.a, text);
+            try this*.assembly_at mut&.append(this*.a, .{ .file = this.file(), .pos = pos });
+            from: *str = ""&;
+            if c*.args[0]*.kind.call => rc: and rc*.func.kind.member => fm: and (fm*.name.name orelse ""&).eq("read_file"&) and rc*.args.len == 1 {
+                if rc*.args[0]*.kind.str_lit => lit: {
+                    // `builtin.assemble(builtin.read_file("arch/boot.s"))`: its lines are that file's
+                    from = lit.value;
+                    if std.path.parent(this.file())? => dir: {
+                        from = try std.path.join(this*.a, [dir, lit.value]&);
+                    }
+                }
+            }
+            try this*.assembly_from mut&.append(this*.a, from);
+            args := try this*.a.alloc(*Expr, 1);
+            args[0]* = try this.constant(c*.args[0]*.pos, try ty.get(.{ .unsized = ty*.u8_type }), .{ .str = text });
+            call := try this*.a.create(T.Call);
+            call* = T.Call{ .callee = .{ .intrinsic = name }, .args = args };
+            return this.make(Expr{ .pos = pos, .type_of = ty*.void_type, .kind = .{ .call = call } });
+        }
+        return fail_with(pos, "at the top level, 'assemble' takes only the text: global assembly, emitted as written"&, try this.note1("inputs, outputs and the registers it changes are for assembly inside a procedure"&));
+    }
+    if name.eq("branch_hint"&) and c*.args.len == 1 {
+        arg := c*.args[0]*;
+        known := false;
+        if arg.kind.enum_lit => lit: {
+            for hint: in ["likely"&, "unlikely"&, "cold"&] {
+                known = known or lit.name.eq(hint);
+            }
+        }
+        if !known and arg.kind.enum_lit => _ {
+            return fail_with(arg.pos, "a branch hint is a `builtin.BranchHint` known at compile time"&, hint_note&[..]);
+        }
+    }
+    if name.eq("read_file"&) and c*.args.len == 1 {
+        // the file's bytes, a `str` known at compile time
+        path := try this.ct_str(c*.args[0]*, "read_file"&);
+        m := decls.scope_module(this*.def*.scope)? orelse return unsupported(pos);
+        bytes := try this*.d.read_beside(m, path, c*.args[0]*.pos);
+        return this.constant(pos, try ty.get(.{ .unsized = ty*.u8_type }), .{ .str = bytes });
+    }
+    if name.eq("Vec"&) and c*.args.len == 2 {
+        // `Vec(4, f32)`: a type
+        len := try this*.d.eval_value(c*.args[0]*, this.scope());
+        elem := try this*.d.eval_value(c*.args[1]*, this.scope());
+        t := try this*.d.vec_type(len, elem, pos);
+        return this.constant(pos, try ty.get(.typetype), .{ .type_value = t });
+    }
+    if name.eq("Ended"&) and c*.args.len == 2 {
+        // `Ended(u8, 0)`: a type
+        t := try this*.d.ended_of(c*.args, this.scope(), pos);
+        return this.constant(pos, try ty.get(.typetype), .{ .type_value = t });
+    }
+    if (decls.without_of(name))? => w: and c*.args.len == 1 {
+        // `NonZero(u32)`: a type
+        inner := try this*.d.eval_value(c*.args[0]*, this.scope());
+        t := try this*.d.niched_type(w, inner, pos);
+        return this.constant(pos, try ty.get(.typetype), .{ .type_value = t });
+    }
+    if name.eq("branch_hint"&) and this*.first_call != c {
+        return fail_with(pos, "`branch_hint` must be the first statement of a block"&);
+    }
+    if name.eq("import"&) and c*.args.len == 1 {
+        // `load := import; load("std.nox")`
+        path := try this.ct_str(c*.args[0]*, "import"&);
+        return this.value(try this*.d.import_text(path, this.scope(), pos), pos);
+    }
+    if name.eq("set_runtime_safety"&) and c*.args.len == 1 {
+        // checks on or off until the block ends (the block restores them),
+        // or, at a file's top level, in every procedure of the file
+        top: ?*str = null;
+        if this*.def*.lit*.body == null {
+            m := decls.scope_module(this.scope());
+            if m == null or m?*.scope != this.scope() {
+                return fail_with(pos, "set_runtime_safety works inside a procedure body, or at a file's top level"&);
+            }
+            top = m?*.path;
+        }
+        e := try this.plain_intrinsic(sym, c, pos);
+        call := e*.kind.call orelse return unsupported(pos);
+        if call*.args[0]**.value? => v: and v.bool => on: {
+            if top? => file: {
+                if this*.file_safety&.get(file)? => before: {
+                    if before != on {
+                        return fail_with(pos, "this file already sets its run-time safety the other way"&);
+                    }
+                }
+                try this*.file_safety mut&.put(this*.a, file, on);
+                if !on {
+                    try this*.unsafe_files mut&.append(this*.a, .{ .file = file, .pos = pos });
+                }
+            }
+            return e;
+        }
+        return fail_with(c*.args[0]*.pos, "the argument of set_runtime_safety must be known at compile time"&);
+    }
+    for plain: in ["args"&, "fence"&, "spin_hint"&, "branch_hint"&, "write_format"&, "call_stack"&, "proc_name"&] {
+        if name.eq(plain) {
+            return this.plain_intrinsic(sym, c, pos);
+        }
+    }
+    if c*.args.len != 0 {
+        return unsupported(pos);
+    }
+    target := ty*.target.name;
+    dash := target.index_of("-"&)? orelse return unsupported(pos);
+    if name.eq("trap"&) or name.eq("unreachable"&) {
+        call := try this*.a.create(T.Call);
+        call* = T.Call{ .callee = .{ .intrinsic = name }, .args = []& };
+        return this.make(Expr{ .pos = pos, .type_of = try ty.get(.never), .kind = .{ .call = call } });
+    }
+    if name.eq("caller_location"&) {
+        text := this*.call_site? orelse try this.location(pos);
+        return this.constant(pos, try ty.get(.{ .unsized = ty*.u8_type }), .{ .str = text });
+    }
+    if name.eq("compile_time"&) {
+        return this.constant(pos, ty*.bool_type, .{ .bool = this*.compile_time });
+    }
+    if name.eq("panic_exit_code"&) {
+        return this.constant(pos, try ty.get(.untyped_int), .{ .int = try BigInt.from(this*.a, G.PANIC_EXIT_CODE) });
+    }
+    if name.eq("is_test"&) {
+        return this.constant(pos, ty*.bool_type, .{ .bool = this*.is_test });
+    }
+    if name.eq("is_fuzz"&) {
+        return this.constant(pos, ty*.bool_type, .{ .bool = this*.is_fuzz });
+    }
+    if name.eq("optimize_mode"&) {
+        return this.variant_constant("OptimizeMode"&, this*.mode, pos);
+    }
+    if name.eq("target_os"&) {
+        return this.variant_constant("Os"&, target[dash + 1..], pos);
+    }
+    if name.eq("target_arch"&) {
+        return this.variant_constant("Arch"&, target[..dash], pos);
+    }
+    if name.eq("target_endian"&) {
+        return this.variant_constant("Endian"&, "little"&, pos);
+    }
+    if name.eq("target_cpu"&) {
+        return this.constant(pos, try ty.get(.{ .unsized = ty*.u8_type }), .{ .str = ty*.target.cpu });
+    }
+    if name.eq("links_libc"&) {
+        return this.constant(pos, ty*.bool_type, .{ .bool = ty*.target.libc });
+    }
+    return unsupported(pos);
+};
+
+// `builtin.call(f, args)`: calls `f` with the items of the tuple `args`
+// (what `Thread.spawn` and `Stream.async` need), as `f(args.0, args.1)`.
+Checker.call_with_tuple := proc(this: *mut Self, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    a := this*.a;
+    args_node := c*.args[1]*;
+    items: *[]Node = undefined;
+    if args_node.kind.tuple_lit => lit: {
+        items = lit*.elems;                      // written out: the items are the arguments
+    } else {
+        v := try this.expr(args_node, null);
+        t := settle(v*.type_of);
+        if t*.kind == .void {
+            // `()` passed on (`Thread.spawn(a, f, ())`): no arguments
+            call := try a.create(A.Call);
+            call* = A.Call{ .func = c*.args[0]*, .args = std.mem.empty(Node) };
+            return this.call(call, pos, null);
+        }
+        elems := t*.kind.tuple orelse return fail_with(args_node.pos, try f"'call' takes its arguments as a tuple, not a '{t.name()}'".allocate(a), try this.note1("`builtin.call(f, (a, b))`; one argument is `(a,)`, none is `()`"&));
+        if !v*.place {
+            return unsupported(pos);             // read once for each item: only a place
+        }
+        made := try a.alloc(Node, elems.len);
+        for k: usize in 0..elems.len {
+            m := try a.create(A.Member);
+            m* = A.Member{ .target = args_node, .name = .{ .index = u64.from(k) } };
+            made[k]* = Node{ .pos = args_node.pos, .kind = .{ .member = m } };
+        }
+        items = made;
+    }
+    call := try a.create(A.Call);
+    call* = A.Call{ .func = c*.args[0]*, .args = items };
+    return this.call(call, pos, null);
+};
+
+// ------------------------------------------------------------ inline assembly
+
+// `builtin.assemble(text, inputs, Outputs, changes)` inside a procedure:
+// instructions in the procedure's own code (inline_asm.nox; Gen.inline_assembly
+// writes the C compiler's `asm`). `inputs` is a literal whose fields are
+// registers (`.dx = port`) or names the text writes as `%[name]`, each in
+// a register the compiler picks; `Outputs` is a struct type of such
+// fields, and the call gives one. A name in both is one register, read
+// and then written. `changes` names the other registers the text changes
+// (`.\{ .rcx = true \}`), and `.memory = false` says it neither reads nor
+// writes memory, which it may by default. The flags always count as
+// changed, and the text runs where it is written even when no output is
+// used. The typed call's arguments are the inputs' values, in order.
+Checker.inline_assembly := proc(this: *mut Self, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    a := this*.a;
+    ty := this.types();
+    target := ty*.target.name;
+    arch := inline_asm.arch_of(target);
+    if !inline_asm.supported(arch) {
+        return fail_with(pos, try f"inline assembly isn't available on {target}".allocate(a));
+    }
+    if c*.args.len > 4 {
+        return fail_with(pos, try f"'assemble' takes at most 4 arguments, not {c*.args.len}".allocate(a), assemble_note&[..]);
+    }
+    text := try this.ct_str(c*.args[0]*, "assemble"&);
+    found := try inline_asm.placeholders(a, text);
+    if found.bad => why: {
+        return fail_with(c*.args[0]*.pos, why);
+    }
+    names := found.ok orelse return unsupported(pos);
+    inputs: List(T.AsmOperand) = .{ };
+    values: List(*Expr) = .{ };
+    if c*.args.len >= 2 {
+        node := c*.args[1]*;
+        lit := node.kind.anon_lit orelse return fail_with(node.pos, "the inputs of 'assemble' are a literal: `.\{ .dx = port, .value = x \}`"&, assemble_note&[..]);
+        for item: in lit*.items {
+            name := item*.name? orelse return fail_with(item*.value.pos, "an input of 'assemble' is named by its register (`.dx = port`) or by the name the text writes as `%[name]`"&);
+            r := try this.asm_register(name, names, item*.value.pos);
+            try asm_distinct(a, inputs.elems, name, r, item*.value.pos);
+            v := try this.asm_value(item*.value, r);
+            fit := try this.asm_fit(name, r, v*.type_of, item*.value.pos);
+            try values mut&.append(a, v);
+            try inputs mut&.append(a, T.AsmOperand{ .name = name, .register = c_register(r), .type_of = settle(v*.type_of), .bytes = fit.bytes, .float = fit.float });
+        }
+    }
+    outputs: List(T.AsmOperand) = .{ };
+    result := ty*.void_type;
+    if c*.args.len >= 3 {
+        node := c*.args[2]*;
+        bad := "the outputs of 'assemble' are a struct type, each field a register or a name the text writes as `%[name]`: `struct \{ al: u8 \}`"&;
+        v := try this*.d.eval_value(node, this.scope());
+        out_t := v.type_value orelse return fail_with(node.pos, bad);
+        st := out_t*.kind.@"struct" orelse return fail_with(node.pos, bad);
+        try this*.d.resolve_members(out_t);
+        if st*.packed or st*.opaque {
+            return fail_with(node.pos, bad);
+        }
+        for f: in st*.fields {
+            if f*.is_using {
+                return fail_with(node.pos, bad);
+            }
+            r := try this.asm_register(f*.name, names, node.pos);
+            try asm_distinct(a, outputs.elems, f*.name, r, node.pos);
+            fit := try this.asm_fit(f*.name, r, f*.type_of, node.pos);
+            tied: ?usize = null;
+            for op: in inputs.elems, k: usize in 0.. {
+                if op*.name.eq(f*.name) {
+                    if op*.bytes != fit.bytes or op*.float != fit.float {
+                        return fail_with(node.pos, try f"'{f*.name}' is read as a '{op*.type_of.name()}' and written as a '{settle(f*.type_of).name()}': one register, one size".allocate(a));
+                    }
+                    tied = k;
+                } else if r? => reg: and op*.register? => other: and other.eq(reg.c_name) {
+                    return fail_with(node.pos, try f"the input '{op*.name}' and the output '{f*.name}' are the same register".allocate(a), try this.note1("give it one name in both: then the text reads the input there and leaves the output there"&));
+                }
+            }
+            try outputs mut&.append(a, T.AsmOperand{ .name = f*.name, .register = c_register(r), .type_of = settle(f*.type_of), .bytes = fit.bytes, .float = fit.float, .tied = tied });
+        }
+        if st*.fields.len > 0 {
+            result = out_t;
+        }
+    }
+    for name: in names {
+        known := false;
+        for op: in inputs.elems {
+            known = known or op*.name.eq(name*);
+        }
+        for op: in outputs.elems {
+            known = known or op*.name.eq(name*);
+        }
+        if !known {
+            return fail_with(c*.args[0]*.pos, try f"the text writes `%[{name*}]`, which isn't an input or an output".allocate(a), assemble_note&[..]);
+        }
+    }
+    changes: List(*str) = .{ };
+    memory := true;
+    if c*.args.len == 4 {
+        node := c*.args[3]*;
+        bad := "the registers 'assemble' changes are a literal: `.\{ .rcx = true, .r11 = true \}`, with `.memory = false` when it neither reads nor writes memory"&;
+        lit := node.kind.anon_lit orelse return fail_with(node.pos, bad);
+        for item: in lit*.items {
+            name := item*.name? orelse return fail_with(item*.value.pos, bad);
+            v := try this.expr(item*.value, (try ty.builtin("bool"&))?);
+            on := false;
+            if v*.value? => known: and known.bool => b: {
+                on = b;
+            } else {
+                return fail_with(item*.value.pos, try f"'{name}' is `true` or `false` known at compile time here".allocate(a));
+            }
+            if name.eq("memory"&) {
+                memory = on;
+                continue;
+            }
+            if inline_asm.reserved(target, name)? => why: {
+                return fail_with(item*.value.pos, try f"the text can't change '{name}': it is {why}".allocate(a));
+            }
+            r := (try inline_asm.register(a, target, name))? orelse return fail_with(item*.value.pos, try f"'{name}' isn't a register of {arch}".allocate(a));
+            if !on {
+                continue;
+            }
+            for op: in inputs.elems {
+                if op*.register? => other: and other.eq(r.c_name) {
+                    return fail_with(item*.value.pos, try f"'{name}' is an input: to say the text changes it, make it an output too (the same name in both)".allocate(a));
+                }
+            }
+            for op: in outputs.elems {
+                if op*.register? => other: and other.eq(r.c_name) {
+                    return fail_with(item*.value.pos, try f"'{name}' is an output, which the text changes anyway".allocate(a));
+                }
+            }
+            seen := false;
+            for other: in changes.elems {
+                seen = seen or other*.eq(r.c_name);
+            }
+            if !seen {
+                try changes mut&.append(a, r.c_name);
+            }
+        }
+    }
+    asm := try a.create(T.Assembly);
+    asm* = T.Assembly{ .text = text, .inputs = inputs.elems, .outputs = outputs.elems, .changes = changes.elems, .memory = memory, .result = result };
+    call := try a.create(T.Call);
+    call* = T.Call{ .callee = .{ .intrinsic = "assemble"& }, .args = values.elems, .assembly = asm };
+    return this.make(Expr{ .pos = pos, .type_of = result, .kind = .{ .call = call } });
+};
+
+assemble_note: [1]*str = ["`builtin.assemble(\"inb %dx, %al\", .\{ .dx = port \}, struct \{ al: u8 \}, .\{ \})`: the text, the inputs, the outputs' type, the registers it changes"&];
+
+// The C compiler's name of an operand's register, null for one the
+// compiler picks.
+c_register := proc(r: ?inline_asm.Register) -> ?*str {
+    if r? => reg: {
+        return reg.c_name;
+    }
+    return null;
+};
+
+// What an operand's name stands for: a register of the target (`dx`), or
+// null for a name the text writes as `%[name]`, in a register the
+// compiler picks.
+Checker.asm_register := proc(this: *mut Self, name: *str, used: *[]*str, pos: Pos) -> Result(CheckError, ?inline_asm.Register) {
+    a := this*.a;
+    target := this.types()*.target.name;
+    in_text := false;
+    for u: in used {
+        in_text = in_text or u*.eq(name);
+    }
+    // (a name the text writes `%[name]` was meant as a register the
+    // compiler picks: say why a register's name can't be one)
+    picked := "a field named after a register is that register; for one the compiler picks, written `%[...]` in the text, use a name that isn't a register's (`%[top]`)"&;
+    if inline_asm.reserved(target, name)? => why: {
+        message := try f"'{name}' can't be an operand: it is {why}".allocate(a);
+        if in_text {
+            return fail_with(pos, message, try this.note1(picked));
+        }
+        return fail_with(pos, message);
+    }
+    if (try inline_asm.register(a, target, name))? => r: {
+        if in_text {
+            return fail_with(pos, try f"'{name}' is a register, and the text writes `%[{name}]`".allocate(a), try this.note1(picked));
+        }
+        return r;
+    }
+    if !in_text {
+        return fail_with(pos, try f"'{name}' is neither a register of {inline_asm.arch_of(target)} nor a name the text writes as `%[{name}]`".allocate(a));
+    }
+    return null;
+};
+
+// An error when the operand `name` (in the register `r`, null for one the
+// compiler picks) repeats one of `ops`, or shares its register.
+asm_distinct := proc(a: Allocator, ops: *[]T.AsmOperand, name: *str, r: ?inline_asm.Register, pos: Pos) -> Result(CheckError) {
+    for op: in ops {
+        if op*.name.eq(name) {
+            return fail_with(pos, try f"'{name}' is given twice".allocate(a));
+        }
+        if r? => reg: and op*.register? => other: and other.eq(reg.c_name) {
+            return fail_with(pos, try f"'{name}' and '{op*.name}' are the same register".allocate(a));
+        }
+    }
+    return .ok;
+};
+
+// An input's value. A literal takes the size of its register (`.dx =
+// 0x3F8` is a `u16`), and a `usize` or an `f64` in one the compiler picks.
+Checker.asm_value := proc(this: *mut Self, n: Node, r: ?inline_asm.Register) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    hint := (try ty.builtin("usize"&))?;
+    float_hint := (try ty.builtin("f64"&))?;
+    if r? => reg: {
+        if reg.float and reg.bytes == 4 {
+            float_hint = (try ty.builtin("f32"&))?;
+        }
+        if reg.float {
+            hint = float_hint;
+        } else {
+            hint = (try ty.builtin(inline_asm.unsigned_name(reg.bytes)))?;
+        }
+    }
+    v := try this.expr(n, hint);
+    t := settle(v*.type_of);
+    if t*.kind == .untyped_float {
+        return this.convert(v, float_hint, n.pos);
+    }
+    if t*.kind == .untyped_int or t*.kind.flex => _ {
+        return this.convert(v, hint, n.pos);
+    }
+    return v;
+};
+
+// An operand's size and whether it is a float (Checker.asm_fit).
+AsmFit := struct { bytes: u64, float: bool };
+
+// The size of an operand of type `t0` and whether it is a float; an error
+// when `t0` can't be an operand, or doesn't fit its register `r` (null: one
+// the compiler picks, which must take that size on this processor).
+Checker.asm_fit := proc(this: *mut Self, name: *str, r: ?inline_asm.Register, t0: Type, pos: Pos) -> Result(CheckError, AsmFit) {
+    a := this*.a;
+    ty := this.types();
+    t := settle(t0);
+    pointer := u64.from(ty*.target.sizes.pointer);
+    fit: ?AsmFit = null;
+    if t*.kind.int => i: {
+        if i.bits == 8 or i.bits == 16 or i.bits == 32 or i.bits == 64 {
+            fit = AsmFit{ .bytes = u64.from(i.bits / 8), .float = false };
+        }
+    } else if t*.kind.float => fl: {
+        if fl.bits == 32 or fl.bits == 64 {
+            fit = AsmFit{ .bytes = u64.from(fl.bits / 8), .float = true };
+        }
+    } else if t*.kind.ptr => p: {
+        if !(settle(p.elem)*.kind.unsized => _) {
+            fit = AsmFit{ .bytes = pointer, .float = false };
+        }
+    } else if t*.kind.many_ptr => _ or t*.kind.ended => _ {
+        fit = AsmFit{ .bytes = pointer, .float = false };
+    }
+    got := fit? orelse return fail_with(pos, try f"'{name}' is a '{t.name()}': an operand of inline assembly is an integer, a float or a pointer".allocate(a));
+    arch := inline_asm.arch_of(ty*.target.name);
+    if r? => reg: {
+        if reg.float != got.float {
+            kind := "a float register"& if reg.float else "an integer register"&;
+            return fail_with(pos, try f"'{name}' is {kind}, and the value is a '{t.name()}'".allocate(a));
+        }
+        if reg.bytes != 0 and u64.from(reg.bytes) != got.bytes {
+            return fail_with(pos, try f"'{name}' holds {reg.bytes} bytes, and the value is a '{t.name()}' ({got.bytes} bytes)".allocate(a), try this.note1("name the part of the register of that size (`eax` is the low 4 bytes of `rax`), or convert the value"&));
+        }
+        return got;
+    }
+    if got.float and inline_asm.float_kind(arch, got.bytes) == null or !got.float and !inline_asm.free_bytes_ok(arch, got.bytes) {
+        return fail_with(pos, try f"'{name}' is a '{t.name()}', and a register the compiler picks on {arch} holds {inline_asm.free_sizes(arch)}".allocate(a));
+    }
+    return got;
+};
+
+// `builtin.sqrt(x)` of an `f32` or `f64` (an untyped float is an `f64`),
+// folded when `x` is known (Gen.intrinsic, Lower.intrinsic).
+Checker.sqrt_call := proc(this: *mut Self, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    a := this*.a;
+    ty := this.types();
+    if c*.args.len != 1 {
+        return fail_with(pos, "'sqrt' takes 1 argument"&);
+    }
+    x := try this.expr(c*.args[0]*, null);
+    t := settle(x*.type_of);
+    if t*.kind == .untyped_float {
+        t = (try ty.builtin("f64"&))?;
+        x = try this.convert(x, t, c*.args[0]*.pos);
+    }
+    tf := t*.kind.float orelse return fail_with(c*.args[0]*.pos, try f"builtin.sqrt takes an f32 or an f64, not '{t.name()}'".allocate(a));
+    if tf.bits != 32 and tf.bits != 64 {
+        return fail_with(c*.args[0]*.pos, try f"builtin.sqrt takes an f32 or an f64, not '{t.name()}'".allocate(a));
+    }
+    args := try a.alloc(*Expr, 1);
+    args[0]* = x;
+    call := try a.create(T.Call);
+    call* = T.Call{ .callee = .{ .intrinsic = "sqrt"& }, .args = args };
+    if x*.value? => v: and v.float => f: {
+        root := try f.sqrt(a, ctfloat.precision_of(u32.from(tf.bits)));
+        return this.folded(Expr{ .pos = pos, .type_of = t, .kind = .{ .call = call }, .value = .{ .float = root } });
+    }
+    return this.make(Expr{ .pos = pos, .type_of = t, .kind = .{ .call = call } });
+};
+
+// An intrinsic called like a procedure of its declared type
+// (`args: proc() -> *[]*str;`).
+Checker.plain_intrinsic := proc(this: *mut Self, sym: *mut modules.Sym, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    decl := sym*.kind.provided orelse return unsupported(pos);
+    te := decl*.type_expr? orelse return unsupported(pos);
+    t := try this*.d.eval_type(te, sym*.scope);
+    p := t*.kind.@"proc" orelse return unsupported(pos);
+    if p.params.len != c*.args.len {
+        n := p.params.len;
+        s := ""& if n == 1 else "s"&;
+        return fail_with(pos, try f"'{sym*.name}' takes {n} argument{s}".allocate(this*.a));
+    }
+    args := try this*.a.alloc(*Expr, c*.args.len);
+    for arg: in c*.args, k: usize in 0.. {
+        pt := p.params[k]*;
+        args[k]* = try this.convert(try this.expr(arg*, pt), pt, arg*.pos);
+    }
+    call := try this*.a.create(T.Call);
+    call* = T.Call{ .callee = .{ .intrinsic = sym*.name }, .args = args };
+    return this.make(Expr{ .pos = pos, .type_of = p.ret, .kind = .{ .call = call } });
+};
+
+// "file:line:col" of a position in the procedure being checked.
+Checker.location := proc(this: *mut Self, pos: Pos) -> Result(CheckError, *str) {
+    m := decls.scope_module(this*.def*.scope)? orelse return unsupported(pos);
+    return try f"{modules.shown(m*.path)}:{pos.line}:{pos.col}".allocate(this*.a);
+};
+
+// A variant without payload of a union of lib/builtin.nox, as a constant.
+Checker.variant_constant := proc(this: *mut Self, union_name: *str, name: *str, pos: Pos) -> Result(CheckError, *Expr) {
+    m := try this*.d*.program.builtin_module();
+    sym := m*.scope*.syms&.get(union_name)? orelse return unsupported(pos);
+    t := (try this*.d.resolve(sym)).type_value orelse return unsupported(pos);
+    u := t*.kind.@"union" orelse return unsupported(pos);
+    try this*.d.resolve_members(t);
+    for var: in u*.variants {
+        if var*.name.eq(name) {
+            return this.constant(pos, t, .{ .enum_lit = var*.name });
+        }
+    }
+    return unsupported(pos);
+};
+
+Checker.call := proc(this: *mut Self, c: *A.Call, pos: Pos, expected: ?Type) -> Result(CheckError, *Expr) {
+    _ = expected;
+    if modules.import_path(c) != null {
+        // `import("std.nox")` in a body or a global's value
+        v := try this*.d.eval_value(Node{ .pos = pos, .kind = .{ .call = c } }, this.scope());
+        ty := this.types();
+        return this.value(v, pos);
+    }
+    if c*.func.kind.name => n: and n.name.eq("import"&) and c*.args.len == 1 and this*.def*.lit*.body != null {
+        // `import(p*)`: the path must be known
+        path := try this.ct_str(c*.args[0]*, "import"&);
+        v := try this*.d.import_text(path, this.scope(), pos);
+        return this.value(v, pos);
+    }
+    if c*.func.kind.member => m: {
+        name := m*.name.name orelse return unsupported(pos);
+        if m*.target.kind.member => has: {
+            if (has*.name.name orelse ""&).eq("has"&) {
+                return this.type_has(has, name, c, pos);
+            }
+            if (has*.name.name orelse ""&).eq("is"&) and c*.args.len == 0 {
+                // `T.is.vector()`: known at compile time
+                owner := try this.expr(has*.target, null);
+                cv := owner*.value? orelse return unsupported(pos);
+                t := cv.type_value orelse return unsupported(pos);
+                if decls.is_predicate(t, name)? => answer: {
+                    try this.note(m*.target, try this.constant(m*.target.pos, try this.types().get(.namespace), .{ .bool = false }));
+                    return this.constant(pos, this.types()*.bool_type, .{ .bool = answer });
+                }
+                // `T.is.hashable()`: lib/builtin.nox's procedure, run
+            }
+        }
+        target := try this.expr(m*.target, null);
+        if m*.target.kind.f_string => _ and target*.value != null and !m*.quoted {
+            // `f"{n} items".allocate(a)`: the methods of an f-string are a
+            // `Format`'s, whether or not its values are known
+            format_type := try this.types().get(.format);
+            if (try this.method(format_type, name, null, pos)) != null {
+                target = try this.convert(target, format_type, m*.target.pos);
+            }
+        }
+        if name.eq("supports"&) and !m*.quoted and c*.args.len == 1 {
+            if target*.value? => cv: and cv.type_value => t: {
+                // `f32.supports(.add)`: known at compile time
+                m_builtin := try this*.d*.program.builtin_module();
+                sym := m_builtin*.scope*.syms&.get("Operation"&)? orelse return unsupported(pos);
+                op_type := (try this*.d.resolve(sym)).type_value orelse return unsupported(pos);
+                arg := try this.expr(c*.args[0]*, op_type);
+                op := (arg*.value? orelse return unsupported(pos)).enum_lit orelse return unsupported(pos);
+                u := op_type*.kind.@"union" orelse return unsupported(pos);
+                try this*.d.resolve_members(op_type);
+                known := false;
+                names: List(*str) = .{ };
+                for var: in u*.variants {
+                    known = known or var*.name.eq(op);
+                    try names mut&.append(this*.a, try f".{var*.name}".allocate(this*.a));
+                }
+                if !known {
+                    list := try names.elems.join(this*.a, ", "&);
+                    return fail_with(c*.args[0]*.pos, try f"'{t.name()}.supports' takes a 'builtin.Operation'".allocate(this*.a), try this.note1(try f"operations: {list}".allocate(this*.a)));
+                }
+                return this.constant(pos, this.types()*.bool_type, .{ .bool = try this*.d.supports(t, op) });
+            }
+        }
+        if name.eq("store"&) and settle(target*.type_of)*.kind.vec => v: {
+            // `v.store(dst[i..i + N] mut&)`: the items into a slice (checked)
+            if c*.args.len != 1 {
+                vt := settle(target*.type_of);
+                return fail_with(pos, try f"'{vt.name()}.store' takes one slice: `v.store(dst[i..i + {v.len}] mut&)`".allocate(this*.a));
+            }
+            ty := this.types();
+            st := try ty.slice(v.elem, true);
+            dst := try this.convert(try this.expr(c*.args[0]*, st), st, c*.args[0]*.pos);
+            args := try this*.a.alloc(*Expr, 2);
+            args[0]* = target;
+            args[1]* = dst;
+            call := try this*.a.create(T.Call);
+            call* = T.Call{ .callee = .{ .intrinsic = "store"& }, .args = args };
+            return this.make(Expr{ .pos = pos, .type_of = ty*.void_type, .kind = .{ .call = call } });
+        }
+        if name.eq("shuffle"&) and settle(target*.type_of)*.kind.vec => v: {
+            return this.vec_shuffle(target, v, c, pos);
+        }
+        if name.eq("splat"&) {
+            if target*.value? => cv: and cv.type_value => vt: and vt*.kind == .vec {
+                return this.vec_call(vt, name, c, pos);
+            }
+        }
+        if name.eq("repeat"&) and target*.kind.array_anon => elems: {
+            // `[0].repeat(4096)`: still a literal, of more items
+            if c*.args.len != 1 {
+                return fail_with(pos, "'repeat' takes one argument"&);
+            }
+            arg := try this.expr(c*.args[0]*, null);
+            count_error := "repeat count must be a non-negative compile-time integer"&;
+            n := (arg*.value? orelse return fail_with(c*.args[0]*.pos, count_error)).int orelse return fail_with(c*.args[0]*.pos, count_error);
+            count := n.to(usize)? orelse return fail_with(c*.args[0]*.pos, count_error);
+            if count > 1 << 20 {
+                return unsupported(pos);
+            }
+            out := try this*.a.alloc(*Expr, elems.len * count);
+            for k: in 0..out.len {
+                out[k]* = elems[k % elems.len]*;
+            }
+            return this.make(Expr{ .pos = pos, .type_of = target*.type_of, .kind = .{ .array_anon = out } });
+        }
+        if name.eq("cat"&) and target*.kind.array_anon => elems: and c*.args.len == 1 {
+            // `[1, 2].cat([3, 4])`: one literal of all the items
+            arg := try this.expr(c*.args[0]*, null);
+            more := arg*.kind.array_anon orelse return unsupported(pos);
+            out := try this*.a.alloc(*Expr, elems.len + more.len);
+            for k: in 0..elems.len {
+                out[k]* = elems[k]*;
+            }
+            for k: in 0..more.len {
+                out[elems.len + k]* = more[k]*;
+            }
+            return this.make(Expr{ .pos = pos, .type_of = target*.type_of, .kind = .{ .array_anon = out } });
+        }
+        if name.eq("repeat"&) or name.eq("cat"&) {
+            // of a string known at compile time (arrays and tuples: not yet)
+            k := target*.value? orelse return unsupported(pos);
+            text := k.str orelse return unsupported(pos);
+            return this.str_op(text, name, c, pos);
+        }
+        if name.eq("get"&) and target*.value != null {
+            if target*.value? => cv: {
+                if cv.field => r: {
+                    return this.reflected_get(r, false, c, pos);
+                }
+                if cv.variant => r: {
+                    return this.reflected_get(r, true, c, pos);
+                }
+            }
+        }
+        if name.eq("active"&) and target*.value? => cv: and cv.variant => r: {
+            return this.variant_active(r, c, pos);
+        }
+        if name.eq("tag_of"&) and !m*.quoted and target*.value? => cv: and cv.type_value => t: and t*.kind.@"union" => u: and !u*.raw {
+            return this.tag_of(t, c, pos);
+        }
+        if name.eq("bitcast"&) and !m*.quoted and c*.args.len == 1 {
+            if target*.value? => cv: and cv.type_value => t: {
+                return this.bitcast(t, c, pos);
+            }
+        }
+        if name.eq("from"&) or name.eq("truncate"&) {
+            if target*.value? => cv: {
+                {
+                    if cv.type_value => t: {
+                        switch t*.kind {
+                            .int, .float, .bool, .ptr, .many_ptr, .opt do { return this.type_conversion(t, name, c, pos) }
+                            .niched => n: do {
+                                if name.eq("from"&) {
+                                    return this.niched_from(t, n, c, pos);
+                                }
+                            }
+                            .ended => en: do {
+                                if name.eq("from"&) {
+                                    return this.ended_from(t, en, c, pos);
+                                }
+                            }
+                            .vec do { return this.vec_call(t, name, c, pos) }
+                            .@"union" => u: do {
+                                if u*.open and name.eq("from"&) and c*.args.len == 1 {
+                                    return this.union_from_tag(t, c, pos);
+                                }
+                            }
+                            .array => arr: do {
+                                // `([4]f32).from(v)`: a vector's items
+                                if name.eq("from"&) and c*.args.len == 1 {
+                                    return this.vec_call(t, name, c, pos);
+                                }
+                            }
+                            .format do {
+                                if name.eq("from"&) {
+                                    return this.format_from(c, pos);
+                                }
+                            }
+                            else { }
+                        }
+                    }
+                }
+            }
+        }
+        if name.eq("unconst"&) {
+            if target*.value? => cv: {
+                {
+                    if cv.type_value => t: {
+                        return this.unconst(t, c, pos);
+                    }
+                }
+            }
+        }
+        if target*.value? => cv: {
+            {
+                if cv == .c_module and name.eq("void"&) and !m*.quoted {
+                    // `c.void(p)`: lib/builtin.nox's `c_void`
+                    mb := try this*.d*.program.builtin_module();
+                    if mb*.scope*.syms&.get("c_void"&)? => sym: and (try this.generic_of(sym, 0))? => list: {
+                        return this.call_generic(list, c, pos);
+                    }
+                }
+                if cv == .module or cv == .namespace {
+                    // `module.f(...)` of a generic `f`
+                    if (try this*.d.ns_lookup(cv, try this*.d.member_key(name, m*.quoted)))? => sym: {
+                        if (try this.generic_of(sym, 0))? => list: {
+                            return this.call_generic(list, c, pos);
+                        }
+                    }
+                }
+            }
+        }
+        if target*.value? => cv: and cv.type_value => owner: and !m*.quoted and this*.d*.program*.generic_methods&.contains(name) and (try this*.d.attached_sym(owner, name, this.scope(), pos)) == null {
+            // `BigInt.from(a, n)`: a procedure of a `with` block whose
+            // parameters the arguments give (one attached to the type
+            // itself comes first: `Lexer.hash(l mut&)` with a `Lexer.hash`)
+            arg_types := try this.arg_types(c);
+            if (try this*.d.generic_method(owner, name, arg_types, pos, 0))? => found: {
+                if found.@"proc" => def: {
+                    return this.call_proc(def, null, c, pos);
+                }
+            }
+        }
+        if target*.value != null and !(settle(target*.type_of)*.kind == .@"union") and (comptime_only(settle(target*.type_of)) or settle(target*.type_of)*.kind == .unsized) {
+            // `T.f(...)`, `module.f(...)` (`Endian.big.tag_name()` is a method call)
+            // (noted where the target is; an error is the member's)
+            if target*.value? => tv: and tv == .str and !name.eq("len"&) and !name.eq("ptr"&) {
+                // `"a,b".split(...)`: a method takes the string's address, `"a,b"&.split(...)`
+                return fail_with(c*.func.pos, try f"'str' has no method or field '{name}'".allocate(this*.a));
+            }
+            callee := try moved(this.member_of(target, name, m*.quoted, m*.target.pos), c*.func.pos);
+            return this.call_value(callee, null, c, pos);
+        }
+        if !m*.quoted and decls.value_member_named(settle(target*.type_of), name) {
+            // `s.len`, `o.has`: never a method (`s.@"len"(...)` is)
+            if this*.d*.program*.generic_methods&.contains(name) {
+                _ = try this*.d.generic_method(settle(target*.type_of), name, null, c*.func.pos);   // `(*[]T).len := ...`: an error there
+            }
+            callee := try this.member_of(target, name, false, c*.func.pos);
+            return fail_with(pos, try f"cannot call value of type '{settle(callee*.type_of).name()}'".allocate(this*.a));
+        }
+        // a method: `x.f(...)` is `T.f(x, ...)`
+        // the arguments' types, for a method of a `with` block whose
+        // receiver doesn't bind all its parameters (`a.free(items)`)
+        arg_types: ?*[]?Type = null;
+        if this*.d*.program*.generic_methods&.contains(name) {
+            arg_types = try this.arg_types(c);
+        }
+        receiver := target*.type_of;
+        if arg_types != null {
+            // `xs := [12, -3, 7]; xs[..]&.largest()`: a method of a `with`
+            // block decides the numbers' type now, their default (`*[]i32`),
+            // as for the arguments of a generic call (or already did, while
+            // the arguments of `println(xs&.largest())` were typed)
+            receiver = try this.deep_settle(receiver, holds_flex(receiver));
+        }
+        found := try this.method(receiver, name, arg_types, pos);
+        if found == null {
+            rt := settle(target*.type_of);
+            // a method a `with` block's guard leaves out: that requirement is the error
+            try this*.d.excluded_method(rt, name, c*.func.pos);
+            if rt*.kind.ptr => p: and !is_slice(rt) {
+                try this*.d.excluded_method(settle(p.elem), name, c*.func.pos);
+            }
+            pname := "bool"&;
+            if rt*.kind.int => i: {
+                pname = i.name;
+            } else if rt*.kind.float => fl: {
+                pname = fl.name;
+            }
+            if (rt*.kind == .int or rt*.kind == .float or rt*.kind == .bool) and arg_types == null and !this*.d*.unplaced&.contains(name) and this.plain_primitive(pname) {
+                return fail_with(c*.func.pos, try f"'{rt.name()}' has no method or field '{name}'".allocate(this*.a));
+            }
+            base := rt;
+            if rt*.kind.ptr => p: and !is_slice(rt) {
+                base = settle(p.elem);
+            }
+            if (base*.kind.@"struct" => _ or base*.kind.@"union" => _) and arg_types == null and !this*.d*.unplaced&.contains(name) {
+                // (no `with` block declares one of that name)
+                return fail_with(c*.func.pos, try f"'{rt.name()}' has no method or field '{name}'".allocate(this*.a));
+            }
+            if rt*.kind == .unsized {
+                // `words[1]*.eq(...)`: methods take a pointer (`*str`); no address is taken for you
+                return fail_with(c*.func.pos, try f"a '{rt.name()}' value has no methods: call '{name}' on a pointer to it".allocate(this*.a), try this.note1("drop the `*` (`p*.f()` -> `p.f()`), or take the address: `x&`"&));
+            }
+            return unsupported(pos);
+        }
+        return this.call_proc(found?, target, c, pos);
+    }
+    if c*.func.kind.name => n: and this.frame_lookup(n.name) == null {
+        found: ?*mut modules.Sym = null;
+        shadowed := false;
+        if this.used_name(n.name) {
+            found = try this.using_sym(n.name, shadowed mut&);   // `using std.math;` then `max(3, 9)`
+        }
+        if found == null and !shadowed {
+            switch try this*.d.lookup(n.name, this.scope(), c*.func.pos) {
+                .sym => sym: do { found = sym }
+                .value do { }
+            }
+        }
+        if found? => sym: and (try this.generic_of(sym, 0))? => list: {
+            // noted for editors (the expression itself isn't used)
+            callee := try this.constant(c*.func.pos, try this.types().get(.comptime), .{ .bool = false });
+            this*.sym_at = .{ .sym = sym, .pos = c*.func.pos };      // (for `names`)
+            try this.note(c*.func, callee);
+            return this.call_generic(list, c, pos);
+        }
+    }
+    callee := try this.expr(c*.func, null);
+    return this.call_value(callee, null, c, pos);
+};
+
+// The declaration a name finds through the `using`s of the blocks around
+// (`using std.math;`): null when none of them has it, or a local or an
+// arithmetic `using` comes first (`shadowed` then).
+Checker.using_sym := proc(this: *mut Self, name: *str, shadowed: *mut bool) -> Result(CheckError, ?*mut modules.Sym) {
+    f: ?*mut Frame = this*.frame;
+    while f? => frame: {
+        if frame*.names&.get(name) != null {
+            shadowed* = true;
+            return null;
+        }
+        for u: in frame*.usings.elems {
+            if u* == .module or u* == .namespace {
+                if (try this*.d.ns_lookup(u*, name))? => sym: {
+                    return sym;
+                }
+            } else if u*.arith => _ {
+                if (try this.used_member(u*, name, Pos{ .line = 0, .col = 0 })) != null {
+                    shadowed* = true;
+                    return null;
+                }
+            }
+        }
+        f = frame*.parent;
+    }
+    return null;
+};
+
+// The procedures of `with` blocks a name stands for: its own, or those of
+// the name it is an alias of (`println := io.println;`).
+Checker.generic_of := proc(this: *mut Self, sym: *mut modules.Sym, depth: u32) -> Result(CheckError, ?*List(modules.Generic)) {
+    if sym*.kind.generic => list: {
+        return list;
+    }
+    d := sym*.kind.lazy orelse return null;
+    if depth > 8 or d*.type_expr != null or d*.is_static or d*.is_extern {
+        return null;
+    }
+    value := d*.value? orelse return null;
+    switch value.kind {
+        .name => n: do {
+            switch try this*.d.lookup(n.name, sym*.scope, value.pos) {
+                .sym => found: do { return this.generic_of(found, depth + 1) }
+                .value do { return null }
+            }
+        }
+        .member => m: do {
+            name := m*.name.name orelse return null;
+            target := this*.d.eval_value(m*.target, sym*.scope);
+            ns := target.ok orelse return null;
+            if ns != .module and ns != .namespace {
+                return null;
+            }
+            found := (try this*.d.ns_lookup(ns, try this*.d.member_key(name, m*.quoted)))? orelse return null;
+            return this.generic_of(found, depth + 1);
+        }
+        else { return null }
+    }
+};
+
+// A call of a procedure of `with` blocks: the instance for the types of
+// its arguments (checked again with the parameters' types by call_proc).
+// The types of a call's arguments, to infer a generic's parameters from
+// (null: not known yet, or only at compile time). They are checked again
+// by the call, which notes them.
+Checker.arg_types := proc(this: *mut Self, c: *A.Call) -> Result(CheckError, *[]?Type) {
+    arg_types := try this*.a.alloc(?Type, c*.args.len);
+    literals := try this*.a.alloc(?Type, c*.args.len);
+    for arg: in c*.args, k: usize in 0.. {
+        arg_types[k]* = null;
+        literals[k]* = null;
+        if arg*.kind == .proc_lit {
+            continue;                        // a procedure literal: given its type by the parameter
+        }
+        failed := this*.failed_at;
+        saved_probing := this*.probing;
+        this*.probing = true;
+        result := this.expr(arg*, null);
+        this*.probing = saved_probing;
+        if result.err => e: and e == .elsewhere {
+            // `.a if x else .b`: typed only by the parameter
+            this*.failed_at = failed;
+            continue;
+        }
+        e := try result;
+        t := settle(e*.type_of);
+        // `n := 1; println(n)`: a generic parameter decides it now
+        t = try this.deep_settle(t, true);
+        if e*.kind == .tuple_anon or e*.kind.anon => _ {
+            // `(x, y)`: the tuple its items make (`Thread.spawn(a, f, (x, y))`);
+            // `.{ .n = 1 }`: an anonymous struct. Like a number literal, it
+            // binds a parameter only where its type is needed for one, else
+            // it converts at the call (`serve(.{ .port = 8080 }, state)`)
+            literals[k]* = try this.default_type(e);
+            continue;
+        }
+        if !comptime_only(t) and t*.kind != .flex or t*.kind.unsized => _ {
+            arg_types[k]* = t;               // a `str` known at compile time too
+        } else if e*.value != null and (t*.kind == .untyped_int or t*.kind == .untyped_float) {
+            literals[k]* = try this.types().builtin("f64"& if t*.kind == .untyped_float else "i32"&);
+        }
+    }
+    this*.d*.literal_types = decls.LiteralTypes{ .of = arg_types, .types = literals };
+    return arg_types;
+};
+
+Checker.call_generic := proc(this: *mut Self, list: *List(modules.Generic), c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    arg_types := try this.arg_types(c);
+    v := (try this*.d.generic_call(list, arg_types, pos))? orelse return unsupported(pos);
+    def := v.@"proc" orelse return unsupported(pos);
+    if (try this.generic_mask(def)) == null {
+        try this.made_method(def);               // else checked through its instances
+    }
+    return this.call_proc(def, null, c, pos);
+};
+
+// A type lib/builtin.nox declares (`AtomicOrder`).
+Checker.builtin_type := proc(this: *mut Self, name: *str, pos: Pos) -> Result(CheckError, Type) {
+    m := try this*.d*.program.builtin_module();
+    sym := m*.scope*.syms&.get(name)? orelse return unsupported(pos);
+    return (try this*.d.resolve(sym)).type_value orelse unsupported(pos);
+};
+
+// `builtin.atomic_load(p, order)`, `atomic_store(p, value, order)`,
+// `atomic_rmw(p, op, value, order)`, `atomic_cmpxchg(_weak)(p, expected,
+// new, success, failure)`: `T` is what `p` points to.
+order_note: [1]*str = ["`.relaxed`, `.acquire`, `.release`, `.acq_rel` or `.seq_cst`"&];
+
+Checker.not_atomic_ptr := proc(this: *mut Self, t: Type, load: bool, pos: Pos) -> Result(CheckError, *Expr) {
+    want := "`*T`"& if load else "`*mut T`"&;
+    return fail_with(pos, try f"an atomic operation needs a {want}, not a '{t.name()}'".allocate(this*.a));
+};
+
+Checker.atomic := proc(this: *mut Self, name: *str, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    // the parameters after `p`: 'v' a T, 'o' an order, 'r' an operation
+    shape: *str = undefined;
+    if name.eq("atomic_load"&) {
+        shape = "o"&;
+    } else if name.eq("atomic_store"&) {
+        shape = "vo"&;
+    } else if name.eq("atomic_rmw"&) {
+        shape = "rvo"&;
+    } else if name.eq("atomic_cmpxchg"&) or name.eq("atomic_cmpxchg_weak"&) {
+        shape = "vvoo"&;
+    } else {
+        return unsupported(pos);
+    }
+    if c*.args.len != shape.len + 1 {
+        return fail_with(pos, try f"'{name}' takes {shape.len + 1} arguments".allocate(this*.a));
+    }
+    // through a `*T` (`*mut T` to change it), to an integer, a bool or a
+    // pointer of 1 to 8 bytes
+    p := try this.expr(c*.args[0]*, null);
+    ps := settle(p*.type_of);
+    load := name.eq("atomic_load"&);
+    pt := ps*.kind.ptr orelse return this.not_atomic_ptr(ps, load, c*.args[0]*.pos);
+    if types.is_slice(ps) or !pt.is_mut and !load {
+        return this.not_atomic_ptr(ps, load, c*.args[0]*.pos);
+    }
+    t := pt.elem;
+    ok := false;
+    switch settle(t)*.kind {
+        .int, .bool, .many_ptr do { ok = true }
+        .ptr do { ok = !types.is_slice(settle(t)) }
+        .opt => inner: do { ok = settle(inner)*.kind == .many_ptr or settle(inner)*.kind == .ptr and !types.is_slice(settle(inner)) }
+        else { }
+    }
+    if ok {
+        size := (this.layout(t, pos)? orelse return unsupported(pos)).size;
+        ok = size == 1 or size == 2 or size == 4 or size == 8;
+    }
+    if !ok {
+        return fail_with(c*.args[0]*.pos, try f"atomic operations work on integers, bools and pointers of 1 to 8 bytes, not '{t.name()}'".allocate(this*.a));
+    }
+    args := try this*.a.alloc(*Expr, c*.args.len);
+    args[0]* = p;
+    orders := 0;
+    for k: in shape, j: usize in 1.. {
+        want := t;
+        if k* == 'o' {
+            want = try this.builtin_type("AtomicOrder"&, pos);
+        } else if k* == 'r' {
+            want = try this.builtin_type("AtomicRmwOp"&, pos);
+        }
+        arg := c*.args[j]*;
+        args[j]* = try this.convert(try this.expr(arg, want), want, arg.pos);
+        if k* == 'r' {
+            // the operation, known at compile time
+            op := (args[j]**.value? orelse return fail_with(arg.pos, "the operation is a `builtin.AtomicRmwOp` known at compile time"&)).enum_lit orelse return unsupported(arg.pos);
+            if !op.eq("xchg"&) and settle(t)*.kind != .int {
+                return fail_with(arg.pos, try f"`.{op}` works on integers; `{t.name()}` only has `.xchg`".allocate(this*.a));
+            }
+        }
+        if k* == 'o' {
+            // an order known at compile time, one the operation can have
+            orders += 1;
+            what := "failure order"& if orders == 2 else "order"&;
+            known := args[j]**.value? orelse return fail_with(arg.pos, try f"an atomic {what} is a `builtin.AtomicOrder` known at compile time".allocate(this*.a), order_note&[..]);
+            order := known.enum_lit orelse return unsupported(arg.pos);
+            releases := order.eq("release"&) or order.eq("acq_rel"&);
+            if load and releases {
+                return fail_with(arg.pos, "a load can't be `.release` or `.acq_rel`"&);
+            }
+            if name.eq("atomic_store"&) and (order.eq("acquire"&) or order.eq("acq_rel"&)) {
+                return fail_with(arg.pos, "a store can't be `.acquire` or `.acq_rel`"&);
+            }
+            if orders == 2 and releases {
+                return fail_with(arg.pos, "the failure order of a compare-exchange is a load: not `.release` or `.acq_rel`"&);
+            }
+        }
+    }
+    ret := t;
+    if name.eq("atomic_store"&) {
+        ret = ty*.void_type;
+    } else if shape.len == 4 {
+        ret = try ty.get(.{ .opt = t });
+    }
+    call := try this*.a.create(T.Call);
+    call* = T.Call{ .callee = .{ .intrinsic = name }, .args = args };
+    return this.make(Expr{ .pos = pos, .type_of = ret, .kind = .{ .call = call } });
+};
+
+// `T.has.field("x")` (a struct's field or a union's variant),
+// `T.has.decl("x")` (a declaration attached to it, `with` blocks' too).
+Checker.type_has := proc(this: *mut Self, has: *A.Member, what: *str, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    target := try this.expr(has*.target, null);
+    cv := target*.value? orelse return unsupported(pos);
+    if cv.module => _ {
+        return this.namespace_has(cv, has, what, c, pos);
+    }
+    if cv.namespace => _ {
+        return this.namespace_has(cv, has, what, c, pos);
+    }
+    t := cv.type_value orelse return unsupported(pos);
+    // `T.has` itself, noted for editors
+    try this.note(c*.func.kind.member*.target, try this.constant(has*.target.pos, try ty.get(.comptime), .{ .bool = false }));
+    if !what.eq("field"&) and !what.eq("decl"&) and !what.eq("method"&) {
+        return fail_with(c*.func.pos, try f"'{t.name()}.has' has no member '{what}' (it has field, decl and method)".allocate(this*.a));
+    }
+    least: usize = 2 if what.eq("method"&) else 1;
+    most: usize = 2 if what.eq("field"&) or what.eq("method"&) else 1;
+    if c*.args.len < least or c*.args.len > most {
+        usage := "a name, and optionally its type"& if what.eq("field"&) else ("a name"& if what.eq("decl"&) else "a name and a type"&);
+        return fail_with(pos, try f"'{t.name()}.has.{what}' takes {usage}".allocate(this*.a));
+    }
+    arg := try this.expr(c*.args[0]*, null);
+    literal_name := try f"'{t.name()}.has.{what}' takes the name as a string literal".allocate(this*.a);
+    av := arg*.value? orelse return fail_with(c*.args[0]*.pos, literal_name);
+    name := av.str orelse return fail_with(c*.args[0]*.pos, literal_name);
+    wanted: ?Type = null;
+    if c*.args.len == 2 {
+        wanted = try this*.d.eval_type(c*.args[1]*, this.scope());
+    }
+    actual: ?Type = null;                        // the member's type, when it exists
+    found := false;
+    if what.eq("field"&) {
+        switch t*.kind {
+            .@"struct" => st: do {
+                try this*.d.resolve_members(t);
+                for f: in st*.fields {
+                    if f*.name.eq(name) {
+                        actual = f*.type_of;
+                    }
+                }
+            }
+            .@"union" => u: do {
+                try this*.d.resolve_members(t);
+                for var: in u*.variants {
+                    if var*.name.eq(name) {
+                        actual = ty.payload(var*)? orelse ty*.void_type;
+                    }
+                }
+            }
+            else { }
+        }
+        found = actual != null and (wanted == null or actual == wanted);
+    } else if what.eq("decl"&) {
+        found = (try this*.d.find_method(t, name, this.scope(), null, pos)) != null;
+    } else if what.eq("method"&) {
+        if (try this*.d.find_method(t, name, this.scope(), null, pos))? => v: {
+            def := v.@"proc" orelse return unsupported(pos);
+            if (try this.generic_mask(def)) != null {
+                return unsupported(pos);
+            }
+            sig := try this.signature(def);
+            actual = try ty.get(.{ .@"proc" = .{ .params = sig.params, .ret = sig.ret, .callconv = sig.callconv } });
+            found = actual == wanted;
+        }
+    } else {
+        return unsupported(pos);
+    }
+    return this.constant(pos, ty*.bool_type, .{ .bool = found });
+};
+
+// `m.has.decl("x")` on a module or namespace: whether it has `x` (for a
+// module, among what it exports). `import("root").has.decl("options")`
+// is how std finds the program's options.
+Checker.namespace_has := proc(this: *mut Self, ns: decls.Value, has: *A.Member, what: *str, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    try this.note(c*.func.kind.member*.target, try this.constant(has*.target.pos, try ty.get(.comptime), .{ .bool = false }));
+    if !what.eq("decl"&) {
+        return fail_with(c*.func.pos, "a module's 'has' has only 'decl' (it has no fields or methods): '.has.decl(\"name\")'"&);
+    }
+    if c*.args.len != 1 {
+        return fail_with(pos, "'.has.decl' takes a name"&);
+    }
+    arg := try this.expr(c*.args[0]*, null);
+    literal_name := "'.has.decl' takes the name as a string literal"&;
+    av := arg*.value? orelse return fail_with(c*.args[0]*.pos, literal_name);
+    name := av.str orelse return fail_with(c*.args[0]*.pos, literal_name);
+    found := (try this*.d.ns_lookup(ns, name)) != null;
+    return this.constant(pos, ty*.bool_type, .{ .bool = found });
+};
+
+// `(*mut T).unconst(p)`: the read-only pointer `p` (a `*T`), writable;
+// nothing else may change (stage 0: calls.py unconst).
+Checker.unconst := proc(this: *mut Self, t: Type, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    if c*.args.len != 1 {
+        return unsupported(pos);
+    }
+    tn := call_name(this*.a, t);
+    if (try this.with_mut(t, true)) != t {
+        mt := (try this.with_mut(t, true))? orelse return unsupported(pos);
+        return fail_with(pos, try f"'{tn}.unconst' makes a pointer writable: name a `mut` pointer type".allocate(this*.a), try this.note1(try f"`{call_name(this*.a, mt)}.unconst(p)`".allocate(this*.a)));
+    }
+    e := try this.expr(c*.args[0]*, null);
+    s := settle(e*.type_of);
+    if (try this.with_mut(s, true)) != t {
+        if s*.kind == .flex {
+            return unsupported(pos);
+        }
+        plain := (try this.with_mut(t, false))?;
+        return fail_with(pos, try f"'{tn}.unconst' expects '{plain.name()}', found '{s.name()}'".allocate(this*.a), unconst_note&[..]);
+    }
+    if s == t {
+        return e;
+    }
+    return this.converted(e, t, .unconst, false, pos);
+};
+
+// A pointer type (or optional of one) with `mut` set or not; null when
+// `t` isn't one.
+Checker.with_mut := proc(this: *mut Self, t: Type, is_mut: bool) -> Result(AllocError, ?Type) {
+    ty := this.types();
+    switch t*.kind {
+        .opt => elem: do {
+            inner := (try this.with_mut(elem, is_mut))? orelse return null;
+            return try ty.get(.{ .opt = inner });
+        }
+        .ptr => p: do {
+            q := p;
+            q.is_mut = is_mut;
+            return try ty.get(.{ .ptr = q });
+        }
+        .many_ptr => p: do {
+            q := p;
+            q.is_mut = is_mut;
+            return try ty.get(.{ .many_ptr = q });
+        }
+        else { return null }
+    }
+};
+
+// `Format.from(value, write&)`: a Format that writes `value*` with
+// `write` (lib/builtin.nox `format_from`).
+Checker.format_from := proc(this: *mut Self, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    if c*.args.len != 2 {
+        return unsupported(pos);
+    }
+    value := try this.expr(c*.args[0]*, null);
+    vt := settle(value*.type_of);
+    if !(vt*.kind.ptr => _) and !is_untyped(vt) and !comptime_only(vt) and vt*.kind != .flex and vt*.kind != .@"proc" and vt != ty*.void_type and vt*.kind != .enum_lit and vt*.kind != .anon_lit and vt*.kind != .@"null" {
+        try this*.d.complete(vt);
+        word := this.layout((try ty.builtin("usize"&))?, pos)? orelse return unsupported(pos);
+        size := (this.layout(vt, pos)? orelse return unsupported(pos)).size;
+        if size <= word.size {
+            // held in the Format itself: `write` is called by name
+            write := try this.expr(c*.args[1]*, null);
+            known := false;
+            if c*.args[1]*.kind == .addr_of and write*.kind.address => w: {
+                if w*.value? => cv: and cv == .@"proc" {
+                    known = true;
+                }
+            }
+            if !known {
+                return fail_with(c*.args[1]*.pos, "Format.from with a value (not a pointer) needs a procedure known at compile time: `Format.from(value, write&)`"&);
+            }
+            wp := settle(write*.type_of)*.kind.ptr orelse return unsupported(pos);
+            p := wp.elem*.kind.@"proc" orelse return unsupported(pos);
+            if p.params.len != 2 or p.ret != ty*.void_type {
+                return unsupported(pos);
+            }
+            pp := settle(p.params[0]*)*.kind.ptr orelse return unsupported(pos);
+            if settle(pp.elem) != vt {
+                return unsupported(pos);
+            }
+            return this.format_call(value, write, pos);
+        }
+        if value*.value == null {
+            return fail_with(c*.args[0]*.pos, try f"Format.from takes a pointer to the value it prints (`Format.from(x&, write&)`), or a value that fits in a pointer ({word.size} bytes), not value of type '{vt.name()}'".allocate(this*.a));
+        }
+    }
+    if !(vt*.kind.ptr => _) or is_slice(vt) {
+        return unsupported(pos);
+    }
+    write := try this.expr(c*.args[1]*, null);
+    wp := settle(write*.type_of)*.kind.ptr orelse return unsupported(pos);
+    p := wp.elem*.kind.@"proc" orelse return unsupported(pos);
+    if p.params.len != 2 or p.params[0]* != vt or p.ret != ty*.void_type {
+        return unsupported(pos);
+    }
+    return this.format_call(value, write, pos);
+};
+
+// The call of `format_from`: `value` is a pointer, or (fitting in one)
+// the value itself.
+Checker.format_call := proc(this: *mut Self, value: *Expr, write: *Expr, pos: Pos) -> Result(CheckError, *Expr) {
+    args := try this*.a.alloc(*Expr, 2);
+    args[0]* = value;
+    args[1]* = write;
+    call := try this*.a.create(T.Call);
+    call* = T.Call{ .callee = .{ .intrinsic = "format_from"& }, .args = args };
+    return this.make(Expr{ .pos = pos, .type_of = try this.types().get(.format), .kind = .{ .call = call } });
+};
+
+// The procedure `name` attached to `t` (or to what it points to).
+Checker.method := proc(this: *mut Self, t: Type, name: *str, arg_types: ?*[]?Type, pos: Pos) -> Result(CheckError, ?*mut ProcDef) {
+    t = settle(t);
+    // the receiver's type, then what it points to (twice), as stage 0 looks
+    cands: [3]Type = undefined;
+    n: usize = 1;
+    cands[0] = t;
+    if t*.kind.ptr => p: {
+        if !is_slice(t) {
+            cands[1] = p.elem;
+            n = 2;
+            if p.elem*.kind.ptr => q: {
+                if !is_slice(p.elem) {
+                    cands[2] = q.elem;
+                    n = 3;
+                }
+            }
+        }
+    }
+    // the declarations attached to each candidate first, then the
+    // methods `with` blocks make, in the same order: `l mut&.hash()` calls
+    // `Lexer.hash`, not the `hash` std makes for every type (`*mut Lexer`)
+    for c: in cands[0..n] {
+        if c*.kind.@"struct" => s: {
+            try this*.d.resolve_members(c);
+            for f: in s*.fields {
+                if f*.name.eq(name) {
+                    // a procedure-typed field
+                    ft := settle(f*.type_of);
+                    if ft*.kind.ptr => fp: and fp.elem*.kind == .@"proc" {
+                        return fail_with(pos, try f"cannot call a procedure pointer ('{ft.name()}'): dereference it, `f*(...)`".allocate(this*.a));
+                    }
+                    return fail_with(pos, "cannot call a procedure field as a method"&);
+                }
+            }
+        }
+        found := (try this*.d.own_method(c, name, this.scope(), pos))? orelse continue;
+        return try this.method_def(found, pos);
+    }
+    for c: in cands[0..n] {
+        found := (try this*.d.made_method(c, name, arg_types, pos))? orelse continue;
+        return try this.method_def(found, pos);
+    }
+    return null;
+};
+
+// The procedure of a method `Checker.method` found.
+Checker.method_def := proc(this: *mut Self, found: Value, pos: Pos) -> Result(CheckError, *mut ProcDef) {
+    def := found.@"proc" orelse return unsupported(pos);
+    if def*.scope*.kind == .ct and (try this.generic_mask(def)) == null {
+        try this.made_method(def);           // else checked through its instances
+    }
+    return def;
+};
+
+// A method made from a `with` block (`List(i32).append`): checked like
+// an instance of a generic procedure.
+Checker.made_method := proc(this: *mut Self, def: *mut ProcDef) -> Result(AllocError) {
+    a := this*.a;
+    inst: *mut Instance = undefined;
+    if this*.methods&.get(def)? => known: {
+        inst = known;
+    } else {
+        inst = try a.create(Instance);
+        inst* = Instance{ .generic = def, .args = try a.alloc(Value, 0), .def = def, .ct = try a.alloc(bool, 0) };
+        try this*.methods mut&.put(a, def, inst);
+    }
+    return this.mark_runs(inst);
+};
+
+Checker.call_value := proc(this: *mut Self, callee: *Expr, recv: ?*Expr, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    if callee*.value == null {
+        return this.call_pointer(callee, recv, c, pos);
+    }
+    cv := callee*.value?;
+    if cv.intrinsic => sym: {
+        if recv != null {
+            return unsupported(pos);
+        }
+        return this.intrinsic(sym, c, pos);
+    }
+    if cv.arith => ar: {
+        if recv != null {
+            return unsupported(pos);
+        }
+        return this.call_arith(ar, c, pos);
+    }
+    if cv.extern_proc => sym: {
+        if recv != null {
+            return unsupported(pos);
+        }
+        return this.call_extern(sym, c, pos);
+    }
+    if cv.type_value => t: {
+        return fail_with(pos, try decls.call_type_text(this*.a, t));
+    }
+    def := cv.@"proc" orelse return fail_with(pos, try f"cannot call {try this.described(callee, settle(callee*.type_of))}".allocate(this*.a));
+    return this.call_proc(def, recv, c, pos);
+};
+
+// The member `name` of what a `using` names (only an arithmetic mode's
+// operations for now): null when it has none of that name.
+Checker.used_member := proc(this: *mut Self, v: Value, name: *str, pos: Pos) -> Result(CheckError, ?*Expr) {
+    if v == .module or v == .namespace {
+        sym := (try this*.d.ns_lookup(v, name))? orelse return null;
+        return try this.sym(sym, pos);
+    }
+    ar := v.arith orelse return unsupported(pos);
+    for g: in G.ARITH_MODES& {
+        if g*.name.eq(ar.mode) {
+            for op: in g*.items {
+                if op*.eq(name) {
+                    return try this.constant(pos, try this.types().get(.comptime), .{ .arith = .{ .type_of = ar.type_of, .mode = ar.mode, .op = op* } });
+                }
+            }
+        }
+    }
+    return null;
+};
+
+// `i32.wrapping.add(a, b)`: the operands are of the type (`shl`'s
+// amount a `u32`); `checked` gives an optional.
+Checker.call_arith := proc(this: *mut Self, ar: decls.Arith, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    op := ar.op? orelse return unsupported(pos);
+    t := ar.type_of;
+    n: usize = 1 if op.eq("neg"&) else 2;
+    if c*.args.len != n {
+        return unsupported(pos);
+    }
+    args := try this*.a.alloc(*Expr, n);
+    for arg: in c*.args, k: usize in 0.. {
+        pt := t;
+        if k == 1 and op.eq("shl"&) {
+            pt = (try ty.builtin("u32"&))?;
+        }
+        args[k]* = try this.convert(try this.expr(arg*, pt), pt, arg*.pos);
+    }
+    rt := t;
+    if ar.mode.eq("checked"&) {
+        rt = try ty.get(.{ .opt = t });
+    }
+    call := try this*.a.create(T.Call);
+    call* = T.Call{ .callee = .{ .arith = .{ .mode = ar.mode, .op = op } }, .args = args };
+    return this.make(Expr{ .pos = pos, .type_of = rt, .kind = .{ .call = call } });
+};
+
+Checker.call_proc := proc(this: *mut Self, def: *mut ProcDef, recv: ?*Expr, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    if recv == null and def*.name.eq("require"&) and c*.args.len >= 1 and decls.scope_module(def*.scope) == try this*.d*.program.builtin_module() {
+        // a guard: checked where its procedure is instantiated; one that
+        // holds does nothing
+        if !(try this*.d.guard_holds(c, pos, this.scope())) {
+            if !this*.type_functions&.contains(this*.def) {
+                this*.d*.guard = null;
+            }
+            return decls.elsewhere(pos);         // the error is given at the type function's call
+        }
+        return this.make(Expr{ .pos = pos, .type_of = this.types()*.void_type, .kind = .constant, .value = .void });
+    }
+    if recv == null and runs_at_compile_time(def) {
+        return this.call_type_function(def, c, pos);
+    }
+    off: usize = 1 if recv != null else 0;
+    if def*.lit*.variadic and def*.lit*.callconv == null {
+        return not_variadic(def);
+    }
+    if c*.args.len + off > def*.lit*.params.len {
+        return fail_with(pos, try f"too many arguments to '{def*.name}' (expected {def*.lit*.params.len}, found {c*.args.len + off})".allocate(this*.a));
+    }
+    if (try this.generic_mask(def))? => mask: {
+        if recv != null and mask[0]* {
+            return fail_with(pos, "a receiver cannot be a compile-time parameter"&);
+        }
+        def = try this.instantiate(def, mask, off, c, pos);
+        try this.closure_args(def, c, pos);
+    }
+    if this*.homes&.get(def)? => home: and !this.reaches(def, home) {
+        return fail_with(pos, try f"'{def*.name}' uses local variables of a procedure, so it can only be called there or in the procedures it is passed to".allocate(this*.a));
+    }
+    sig := try this.signature(def);
+    args := try this*.a.alloc(*Expr, sig.params.len);
+    for pt: in sig.params, j: usize in 0.. {
+        li := sig.index[j]*;
+        if li < off {
+            // the receiver, passed as it is: an address or a dereference is written out
+            r := recv?;
+            rt := settle(r*.type_of);
+            method := def*.name;                 // `List(T).len` is called as `x&.len()`
+            if method.last_index_of_scalar('.')? => dot: {
+                method = method[dot + 1..];
+            }
+            if rt*.kind.ptr => p: and !(p.elem*.kind == .unsized) {
+                deref := p.elem == pt*;
+                if p.elem*.kind.ptr => q: {
+                    deref = deref or q.elem == pt*;
+                }
+                if deref and settle(pt*)*.kind.ptr => _ and p.elem == pt* {
+                    // `p&.take()` with `p: *mut S` and `take(this: *mut Self)`
+                    hint := try f"dereference it: `x*.{method}(...)`".allocate(this*.a);
+                    if r*.kind.address => inner: {
+                        held := "x"&;
+                        if inner*.kind.local => l: {
+                            held = l*.name;
+                        }
+                        hint = try f"drop the `&`: `{held}.{method}(...)`".allocate(this*.a);
+                    }
+                    return fail_with(pos, try f"'{def*.name}' takes a '{settle(pt*).name()}', and this receiver is a pointer to one ('{rt.name()}')".allocate(this*.a), try this.note1(hint));
+                }
+                if deref {
+                    return fail_with(pos, try f"'{def*.name}' takes its receiver by value; dereference the pointer: `x*.{method}(...)`".allocate(this*.a));
+                }
+            }
+            if pt**.kind.ptr => p: {
+                if p.elem == rt {
+                    mutable := "mutable "& if p.is_mut else ""&;
+                    how := "x mut&"& if p.is_mut else "x&"&;
+                    return fail_with(pos, try f"'{def*.name}' takes a {mutable}pointer receiver; call it as `{how}.{method}(...)`".allocate(this*.a));
+                }
+            }
+            if !try this.converts(r, pt*, pos) {
+                // a declaration attached to the type whose first parameter isn't the receiver (`Point.new`)
+                base := rt;
+                while base*.kind.ptr => p: and !(p.elem*.kind == .unsized) {
+                    base = settle(p.elem);
+                }
+                return fail_with(pos, try f"'{def*.name}' can't be called on a '{rt.name()}': its first parameter is a '{settle(pt*).name()}'".allocate(this*.a), try this.note1(try f"call it on the type: `{base.name()}.{def*.name}(...)`".allocate(this*.a)));
+            }
+            args[j]* = try this.convert(r, pt*, pos);
+        } else if li - off < c*.args.len {
+            arg := c*.args[li - off]*;
+            args[j]* = try this.convert(try this.expr(arg, pt*), pt*, arg.pos);
+        } else {
+            // left out: the default, checked where the procedure is
+            // declared (`builtin.caller_location()` gives the call's)
+            dn := def*.lit*.params[li]*.default? orelse return fail_with(pos, try f"missing argument '{def*.lit*.params[li]*.name? orelse "_"&}' in call to '{def*.name}'".allocate(this*.a));
+            site := try this.location(pos);
+            saved := try this.enter(def*.scope, def*.lit);
+            this*.call_site = site;
+            result := this.expr(dn, pt*);
+            this.leave(saved);
+            args[j]* = try this.convert(try result, pt*, pos);
+        }
+    }
+    if recv != null {
+        try this.moved_container(def, sig, c, pos);
+    }
+    for j: usize in 0..sig.params.len {
+        if undefines_param(def, sig.index[j]*) {
+            if args[j]**.kind.address => ad: and ad*.kind.local => l: {
+                try this.make_undefined(l, args[j]**.pos);
+            }
+        }
+        if releases_param(def, sig.index[j]*) {
+            // `a.free(s)`: `s` points to freed memory from here on
+            arg := args[j]*;
+            while arg*.kind.convert => cv: {
+                arg = cv.value;
+            }
+            if arg*.kind.local => l: {
+                try this.make_undefined(l, arg*.pos, def*.name);
+            }
+        }
+    }
+    try this.thread_call(def, sig, args, c, pos);
+    call := try this*.a.create(T.Call);
+    call* = T.Call{ .callee = .{ .@"proc" = def }, .args = args };
+    made := try this.make(Expr{ .pos = pos, .type_of = sig.ret, .kind = .{ .call = call }, .value = try this.inline_value(def) });
+    if (try this.pointer_sources(def, sig))? => sources: {
+        // `id(x&)` returns `x`'s address
+        given: List(*Expr) = .{ };
+        for j: usize in 0..sig.params.len {
+            for k: in sources {
+                if k* == sig.index[j]* {
+                    try given mut&.append(this*.a, args[j]*);
+                }
+            }
+        }
+        if given.elems.len > 0 {
+            try this*.returns_from mut&.put(this*.a, made, .{ .name = def*.name, .given = given.elems });
+        }
+    }
+    return made;
+};
+
+// Whether a primitive type's name means the universe's type here: no
+// scope declares it (`i32 := import("m.nox").i32` brings methods) and
+// no `using` brings one.
+Checker.plain_primitive := proc(this: *mut Self, name: *str) -> bool {
+    // (a `using` that brings no `u32` of its own leaves it plain: `using std.prelude;`)
+    switch this*.d.lookup(name, this.scope(), Pos{ .line = 0, .col = 0 }) {
+        .ok => found: do { return found == .value }
+        .err do { return false }
+    }
+};
+
+// Whether a procedure literal names a local variable of the procedure
+// around it (one it doesn't declare itself).
+Checker.uses_locals := proc(this: *mut Self, lit: *A.ProcLit) -> Result(AllocError, bool) {
+    own: List(*str) = .{ };
+    found := false;
+    for p: in lit*.params {
+        if p*.name? => name: {
+            try own mut&.append(this*.a, name);
+        }
+    }
+    body := lit*.body? orelse return false;
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        if n.kind.decl => d: and d*.target.kind.name => t: {
+            try own mut&.append(this*.a, t.name);
+        }
+        if n.kind.name => nm: and !has_name(own.elems, nm.name) {
+            if this.frame_lookup(nm.name)? => b: and b.local => _ {
+                found = true;
+            }
+        }
+        return true;
+    });
+    return found;
+};
+
+// `name` and the captures its value flows into (`if r.ok => t:`,
+// `switch r { .ok => t: ... }`), in a procedure's body.
+flow_names := proc(a: Allocator, body: *A.Block, name: *str) -> Result(AllocError, *[]*str) {
+    names: List(*str) = .{ };
+    try names mut&.append(a, name);
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        if n.kind.bind => b: and has_name(names.elems, root_name(b*.value)) {
+            if capture_name(b*.capture)? => c: {
+                try names mut&.append(a, c);
+            }
+        }
+        if n.kind.@"switch" => sw: and has_name(names.elems, root_name(sw*.subject)) {
+            for arm: in sw*.arms {
+                if arm*.capture? => c: and capture_name(c)? => cn: {
+                    try names mut&.append(a, cn);
+                }
+            }
+        }
+        return true;
+    });
+    return names.elems;
+};
+
+// The variable an expression starts from (`x` of `x.f?*`).
+root_name := proc(n: Node) -> ?*str {
+    x := n;
+    while true {
+        switch x.kind {
+            .member => m: do { x = m*.target }
+            .unwrap => u: do { x = u*.target }
+            .deref => d: do { x = d*.target }
+            .addr_of => d: do { x = d*.target }
+            .index => i: do { x = i*.target }
+            .name => nm: do { return nm.name }
+            else { return null }
+        }
+    }
+    return null;
+};
+
+capture_name := proc(c: Node) -> ?*str {
+    x := c;
+    if c.kind.decl => d: {
+        x = d*.target;
+    }
+    n := x.kind.name orelse return null;
+    if n.name.eq("_"&) {
+        return null;
+    }
+    return n.name;
+};
+
+// A thread given the address of a local must be joined in the procedure
+// that started it: the local is gone once it returns (stage 0:
+// check_thread_call).
+Checker.thread_call := proc(this: *mut Self, def: *ProcDef, sig: Sig, args: *[]*Expr, c: *A.Call, pos: Pos) -> Result(CheckError) {
+    if this*.quiet or this*.compile_time or this*.def*.lit*.body == null {
+        return .ok;
+    }
+    m := decls.scope_module(def*.scope)? orelse return .ok;
+    if !modules.path_ends_with(m*.path, "std/thread.nox"&) {
+        return .ok;
+    }
+    a := this*.a;
+    name := def*.name;
+    if name.ends_with("join"&) or name.ends_with("detach"&) {
+        member := c*.func.kind.member orelse return .ok;
+        t := member*.target.kind.name orelse return .ok;
+        if name.ends_with("join"&) {
+            for h: in this*.handoffs.elems {
+                if !has_name(h*.names, t.name) {
+                    continue;
+                }
+                if this*.flow.in_defer and this*.defer_frame? => frame: {
+                    try frame*.releases mut&.append(a, h*.local);       // when the block ends
+                } else {
+                    this.release(h*.local);
+                }
+            }
+        }
+        for j: in this*.joins.elems, k: usize in 0.. {
+            if has_name(j*.names, t.name) {
+                local := j*.local;
+                _ = this*.joins mut&.remove(k);
+                if name.ends_with("detach"&) {
+                    return fail_with(pos, try f"detaches the thread '{t.name}', which uses the address of '{local}'".allocate(a), try this.note1(try f"'{local}' is gone once '{this*.def*.name}' returns, and a detached thread may still be running then: join it instead".allocate(a)));
+                }
+                return .ok;
+            }
+        }
+        return .ok;
+    }
+    if !name.ends_with("spawn"&) or c*.args.len < 3 or !(c*.args[2]*.kind.tuple_lit => _) {
+        return .ok;
+    }
+    // the tuple of arguments, as checked
+    tuple: ?*Expr = null;
+    for j: usize in 0..sig.params.len {
+        if sig.index[j]* == 2 {
+            tuple = args[j]*;
+        }
+    }
+    x := tuple? orelse return .ok;
+    while x*.kind.convert => cv: {
+        x = cv.value;
+    }
+    items := x*.kind.literal orelse return .ok;
+    held: ?*mut Local = null;
+    for item: in items {
+        if held == null {
+            held = try this.local_address(item*.value);
+        }
+    }
+    local := held? orelse return .ok;
+    s := this*.stmt_now? orelse return .ok;
+    target: ?Node = null;
+    value: ?Node = null;
+    switch s.kind {
+        .decl => d: do {
+            target = d*.target;
+            value = d*.value;
+        }
+        .assign => asg: do {
+            if asg*.op.eq("="&) {
+                target = asg*.target;
+                value = asg*.value;
+            }
+        }
+        else { }
+    }
+    dropped := s.kind == .expr_stmt;
+    if target? => tn: and tn.kind.name => n: {
+        dropped = dropped or n.name.eq("_"&);
+        if !n.name.eq("_"&) {
+            body := this*.def*.lit*.body? orelse return .ok;
+            names := try flow_names(a, body, n.name);
+            try this*.joins mut&.append(a, Join{ .thread = n.name, .local = local*.name, .at = pos, .names = names });
+            if value? => v: and v.kind.@"try" => tr: and tr*.value.kind.call => vc: and vc == c {
+                try this.hand_off(items, n.name, names, pos);
+            }
+        }
+    }
+    if dropped {
+        return fail_with(pos, try f"starts a thread that uses the address of '{local*.name}' and drops it".allocate(a), try this.note1(try f"keep the thread (`t := try Thread.spawn(...)`) and call `t.join()` before '{this*.def*.name}' returns: '{local*.name}' is gone then".allocate(a)));
+    }
+    return .ok;
+};
+
+// `t := try Thread.spawn(a, f, (x mut&, ...))`: `x` is the thread's until
+// `t.join()`; reading, writing or handing it out before then races with
+// the thread. Locals holding a lock or an atomic are exempt: sharing them
+// is what they are for.
+Checker.hand_off := proc(this: *mut Self, items: *[]T.Item, thread: *str, names: *[]*str, pos: Pos) -> Result(CheckError) {
+    a := this*.a;
+    for item: in items {
+        it := settle(item*.value*.type_of);
+        p := it*.kind.ptr orelse continue;
+        if !p.is_mut {
+            continue;
+        }
+        l := (try this.local_address(item*.value))? orelse continue;
+        if try this.holds_sync(l*.type_of, 0) {
+            continue;
+        }
+        at := try this.location(pos);
+        text := try f"'{l*.name}' belongs to the thread '{thread}' until `{thread}.join()`".allocate(a);
+        note := try f"'{l*.name}' was handed to '{thread}' as `*mut` at {at}: using it before the join races with the thread (share it through a `Mutex` or an `atomic.Value` to use it meanwhile)".allocate(a);
+        try this.set_stale(.{ .local = l, .text = text, .notes = try this.note1(note), .handed = true });
+        try this*.handoffs mut&.append(a, .{ .names = names, .local = l });
+    }
+    return .ok;
+};
+
+// Whether a value of type `t` holds a lock or an atomic of std
+// (`thread.Mutex`, `thread.Condition`, `atomic.SpinLock`,
+// `atomic.Value(T)`), in itself or in its fields or elements.
+Checker.holds_sync := proc(this: *mut Self, t: Type, depth: u32) -> Result(CheckError, bool) {
+    s := settle(t);
+    if depth > 16 {
+        return false;
+    }
+    switch s*.kind {
+        .@"struct" => st: do {
+            if this*.d*.lazy&.get(s)? => lazy: and decls.scope_module(lazy*.scope)? => m: {
+                if modules.path_ends_with(m*.path, "std/atomic.nox"&) {
+                    return true;
+                }
+                if modules.path_ends_with(m*.path, "std/thread.nox"&) and (st*.name.eq("Mutex"&) or st*.name.eq("Condition"&)) {
+                    return true;
+                }
+            }
+            try this*.d.complete(s);
+            for f: in st*.fields {
+                if try this.holds_sync(f*.type_of, depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .array => ar: do { return this.holds_sync(ar.elem, depth + 1) }
+        .tuple => elems: do {
+            for e: in elems {
+                if try this.holds_sync(e*, depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        else { return false }
+    }
+};
+
+// `Matrix(f64, 3)` in a body: the arguments are known at compile time and
+// the call runs there, giving a type.
+Checker.call_type_function := proc(this: *mut Self, def: *mut ProcDef, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    args := try this*.a.alloc(Value, c*.args.len);
+    for arg: in c*.args, k: usize in 0.. {
+        e := try this.expr(arg*, null);
+        if e*.value == null and !this*.compile_time and decls.is_proc_type(def*.lit*.ret?) {
+            // `pick(b)` returning a `proc(...)`: only the compiler can run it
+            rt := try this*.d.eval_type(def*.lit*.ret?, def*.scope);
+            return fail_with(pos, try f"'{def*.name}' returns '{rt.name()}', which only exists at compile time, so its arguments must be known at compile time".allocate(this*.a));
+        }
+        ev := e*.value? orelse return unsupported(arg*.pos);
+        switch ev {
+            .float, .str, .@"null" do { return unsupported(arg*.pos) }
+            else { args[k]* = ev }
+        }
+    }
+    return this.value(try this*.d.call_type_function(def, args, pos), pos);
+};
+
+// What a call of `proc.inline() -> T { return e; }` gives when `e` is
+// known at compile time (stage 0 folds it: `if unchecked() { ... }`).
+Checker.inline_value := proc(this: *mut Self, def: *mut ProcDef) -> Result(CheckError, ?Value) {
+    lit := def*.lit;
+    if !lit*.inline or lit*.params.len != 0 {
+        return null;
+    }
+    body := lit*.body? orelse return null;
+    if body*.stmts.len != 1 {
+        return null;
+    }
+    ret := body*.stmts[0]*.kind.@"return" orelse return null;
+    value := ret*.value? orelse return null;
+    saved := try this.enter(def*.scope, lit);
+    defer this.leave(saved);
+    e := this.expr(value, null).ok orelse return null;
+    k := e*.value? orelse return null;
+    if k.bool => _ {
+        return k;
+    }
+    return null;
+};
+
+// Which parameters of a procedure are compile-time ones (`T: type`,
+// `n: compl usize`, a procedure): null when there are none. A parameter
+// whose type names an earlier one (`x: T`) is a run-time one.
+Checker.generic_mask := proc(this: *mut Self, def: *mut ProcDef) -> Result(CheckError, ?*[]bool) {
+    if this*.of_instance&.contains(def) {
+        return null;
+    }
+    if this*.masks&.get(def)? => known: {
+        return known;
+    }
+    lit := def*.lit;
+    mask := try this*.a.alloc(bool, lit*.params.len);
+    any := false;
+    for p: in lit*.params, k: usize in 0.. {
+        mask[k]* = false;
+        te := p*.type_expr? orelse continue;
+        if te.kind == .compl_type {
+            mask[k]* = true;
+        } else {
+            switch this*.d.eval_type(te, def*.scope) {
+                .ok => t: do { mask[k]* = comptime_only(t) }
+                .err => e: do {
+                    if e.alloc => failure: {
+                        return CheckError{ .alloc = failure };
+                    }
+                    // naming an earlier parameter: a procedure type is
+                    // still one known at compile time (`f: proc() -> T`)
+                    mask[k]* = te.kind == .proc_lit;
+                }
+            }
+        }
+        any = any or mask[k]*;
+    }
+    result: ?*[]bool = null;
+    if any {
+        result = mask;
+    }
+    try this*.masks mut&.put(this*.a, def, result);
+    return result;
+};
+
+// The instance of a generic procedure for the compile-time arguments of
+// a call (checked again here, as stage 0 does), made on first use.
+Checker.instantiate := proc(this: *mut Self, def: *mut ProcDef, mask: *[]bool, off: usize, c: *A.Call, pos: Pos) -> Result(CheckError, *mut ProcDef) {
+    lit := def*.lit;
+    a := this*.a;
+    // bound one by one: a procedure literal's type can name an earlier one
+    sc := try a.create(modules.Scope);
+    sc* = modules.Scope{ .parent = def*.scope, .kind = .ct, .module = def*.scope*.module, .self_type = def*.scope.get_self_type() };
+    values: List(Value) = .{ };
+    for p: in lit*.params, k: usize in 0.. {
+        if !mask[k]* {
+            continue;
+        }
+        if k < off or k - off >= c*.args.len {
+            return unsupported(pos);             // a compile-time default
+        }
+        arg := c*.args[k - off]*;
+        v: Value = undefined;
+        if arg.kind.proc_lit => pl: and pl*.body != null {
+            v = .{ .@"proc" = try this.closure(arg, pl, p, sc) };
+        } else {
+            e := try this.expr(arg, null);
+            if e*.value == null and e*.kind == .local and !comptime_only(settle(e*.type_of)) {
+                // a variable: known only when the program runs
+                return fail_with(arg.pos, try f"argument for '{p*.name? orelse "?"&}' must be known at compile time".allocate(a));
+            }
+            ev := e*.value? orelse return unsupported(e*.pos);
+            switch ev {
+                .module, .namespace, .float, .@"null" do { return unsupported(e*.pos) }
+                .enum_lit => name: do {
+                    // `.release` for an `order: compl Order`: that variant
+                    te := p*.type_expr? orelse return unsupported(e*.pos);
+                    inner := te.kind.compl_type orelse return unsupported(e*.pos);
+                    evaluated := this*.d.eval_type(inner*.elem? orelse return unsupported(e*.pos), sc);
+                    ut := try evaluated;
+                    u := ut*.kind.@"union" orelse return unsupported(e*.pos);
+                    try this*.d.resolve_members(ut);
+                    if !has_variant(u, name) {
+                        names: List(*str) = .{ };
+                        for var: in u*.variants {
+                            try names mut&.append(a, try f".{var*.name}".allocate(a));
+                        }
+                        return fail_with(e*.pos, try f"'{ut.name()}' has no variant '{name}'".allocate(a), try this.note1(try f"its variants: {try names.elems.join(a, ", "&)}".allocate(a)));
+                    }
+                    v = .{ .tag = .{ .type_of = ut, .name = name } };
+                }
+                else { v = ev }
+            }
+        }
+        try values mut&.append(a, v);
+        if p*.name? => name: {
+            sym := try this*.d*.program.define(sc, name, p*.pos, .bound);
+            try this*.d*.states mut&.put(a, sym, .{ .done = v });
+        }
+    }
+    if this.instance_made(def, values.elems)? => inst: {
+        try this.mark_runs(inst);
+        return inst*.def;
+    }
+    // its guards (`require(T.is.integer())` first in the body), with these arguments
+    if lit*.body? => body: {
+        for st: in body*.stmts {
+            if !decls.is_guard(st*) {
+                continue;
+            }
+            es := st*.kind.expr_stmt;
+            if !(try this*.d.guard_holds(es*.expr.kind.call, es*.expr.pos, sc)) {
+                names: List(*str) = .{ };
+                for p: in lit*.params, k: usize in 0.. {
+                    if mask[k]* {
+                        try names mut&.append(a, p*.name? orelse "_"&);
+                    }
+                }
+                _ = try this*.d.guard_error(def*.name, names.elems, values.elems, pos, false);
+            }
+        }
+    }
+    copy := try a.create(ProcDef);
+    copy* = ProcDef{ .lit = lit, .scope = sc, .name = def*.name, .pos = def*.pos };
+    inst := try a.create(Instance);
+    inst* = Instance{ .generic = def, .args = values.elems, .def = copy, .ct = mask };
+    try this.add_instance(inst);
+    try this*.of_instance mut&.put(a, copy, inst);
+    try this.mark_runs(inst);
+    return copy;
+};
+
+// The instance of generic procedure `def` already made for these
+// compile-time arguments, if there is one.
+Checker.instance_made := proc(this: *Self, def: *mut ProcDef, values: *[]Value) -> ?*mut Instance {
+    made := this*.instances_of&.get(def)? orelse return null;
+    for inst: in made*.elems {
+        if decls.same_values(inst**.args, values) {
+            return inst*;
+        }
+    }
+    return null;
+};
+
+Checker.add_instance := proc(this: *mut Self, inst: *mut Instance) -> Result(AllocError) {
+    a := this*.a;
+    try this*.instances mut&.append(a, inst);
+    if this*.instances_of&.get(inst*.generic)? => made: {
+        return made.append(a, inst);
+    }
+    made := try a.create(List(*mut Instance));
+    made* = .{ };
+    try made.append(a, inst);
+    try this*.instances_of mut&.put(a, inst*.generic, made);
+    return .ok;
+};
+
+// The instance of a generic procedure for compile-time arguments already
+// known (the code generator's `format.write(T, ...)`), made once.
+Checker.instance_for := proc(this: *mut Self, def: *mut ProcDef, values: *[]Value, pos: Pos) -> Result(CheckError, *mut ProcDef) {
+    mask := (try this.generic_mask(def))? orelse return def;
+    if this.instance_made(def, values)? => inst: {
+        try this.mark_runs(inst);
+        return inst*.def;
+    }
+    lit := def*.lit;
+    a := this*.a;
+    sc := try a.create(modules.Scope);
+    sc* = modules.Scope{ .parent = def*.scope, .kind = .ct, .module = def*.scope*.module, .self_type = def*.scope.get_self_type() };
+    k: usize = 0;
+    for p: in lit*.params, i: usize in 0.. {
+        if !mask[i]* {
+            continue;
+        }
+        if k >= values.len {
+            return unsupported(pos);
+        }
+        if p*.name? => name: {
+            sym := try this*.d*.program.define(sc, name, p*.pos, .bound);
+            try this*.d*.states mut&.put(a, sym, .{ .done = values[k]* });
+        }
+        k += 1;
+    }
+    copy := try a.create(ProcDef);
+    copy* = ProcDef{ .lit = lit, .scope = sc, .name = def*.name, .pos = def*.pos };
+    inst := try a.create(Instance);
+    inst* = Instance{ .generic = def, .args = values, .def = copy, .ct = mask };
+    try this.add_instance(inst);
+    try this*.of_instance mut&.put(a, copy, inst);
+    try this.mark_runs(inst);
+    return copy;
+};
+
+// A procedure literal given for a compile-time parameter
+// (`proc(p:) -> { ... }`): its parameter and return types, when left
+// out, are the parameter's (evaluated in `sc`, the instance's scope so
+// far); for a `compl` parameter, its own.
+Checker.closure := proc(this: *mut Self, n: Node, lit: *A.ProcLit, p: *A.Param, sc: *mut modules.Scope) -> Result(CheckError, *mut ProcDef) {
+    te := p*.type_expr? orelse return unsupported(n.pos);
+    if te.kind == .compl_type {
+        return this.local_proc("proc"&, lit, n.pos);
+    }
+    evaluated := this*.d.eval_type(te, sc);
+    want := (try evaluated)*.kind.@"proc" orelse return unsupported(n.pos);
+    return this.typed_closure(n, lit, want);
+};
+
+// A procedure literal where a procedure type is expected: the types it
+// leaves out are that type's.
+Checker.typed_closure := proc(this: *mut Self, n: Node, lit: *A.ProcLit, want: types.Proc) -> Result(CheckError, *mut ProcDef) {
+    if lit*.callconv != null or lit*.variadic or want.callconv != null {
+        return unsupported(n.pos);
+    }
+    if lit*.params.len != want.params.len {
+        return fail_with(n.pos, try f"procedure takes {lit*.params.len} parameters, expected {want.params.len}".allocate(this*.a));
+    }
+    params := try this*.a.alloc(Type, lit*.params.len);
+    for q: in lit*.params, k: usize in 0.. {
+        params[k]* = want.params[k]*;
+        if q*.type_expr? => qt: {
+            if (try this*.d.eval_type(qt, this.scope())) != want.params[k]* {
+                return unsupported(qt.pos);
+            }
+        }
+    }
+    ret := this.types()*.void_type;
+    if lit*.ret? => r: {
+        ret = try this*.d.eval_type(r, this.scope());
+        if ret != want.ret {
+            return unsupported(r.pos);
+        }
+    } else if lit*.ret_inferred {
+        ret = want.ret;
+    } else if want.ret*.kind != .void {
+        return unsupported(n.pos);
+    }
+    return this.in_place(lit, "proc"&, params, ret, n.pos);
+};
+
+// `name := proc(...) -> T { ... }` in a body: its types are written out.
+Checker.local_proc := proc(this: *mut Self, name: *str, lit: *A.ProcLit, pos: Pos) -> Result(CheckError, *mut ProcDef) {
+    if lit*.body != null {
+        for q: in lit*.params {
+            if q*.type_expr == null {
+                return fail_with(pos, "cannot infer the parameter types of this procedure"&);
+            }
+        }
+        if lit*.ret_inferred {
+            return fail_with(pos, try f"cannot infer the return type of '{name}'; write it after '->'".allocate(this*.a));
+        }
+    }
+    if lit*.variadic or lit*.body == null {
+        return unsupported(pos);
+    }
+    callconv := try this*.d.callconv(lit*.callconv, this.scope());     // `proc.callconv(.winapi)(...)`
+    params := try this*.a.alloc(Type, lit*.params.len);
+    for q: in lit*.params, k: usize in 0.. {
+        qt := q*.type_expr? orelse return unsupported(q*.pos);
+        if q*.default != null or qt.kind == .compl_type {
+            return unsupported(q*.pos);
+        }
+        t := try this*.d.eval_type(qt, this.scope());
+        if comptime_only(t) {
+            return unsupported(qt.pos);          // a generic one
+        }
+        params[k]* = t;
+    }
+    ret := this.types()*.void_type;
+    if lit*.ret? => r: {
+        ret = try this*.d.eval_type(r, this.scope());
+    }
+    return this.in_place(lit, name, params, ret, pos, callconv);
+};
+
+// The procedure a literal makes, its body checked here, where the locals
+// it uses are, and kept in `closures`; calls of it go through its
+// signature like any other.
+Checker.in_place := proc(this: *mut Self, lit: *A.ProcLit, name: *str, params: *[]Type, ret: Type, pos: Pos, callconv: ?*str = null) -> Result(CheckError, *mut ProcDef) {
+    a := this*.a;
+    index := try a.alloc(usize, params.len);
+    for k: usize in 0..params.len {
+        index[k]* = k;
+    }
+    def := try a.create(ProcDef);
+    def* = ProcDef{ .lit = lit, .scope = this.scope(), .name = name, .pos = pos };
+    try this*.sigs mut&.put(a, def, Sig{ .params = params, .index = index, .ret = ret, .callconv = callconv });
+    if try this.uses_locals(lit) {
+        try this*.homes mut&.put(a, def, this.fn_now());
+    }
+    frame := try this.push();
+    locals := try a.alloc(*mut Local, params.len);
+    for q: in lit*.params, k: usize in 0.. {
+        local := try a.create(Local);
+        local* = Local{ .name = q*.name? orelse "_"&, .pos = q*.pos, .type_of = params[k]*, .is_mut = true, .is_param = true };
+        locals[k]* = local;
+        if q*.name? => name: {
+            try frame*.names mut&.put(a, name, .{ .local = local });
+        }
+    }
+    saved_ret := this*.ret;
+    this*.ret = ret;
+    saved_inside := this*.inside;
+    this*.inside = def;
+    // its own flow: it may run any number of times, later
+    body := lit*.body?;
+    saved_flow := this*.flow;
+    this*.flow = .{ .assigned = try assigned_names(a, body), .changed = try changed_names(a, body) };
+    stmts := this.block(body*.stmts);
+    this*.flow = saved_flow;
+    this*.inside = saved_inside;
+    this*.ret = saved_ret;
+    this.pop();
+    try this*.closures mut&.put(a, def, T.Body{ .params = locals, .stmts = try stmts });
+    return def;
+};
+
+// The procedure whose body is being checked: one written in a body
+// (`inside`), or the one `def` names.
+Checker.fn_now := proc(this: *Self) -> *mut ProcDef {
+    return this*.inside? orelse this*.def;
+};
+
+// Whether `def`, which uses the locals of `home`, can be called here:
+// in `home`, or in an instance it was given to.
+Checker.reaches := proc(this: *mut Self, def: *mut ProcDef, home: *mut ProcDef) -> bool {
+    now := this.fn_now();
+    if now == home {
+        return true;
+    }
+    if this*.of_instance&.get(now)? => inst: {
+        for v: in inst*.args {
+            if v*.@"proc" => given: and given == def {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+Checker.mark_runs := proc(this: *mut Self, inst: *mut Instance) -> Result(AllocError) {
+    if this*.quiet or inst*.runs {
+        return .ok;
+    }
+    inst*.runs = true;
+    try this*.to_check mut&.append(this*.a, inst);
+    return .ok;
+};
+
+// ------------------------------------------------------------ externs and C headers
+
+// Notes an `extern` procedure written by hand (not one a C header
+// declares), for `check_externs`.
+Checker.note_extern := proc(this: *mut Self, sym: *mut modules.Sym) -> Result(AllocError) {
+    if sym*.scope*.module? => m: and m*.header != null {
+        return .ok;
+    }
+    if this*.externs_seen&.get(sym) != null {
+        return .ok;
+    }
+    try this*.externs_seen mut&.put(this*.a, sym, true);
+    try this*.externs_met mut&.append(this*.a, sym);
+    return .ok;
+};
+
+// An `extern` procedure written by hand must agree with the declaration
+// of a C header the program imports, when one declares it too, wherever
+// C's calling convention can tell them apart: the number of parameters,
+// `..`, and for each parameter and the result, its kind (integer, float,
+// pointer or aggregate), its size and how many pointers deep it is. A
+// call through a declaration that disagrees is undefined behaviour. Each
+// disagreement is kept as an error at the hand-written declaration.
+Checker.check_externs := proc(this: *mut Self) -> Result(CheckError) {
+    a := this*.a;
+    for sym: in this*.externs_met.elems {
+        for m: in this*.d*.program*.modules.elems {
+            if m**.header == null {
+                continue;
+            }
+            theirs := m**.scope*.syms&.get(sym**.name)? orelse continue;
+            problem := (try this.extern_disagreement(sym*, theirs, m**.path))? orelse continue;
+            file: ?*str = null;
+            if sym**.scope*.module? => home: {
+                file = home*.path;
+            }
+            text := try f"'{sym**.name}' doesn't match its declaration in {m**.path}".allocate(a);
+            try this*.errors mut&.append(a, .{ .problem = .{ .text = text }, .pos = sym**.pos, .file = file, .notes = try this.note1(problem) });
+            break;
+        }
+    }
+    return .ok;
+};
+
+// How `mine` (written by hand) and `theirs` (from the header `where`)
+// differ for C, or null when they agree (or `theirs` isn't a procedure).
+Checker.extern_disagreement := proc(this: *mut Self, mine: *mut modules.Sym, theirs: *mut modules.Sym, where: *str) -> Result(CheckError, ?*str) {
+    a := this*.a;
+    md := mine*.kind.lazy orelse return null;
+    td := theirs*.kind.lazy orelse return null;
+    if !td*.is_extern {
+        return null;
+    }
+    mte := md*.type_expr? orelse return null;
+    tte := td*.type_expr? orelse return null;
+    mt := this*.d.eval_type(mte, mine*.scope).ok orelse return null;
+    tt := this*.d.eval_type(tte, theirs*.scope).ok orelse return null;
+    mp := mt*.kind.@"proc" orelse return null;
+    tp := tt*.kind.@"proc" orelse return null;
+    if mp.variadic != tp.variadic {
+        if mp.variadic {
+            return try f"it takes `..` here, not in {where}".allocate(a);
+        }
+        return try f"it takes `..` in {where}: a variadic C function must be declared with `..`".allocate(a);
+    }
+    if mp.params.len != tp.params.len {
+        return try f"{mp.params.len} parameters here, {tp.params.len} in {where}".allocate(a);
+    }
+    for p: in mp.params, k: usize in 0.. {
+        if (try this.abi_difference(p*, tp.params[k]*, where, mine*.pos))? => d: {
+            return try f"parameter {k + 1}: {d}".allocate(a);
+        }
+    }
+    if abi_kind(mp.ret).eq("void"&) {
+        return null;                     // the result ignored
+    }
+    if (try this.abi_difference(mp.ret, tp.ret, where, mine*.pos))? => d: {
+        return try f"the result: {d}".allocate(a);
+    }
+    return null;
+};
+
+// How C would tell `mine` from `theirs` apart, as a parameter or result.
+Checker.abi_difference := proc(this: *mut Self, mine: Type, theirs: Type, where: *str, pos: Pos) -> Result(CheckError, ?*str) {
+    a := this*.a;
+    mk := abi_kind(mine);
+    tk := abi_kind(theirs);
+    if !mk.eq(tk) {
+        return try f"'{settle(mine).name()}' is {mk} here, '{settle(theirs).name()}' {tk} in {where}".allocate(a);
+    }
+    if mk.eq("void"&) {
+        return null;
+    }
+    ms := this.layout(mine, pos)? orelse return null;
+    ts := this.layout(theirs, pos)? orelse return null;
+    if ms.size != ts.size {
+        return try f"'{settle(mine).name()}' is {ms.size} bytes here, '{settle(theirs).name()}' {ts.size} bytes in {where}".allocate(a);
+    }
+    md := pointer_depth(mine, 0);
+    td := pointer_depth(theirs, 0);
+    if md != td {
+        return try f"'{settle(mine).name()}' is {md} pointers deep here, '{settle(theirs).name()}' {td} in {where}".allocate(a);
+    }
+    return null;
+};
+
+// What C's calling convention sees of a type.
+abi_kind := proc(t: Type) -> *str {
+    s := settle(t);
+    switch s*.kind {
+        .int, .bool do { return "an integer"& }
+        .float do { return "a float"& }
+        .ptr, .many_ptr, .@"proc", .ended do { return "a pointer"& }
+        .niched => n: do { return abi_kind(n.inner) }       // its number
+        .opt => inner: do {
+            if abi_kind(inner).eq("a pointer"&) {
+                return "a pointer"&;
+            }
+            return "an aggregate"&;
+        }
+        .void, .never do { return "void"& }
+        .@"union" => u: do {
+            for v: in u*.variants {
+                if v*.payload != null {
+                    return "an aggregate"&;
+                }
+            }
+            return "an aggregate"& if u*.raw else "an integer"&;
+        }
+        else { return "an aggregate"& }
+    }
+};
+
+// How many pointers deep a type is (`**u8`: 2), up to 4.
+pointer_depth := proc(t: Type, depth: u32) -> u32 {
+    if depth >= 4 {
+        return depth;
+    }
+    s := settle(t);
+    switch s*.kind {
+        .ptr => p: do { return pointer_depth(p.elem, depth + 1) }
+        .many_ptr => p: do { return pointer_depth(p.elem, depth + 1) }
+        .ended => e: do { return pointer_depth(e.elem, depth + 1) }
+        .opt => inner: do { return pointer_depth(inner, depth) }
+        .@"proc" do { return depth + 1 }
+        else { return depth }
+    }
+};
+
+// `Color.from(n)` of a `union.open(T)`: any value of its tag type `T`,
+// named or not (a named one known at compile time is that variant).
+Checker.union_from_tag := proc(this: *mut Self, t: Type, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    try this*.d.resolve_members(t);
+    u := t*.kind.@"union" orelse return unsupported(pos);
+    tt := u*.tag_type? orelse return unsupported(pos);
+    arg := try this.expr(c*.args[0]*, tt);
+    value := try this.convert(arg, tt, c*.args[0]*.pos);
+    known: ?Value = null;
+    if value*.value? => v: {
+        n: ?u64 = null;
+        if v.int => i: {
+            n = i.to(u64);
+        } else if v.typed_int => ti: {
+            n = ti.value.to(u64);
+        }
+        if n? => k: {
+            for var: in u*.variants {
+                if var*.tag == k {
+                    known = .{ .enum_lit = var*.name };
+                }
+            }
+        }
+    }
+    return this.make(Expr{ .pos = pos, .type_of = t, .kind = .{ .convert = .{ .how = .from_tag, .value = value, .at = pos } }, .value = known });
+};
+
+// Whether a type still has an untyped number's placeholder inside
+// (`*[]{integer}`).
+holds_flex := proc(t: Type) -> bool {
+    t = settle(t);
+    switch t*.kind {
+        .flex do { return true }
+        .array => arr: do { return holds_flex(arr.elem) }
+        .ptr => p: do { return holds_flex(p.elem) }
+        .many_ptr => p: do { return holds_flex(p.elem) }
+        .unsized => elem: do { return holds_flex(elem) }
+        else { return false }
+    }
+};
+
+// `v.shuffle([2, 0, 1])`: a vector of the items of `v` at these indices
+// (known at compile time; as many as wanted, repeats allowed), of the same
+// item type. An intrinsic call: `v`, then the indices as constants.
+Checker.vec_shuffle := proc(this: *mut Self, target: *Expr, v: types.Array, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    vt := settle(target*.type_of);
+    usage := try f"'{vt.name()}.shuffle' takes the indices known at compile time, as an array: `v.shuffle([2, 0, 1])`".allocate(this*.a);
+    if c*.args.len != 1 {
+        return fail_with(pos, usage);
+    }
+    lit := c*.args[0]*.kind.array_lit orelse return fail_with(c*.args[0]*.pos, usage);
+    if lit*.elems.len == 0 or lit*.elems.len > 256 {
+        return fail_with(c*.args[0]*.pos, "a shuffle gives 1 to 256 items"&);
+    }
+    ty := this.types();
+    args := try this*.a.alloc(*Expr, lit*.elems.len + 1);
+    args[0]* = target;
+    for item: in lit*.elems, k: usize in 1.. {
+        value := this*.d.eval_value(item*, this.scope()).ok orelse return fail_with(item*.pos, usage);
+        n := value.int orelse return fail_with(item*.pos, usage);
+        i := n.to(u64)? orelse return fail_with(item*.pos, try f"index {n&.fmt()} out of bounds for a vector of {v.len} items".allocate(this*.a));
+        if i >= v.len {
+            return fail_with(item*.pos, try f"index {i} out of bounds for a vector of {v.len} items".allocate(this*.a));
+        }
+        args[k]* = try this.constant(item*.pos, (try ty.builtin("usize"&))?, .{ .int = try BigInt.from(this*.a, i) });
+    }
+    out := try ty.get(.{ .vec = .{ .len = u64.from(lit*.elems.len), .elem = v.elem } });
+    call := try this*.a.create(T.Call);
+    call* = T.Call{ .callee = .{ .intrinsic = "shuffle"& }, .args = args };
+    return this.make(Expr{ .pos = pos, .type_of = out, .kind = .{ .call = call } });
+};
+
+// `builtin.stack_need(f&)` of procedure `def`: the bytes a call to it can
+// use at most, a constant. While the driver hasn't measured them yet
+// (the first compile), STACK_GUESS, and `def` asked for; then the answer,
+// or an error when it has none (Program.stack_known).
+Checker.stack_need_known := proc(this: *mut Self, def: *mut decls.ProcDef, ptr: Type, pos: Pos) -> Result(CheckError, *Expr) {
+    a := this*.a;
+    usize_type := (try this.types().builtin("usize"&))?;
+    m := decls.scope_module(def*.scope)? orelse return unsupported(pos);
+    key := try f"{m*.path}:{def*.pos.line}:{def*.pos.col}".allocate(a);
+    if this*.d*.program*.stack_known? => known: {
+        bytes := known.get(key)? orelse return fail_with(pos, try f"'stack_need': the stack '{def*.name}' can use has no limit that the compiler can tell".allocate(a), try this.note1("it calls itself (directly or not), grows its frame at run time, or calls through a pointer C gave it; `nox stack` shows which"&));
+        return this.constant(pos, usize_type, .{ .int = try BigInt.from(a, bytes) });
+    }
+    asked := false;
+    for k: in this*.d*.stack_asked.elems {
+        asked = asked or k*.key.eq(key);
+    }
+    if !asked {
+        try this*.d*.stack_asked mut&.append(a, .{ .def = def, .key = key, .ptr = ptr });
+    }
+    return this.constant(pos, usize_type, .{ .int = try BigInt.from(a, STACK_GUESS) });
+};
+
+// The answer before the measuring: not 0, so that `stack[0]` of a stack
+// of that length isn't an error in the compile that measures.
+STACK_GUESS: u64 = 4096;

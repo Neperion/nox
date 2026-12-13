@@ -1,0 +1,355 @@
+// Where a program's time goes: spans of work on each thread, counters
+// and marks, kept in memory set aside at the start (recording allocates
+// nothing and takes no lock), then written as a trace that Perfetto
+// (ui.perfetto.dev) and chrome://tracing open, or summed by name.
+//
+//   prof := try profile.Profiler.new(a, s, 1 << 16);
+//   defer prof mut&.drop(a);
+//   {
+//       span := prof mut&.begin("world.generate"&);
+//       defer span.end();
+//       ...
+//   }
+//   prof mut&.count("bricks"&, f64.from(n));
+//   try prof&.write_trace(w);        // a `*mut io.Writer`
+//   try prof&.write_summary(a, w);   // name, count, total, mean, max
+//
+// Names are `*str` that outlive the profiler (literals, `T.name&`), and
+// spans of one name are summed together. Times come from the stream's
+// monotonic clock, in nanoseconds. Work measured elsewhere (a GPU's
+// timestamp queries) goes on a track of its own: `t := prof mut&.track("gpu"&)`,
+// then `prof mut&.record(t, "shadows"&, start, duration)`.
+//
+// When the buffer is full, later events are dropped and counted
+// (`prof.dropped`): call `clear()` between captures (a frame, a second, a
+// key press) to keep only the latest. A profiler made with `off()`
+// records nothing and reads no clock.
+
+export { Profiler, Span, Event, EventKind, Track, Total }
+
+std := import("../std.nox");
+builtin := import("builtin");
+mem := import("mem.nox");
+atomic := import("atomic.nox");
+stream := import("stream.nox");
+sort := import("sort.nox");
+rw := import("io/reader_writer.nox");
+List := import("list.nox").List;
+
+Result := std.Result;
+Allocator := mem.Allocator;
+AllocError := mem.AllocError;
+Stream := stream.Stream;
+Writer := rw.Writer;
+WriteError := rw.WriteError;
+
+// A row of the trace: threads are tracks 1, 2, ... in the order they
+// first record; tracks made by `track()` come after `max_threads`.
+Track := u32;
+
+EventKind := union { span:, mark:, counter: };
+
+Event := struct {
+    name: *str,
+    kind: EventKind,
+    track: Track,
+    start: i64,           // ns, from the profiler's start
+    duration: i64,        // ns (spans)
+    value: f64,           // counters
+};
+
+// Thread tracks: at most this many threads get a row of their own (later
+// ones share the last).
+max_threads: u32 = 255;
+
+Profiler := struct {
+    s: Stream,
+    on: bool,
+    origin: i64,
+    events: *mut []Event,
+    used: atomic.Value(usize) = .{ .raw = 0 },
+    dropped: atomic.Value(usize) = .{ .raw = 0 },
+    threads: atomic.Value(u32) = .{ .raw = 0 },
+    // Names of tracks: threads named with `name_thread`, then `track()`'s.
+    names: [max_threads + 64]?*str = [null].repeat(max_threads + 64),
+    extra_tracks: u32 = 0,
+    // Which profiler this thread's track number belongs to.
+    serial: u64,
+};
+
+// Each profiler gets a serial, so a thread's track from an earlier
+// profiler isn't reused for a new one.
+static next_serial: atomic.Value(u64) = .{ .raw = 1 };
+static.thread thread_serial: u64 = 0;
+static.thread thread_track: u32 = 0;
+
+// A profiler with room for `capacity` events.
+Profiler.new := proc(a: Allocator, s: Stream, capacity: usize) -> Result(AllocError, Self) {
+    events := try a.alloc(Event, capacity);
+    return .{
+        .s = s,
+        .on = true,
+        .origin = s.now(.monotonic),
+        .events = events,
+        .serial = next_serial mut&.fetch_add(1, .relaxed),
+    };
+};
+
+// A profiler that records nothing, for builds or runs that don't profile.
+Profiler.off := proc() -> Self {
+    return .{
+        .s = Stream.blocking(),
+        .on = false,
+        .origin = 0,
+        .events = mem.empty(Event),
+        .serial = 0,
+    };
+};
+
+Profiler.drop := proc(this: *mut Self, a: Allocator) {
+    if this*.events.len > 0 {
+        a.free(this*.events);
+    }
+    this*.events = mem.empty(Event);
+    this*.on = false;
+};
+
+// Forgets every event recorded so far (not the tracks' names). Only
+// while no other thread records.
+Profiler.clear := proc(this: *mut Self) {
+    this*.used mut&.store(0, .relaxed);
+    this*.dropped mut&.store(0, .relaxed);
+};
+
+// Nanoseconds since the profiler started.
+Profiler.now := proc(this: *Self) -> i64 {
+    return this*.s.now(.monotonic) - this*.origin;
+};
+
+// The calling thread's track.
+Profiler.thread_track := proc(this: *mut Self) -> Track {
+    if thread_serial != this*.serial {
+        n := this*.threads mut&.fetch_add(1, .relaxed) + 1;
+        thread_track = n if n <= max_threads else max_threads;
+        thread_serial = this*.serial;
+    }
+    return thread_track;
+};
+
+// Names the calling thread's row in the trace ("main", "world", ...).
+Profiler.name_thread := proc(this: *mut Self, name: *str) {
+    if !this*.on {
+        return;
+    }
+    t := this.thread_track();
+    this*.names[t - 1] = name;
+};
+
+// A row of its own for work timed elsewhere (`record`); at most 64.
+Profiler.track := proc(this: *mut Self, name: *str) -> Track {
+    if this*.extra_tracks >= 64 {
+        return max_threads + 64;
+    }
+    this*.extra_tracks += 1;
+    t := max_threads + this*.extra_tracks;
+    this*.names[t - 1] = name;
+    return t;
+};
+
+Profiler.push := proc(this: *mut Self, e: Event) {
+    i := this*.used mut&.fetch_add(1, .relaxed);
+    if i >= this*.events.len {
+        _ = this*.used mut&.fetch_sub(1, .relaxed);
+        _ = this*.dropped mut&.fetch_add(1, .relaxed);
+        return;
+    }
+    this*.events[i]* = e;
+};
+
+// Work that started now and ends with `span.end()`.
+Profiler.begin := proc(this: *mut Self, name: *str) -> Span {
+    if !this*.on {
+        return .{ .prof = this, .name = name, .start = 0 };
+    }
+    return .{ .prof = this, .name = name, .start = this.now() };
+};
+
+// Work timed elsewhere: `start` and `duration` in ns, `start` on the
+// profiler's clock (`now()`).
+Profiler.record := proc(this: *mut Self, track: Track, name: *str, start: i64, duration: i64) {
+    if !this*.on {
+        return;
+    }
+    this.push(.{ .name = name, .kind = .span, .track = track, .start = start, .duration = duration, .value = 0.0 });
+};
+
+// A moment on the calling thread's row (a frame's start, a key press).
+Profiler.mark := proc(this: *mut Self, name: *str) {
+    if !this*.on {
+        return;
+    }
+    this.push(.{ .name = name, .kind = .mark, .track = this.thread_track(), .start = this.now(), .duration = 0, .value = 0.0 });
+};
+
+// A value over time, drawn as a graph of its own.
+Profiler.count := proc(this: *mut Self, name: *str, value: f64) {
+    if !this*.on {
+        return;
+    }
+    this.push(.{ .name = name, .kind = .counter, .track = 0, .start = this.now(), .duration = 0, .value = value });
+};
+
+// The events recorded so far, in the order they ended.
+Profiler.recorded := proc(this: *Self) -> *[]Event {
+    n := std.math.min(this*.used&.load(.acquire), this*.events.len);
+    return this*.events[0..n];
+};
+
+Span := struct {
+    prof: *mut Profiler,
+    name: *str,
+    start: i64,
+};
+
+Span.end := proc(self: Self) {
+    p := self.prof;
+    if !p*.on {
+        return;
+    }
+    end := p.now();
+    p.push(.{ .name = self.name, .kind = .span, .track = p.thread_track(), .start = self.start, .duration = end - self.start, .value = 0.0 });
+};
+
+// ---- output
+
+write_json_string := proc(w: *mut Writer, text: *str) -> Result(WriteError) {
+    try w.write_byte('"');
+    for b: in text* {
+        if b == '"' or b == '\\' {
+            try w.write_byte('\\');
+            try w.write_byte(b);
+        } else if b < 0x20 {
+            try w.print(f"\\u{b#04x}");
+        } else {
+            try w.write_byte(b);
+        }
+    }
+    try w.write_byte('"');
+    return .ok;
+};
+
+// Nanoseconds as the trace's microseconds, exactly.
+write_micros := proc(w: *mut Writer, ns: i64) -> Result(WriteError) {
+    if ns < 0 {
+        try w.write_byte('-');
+        return write_micros(w, -ns);
+    }
+    try w.print(f"{ns / 1000}.{ns % 1000#03}");
+    return .ok;
+};
+
+// The trace in Chrome's trace event format (JSON), which Perfetto,
+// chrome://tracing and Speedscope open.
+Profiler.write_trace := proc(this: *Self, w: *mut Writer) -> Result(WriteError) {
+    try w.write_all("{\"displayTimeUnit\":\"ns\",\"traceEvents\":[\n"&);
+    first := true;
+    for name: in this*.names&[..], i: in 0.. {
+        if name*? => n: {
+            try w.write_all("{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":1,\"tid\":"& if first else ",\n{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":1,\"tid\":"&);
+            first = false;
+            try w.print(f"{i + 1},\"args\":\{\"name\":");
+            try write_json_string(w, n);
+            try w.write_all("}}"&);
+        }
+    }
+    for e: in this.recorded() {
+        if !first {
+            try w.write_all(",\n"&);
+        }
+        first = false;
+        try w.write_all("{\"name\":"&);
+        try write_json_string(w, e*.name);
+        switch e*.kind {
+            .span do {
+                try w.print(f",\"ph\":\"X\",\"pid\":1,\"tid\":{e*.track},\"ts\":");
+                try write_micros(w, e*.start);
+                try w.write_all(",\"dur\":"&);
+                try write_micros(w, e*.duration);
+            }
+            .mark do {
+                try w.print(f",\"ph\":\"i\",\"s\":\"t\",\"pid\":1,\"tid\":{e*.track},\"ts\":");
+                try write_micros(w, e*.start);
+            }
+            .counter do {
+                try w.write_all(",\"ph\":\"C\",\"pid\":1,\"ts\":"&);
+                try write_micros(w, e*.start);
+                try w.write_all(",\"args\":{\"value\":"&);
+                try w.print(f"{e*.value}");
+                try w.write_byte('}');
+            }
+        }
+        try w.write_byte('}');
+    }
+    try w.write_all("\n]}\n"&);
+    return .ok;
+};
+
+// What the spans of one name add up to.
+Total := struct {
+    name: *str,
+    count: usize = 0,
+    total: i64 = 0,
+    max: i64 = 0,
+};
+
+// Spans summed by name, the largest total first. The caller frees the
+// list (`list mut&.drop(a)`).
+Profiler.totals := proc(this: *Self, a: Allocator) -> Result(AllocError, List(Total)) {
+    list: List(Total) = .{ };
+    for e: in this.recorded() {
+        if e*.kind != .span {
+            continue;
+        }
+        i: usize = 0;
+        while i < list.elems.len and !list.elems[i]*.name.eq(e*.name) {
+            i += 1;
+        }
+        if i == list.elems.len {
+            try list mut&.append(a, .{ .name = e*.name });
+        }
+        t := list.elems[i];
+        t*.count += 1;
+        t*.total += e*.duration;
+        t*.max = std.math.max(t*.max, e*.duration);
+    }
+    sort.sort_by(list.elems, larger_total);
+    return list;
+};
+
+larger_total := proc(a: Total, b: Total) -> bool {
+    return a.total > b.total;
+};
+
+// A table of `totals()`: name, count, total, mean and longest, in ms.
+Profiler.write_summary := proc(this: *Self, a: Allocator, w: *mut Writer) -> Result(std.Error) {
+    list := try this.totals(a);
+    defer list mut&.drop(a);
+    width: usize = 4;
+    for t: in list.elems {
+        width = std.math.max(width, t*.name.len);
+    }
+    try w.write_all("span"&);
+    try w.write_byte_n(' ', width - 4);
+    try w.print(f"  {"count"#>8}  {"total ms"#>10}  {"mean ms"#>9}  {"max ms"#>9}\n");
+    for t: in list.elems {
+        mean := f64.from(t*.total) / f64.from(t*.count) / 1e6;
+        try w.write_all(t*.name);
+        try w.write_byte_n(' ', width - t*.name.len);
+        try w.print(f"  {t*.count#>8}  {f64.from(t*.total) / 1e6#>10.3}  {mean#>9.3}  {f64.from(t*.max) / 1e6#>9.3}\n");
+    }
+    dropped := this*.dropped&.load(.relaxed);
+    if dropped > 0 {
+        try w.print(f"({dropped} events dropped: the buffer was full)\n");
+    }
+    return .ok;
+};

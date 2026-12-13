@@ -1,0 +1,81 @@
+/* A C header for tests/lang/c_header.nox, implemented in shapes.c. */
+#ifndef SHAPES_H
+#define SHAPES_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define SHAPES_VERSION 3
+#define SHAPES_MAX (4 * 16)
+#define SHAPES_SCALE 2.5
+#define SHAPES_NAME "shapes"
+#define SHAPES_AREA(w, h) ((w) * (h))   /* function-like: a generic procedure */
+#define SHAPES_CLAMP(x, lo, hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
+#define SHAPES_IS_BIG(n) ((n) > SHAPES_MAX && !SHAPES_NONE(n))
+#define SHAPES_NONE(n) ((n) == 0)
+#define SHAPES_AS_LONG(x) ((long)(x))    /* a cast: not translated */
+/* constants are computed with C's rules, at the target's sizes */
+#define SHAPES_REMAINDER (-7 % 3)          /* -1: rounds toward zero */
+#define SHAPES_ALL_BITS (~0u)              /* an unsigned int */
+#define SHAPES_BYTE ((unsigned char)300)   /* 44 */
+#define SHAPES_BELOW (-1 < 0u)             /* 0: -1 converts to unsigned */
+#define SHAPES_SIZE_SUM (sizeof(int) + sizeof(long))
+
+typedef enum { SHAPE_SQUARE, SHAPE_RECT = 4, SHAPE_CIRCLE } shape_kind;
+
+struct point { int32_t x, y; };
+typedef struct point point;
+
+typedef struct {
+    shape_kind kind;
+    point corner;
+    double sizes[2];
+    const char *label;
+    union { uint8_t bytes[4]; uint32_t word; } tag;
+} shape;
+
+typedef double (*area_fn)(const shape *);
+
+double shape_area(const shape *s);
+size_t shape_count(const shape *shapes, size_t n, shape_kind kind);
+int shape_sum(int count, ...);
+void shape_move(shape *s, point by);
+extern int shapes_made;
+size_t shape_label_length(const char *label);
+void *shape_pass(void *user);
+
+
+
+/* bitfields: packed into units as C does */
+struct flags {
+    unsigned visible : 1;
+    unsigned layer : 4;
+    int offset : 6;
+    unsigned : 0;
+    unsigned char kind : 3;
+    char tail;
+    unsigned long long big : 40;
+    short last;
+};
+struct flags shape_flags(void);
+size_t shape_flags_size(void);        /* the C compiler's layout, compared with the import's */
+size_t shape_flags_last(void);        /* offsetof(struct flags, last) */
+
+/* a field named `type`: `t.@"type"` in Nox */
+struct tagged { int type; int value; };
+int tagged_type(const struct tagged *t);
+
+/* pasted tokens, as stdint.h's UINT64_C (SDL3's window flags) */
+#define SHAPES_U64(c) c ## ULL
+#define SHAPES_FLAG SHAPES_U64(0x20)
+#define SHAPES_GLUE(a, b) a ## b
+#define SHAPES_GLUED SHAPES_GLUE(SHAPES_, MAX)
+/* the paste one macro further down (SDL_UINT64_C(c) = UINT64_C(c)) */
+#define SHAPES_VIA_U64(c) SHAPES_U64(c)
+#define SHAPES_NESTED_FLAG SHAPES_VIA_U64(0x40)
+#define SHAPES_THIRTY_TWO 0x20
+#define SHAPES_NAMED_FLAG SHAPES_VIA_U64(SHAPES_THIRTY_TWO)
+/* arguments go in as written, without added parentheses */
+#define SHAPES_TWICE(x) x * 2
+#define SHAPES_UNGROUPED SHAPES_TWICE(1 + 1)
+#endif

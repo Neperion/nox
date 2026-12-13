@@ -1,0 +1,548 @@
+// ECDSA signatures (FIPS 186-5) on the NIST curves P-256 and P-384, as
+// certificates and TLS use them.
+//
+//   try ecdsa.verify(.p256, public_point&, digest&, der_signature&);
+//
+//   key := try ecdsa.PrivateKey.from_scalar(.p256, secret&);
+//   n := key&.sign(digest&, signature mut&);     // DER, at most 104 bytes
+//
+// Signing picks its nonce by RFC 6979 (deterministic, from the key and
+// the digest) and runs in time that doesn't depend on the key or nonce:
+// complete addition formulas (Renes, Costello, Batina 2016) and a
+// fixed-window table read in full. Checking handles public values only
+// and takes the quicker, branching route.
+//
+// The public key is an uncompressed point (0x04, x, y); the signature is
+// the DER SEQUENCE of r and s; `digest` is the message's hash (SHA-256
+// for P-256 and SHA-384 for P-384, usually).
+
+export { Curve, verify, verify_raw, EcdsaError, PrivateKey, max_signature_length }
+
+std := import("../../std.nox");
+modular := import("modular.nox");
+der := import("der.nox");
+hmac := import("hmac.nox");
+hash := import("../hash.nox");
+sha512 := import("sha512.nox");
+mem := import("../mem.nox");
+
+Result := std.Result;
+
+N := 6;
+Mod := modular.Modular(N);
+Nat := [N]u64;
+
+EcdsaError := union {
+    invalid_key:,
+    invalid_signature:,
+};
+
+EcdsaError.describe := proc(self: Self) -> *str {
+    switch self {
+        .invalid_key do { return "invalid ECDSA key"& }
+        .invalid_signature do { return "invalid ECDSA signature"& }
+    }
+};
+
+Curve := union { p256:, p384: };
+
+// The size of a coordinate in bytes.
+Curve.size := proc(self: Self) -> usize {
+    return 32 if self == .p256 else 48;
+};
+
+Params := struct { p: Nat, n: Nat, b: Nat, gx: Nat, gy: Nat };
+
+params := proc(c: Curve) -> Params {
+    switch c {
+        .p256 do {
+            return .{
+                .p = [0xffffffffffffffff, 0xffffffff, 0x0, 0xffffffff00000001, 0, 0],
+                .n = [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000, 0, 0],
+                .b = [0x3bce3c3e27d2604b, 0x651d06b0cc53b0f6, 0xb3ebbd55769886bc, 0x5ac635d8aa3a93e7, 0, 0],
+                .gx = [0xf4a13945d898c296, 0x77037d812deb33a0, 0xf8bce6e563a440f2, 0x6b17d1f2e12c4247, 0, 0],
+                .gy = [0xcbb6406837bf51f5, 0x2bce33576b315ece, 0x8ee7eb4a7c0f9e16, 0x4fe342e2fe1a7f9b, 0, 0],
+            };
+        }
+        .p384 do {
+            return .{
+                .p = [0xffffffff, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff],
+                .n = [0xecec196accc52973, 0x581a0db248b0a77a, 0xc7634d81f4372ddf, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff],
+                .b = [0x2a85c8edd3ec2aef, 0xc656398d8a2ed19d, 0x314088f5013875a, 0x181d9c6efe814112, 0x988e056be3f82d19, 0xb3312fa7e23ee7e4],
+                .gx = [0x3a545e3872760ab7, 0x5502f25dbf55296c, 0x59f741e082542a38, 0x6e1d3b628ba79b98, 0x8eb1c71ef320ad74, 0xaa87ca22be8b0537],
+                .gy = [0x7a431d7c90ea0e5f, 0xa60b1ce1d7e819d, 0xe9da3113b5f0b8c0, 0xf8f41dbd289a147c, 0x5d9e98bf9292dc29, 0x3617de4a96262c6f],
+            };
+        }
+    }
+};
+
+// A point in Jacobian coordinates (x = X/Z^2, y = Y/Z^3), field values in
+// Montgomery form; Z = 0 is the point at infinity.
+Point := struct { jx: Nat, jy: Nat, jz: Nat };   // Jacobian: (jx/jz², jy/jz³)
+
+zero: Nat = [0, 0, 0, 0, 0, 0];
+
+is_zero := proc(x: Nat, len: usize) -> bool {
+    return modular.is_zero(x&[..], len);
+};
+
+mul := proc(f: *Mod, a: Nat, b: Nat) -> Nat {
+    return f.mont_mul(a&, b&);
+};
+
+double := proc(f: *Mod, p: Point) -> Point {
+    if is_zero(p.jz, f*.len) {
+        return p;
+    }
+    delta := mul(f, p.jz, p.jz);
+    gamma := mul(f, p.jy, p.jy);
+    beta := mul(f, p.jx, gamma);
+    t := mul(f, f.sub(p.jx, delta), f.add(p.jx, delta));
+    alpha := f.add(f.add(t, t), t);
+    beta2 := f.add(beta, beta);
+    beta4 := f.add(beta2, beta2);
+    beta8 := f.add(beta4, beta4);
+    x3 := f.sub(mul(f, alpha, alpha), beta8);
+    yz := f.add(p.jy, p.jz);
+    z3 := f.sub(f.sub(mul(f, yz, yz), gamma), delta);
+    g2 := mul(f, gamma, gamma);
+    g4 := f.add(g2, g2);
+    g8 := f.add(g4, g4);
+    y3 := f.sub(mul(f, alpha, f.sub(beta4, x3)), f.add(g8, g8));
+    return .{ .jx = x3, .jy = y3, .jz = z3 };
+};
+
+add := proc(f: *Mod, p: Point, q: Point) -> Point {
+    if is_zero(p.jz, f*.len) {
+        return q;
+    }
+    if is_zero(q.jz, f*.len) {
+        return p;
+    }
+    z1z1 := mul(f, p.jz, p.jz);
+    z2z2 := mul(f, q.jz, q.jz);
+    k1 := mul(f, p.jx, z2z2);
+    k2 := mul(f, q.jx, z1z1);
+    s1 := mul(f, mul(f, p.jy, q.jz), z2z2);
+    s2 := mul(f, mul(f, q.jy, p.jz), z1z1);
+    h := f.sub(k2, k1);
+    rr := f.sub(s2, s1);
+    if is_zero(h, f*.len) {
+        if is_zero(rr, f*.len) {
+            return double(f, p);
+        }
+        return .{ .jx = zero, .jy = zero, .jz = zero };
+    }
+    h2 := f.add(h, h);
+    i := mul(f, h2, h2);
+    j := mul(f, h, i);
+    r := f.add(rr, rr);
+    v := mul(f, k1, i);
+    x3 := f.sub(f.sub(mul(f, r, r), j), f.add(v, v));
+    s1j := mul(f, s1, j);
+    y3 := f.sub(mul(f, r, f.sub(v, x3)), f.add(s1j, s1j));
+    zs := f.add(p.jz, q.jz);
+    z3 := mul(f, f.sub(f.sub(mul(f, zs, zs), z1z1), z2z2), h);
+    return .{ .jx = x3, .jy = y3, .jz = z3 };
+};
+
+bit := proc(x: *Nat, i: usize) -> u64 {
+    return (x*[i / 64] >> u64.from(i % 64)) & 1;
+};
+
+// The point of an uncompressed encoding, checked to be on the curve, in
+// Montgomery form.
+decode_point := proc(c: Curve, f: *Mod, pr: *Params, bytes: *[]u8) -> ?Point {
+    size := c.size();
+    if bytes.len != 1 + 2 * size or bytes[0]* != 4 {
+        return null;
+    }
+    x := modular.from_bytes(N, bytes[1..1 + size], N)?;
+    y := modular.from_bytes(N, bytes[1 + size..], N)?;
+    if modular.compare(x&[..], pr*.p&[..], N) >= 0 or modular.compare(y&[..], pr*.p&[..], N) >= 0 {
+        return null;
+    }
+    xm := f.to_mont(x);
+    ym := f.to_mont(y);
+    // y^2 = x^3 - 3x + b
+    lhs := mul(f, ym, ym);
+    x3 := mul(f, mul(f, xm, xm), xm);
+    three_x := f.add(f.add(xm, xm), xm);
+    rhs := f.add(f.sub(x3, three_x), f.to_mont(pr*.b));
+    if modular.compare(lhs&[..], rhs&[..], N) != 0 {
+        return null;
+    }
+    one: Nat = zero;
+    one[0] = 1;
+    return Point{ .jx = xm, .jy = ym, .jz = f.to_mont(one) };
+};
+
+// Checks a signature given as the DER SEQUENCE of r and s.
+verify := proc(c: Curve, public_key: *[]u8, digest: *[]u8, signature: *[]u8) -> Result(EcdsaError) {
+    p := der.Parser.new(signature);
+    seq := p mut&.expect(der.SEQUENCE).ok orelse return .invalid_signature;
+    if p&.finish() == .err {
+        return .invalid_signature;
+    }
+    inner := seq.parser();
+    r := inner mut&.expect(der.INTEGER).ok orelse return .invalid_signature;
+    s := inner mut&.expect(der.INTEGER).ok orelse return .invalid_signature;
+    if inner&.finish() == .err {
+        return .invalid_signature;
+    }
+    rb := r.unsigned().ok orelse return .invalid_signature;
+    sb := s.unsigned().ok orelse return .invalid_signature;
+    if r.contents[0]* & 0x80 != 0 or s.contents[0]* & 0x80 != 0 {
+        return .invalid_signature;          // negative
+    }
+    return verify_raw(c, public_key, digest, rb, sb);
+};
+
+// Checks a signature given as the numbers r and s (big-endian).
+verify_raw := proc(c: Curve, public_key: *[]u8, digest: *[]u8, r_bytes: *[]u8, s_bytes: *[]u8) -> Result(EcdsaError) {
+    pr := params(c);
+    fp := Mod.new(pr.p)? orelse return .invalid_key;
+    fnn := Mod.new(pr.n)? orelse return .invalid_key;
+    size := c.size();
+    q := decode_point(c, fp&, pr&, public_key)? orelse return .invalid_key;
+    r := modular.from_bytes(N, r_bytes, N)? orelse return .invalid_signature;
+    s := modular.from_bytes(N, s_bytes, N)? orelse return .invalid_signature;
+    if is_zero(r, N) or is_zero(s, N) or modular.compare(r&[..], pr.n&[..], N) >= 0 or modular.compare(s&[..], pr.n&[..], N) >= 0 {
+        return .invalid_signature;
+    }
+    // e: the digest's leftmost bits (the curves' orders are whole bytes)
+    d := digest;
+    if d.len > size {
+        d = d[0..size];
+    }
+    e := modular.from_bytes(N, d, N)? orelse return .invalid_signature;
+    e = fnn&.reduce_once(e);
+    w := fnn&.invert_mont(fnn&.to_mont(s));
+    k1 := fnn&.from_mont(fnn&.mont_mul(fnn&.to_mont(e)&, w&));
+    k2 := fnn&.from_mont(fnn&.mont_mul(fnn&.to_mont(r)&, w&));
+    one: Nat = zero;
+    one[0] = 1;
+    g := Point{ .jx = fp&.to_mont(pr.gx), .jy = fp&.to_mont(pr.gy), .jz = fp&.to_mont(one) };
+    both := add(fp&, g, q);
+    acc := Point{ .jx = zero, .jy = zero, .jz = zero };
+    for i: in ..size * 8 by -1 {
+        acc = double(fp&, acc);
+        a := bit(k1&, i);
+        b := bit(k2&, i);
+        if a == 1 and b == 1 {
+            acc = add(fp&, acc, both);
+        } else if a == 1 {
+            acc = add(fp&, acc, g);
+        } else if b == 1 {
+            acc = add(fp&, acc, q);
+        }
+    }
+    if is_zero(acc.jz, N) {
+        return .invalid_signature;
+    }
+    // x = X / Z^2, then mod n
+    zi := fp&.invert_mont(acc.jz);
+    x := fp&.from_mont(mul(fp&, acc.jx, mul(fp&, zi, zi)));
+    x = fnn&.reduce_once(x);
+    if modular.compare(x&[..], r&[..], N) != 0 {
+        return .invalid_signature;
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ signing
+
+max_signature_length := 2 + 2 * (3 + 49);
+
+// A private key: the secret scalar, and the public point it makes.
+PrivateKey := struct {
+    curve: Curve,
+    d: Nat,                         // 1 <= d < n
+    public: [97]u8 = undefined,     // 0x04, x, y
+};
+
+// The key of a big-endian secret scalar (as SEC 1 and PKCS #8 hold it).
+PrivateKey.from_scalar := proc(c: Curve, bytes: *[]u8) -> Result(EcdsaError, Self) {
+    pr := params(c);
+    d := modular.from_bytes(N, bytes, N)? orelse return .invalid_key;
+    if is_zero(d, N) or modular.compare(d&[..], pr.n&[..], N) >= 0 {
+        return .invalid_key;
+    }
+    key := Self{ .curve = c, .d = d };
+    fp := Mod.new(pr.p)?;
+    (x:, y:) = affine(fp&, scalar_mult(fp&, pr&, generator(fp&, pr&), d&))? orelse return .invalid_key;
+    size := c.size();
+    key.public[0] = 4;
+    put(x&, key.public mut&[1..1 + size]);
+    put(y&, key.public mut&[1 + size..1 + 2 * size]);
+    return key;
+};
+
+// The public point (0x04, x, y).
+PrivateKey.public_key := proc(self: *Self) -> *[]u8 {
+    return self*.public&[0..1 + 2 * self*.curve.size()];
+};
+
+// Signs a digest (SHA-256 for P-256, SHA-384 for P-384, usually): the
+// DER SEQUENCE of r and s, written to `out` (`max_signature_length`
+// bytes are enough); its length.
+PrivateKey.sign := proc(self: *Self, digest: *[]u8, out: *mut []u8) -> usize {
+    size := self*.curve.size();
+    raw: [96]u8 = undefined;
+    self.sign_raw(digest, raw mut&[0..2 * size]);
+    o := Der{ .out = out };
+    o mut&.byte(der.SEQUENCE);
+    at := o.at;
+    o mut&.byte(0);
+    o mut&.integer(raw&[0..size]);
+    o mut&.integer(raw&[size..2 * size]);
+    out[at]* = u8.from(o.at - at - 1);
+    return o.at;
+};
+
+// Signs a digest: r then s, each `curve.size()` bytes, into `out`.
+PrivateKey.sign_raw := proc(self: *Self, digest: *[]u8, out: *mut []u8) {
+    c := self*.curve;
+    pr := params(c);
+    fp := Mod.new(pr.p)?;
+    fnn := Mod.new(pr.n)?;
+    size := c.size();
+    e := fnn&.reduce_once(bits_to_int(c, digest));
+    nonces := Nonces.new(c, self*.d&, e&);
+    g := generator(fp&, pr&);
+    while true {
+        k := nonces mut&.next(fnn&);
+        (x:, _) = affine(fp&, scalar_mult(fp&, pr&, g, k&))? orelse continue;
+        r := fnn&.reduce_once(x);
+        if is_zero(r, N) {
+            continue;
+        }
+        // s = (e + r d) / k mod n
+        km := fnn&.to_mont(k);
+        kinv := fnn&.invert_mont(km);
+        rd := fnn&.mont_mul(fnn&.to_mont(r)&, self*.d&);       // r d (R cancels)
+        sum := fnn&.add(e, rd);
+        sv := fnn&.mont_mul(sum&, kinv&);                     // (e + r d) / k
+        if is_zero(sv, N) {
+            continue;
+        }
+        put(r&, out[0..size]);
+        put(sv&, out[size..2 * size]);
+        return;
+    }
+};
+
+// A number as `out.len` big-endian bytes.
+put := proc(x: *Nat, out: *mut []u8) {
+    for i: in 0..out.len {
+        limb := x*[i / 8];
+        out[out.len - 1 - i]* = u8.truncate(limb >> u64.from(8 * (i % 8)));
+    }
+};
+
+// The leftmost bits of a digest as a number below 2^(8 size) (the
+// orders of both curves are whole bytes long).
+bits_to_int := proc(c: Curve, digest: *[]u8) -> Nat {
+    d := digest;
+    if d.len > c.size() {
+        d = d[0..c.size()];
+    }
+    return modular.from_bytes(N, d, N)?;
+};
+
+Der := struct { out: *mut []u8, at: usize = 0 };
+
+Der.byte := proc(this: *mut Self, b: u8) {
+    this*.out[this*.at]* = b;
+    this*.at += 1;
+};
+
+// A positive INTEGER from big-endian bytes: no leading zeros, a 0 byte
+// before a high bit.
+Der.integer := proc(this: *mut Self, bytes: *[]u8) {
+    b := bytes;
+    while b.len > 1 and b[0]* == 0 {
+        b = b[1..];
+    }
+    pad := b[0]* & 0x80 != 0;
+    this.byte(der.INTEGER);
+    this.byte(u8.from(b.len + (1 if pad else 0)));
+    if pad {
+        this.byte(0);
+    }
+    for x: in b {
+        this.byte(x*);
+    }
+};
+
+// ------------------------------------------------------------ RFC 6979 nonces
+
+// HMAC_DRBG as RFC 6979 (3.2) runs it, with the curve's own hash.
+Nonces := struct {
+    curve: Curve,
+    k: [48]u8 = [0].repeat(48),
+    v: [48]u8 = [1].repeat(48),
+    first: bool = true,
+};
+
+Nonces.new := proc(c: Curve, d: *Nat, e: *Nat) -> Self {
+    size := c.size();
+    x: [48]u8 = undefined;
+    h: [48]u8 = undefined;
+    put(d, x mut&[0..size]);
+    put(e, h mut&[0..size]);
+    this := Self{ .curve = c };
+    v := this.v;
+    this mut&.mac_k(v&[0..size], 0, x&[0..size], h&[0..size]);
+    this mut&.mac_v();
+    v = this.v;
+    this mut&.mac_k(v&[0..size], 1, x&[0..size], h&[0..size]);
+    this mut&.mac_v();
+    return this;
+};
+
+// K = HMAC_K(V || step || x || h) (only V when x is empty).
+Nonces.mac_k := proc(this: *mut Self, v: *[]u8, step: u8, x: *[]u8, h: *[]u8) {
+    size := this*.curve.size();
+    data: [1 + 3 * 48]u8 = undefined;
+    n := 0;
+    mem.copy(data mut&[0..size], v);
+    n += size;
+    data[n] = step;
+    n += 1;
+    mem.copy(data mut&[n..n + x.len], x);
+    n += x.len;
+    mem.copy(data mut&[n..n + h.len], h);
+    n += h.len;
+    mac(this*.curve, this*.k&[0..size], data&[0..n], this*.k mut&[0..size]);
+};
+
+// V = HMAC_K(V)
+Nonces.mac_v := proc(this: *mut Self) {
+    size := this*.curve.size();
+    v: [48]u8 = this*.v;
+    mac(this*.curve, this*.k&[0..size], v&[0..size], this*.v mut&[0..size]);
+};
+
+mac := proc(c: Curve, key: *[]u8, data: *[]u8, out: *mut []u8) {
+    if c == .p256 {
+        m := hmac.Hmac(hash.Sha256).mac(key, data);
+        mem.copy(out, m&[..]);
+    } else {
+        m := hmac.Hmac(sha512.Sha384).mac(key, data);
+        mem.copy(out, m&[..]);
+    }
+};
+
+// The next candidate in 1..n (the hash's length is the order's, so one
+// block of V is a candidate).
+Nonces.next := proc(this: *mut Self, fnn: *Mod) -> Nat {
+    size := this*.curve.size();
+    while true {
+        if !this*.first {
+            empty: [0]u8 = [];
+            v := this*.v;
+            this.mac_k(v&[0..size], 0, empty&[..], empty&[..]);
+            this.mac_v();
+        }
+        this*.first = false;
+        this.mac_v();
+        k := modular.from_bytes(N, this*.v&[0..size], N)?;
+        if !is_zero(k, N) and modular.compare(k&[..], fnn*.m&[..], N) < 0 {
+            return k;
+        }
+    }
+};
+
+// ------------------------------------------------------------ constant-time points
+
+// Projective coordinates (x = X/Z, y = Y/Z) in Montgomery form; the
+// identity is (0, 1, 0). The formulas below are complete: no special
+// cases, so no branches.
+Projective := struct { px: Nat, py: Nat, pz: Nat };
+
+generator := proc(f: *Mod, pr: *Params) -> Projective {
+    one: Nat = zero;
+    one[0] = 1;
+    return .{ .px = f.to_mont(pr*.gx), .py = f.to_mont(pr*.gy), .pz = f.to_mont(one) };
+};
+
+// P + Q for a = -3 (Renes, Costello, Batina, algorithm 4); also doubles.
+complete_add := proc(f: *Mod, b: *Nat, p: *Projective, q: *Projective) -> Projective {
+    t0 := mul(f, p*.px, q*.px);
+    t1 := mul(f, p*.py, q*.py);
+    t2 := mul(f, p*.pz, q*.pz);
+    t3 := mul(f, f.add(p*.px, p*.py), f.add(q*.px, q*.py));
+    t4 := f.add(t0, t1);
+    t3 = f.sub(t3, t4);
+    t4 = mul(f, f.add(p*.py, p*.pz), f.add(q*.py, q*.pz));
+    x3 := f.add(t1, t2);
+    t4 = f.sub(t4, x3);
+    x3 = mul(f, f.add(p*.px, p*.pz), f.add(q*.px, q*.pz));
+    y3 := f.add(t0, t2);
+    y3 = f.sub(x3, y3);
+    z3 := mul(f, b*, t2);
+    x3 = f.sub(y3, z3);
+    z3 = f.add(x3, x3);
+    x3 = f.add(x3, z3);
+    z3 = f.sub(t1, x3);
+    x3 = f.add(t1, x3);
+    y3 = mul(f, b*, y3);
+    t1 = f.add(t2, t2);
+    t2 = f.add(t1, t2);
+    y3 = f.sub(y3, t2);
+    y3 = f.sub(y3, t0);
+    t1 = f.add(y3, y3);
+    y3 = f.add(t1, y3);
+    t1 = f.add(t0, t0);
+    t0 = f.add(t1, t0);
+    t0 = f.sub(t0, t2);
+    t1 = mul(f, t4, y3);
+    t2 = mul(f, t0, y3);
+    y3 = f.add(mul(f, x3, z3), t2);
+    x3 = f.sub(mul(f, t3, x3), t1);
+    z3 = f.add(mul(f, t4, z3), mul(f, t3, t0));
+    return .{ .px = x3, .py = y3, .pz = z3 };
+};
+
+// k P with a 4-bit window; every table entry is read each time.
+scalar_mult := proc(f: *Mod, pr: *Params, p: Projective, k: *Nat) -> Projective {
+    b := f.to_mont(pr*.b);
+    one: Nat = zero;
+    one[0] = 1;
+    table: [16]Projective = undefined;
+    table[0] = .{ .px = zero, .py = f.to_mont(one), .pz = zero };
+    table[1] = p;
+    for i: in 2..16 {
+        table[i] = complete_add(f, b&, table&[i - 1], p&);
+    }
+    acc := table[0];
+    bits := f*.len * 64;
+    for w: in ..bits / 4 by -1 {
+        for _ in 0..4 {
+            acc = complete_add(f, b&, acc&, acc&);
+        }
+        nibble := (k*[w / 16] >> u64.from(4 * (w % 16))) & 15;
+        pick := table[0];
+        for i: in 1..16 {
+            d := u64.from(i) ^ nibble;
+            take := u64.wrapping.sub((d | u64.wrapping.neg(d)) >> 63, 1);   // all ones when i == nibble
+            for l: in 0..N {
+                pick.px[l] = (table[i].px[l] & take) | (pick.px[l] & ~take);
+                pick.py[l] = (table[i].py[l] & take) | (pick.py[l] & ~take);
+                pick.pz[l] = (table[i].pz[l] & take) | (pick.pz[l] & ~take);
+            }
+        }
+        acc = complete_add(f, b&, acc&, pick&);
+    }
+    return acc;
+};
+
+// (x, y) in normal form; null for the identity.
+affine := proc(f: *Mod, p: Projective) -> ?(Nat, Nat) {
+    if is_zero(p.pz, N) {
+        return null;
+    }
+    zi := f.invert_mont(p.pz);
+    return (f.from_mont(mul(f, p.px, zi)), f.from_mont(mul(f, p.py, zi)));
+};

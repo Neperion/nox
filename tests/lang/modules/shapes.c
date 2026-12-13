@@ -1,0 +1,50 @@
+/* The C side of shapes.h, linked with tests/lang/c_header.nox. */
+#include <stdarg.h>
+#include "shapes.h"
+
+int shapes_made = 7;
+
+double shape_area(const shape *s) {
+    if (s->kind == SHAPE_CIRCLE) return 3.0 * s->sizes[0] * s->sizes[0];
+    return s->sizes[0] * s->sizes[1];
+}
+
+size_t shape_count(const shape *shapes, size_t n, shape_kind kind) {
+    size_t c = 0;
+    for (size_t i = 0; i < n; i++) c += shapes[i].kind == kind;
+    return c;
+}
+
+int shape_sum(int count, ...) {
+    va_list ap;
+    va_start(ap, count);
+    int total = 0;
+    for (int i = 0; i < count; i++) total += va_arg(ap, int);
+    va_end(ap);
+    return total;
+}
+
+void shape_move(shape *s, point by) {
+    s->corner.x += by.x;
+    s->corner.y += by.y;
+}
+
+struct flags shape_flags(void) {
+    struct flags f = {0};
+    f.visible = 1; f.layer = 9; f.offset = -5; f.kind = 6; f.tail = 'x'; f.big = 1099511627775ULL; f.last = -2;
+    return f;
+}
+
+size_t shape_flags_size(void) { return sizeof(struct flags); }
+size_t shape_flags_last(void) { return offsetof(struct flags, last); }
+int tagged_type(const struct tagged *t) { return t->type; }
+
+size_t shape_label_length(const char *label) {
+    size_t n = 0;
+    while (label[n] != 0) n++;
+    return n;
+}
+
+void *shape_pass(void *user) {
+    return user;
+}

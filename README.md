@@ -1,0 +1,125 @@
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/logo/nox-wordmark-on-dark.svg">
+    <img src=".github/logo/nox-wordmark-on-light.svg" alt="Nox" width="185">
+  </picture>
+</h1>
+
+Nox is a low-level programming language for the places C goes: operating
+systems, microcontrollers, games, tools, and libraries other languages call.
+Debug builds on x86-64 Linux go straight to machine code; everything else
+compiles through C, so Nox runs wherever a C compiler does. Its compiler is
+written in Nox.
+
+```nox
+std := import("std.nox");
+
+Point := struct { x: i32, y: i32 = 0 };
+
+Point.len2 := proc(self: Self) -> i32 {
+    return self.x * self.x + self.y * self.y;
+};
+
+main := proc() {
+    p := Point{ .x = 3, .y = 4 };
+    std.println(f"{p} has squared length {p.len2()}");
+};
+```
+
+**Status: 0.x.** Nox is usable and tested (the compiler builds itself), but
+the language still changes between minor versions. Every breaking change is
+listed in [CHANGELOG.md](CHANGELOG.md) with how to update your code.
+
+## What it's like
+
+- **Compile-time code instead of extra syntax.** Generics, reflection and
+  type functions are ordinary Nox run by the compiler.
+- **Safety you can see and choose.** Four build modes (`debug`, `safe`,
+  `fast`, `small`); `nox audit` lists every place the compiler can't check.
+- **No hidden allocation.** Allocators are values you pass; f-strings format
+  without allocating.
+- **Async without two kinds of functions.** Whether code blocks or yields is
+  a parameter, so one function serves both.
+- **C without bindings.** Import a C header and call it.
+- **Small targets.** Bare-metal Cortex-M, no libc, worst-case stack use from
+  `nox stack`.
+
+## Install
+
+The [releases page](https://github.com/Neperion/nox/releases) has an
+installer for Windows (`setup.exe`), Linux (`.deb`, `.rpm`) and macOS
+(`.pkg`), and archives. An installer puts `nox` on your `PATH` and shows
+`.nox` files with the Nox icon; with an archive, put its `bin/` on your
+`PATH` and run `nox setup` once for the icon. You also need a C compiler
+(gcc or clang; on macOS `xcode-select --install`), except for debug builds
+of pure-Nox programs on x86-64 Linux, which Nox assembles and links itself.
+
+To build the compiler from source you need a C compiler and nothing else:
+
+```
+sh bootstrap/build.sh            # builds bin/nox from the C seed for your system
+bin/nox run examples/hello.nox
+```
+
+On Windows, install [MSYS2](https://www.msys2.org/), run
+`pacman -S mingw-w64-ucrt-x86_64-gcc`, and put `C:\msys64\ucrt64\bin` on your
+`PATH`; then `bootstrap\build.cmd` does the same from a Command Prompt.
+`bootstrap/README.md` explains the seeds, and how other systems get a first
+compiler.
+
+## Using it
+
+```
+nox run   file.nox            compile and run (program arguments after --)
+nox build file.nox -o app     build an executable (-O debug|safe|fast|small)
+nox test  file.nox            run its test procedures
+nox check file.nox            type-check without building
+nox fmt   file.nox            format in place
+nox c     file.nox -o out.c   show the C it compiles to
+```
+
+`--target ARCH-OS` cross-compiles (`x86_64-windows`, `aarch64-linux`,
+`wasm32-wasi`, `arm-freestanding`, ...).
+
+## Learn
+
+- [The Nox book](docs/book/README.md): 18 chapters, from the first program to
+  fibers and C headers.
+- [The tour](docs/learn/tour.md): the whole language in small programs.
+- [Language reference](docs/reference/language.md),
+  [standard library](docs/reference/stdlib.md),
+  [tools](docs/reference/tooling.md),
+  [safety catalogue](docs/reference/safety.md).
+- The website, with a playground: https://noxlang.dev
+
+Every code block in the book, the tour and the reference is compiled and run
+by the test suite.
+
+## Editors
+
+The compiler includes a language server (`nox lsp`). VS Code support is in
+[editors/vscode](editors/vscode), Kate in [editors/kate](editors/kate), and
+Neovim, Helix and Zed setup in [docs/reference/tooling.md](docs/reference/tooling.md);
+the tree-sitter grammar is [tree-sitter-nox](https://github.com/Neperion/tree-sitter-nox).
+
+## Related repositories
+
+- [nox-www](https://github.com/Neperion/nox-www): the website, its blogs
+  and the playground.
+- [tree-sitter-nox](https://github.com/Neperion/tree-sitter-nox): the
+  tree-sitter grammar.
+- [nox-bootstrap-py](https://github.com/Neperion/nox-bootstrap-py): the
+  first compiler, in Python, archived; it builds a first compiler on a
+  system without a C seed.
+
+## Contributing
+
+Bug reports, especially miscompilations, are the most useful thing you can
+send. See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing and how
+language changes are decided.
+
+## Licence
+
+MIT ([LICENSE](LICENSE)). Programs you build with Nox are yours: nothing in
+them needs a notice. Third-party code is listed in
+[THIRD_PARTY.md](THIRD_PARTY.md).

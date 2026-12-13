@@ -1,0 +1,2644 @@
+// `import("stdio.h")` for the compiler written in Nox: a C header,
+// preprocessed by the target's C compiler (`cc -E -dD`, so the macros come
+// along), translated into Nox source that is compiled like any module.
+// A port of stage 0's bootstrap/noxc/cheader.py, which documents the translation:
+//
+//     C                                   Nox
+//     int f(const char *s, ...);          extern f: proc(s: ?[*]u8, ..) -> c.int;
+//     struct point { int x, y; };         struct_point := struct.ordered { x: c.int, y: c.int };
+//     enum color { RED, GREEN = 4 };      RED: c.int = 0;  GREEN: c.int = 4;  enum_color := c.int;
+//     #define SIZE (4 * 1024)             SIZE := 4096;
+//
+// What Nox can't express becomes a constant that is a compile error when
+// used. Constants are computed with C's rules at the target's integer sizes
+// (`#define M (0u - 1)` is 4294967295, `-7 % 3` is -1).
+//
+//   t := try cheader.translate(a, text, cheader.Machine{ .windows = false, .sizes = sizes });
+//   t.source;     // Nox source
+//   t.symbols;    // C symbols of names with an asm label (`scanf` -> `__isoc99_scanf`)
+std := import("std.nox");
+ascii := std.ascii;
+using std.prelude;
+G := import("grammar.nox");
+lexer := import("lexer.nox");
+ryu := import("builtin/ryu.nox");              // the library's, as lib/builtin/format.nox has it
+target := import("target.nox");
+
+export { translate, Translated, Machine, Symbol, tokens }
+
+// What the translation needs to know of the target (bitfields are placed
+// by Microsoft's rules on Windows; every known target is little-endian).
+Machine := struct { windows: bool, sizes: target.Sizes };
+
+Translated := struct { source: *str, symbols: *[]Symbol };
+Symbol := struct { name: *str, label: *str };
+
+// What stops a declaration, and why (the reason can end up in the output).
+Fail := union { alloc: AllocError, unsupported: *str };
+
+// ------------------------------------------------------------ C types
+
+CType := union {
+    nox: *str,                // a Nox type: `c.int`, `u8`
+    void:,
+    named: *str,              // a typedef's name
+    @"tag": Tag,              // `struct x`, `union y`
+    bad: *str,                // what Nox can't express (`va_list`)
+    ptr: *Ptr,
+    array: *Array,
+    func: *Func,
+};
+
+Tag := struct { kind: *str, name: *str };
+Ptr := struct { elem: CType, is_const: bool };      // `is_const`: of what it points to
+Array := struct { len: ?Num, elem: CType };
+Func := struct { ret: CType, params: *[]Param, variadic: bool };
+Param := struct { name: ?*str, t: CType };
+
+// A value of a constant expression: an integer of a C type, or a double.
+Num := union { int: CInt, float: f64 };
+CInt := struct { value: i128, kind: IntKind };      // `value` is inside the type's range
+
+// A C integer type by rank (1 `int`, 2 `long`, 3 `long long`): narrower
+// types promote to `int` before any arithmetic.
+IntKind := struct { rank: u8, signed: bool };
+
+QUALIFIERS := ["const"&, "volatile"&, "restrict"&, "__restrict"&, "__restrict__"&, "__const"&, "_Atomic"&, "__volatile__"&, "_Nonnull"&, "_Nullable"&, "_Null_unspecified"&, "__ptr32"&, "__ptr64"&];
+STORAGE := ["typedef"&, "extern"&, "static"&, "inline"&, "__inline"&, "__inline__"&, "_Noreturn"&, "__extension__"&, "register"&, "_Thread_local"&, "__thread"&, "auto"&, "__forceinline"&, "__cdecl"&, "__stdcall"&];
+ATTRIBUTES := ["__attribute__"&, "__attribute"&, "__declspec"&, "__asm__"&, "__asm"&, "asm"&, "_Alignas"&, "__alignof__"&, "_Static_assert"&, "__nonnull"&];
+BASE_WORDS := ["void"&, "char"&, "short"&, "int"&, "long"&, "float"&, "double"&, "signed"&, "unsigned"&, "_Bool"&, "__signed__"&, "__signed"&, "_Complex"&, "__int128"&, "_Float16"&, "_Float32"&, "_Float64"&, "_Float128"&, "__float128"&, "_Float32x"&, "_Float64x"&, "__builtin_va_list"&, "__int64"&];
+TYPEOF := ["__typeof__"&, "typeof"&, "__typeof"&];
+ASM := ["__asm__"&, "__asm"&, "asm"&];
+INLINE := ["static"&, "inline"&, "__inline"&, "__inline__"&];
+EXTRA_RESERVED := ["type"&, "Self"&, "import"&, "_"&];
+
+// C's integer types by their words (signedness first), as Nox types.
+IntWords := struct { words: *str, nox: *str };
+INTS := [
+    IntWords{ .words = "char"&, .nox = "u8"& },
+    IntWords{ .words = "signed char"&, .nox = "i8"& },
+    IntWords{ .words = "unsigned char"&, .nox = "u8"& },
+    IntWords{ .words = "short"&, .nox = "c.short"& },
+    IntWords{ .words = "unsigned short"&, .nox = "c.ushort"& },
+    IntWords{ .words = "int"&, .nox = "c.int"& },
+    IntWords{ .words = "unsigned int"&, .nox = "c.uint"& },
+    IntWords{ .words = "long"&, .nox = "c.long"& },
+    IntWords{ .words = "unsigned long"&, .nox = "c.ulong"& },
+    IntWords{ .words = "long long"&, .nox = "c.longlong"& },
+    IntWords{ .words = "unsigned long long"&, .nox = "c.ulonglong"& },
+    IntWords{ .words = "__int128"&, .nox = "i128"& },
+    IntWords{ .words = "unsigned __int128"&, .nox = "u128"& },
+    IntWords{ .words = "__int64"&, .nox = "i64"& },
+    IntWords{ .words = "unsigned __int64"&, .nox = "u64"& },
+];
+// C's fixed-width and size typedefs (<stdint.h>, <stddef.h>) become Nox's
+// own types, the twelve Zig's translate-c maps: `uint64_t := u64;`,
+// `size_t := usize;` (when the header's type has that size and sign;
+// `bits` 0 is a pointer's). Constants are still computed with the C type.
+OwnInt := struct { c: *str, nox: *str, bits: u8, signed: bool };
+OWN_INTS := [
+    OwnInt{ .c = "int8_t"&, .nox = "i8"&, .bits = 8, .signed = true },
+    OwnInt{ .c = "uint8_t"&, .nox = "u8"&, .bits = 8, .signed = false },
+    OwnInt{ .c = "int16_t"&, .nox = "i16"&, .bits = 16, .signed = true },
+    OwnInt{ .c = "uint16_t"&, .nox = "u16"&, .bits = 16, .signed = false },
+    OwnInt{ .c = "int32_t"&, .nox = "i32"&, .bits = 32, .signed = true },
+    OwnInt{ .c = "uint32_t"&, .nox = "u32"&, .bits = 32, .signed = false },
+    OwnInt{ .c = "int64_t"&, .nox = "i64"&, .bits = 64, .signed = true },
+    OwnInt{ .c = "uint64_t"&, .nox = "u64"&, .bits = 64, .signed = false },
+    OwnInt{ .c = "intptr_t"&, .nox = "isize"&, .bits = 0, .signed = true },
+    OwnInt{ .c = "uintptr_t"&, .nox = "usize"&, .bits = 0, .signed = false },
+    OwnInt{ .c = "ssize_t"&, .nox = "isize"&, .bits = 0, .signed = true },
+    OwnInt{ .c = "size_t"&, .nox = "usize"&, .bits = 0, .signed = false },
+];
+
+FLOATS := [
+    IntWords{ .words = "float"&, .nox = "f32"& },
+    IntWords{ .words = "double"&, .nox = "f64"& },
+    IntWords{ .words = "_Float16"&, .nox = "f16"& },
+    IntWords{ .words = "_Float32"&, .nox = "f32"& },
+    IntWords{ .words = "_Float64"&, .nox = "f64"& },
+    IntWords{ .words = "_Float32x"&, .nox = "f64"& },
+    IntWords{ .words = "_Float128"&, .nox = "f128"& },
+    IntWords{ .words = "__float128"&, .nox = "f128"& },
+];
+
+one_of := proc(word: *str, words: *[]*str) -> bool {
+    for w: in words {
+        if w*.eq(word) {
+            return true;
+        }
+    }
+    return false;
+};
+
+is_reserved := proc(name: *str) -> bool {
+    for v: in G.Keyword.variants {
+        if name.eq(v.name&) {
+            return true;
+        }
+    }
+    return one_of(name, EXTRA_RESERVED&);
+};
+
+// A name Nox keeps for its own types (`u8`, `f32`, any `i<digits>` such as
+// gcc -m32's `i386` macro, `str`, `bool`...): a C declaration of it is skipped.
+is_primitive := proc(name: *str) -> bool {
+    return lexer.reserved_name(name);
+};
+
+// Python's `\s`, for ASCII.
+is_space := proc(c: u8) -> bool {
+    return c == ' ' or c >= 0x09 and c <= 0x0d or c >= 0x1c and c <= 0x1f;
+};
+
+// `[A-Za-z_]\w*`
+is_ident := proc(s: *str) -> bool {
+    if s.len == 0 or !ascii.is_ident_start(s[0]*) {
+        return false;
+    }
+    for c: in s {
+        if !ascii.is_ident(c*) {
+            return false;
+        }
+    }
+    return true;
+};
+
+strip := proc(s: *str) -> *str {
+    lo: usize = 0;
+    hi := s.len;
+    while lo < hi and is_space(s[lo]*) {
+        lo += 1;
+    }
+    while hi > lo and is_space(s[hi - 1]*) {
+        hi -= 1;
+    }
+    return s[lo..hi];
+};
+
+// ------------------------------------------------------------ C tokens
+
+// The tokens of C text (stage 0's TOKEN regular expression): comments and
+// white space dropped, and so are characters that start no token.
+tokens := proc(a: Allocator, text: *str) -> Result(AllocError, *[]*str) {
+    out: List(*str) = .{ };
+    i: usize = 0;
+    n := text.len;
+    while i < n {
+        c := text[i]*;
+        if is_space(c) {
+            i += 1;
+            continue;
+        }
+        if c == '/' and i + 1 < n and text[i + 1]* == '/' {
+            while i < n and text[i]* != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' and i + 1 < n and text[i + 1]* == '*' {
+            if text[i + 2..].index_of("*/"&)? => end: {
+                i += 2 + end + 2;
+                continue;
+            }
+            // unterminated: no comment, `/` is an operator
+        }
+        if number_end(text, i)? => end: {
+            try out mut&.append(a, text[i..end]);
+            i = end;
+            continue;
+        }
+        if ascii.is_ident_start(c) {
+            j := i + 1;
+            while j < n and ascii.is_ident(text[j]*) {
+                j += 1;
+            }
+            try out mut&.append(a, text[i..j]);
+            i = j;
+            continue;
+        }
+        if c == '"' or c == '\'' {
+            if quoted_end(text, i)? => end: {
+                try out mut&.append(a, text[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        if c == '#' {
+            // `#x` (a string of x), `a ## b` (pasted): Translator.expand
+            k: usize = 2 if i + 1 < n and text[i + 1]* == '#' else 1;
+            try out mut&.append(a, text[i..i + k]);
+            i += k;
+            continue;
+        }
+        if operator_len(text[i..]) > 0 {
+            k := operator_len(text[i..]);
+            try out mut&.append(a, text[i..i + k]);
+            i += k;
+            continue;
+        }
+        i += 1;
+    }
+    return out.elems;
+};
+
+OPERATORS := ["..."&, "<<="&, ">>="&, "->"&, "++"&, "--"&, "<<"&, ">>"&, "<="&, ">="&, "=="&, "!="&, "&&"&, "||"&];
+SINGLE := "-+*/%&|^~!<>=?:;,.(){}[]#";
+
+operator_len := proc(rest: *str) -> usize {
+    for op: in OPERATORS& {
+        if rest.starts_with(op*) {
+            return op*.len;
+        }
+    }
+    if SINGLE&.index_of_scalar(rest[0]*) != null {
+        return 1;
+    }
+    return 0;
+};
+
+digits_end := proc(text: *str, i: usize) -> usize {
+    j := i;
+    while j < text.len and ascii.is_digit(text[j]*) {
+        j += 1;
+    }
+    return j;
+};
+
+// `[eE][-+]?\d+` at `i`, if there.
+exponent_end := proc(text: *str, i: usize, letters: *str) -> usize {
+    if i < text.len and letters.index_of_scalar(text[i]*) != null {
+        j := i + 1;
+        if j < text.len and (text[j]* == '-' or text[j]* == '+') {
+            j += 1;
+        }
+        k := digits_end(text, j);
+        if k > j {
+            return k;
+        }
+    }
+    return i;
+};
+
+// `(?:0[xX][0-9a-fA-F.]+(?:[pP][-+]?\d+)?|\d+\.?\d*(?:[eE][-+]?\d+)?|\.\d+(?:[eE][-+]?\d+)?)[uUlLfF]*`
+number_end := proc(text: *str, i: usize) -> ?usize {
+    n := text.len;
+    j := i;
+    if text[i]* == '0' and i + 2 < n and (text[i + 1]* == 'x' or text[i + 1]* == 'X') and (ascii.is_hex_digit(text[i + 2]*) or text[i + 2]* == '.') {
+        j = i + 2;
+        while j < n and (ascii.is_hex_digit(text[j]*) or text[j]* == '.') {
+            j += 1;
+        }
+        j = exponent_end(text, j, "pP"&);
+    } else if ascii.is_digit(text[i]*) {
+        j = digits_end(text, i);
+        if j < n and text[j]* == '.' {
+            j = digits_end(text, j + 1);
+        }
+        j = exponent_end(text, j, "eE"&);
+    } else if text[i]* == '.' and i + 1 < n and ascii.is_digit(text[i + 1]*) {
+        j = digits_end(text, i + 1);
+        j = exponent_end(text, j, "eE"&);
+    } else {
+        return null;
+    }
+    while j < n and "uUlLfF"&.index_of_scalar(text[j]*) != null {
+        j += 1;
+    }
+    return j;
+};
+
+// `"(?:[^"\\\n]|\\.)*"` (or with `'`, at least one character): its end.
+quoted_end := proc(text: *str, i: usize) -> ?usize {
+    q := text[i]*;
+    j := i + 1;
+    count: usize = 0;
+    while j < text.len {
+        c := text[j]*;
+        if c == q {
+            if q == '\'' and count == 0 {
+                return null;
+            }
+            return j + 1;
+        }
+        if c == '\n' {
+            return null;
+        }
+        if c == '\\' {
+            if j + 1 >= text.len or text[j + 1]* == '\n' {
+                return null;
+            }
+            j += 2;
+        } else {
+            j += 1;
+        }
+        count += 1;
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ numbers
+
+char_escape := proc(e: u8) -> ?i128 {
+    switch e {
+        'n' do { return 10 }
+        't' do { return 9 }
+        'r' do { return 13 }
+        '0' do { return 0 }
+        '\\' do { return 92 }
+        '\'' do { return 39 }
+        '"' do { return 34 }
+        'a' do { return 7 }
+        'b' do { return 8 }
+        'f' do { return 12 }
+        'v' do { return 11 }
+        else { return null }
+    }
+};
+
+is_octal := proc(c: u8) -> bool {
+    return c >= '0' and c <= '7';
+};
+
+all_of := proc(s: *str, f: *proc(c: u8) -> bool) -> bool {
+    for c: in s {
+        if !f*(c*) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// `0[xX][0-9a-fA-F.]+[pP][-+]?\d+`
+is_hex_float := proc(s: *str) -> bool {
+    if s.len < 4 or s[0]* != '0' or s[1]* != 'x' and s[1]* != 'X' {
+        return false;
+    }
+    j: usize = 2;
+    while j < s.len and (ascii.is_hex_digit(s[j]*) or s[j]* == '.') {
+        j += 1;
+    }
+    return j > 2 and exponent_end(s, j, "pP"&) == s.len and j < s.len;
+};
+
+// `(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?`
+is_decimal_float := proc(s: *str) -> bool {
+    if s.len == 0 {
+        return false;
+    }
+    j: usize = 0;
+    if ascii.is_digit(s[0]*) {
+        j = digits_end(s, 0);
+        if j < s.len and s[j]* == '.' {
+            j = digits_end(s, j + 1);
+        }
+    } else if s[0]* == '.' {
+        j = digits_end(s, 1);
+        if j == 1 {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    return exponent_end(s, j, "eE"&) == s.len;
+};
+
+// A number as Nox source (a double with the shortest digits that read back
+// the same, and at least one after the point).
+write_num := proc(v: *Num, out: *mut Formatter) {
+    switch v* {
+        .int => n: do { out.print(f"{n.value}") }
+        .float => x: do {
+            if x != x {
+                out.write("nan"&);
+                return;
+            }
+            if x < 0 or x == 0 and (u64.bitcast(x) >> 63) == 1 {
+                out.write("-"&);
+            }
+            m := -x if x < 0 or (u64.bitcast(x) >> 63) == 1 else x;
+            if m == f64.inf {
+                out.write("inf"&);
+                return;
+            }
+            if m == 0 {
+                out.write("0.0"&);
+                return;
+            }
+            bits := u64.bitcast(m);
+            d := ryu.shortest(bits & ((u64.from(1) << 52) - 1), u32.truncate(bits >> 52), 52, 1023);
+            digits: [24]u8 = undefined;
+            nd: usize = 0;
+            rest := d.digits;
+            while rest > 0 {
+                digits[nd] = u8.truncate(rest % 10) + '0';
+                rest /= 10;
+                nd += 1;
+            }
+            // most significant first
+            k: usize = 0;
+            while k < nd / 2 {
+                tmp := digits[k];
+                digits[k] = digits[nd - 1 - k];
+                digits[nd - 1 - k] = tmp;
+                k += 1;
+            }
+            ds := digits&[0..nd];
+            decpt := i64.from(nd) + i64.from(d.exponent);
+            if decpt <= -4 or decpt > 16 {
+                out.write(ds[0..1]);
+                if nd > 1 {
+                    out.write("."&);
+                    out.write(ds[1..]);
+                }
+                e := decpt - 1;
+                if e < 0 {
+                    out.print(f"e-{-e#02}");
+                } else {
+                    out.print(f"e+{e#02}");
+                }
+            } else if decpt <= 0 {
+                out.write("0."&);
+                z: i64 = 0;
+                while z < -decpt {
+                    out.write("0"&);
+                    z += 1;
+                }
+                out.write(ds);
+            } else if decpt >= i64.from(nd) {
+                out.write(ds);
+                z := i64.from(nd);
+                while z < decpt {
+                    out.write("0"&);
+                    z += 1;
+                }
+                out.write(".0"&);
+            } else {
+                p := usize.from(decpt);
+                out.write(ds[0..p]);
+                out.write("."&);
+                out.write(ds[p..]);
+            }
+        }
+    }
+};
+
+Num.text := proc(v: *Self) -> Format {
+    return Format.from(v, write_num&);
+};
+
+Num.truthy := proc(v: Self) -> bool {
+    switch v {
+        .int => n: do { return n.value != 0 }
+        .float => x: do { return x != 0 }
+    }
+};
+
+Num.as_float := proc(v: Self) -> f64 {
+    switch v {
+        .int => n: do { return f64.from(n.value) }
+        .float => x: do { return x }
+    }
+};
+
+// An `int` (comparisons and characters are `int`s in C).
+int_num := proc(v: i128) -> Num {
+    return Num{ .int = .{ .value = v, .kind = .{ .rank = 1, .signed = true } } };
+};
+
+bool_num := proc(b: bool) -> Num {
+    return int_num(1 if b else 0);
+};
+
+// ------------------------------------------------------------ the translator
+
+FnMacro := struct { params: *[]*str, body: *[]*str };
+Macro := struct { body: ?*[]*str };        // null: function-like
+
+// A nested declarator's parts (`(*f)(int)`): pointers (each: whether it
+// is itself const), its name, the suffixes and the declarator inside.
+Parts := struct { ptrs: *[]bool, inner: ?*Parts, name: ?*str, suffixes: *[]Suffix };
+Suffix := union { array: ?Num, func: FuncSuffix };
+FuncSuffix := struct { params: *[]Param, variadic: bool };
+
+Field := struct { name: ?*str, t: CType, is_using: bool, width: ?Num };
+
+Translator := struct {
+    a: Allocator,
+    machine: Machine,
+    toks: *[]*str = undefined,
+    i: usize = 0,
+    macro_names: List(*str) = .{ },               // in the order they were first defined
+    macros: HashMap(*str, Macro) = .{ },
+    fn_macros: HashMap(*str, FnMacro) = .{ },
+    typedefs: HashMap(*str, CType) = .{ },
+    out_names: List(*str) = .{ },                 // in the order they were declared
+    out: HashMap(*str, *str) = .{ },
+    symbols: List(Symbol) = .{ },
+    enum_values: HashMap(*str, Num) = .{ },
+    tag_defs: HashSet(*str) = .{ },               // `struct_x` of the structs and unions defined
+    tag_refs: HashSet(*str) = .{ },               // ... and of those used
+    anon: usize = 0,
+};
+
+// The Nox source for a preprocessed header (`cc -E -dD -P`).
+translate := proc(a: Allocator, text: *str, machine: Machine) -> Result(AllocError, Translated) {
+    tr := Translator{ .a = a, .machine = machine };
+    try tr mut&.read(text);
+    try tr mut&.run();
+    return Translated{ .source = try tr mut&.source(), .symbols = tr.symbols.elems };
+};
+
+Translator.fail := proc(this: *Self, f: Format) -> Fail {
+    switch f.allocate(this*.a) {
+        .ok => text: do { return Fail{ .unsupported = text } }
+        .err => e: do { return Fail{ .alloc = e } }
+    }
+};
+
+// The lines: `#define`s are kept as macros, the rest is code.
+Translator.read := proc(this: *mut Self, text: *str) -> Result(AllocError) {
+    a := this*.a;
+    code: List(u8) = .{ };
+    first := true;
+    start: usize = 0;
+    i: usize = 0;
+    while i <= text.len {
+        // Python's `splitlines`: \n, \r\n, \r, \v, \f, \x1c, \x1d, \x1e
+        at_end := i == text.len;
+        c: u8 = 0 if at_end else text[i]*;
+        if !at_end and c != '\n' and c != '\r' and c != 0x0b and c != 0x0c and (c < 0x1c or c > 0x1e) {
+            i += 1;
+            continue;
+        }
+        line := text[start..i];
+        next := i + 1;
+        if !at_end and c == '\r' and next < text.len and text[next]* == '\n' {
+            next += 1;
+        }
+        if !(at_end and line.len == 0) {
+            if !(try this.directive(strip(line))) {
+                if !first {
+                    try code mut&.append(a, '\n');
+                }
+                try code mut&.extend(a, line);
+                first = false;
+            }
+        }
+        if at_end {
+            break;
+        }
+        start = next;
+        i = next;
+    }
+    this*.toks = try tokens(a, code.elems);
+    return .ok;
+};
+
+// A line starting with `#`: a `#define` is kept as a macro (the other
+// directives are dropped). False: not a directive.
+Translator.directive := proc(this: *mut Self, s: *str) -> Result(AllocError, bool) {
+    a := this*.a;
+    if s.len == 0 or s[0]* != '#' {
+        return false;
+    }
+    // `#\s*define\s+([A-Za-z_]\w*)(\(?)(.*)`
+    j: usize = 1;
+    while j < s.len and is_space(s[j]*) {
+        j += 1;
+    }
+    if !s[j..].starts_with("define"&) {
+        return true;
+    }
+    j += 6;
+    k := j;
+    while k < s.len and is_space(s[k]*) {
+        k += 1;
+    }
+    if k == j or k == s.len or !ascii.is_ident_start(s[k]*) {
+        return true;
+    }
+    e := k + 1;
+    while e < s.len and ascii.is_ident(s[e]*) {
+        e += 1;
+    }
+    name := s[k..e];
+    if e < s.len and s[e]* == '(' {
+        rest := s[e + 1..];
+        if !this*.macros&.contains(name) {
+            try this*.macros mut&.put(a, name, Macro{ .body = null });
+            try this*.macro_names mut&.append(a, name);
+        }
+        // `([^)]*)\)(.*)`
+        if rest.index_of_scalar(')')? => close: {
+            params: List(*str) = .{ };
+            pieces := rest[0..close].split(","&);
+            while pieces mut&.next()? => p: {
+                q := strip(p);
+                if q.len > 0 {
+                    try params mut&.append(a, q);
+                }
+            }
+            body := try tokens(a, rest[close + 1..]);
+            try this*.fn_macros mut&.put(a, name, FnMacro{ .params = params.elems, .body = body });
+        }
+        return true;
+    }
+    body := try tokens(a, s[e..]);
+    if !this*.macros&.contains(name) {
+        try this*.macro_names mut&.append(a, name);
+    }
+    try this*.macros mut&.put(a, name, Macro{ .body = body });
+    return true;
+};
+
+// ---------------------------------------------------- token helpers
+
+Translator.peek := proc(this: *Self, n: usize = 0) -> *str {
+    j := this*.i + n;
+    return this*.toks[j]* if j < this*.toks.len else ""&;
+};
+
+Translator.next := proc(this: *mut Self) -> *str {
+    t := this.peek();
+    this*.i += 1;
+    return t;
+};
+
+Translator.accept := proc(this: *mut Self, t: *str) -> bool {
+    if this.peek().eq(t) {
+        this*.i += 1;
+        return true;
+    }
+    return false;
+};
+
+Translator.expect := proc(this: *mut Self, t: *str) -> Result(Fail) {
+    if !this.accept(t) {
+        return this.fail(f"expected `{t}`, found `{this.peek()}`");
+    }
+    return .ok;
+};
+
+Translator.at_end := proc(this: *Self) -> bool {
+    return this*.i >= this*.toks.len;
+};
+
+// Skips a ( ), [ ] or { } group starting at the current token.
+Translator.skip_balanced := proc(this: *mut Self) {
+    open := this.next();
+    want := ")"& if open.eq("("&) else "]"& if open.eq("["&) else "}"&;
+    depth: usize = 1;
+    while depth > 0 and this*.i < this*.toks.len {
+        t := this.next();
+        if t.eq(open) {
+            depth += 1;
+        } else if t.eq(want) {
+            depth -= 1;
+        }
+    }
+};
+
+// Python's `t in '({['`: true for "" too.
+in_chars := proc(t: *str, chars: *str) -> bool {
+    return t.len == 0 or t.len == 1 and chars.index_of_scalar(t[0]*) != null;
+};
+
+// Skips `__attribute__((...))`, `__asm__("x")`, ...; gives an asm label if
+// there was one (`keep_asm`: stops before it, for the caller to read).
+Translator.skip_attributes := proc(this: *mut Self, keep_asm: bool = false) -> Result(Fail, ?*str) {
+    label: ?*str = null;
+    while one_of(this.peek(), ATTRIBUTES&) {
+        if keep_asm and one_of(this.peek(), ASM&) {
+            break;
+        }
+        word := this.next();
+        if !this.peek().eq("("&) {
+            continue;
+        }
+        if one_of(word, ASM&) {
+            start := this*.i;
+            this.skip_balanced();
+            text: List(u8) = .{ };
+            for s: in this*.toks[start..this*.i] {
+                if s*.len > 0 and s*[0]* == '"' {
+                    try text mut&.extend(this*.a, try unquote(this*.a, s*));
+                }
+            }
+            label = text.elems if text.elems.len > 0 else null;
+        } else {
+            this.skip_balanced();
+        }
+    }
+    return label;
+};
+
+// Skips to the end of the current top-level declaration.
+Translator.skip_declaration := proc(this: *mut Self) {
+    while this*.i < this*.toks.len {
+        t := this.peek();
+        if t.eq(";"&) {
+            this*.i += 1;
+            return;
+        }
+        if t.eq("{"&) {
+            this.skip_balanced();
+            if !this.peek().eq(";"&) and !one_of(this.peek(), ATTRIBUTES&) {
+                return;                     // a function body
+            }
+            continue;
+        }
+        if t.eq("("&) or t.eq("["&) {
+            this.skip_balanced();
+            continue;
+        }
+        this*.i += 1;
+    }
+};
+
+// ---------------------------------------------------- top level
+
+Translator.run := proc(this: *mut Self) -> Result(AllocError) {
+    while this*.i < this*.toks.len {
+        start := this*.i;
+        switch this.declaration() {
+            .ok do { }
+            .err => e: do {
+                if e.alloc => failure: {
+                    return failure;
+                }
+                this*.i = start;
+                this.skip_declaration();
+            }
+        }
+        if this*.i == start {
+            this*.i += 1;
+        }
+    }
+    return this.translate_macros();
+};
+
+Translator.declaration := proc(this: *mut Self) -> Result(Fail) {
+    if this.accept(";"&) {
+        return .ok;
+    }
+    if this.peek().eq("_Static_assert"&) {
+        this.skip_declaration();
+        return .ok;
+    }
+    spec := try this.specifiers();
+    if this.accept(";"&) {
+        return .ok;                         // `struct x { ... };` alone
+    }
+    while true {
+        d := try this.declarator(spec.base, spec.is_const);
+        if this.peek().eq("{"&) { // a function definition (static inline): no symbol
+            this.skip_balanced();
+            return .ok;
+        }
+        init: ?*[]*str = null;
+        if this.accept("="&) { // an initializer: a `static const` number's value, else skipped
+            from := this*.i;
+            while !this.peek().eq(","&) and !this.peek().eq(";"&) and this.peek().len > 0 {
+                if in_chars(this.peek(), "({["&) {
+                    this.skip_balanced();
+                } else {
+                    this*.i += 1;
+                }
+            }
+            init = this*.toks[from..this*.i];
+        }
+        if d.name? => name: {
+            if init? => value: and spec.is_const and one_of("static"&, spec.storage) {
+                try this.constant(name, d.t, value);
+            } else {
+                try this.declare(name, d.t, spec.storage, d.label);
+            }
+        }
+        if !this.accept(","&) {
+            break;
+        }
+    }
+    return this.expect(";"&);
+};
+
+Translator.declare := proc(this: *mut Self, name: *str, t: CType, storage: *[]*str, label: ?*str) -> Result(Fail) {
+    if one_of("typedef"&, storage) {
+        try this*.typedefs mut&.put(this*.a, name, t);
+        made := t;
+        if this.own_int(name, t)? => nox: {
+            made = CType{ .nox = nox };     // `uint64_t := u64;`
+        }
+        try this.emit(name, .{ .typedef = made }, null);
+        return .ok;
+    }
+    for w: in INLINE& {
+        if one_of(w*, storage) {
+            return .ok;                     // no symbol to link with
+        }
+    }
+    return this.emit(name, .{ .@"extern" = t }, label);
+};
+
+// `static const T name = value;` of a number type: a Nox constant
+// (WebGPU's flags: `static const WGPUBufferUsage WGPUBufferUsage_Storage =
+// 0x80;`). Anything else `static` has no symbol to link with.
+Translator.constant := proc(this: *mut Self, name: *str, t: CType, value: *[]*str) -> Result(Fail) {
+    switch this.compute_tokens(value, 0) {
+        .ok => v: do {
+            converted := (try this.convert(this.resolve(t), v))? orelse return .ok;
+            if converted.float => x: and !(x - x == 0) {
+                return .ok;                         // infinite or NaN: no literal for it
+            }
+            return this.emit(name, .{ .constant = .{ .t = t, .value = converted } }, null);
+        }
+        .err => e: do {
+            if e.alloc => failure: {
+                return Fail{ .alloc = failure };
+            }
+            return .ok;
+        }
+    }
+};
+
+// The Nox type that a typedef of OWN_INTS becomes, or null.
+Translator.own_int := proc(this: *Self, name: *str, t: CType) -> ?*str {
+    for o: in OWN_INTS& {
+        if o*.c.eq(name) {
+            c := this.resolve(t).nox orelse return null;
+            it := this.int_type(c)? orelse return null;
+            bits := o*.bits if o*.bits != 0 else this*.machine.sizes.pointer * 8;
+            return o*.nox if it.bits == bits and it.signed == o*.signed else null;
+        }
+    }
+    return null;
+};
+
+// What a declaration of the output is made from (stage 0's `make`
+// closures, made here once the name is known to be new).
+Make := union {
+    typedef: CType,
+    @"extern": CType,
+    enum_value: Num,
+    enum_type: *str,
+    record: *Record,
+    constant: Constant,
+};
+
+Constant := struct { t: CType, value: Num };
+
+Record := struct { kind: *str, name: *str, fields: *[]Field, bad: ?*str };
+
+// Records a declaration (or, if it can't be expressed, a compile error for
+// whoever uses it).
+Translator.emit := proc(this: *mut Self, name: *str, make: Make, label: ?*str) -> Result(Fail) {
+    a := this*.a;
+    if label? => l: {
+        if !l.eq(name) {
+            try this.set_symbol(name, l);   // a later declaration's asm label applies too
+        }
+    }
+    if this*.out&.contains(name) or is_reserved(name) or is_primitive(name) or name.eq("c"&) {
+        return .ok;
+    }
+    switch this.made(name, make) {
+        .ok => text: do { try this.put_out(name, text) }
+        .err => e: do {
+            switch e {
+                .alloc => failure: do { return Fail{ .alloc = failure } }
+                .unsupported => why: do {
+                    message := try f"{name} (from a C header): {why} has no Nox equivalent".allocate(a);
+                    try this.put_out(name, try f"{try nox_name(a, name)} := import(\"builtin\").compile_error({try quote(a, message)});".allocate(a));
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+Translator.set_symbol := proc(this: *mut Self, name: *str, label: *str) -> Result(AllocError) {
+    for s: in this*.symbols.elems {
+        if s*.name.eq(name) {
+            s*.label = label;
+            return .ok;
+        }
+    }
+    return this*.symbols mut&.append(this*.a, Symbol{ .name = name, .label = label });
+};
+
+Translator.put_out := proc(this: *mut Self, name: *str, text: *str) -> Result(AllocError) {
+    if !this*.out&.contains(name) {
+        try this*.out_names mut&.append(this*.a, name);
+    }
+    return this*.out mut&.put(this*.a, name, text);
+};
+
+Translator.made := proc(this: *mut Self, name: *str, make: Make) -> Result(Fail, *str) {
+    a := this*.a;
+    switch make {
+        .typedef => t: do { return try f"{try nox_name(a, name)} := {try this.nox_type(t, .@"return")};".allocate(a) }
+        .@"extern" => t: do { return try f"extern {try nox_name(a, name)}: {try this.nox_type(t, .value)};".allocate(a) }
+        .enum_value => v: do { return try f"{try nox_name(a, name)}: c.int = {v&.text()};".allocate(a) }
+        .enum_type => tag: do { return try f"enum_{tag} := c.int;".allocate(a) }
+        .record => r: do { return this.record(r) }
+        .constant => k: do {
+            v := k.value;
+            text: *str = try f"{v&.text()}".allocate(a);
+            if this.resolve(k.t).nox => n: and n.eq("bool"&) {
+                text = "true"& if v.truthy() else "false"&;
+            }
+            return try f"{try nox_name(a, name)}: {try this.nox_type(k.t, .value)} = {text};".allocate(a);
+        }
+    }
+};
+
+// ---------------------------------------------------- specifiers
+
+Specifiers := struct { storage: *[]*str, base: CType, is_const: bool };
+
+Translator.specifiers := proc(this: *mut Self) -> Result(Fail, Specifiers) {
+    a := this*.a;
+    storage: List(*str) = .{ };
+    words: List(*str) = .{ };
+    tag: ?CType = null;
+    is_const := false;
+    while true {
+        t := this.peek();
+        if one_of(t, STORAGE&) {
+            try storage mut&.append(a, this.next());
+        } else if one_of(t, QUALIFIERS&) {
+            w := this.next();
+            is_const = is_const or w.eq("const"&) or w.eq("__const"&);
+        } else if one_of(t, ATTRIBUTES&) {
+            _ = try this.skip_attributes();
+        } else if one_of(t, BASE_WORDS&) {
+            try words mut&.append(a, this.next());
+        } else if t.eq("struct"&) or t.eq("union"&) or t.eq("enum"&) {
+            tag = try this.tag_specifier();
+        } else if one_of(t, TYPEOF&) {
+            return Fail{ .unsupported = "typeof"& };
+        } else if is_ident(t) and words.elems.len == 0 and tag == null and this*.typedefs&.contains(t) {
+            _ = this.next();
+            tag = CType{ .named = t };
+        } else {
+            break;
+        }
+    }
+    if tag? => found: {
+        return Specifiers{ .storage = storage.elems, .base = found, .is_const = is_const };
+    }
+    return Specifiers{ .storage = storage.elems, .base = try this.base_type(words.elems), .is_const = is_const };
+};
+
+Translator.base_type := proc(this: *mut Self, words: *[]*str) -> Result(Fail, CType) {
+    a := this*.a;
+    if words.len == 0 {
+        return CType{ .nox = "c.int"& };    // implicit int
+    }
+    if one_of("__builtin_va_list"&, words) {
+        return CType{ .bad = "va_list"& };
+    }
+    if one_of("_Complex"&, words) {
+        return CType{ .bad = "_Complex"& };
+    }
+    if words.len == 1 and words[0]*.eq("void"&) {
+        return .void;
+    }
+    if one_of("_Bool"&, words) {
+        return CType{ .nox = "bool"& };
+    }
+    ws: List(*str) = .{ };
+    for w: in words {
+        if w*.eq("__signed__"&) or w*.eq("__signed"&) {
+            try ws mut&.append(a, "signed"&);
+        } else {
+            try ws mut&.append(a, w*);
+        }
+    }
+    for w: in ws.elems {
+        if !one_of(w*, BASE_WORDS&) {
+            return this.fail(f"the type {try join(this*.a, words, " "&)}");
+        }
+    }
+    for f: in FLOATS& {
+        if one_of(f*.words, ws.elems) {
+            if f*.words.eq("double"&) and one_of("long"&, ws.elems) {
+                return CType{ .nox = "c.longdouble"& };
+            }
+            return CType{ .nox = f*.nox };
+        }
+    }
+    // C allows the words in any order: `long unsigned int` is `unsigned long`
+    unsigned := one_of("unsigned"&, ws.elems);
+    signed_char := one_of("signed"&, ws.elems) and one_of("char"&, ws.elems);
+    core: *str = ""&;
+    for size: in ["char"&, "short"&, "__int128"&, "__int64"&]& {
+        if one_of(size*, ws.elems) {
+            core = size*;
+            break;
+        }
+    }
+    if core.len == 0 {
+        longs: usize = 0;
+        for w: in ws.elems {
+            if w*.eq("long"&) {
+                longs += 1;
+            }
+        }
+        core = "long long"& if longs >= 2 else "long"& if longs == 1 else "int"&;
+    }
+    key := try f"{"unsigned "& if unsigned else "signed "& if signed_char else ""&}{core}".allocate(a);
+    for k: in INTS& {
+        if k*.words.eq(key) {
+            return CType{ .nox = k*.nox };
+        }
+    }
+    return this.fail(f"the type {try join(this*.a, words, " "&)}");
+};
+
+Translator.tag_specifier := proc(this: *mut Self) -> Result(Fail, CType) {
+    a := this*.a;
+    kind := this.next();
+    _ = try this.skip_attributes();
+    name: ?*str = null;
+    if is_ident(this.peek()) {
+        name = this.next();
+    }
+    _ = try this.skip_attributes();
+    if this.peek().eq("{"&) {
+        if name == null {
+            this*.anon += 1;
+            name = try f"anon{this*.anon}".allocate(a);
+        }
+        try this.tag_body(kind, name?);
+    } else if name == null {
+        return this.fail(f"an unnamed {kind}");
+    }
+    if kind.eq("enum"&) {
+        return CType{ .nox = "c.int"& };
+    }
+    return CType{ .tag = .{ .kind = kind, .name = name? } };
+};
+
+Translator.tag_body := proc(this: *mut Self, kind: *str, name: *str) -> Result(Fail) {
+    a := this*.a;
+    if kind.eq("enum"&) {
+        try this.expect("{"&);
+        value := int_num(0);
+        while !this.accept("}"&) {
+            if this.at_end() {
+                return Fail{ .unsupported = "the end of the header in an enum"& };
+            }
+            ename := this.next();
+            _ = try this.skip_attributes();
+            if this.accept("="&) {
+                start := this*.i;
+                while !this.peek().eq(","&) and !this.peek().eq("}"&) {
+                    if this.at_end() {
+                        return Fail{ .unsupported = "the end of the header in an enum"& };
+                    }
+                    if this.peek().eq("("&) {
+                        this.skip_balanced();
+                    } else {
+                        this*.i += 1;
+                    }
+                }
+                value = try this.compute_tokens(this*.toks[start..this*.i], 0);
+                if value.int => n: and this.fits(n.value, .{ .rank = 1, .signed = true }) {
+                    value = int_num(n.value);          // an enum constant is an `int` when it fits
+                }
+            }
+            try this*.enum_values mut&.put(a, ename, value);
+            try this.emit(ename, .{ .enum_value = value }, null);
+            value = try this.arith("+"&, value, int_num(1));
+            _ = this.accept(","&);
+        }
+        return this.emit(try f"enum_{name}".allocate(a), .{ .enum_type = name }, null);
+    }
+    try this.expect("{"&);
+    fields: List(Field) = .{ };
+    bad: ?*str = null;
+    while !this.accept("}"&) {
+        if this.at_end() {
+            return Fail{ .unsupported = "the end of the header in a struct"& };
+        }
+        spec: Specifiers = undefined;
+        switch this.specifiers() {
+            .ok => sp: do { spec = sp }
+            .err => e: do {
+                switch e {
+                    .unsupported => why: do {
+                        if bad == null {
+                            bad = why;
+                        }
+                        this.skip_field();
+                        continue;
+                    }
+                    else { return e }
+                }
+            }
+        }
+        if this.accept(";"&) {
+            if spec.base.@"tag" => _ { // C11 anonymous struct/union member
+                this*.anon += 1;
+                try fields mut&.append(a, Field{ .name = try f"anon{this*.anon}".allocate(a), .t = spec.base, .is_using = true, .width = null });
+            }
+            continue;
+        }
+        while true {
+            d := try this.declarator(spec.base, spec.is_const);
+            width: ?Num = null;
+            if this.accept(":"&) { // a bitfield: `int flags : 3`
+                start := this*.i;
+                while !this.peek().eq(","&) and !this.peek().eq(";"&) {
+                    if this.at_end() {
+                        return Fail{ .unsupported = "the end of the header in a bitfield"& };
+                    }
+                    this*.i += 1;
+                }
+                width = try this.compute_tokens(this*.toks[start..this*.i], 0);
+            }
+            try fields mut&.append(a, Field{ .name = d.name, .t = d.t, .is_using = false, .width = width });
+            if !this.accept(","&) {
+                break;
+            }
+        }
+        try this.expect(";"&);
+    }
+    _ = try this.skip_attributes();
+    tag := try this.tag_name(kind, name);
+    _ = try this*.tag_defs mut&.insert(a, tag);
+    r := try a.create(Record);
+    r* = Record{ .kind = kind, .name = name, .fields = fields.elems, .bad = bad };
+    return this.emit(tag, .{ .record = r }, null);
+};
+
+Translator.skip_field := proc(this: *mut Self) {
+    while !this.peek().eq(";"&) and !this.peek().eq("}"&) and this.peek().len > 0 {
+        if in_chars(this.peek(), "({["&) {
+            this.skip_balanced();
+        } else {
+            this*.i += 1;
+        }
+    }
+    _ = this.accept(";"&);
+};
+
+// A struct or union, as stage 0's `make` writes it: bitfields packed into
+// `using` members of packed structs, placed as the C compiler places them.
+Translator.record := proc(this: *mut Self, r: *Record) -> Result(Fail, *str) {
+    a := this*.a;
+    if r*.bad? => why: {
+        return this.fail(f"{r*.kind} {r*.name} has {why}");
+    }
+    parts: List(*str) = .{ };
+    g := Unit{ };                         // the bitfields being packed
+    boundary: i128 = 1;                   // after `T : 0`, the next unit starts on a T boundary
+    // Microsoft's rules (MSVC, and MinGW's C compilers by default): a
+    // bitfield unit is a whole value of the declared type, and a bitfield of
+    // another size starts a new one; elsewhere (System V) a unit takes the
+    // bytes its bits use, and bitfields of any type share it while they fit
+    ms := this*.machine.windows;
+    after_bitfield := false;
+    for f: in r*.fields {
+        if f*.width == null {
+            try this.close(g mut&, parts mut&);
+            after_bitfield = false;
+            n := try field_name(a, f*.name);
+            ft := try this.nox_type(f*.t, .value);
+            if f*.t.array => arr: and arr*.len == null {
+                // a flexible array member (`char d_name[];`): no room of its own,
+                // but where it starts matters (`&entry.d_name`)
+                ft = try f"[0]{try this.nox_type(arr*.elem, .value)}".allocate(a);
+            }
+            try parts mut&.append(a, try f"{"using "& if f*.is_using else ""&}{n}: {ft}".allocate(a));
+            continue;
+        }
+        width := ((f*.width?).int orelse return Fail{ .unsupported = "a bitfield width that isn't an integer"& }).value;
+        unit := try this.bitfield_unit(f*.t, r*.kind);
+        size := unit.size;
+        if width == 0 or g.open and (g.size < size or g.used + width > g.size * 8 or ms and g.size != size) {
+            try this.close(g mut&, parts mut&);     // `: 0`, or no room left (or, Microsoft, another size): the next unit
+        }
+        if width == 0 {
+            if after_bitfield or !ms { // Microsoft: only right after a bitfield
+                boundary = max(boundary, size);
+            }
+            after_bitfield = false;
+            continue;
+        }
+        after_bitfield = true;
+        if !g.open {
+            g = Unit{ .open = true, .size = size if ms else max(size, boundary), .alignment = max(size, boundary) };
+            boundary = 1;
+        }
+        member: *str = ""&;
+        if f*.name? => fname: {
+            member = try field_name(a, fname);
+        } else {
+            member = try f"_unnamed{parts.elems.len}_{g.used}".allocate(a);
+        }
+        try g.members mut&.append(a, try f"{member}: {"i"& if unit.signed else "u"&}{width}".allocate(a));
+        g.used += width;
+    }
+    try this.close(g mut&, parts mut&);
+    kind := "struct.ordered"& if r*.kind.eq("struct"&) else "union.raw"&;
+    return try f"{try this.tag_name(r*.kind, r*.name)} := {kind} \{ {try join(a, parts.elems, ", "&)} };".allocate(a);
+};
+
+max := proc(x: i128, y: i128) -> i128 {
+    return x if x > y else y;
+};
+
+// A bitfield unit being filled: its bytes, the bits used, its members.
+Unit := struct { open: bool = false, size: i128 = 0, used: i128 = 0, members: List(*str) = .{ }, alignment: i128 = 0 };
+
+Translator.close := proc(this: *mut Self, g: *mut Unit, parts: *mut List(*str)) -> Result(AllocError) {
+    a := this*.a;
+    if !g*.open {
+        return .ok;
+    }
+    pad := g*.size * 8 - g*.used if this*.machine.windows else (8 - g*.used % 8) % 8;
+    if pad != 0 {
+        try g*.members mut&.append(a, try f"_pad{parts*.elems.len}: u{pad}".allocate(a));
+    }
+    // a C bitfield unit: aligned as its declared type (or a `T : 0` before
+    // it), as many bytes as its bits use (Microsoft: the whole type)
+    try parts.append(a, try f"using _bits{parts*.elems.len}: align({g*.alignment}) struct.packed \{ {try join(a, g*.members.elems, ", "&)} }".allocate(a));
+    g* = Unit{ };
+    return .ok;
+};
+
+// `sep.join(items)`
+join := proc(a: Allocator, items: *[]*str, sep: *str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    for w: in items, k: usize in 0.. {
+        if k > 0 {
+            try out mut&.extend(a, sep);
+        }
+        try out mut&.extend(a, w*);
+    }
+    return out.elems;
+};
+
+BitUnit := struct { size: i128, signed: bool };
+
+// The bytes and signedness of a bitfield's declared type.
+Translator.bitfield_unit := proc(this: *mut Self, t: CType, kind: *str) -> Result(Fail, BitUnit) {
+    r := this.resolve(t);
+    if kind.eq("struct"&) {
+        if r.nox => n: {
+            sz := this*.machine.sizes;
+            if n.eq("u8"&) or n.eq("bool"&) {
+                return BitUnit{ .size = 1, .signed = false };
+            } else if n.eq("i8"&) {
+                return BitUnit{ .size = 1, .signed = true };
+            } else if n.eq("c.short"&) or n.eq("c.ushort"&) {
+                return BitUnit{ .size = i128.from(sz.short), .signed = n.eq("c.short"&) };
+            } else if n.eq("c.int"&) or n.eq("c.uint"&) {
+                return BitUnit{ .size = i128.from(sz.int), .signed = n.eq("c.int"&) };
+            } else if n.eq("c.long"&) or n.eq("c.ulong"&) {
+                return BitUnit{ .size = i128.from(sz.long), .signed = n.eq("c.long"&) };
+            } else if n.eq("c.longlong"&) or n.eq("c.ulonglong"&) {
+                return BitUnit{ .size = i128.from(sz.long_long), .signed = n.eq("c.longlong"&) };
+            }
+        }
+        return Fail{ .unsupported = "a bitfield"& };
+    }
+    return Fail{ .unsupported = "a bitfield in a union"& };
+};
+
+// ---------------------------------------------------- declarators
+
+Declarator := struct { name: ?*str, t: CType, label: ?*str };
+
+// `is_const`: the base type is const.
+Translator.declarator := proc(this: *mut Self, base: CType, is_const: bool) -> Result(Fail, Declarator) {
+    parts := try this.declarator_parts();
+    label := try this.skip_attributes();
+    return Declarator{ .name = parts*.name, .t = try this.build(parts, base, is_const), .label = label };
+};
+
+// A (possibly abstract) declarator.
+Translator.declarator_parts := proc(this: *mut Self) -> Result(Fail, *Parts) {
+    a := this*.a;
+    ptrs: List(bool) = .{ };
+    while this.peek().eq("*"&) or one_of(this.peek(), QUALIFIERS&) or one_of(this.peek(), ATTRIBUTES&) {
+        t := this.next();
+        if t.eq("*"&) {
+            try ptrs mut&.append(a, false);
+        } else if (t.eq("const"&) or t.eq("__const"&)) and ptrs.elems.len > 0 {
+            ptrs.elems[ptrs.elems.len - 1]* = true;     // `* const`: the pointer itself is const
+        } else if one_of(t, ATTRIBUTES&) {
+            this*.i -= 1;
+            _ = try this.skip_attributes();
+        }
+    }
+    inner: ?*Parts = null;
+    name: ?*str = null;
+    if this.peek().eq("("&) and this.is_nested_declarator() {
+        _ = this.next();
+        nested := try this.declarator_parts();
+        inner = nested;
+        name = nested*.name;
+        try this.expect(")"&);
+    } else if is_ident(this.peek()) and !one_of(this.peek(), ATTRIBUTES&) {
+        name = this.next();
+    }
+    suffixes: List(Suffix) = .{ };
+    while true {
+        _ = try this.skip_attributes(true);
+        if this.accept("["&) {
+            start := this*.i;
+            while !this.peek().eq("]"&) {
+                if this.at_end() {
+                    return Fail{ .unsupported = "the end of the header in an array"& };
+                }
+                if this.peek().eq("["&) {
+                    this.skip_balanced();
+                } else {
+                    this*.i += 1;
+                }
+            }
+            expr: List(*str) = .{ };
+            for t: in this*.toks[start..this*.i] {
+                if !one_of(t*, QUALIFIERS&) and !t*.eq("static"&) {
+                    try expr mut&.append(a, t*);
+                }
+            }
+            try this.expect("]"&);
+            n: ?Num = null;
+            if expr.elems.len > 0 {
+                n = try this.compute_tokens(expr.elems, 0);
+            }
+            try suffixes mut&.append(a, Suffix{ .array = n });
+        } else if this.peek().eq("("&) {
+            try suffixes mut&.append(a, Suffix{ .func = try this.parameters() });
+        } else {
+            break;
+        }
+    }
+    parts := try a.create(Parts);
+    parts* = Parts{ .ptrs = ptrs.elems, .inner = inner, .name = name, .suffixes = suffixes.elems };
+    return parts;
+};
+
+// The type a declarator's parts give to `base`.
+Translator.build := proc(this: *mut Self, parts: *Parts, base: CType, is_const: bool) -> Result(AllocError, CType) {
+    a := this*.a;
+    t := base;
+    pointee_const := is_const;              // `const char *`: a pointer to const
+    for own_const: in parts*.ptrs { // `char *const *`: the next level points to const
+        p := try a.create(Ptr);
+        p* = Ptr{ .elem = t, .is_const = pointee_const };
+        t = CType{ .ptr = p };
+        pointee_const = own_const*;
+    }
+    k := parts*.suffixes.len;
+    while k > 0 {
+        k -= 1;
+        switch parts*.suffixes[k]* {
+            .array => n: do {
+                arr := try a.create(Array);
+                arr* = Array{ .len = n, .elem = t };
+                t = CType{ .array = arr };
+            }
+            .func => f: do {
+                fn := try a.create(Func);
+                fn* = Func{ .ret = t, .params = f.params, .variadic = f.variadic };
+                t = CType{ .func = fn };
+            }
+        }
+    }
+    if parts*.inner? => inner: {
+        return this.build(inner, t, pointee_const and parts*.ptrs.len == 0 and parts*.suffixes.len == 0);
+    }
+    return t;
+};
+
+// `(` starts a nested declarator (`(*f)(int)`), not a parameter list.
+Translator.is_nested_declarator := proc(this: *Self) -> bool {
+    t := this.peek(1);
+    if t.eq("*"&) or t.eq("("&) or t.eq("^"&) or one_of(t, ATTRIBUTES&) {
+        return true;
+    }
+    return is_ident(t) and !this*.typedefs&.contains(t) and !one_of(t, BASE_WORDS&) and !one_of(t, QUALIFIERS&) and !t.eq("struct"&) and !t.eq("union"&) and !t.eq("enum"&) and (this.peek(2).eq(")"&) or this.peek(2).eq("["&));
+};
+
+Translator.parameters := proc(this: *mut Self) -> Result(Fail, FuncSuffix) {
+    a := this*.a;
+    try this.expect("("&);
+    params: List(Param) = .{ };
+    variadic := false;
+    if this.peek().eq("void"&) and this.peek(1).eq(")"&) {
+        this*.i += 2;
+        return FuncSuffix{ .params = params.elems, .variadic = false };
+    }
+    while !this.accept(")"&) {
+        if this.at_end() {
+            return Fail{ .unsupported = "the end of the header in parameters"& };
+        }
+        if this.accept("..."&) {
+            variadic = true;
+            continue;
+        }
+        if this.accept(","&) {
+            continue;
+        }
+        spec := try this.specifiers();
+        d := try this.declarator(spec.base, spec.is_const);
+        try params mut&.append(a, Param{ .name = d.name, .t = d.t });
+    }
+    return FuncSuffix{ .params = params.elems, .variadic = variadic };
+};
+
+// ---------------------------------------------------- constants
+
+// The body of an object-like macro (null: none, or a function-like one).
+Translator.object_macro := proc(this: *Self, name: *str) -> ?*[]*str {
+    m := this*.macros&.get(name)? orelse return null;
+    return m.body;
+};
+
+Translator.translate_macros := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    for name_ptr: in this*.macro_names.elems {
+        name := name_ptr*;
+        body := (this*.macros&.get(name)?).body;
+        empty := body == null or (body?).len == 0;
+        if name.starts_with("__"&) or this*.out&.contains(name) or empty or is_reserved(name) or is_primitive(name) {
+            if body == null and !name.starts_with("__"&) and !this*.out&.contains(name) and !name.eq("c"&) and !is_reserved(name) and !is_primitive(name) {
+                switch this.macro_procedure(name) {
+                    .ok => text: do { try this.put_out(name, text) }
+                    .err => e: do {
+                        why: *str = ""&;
+                        switch e {
+                            .alloc => failure: do { return failure }
+                            .unsupported => w: do { why = w }
+                        }
+                        message := try f"{name} (from a C header) is a function-like macro Nox cannot translate ({why}): write it as a Nox procedure".allocate(a);
+                        try this.put_out(name, try f"{try nox_name(a, name)} := import(\"builtin\").compile_error({try quote(a, message)});".allocate(a));
+                    }
+                }
+            }
+            continue;
+        }
+        toks := body?;
+        if toks.len == 1 and toks[0]*.starts_with("\""&) {
+            // a C string: `c.str`, the zero after it in its type
+            try this.put_out(name, try f"{try nox_name(a, name)}: c.str = {toks[0]*};".allocate(a));
+            continue;
+        }
+        if toks.len == 1 and this*.out&.contains(toks[0]*) and !toks[0]*.eq(name) {
+            try this.put_out(name, try f"{try nox_name(a, name)} := {try nox_name(a, toks[0]*)};".allocate(a));
+            continue;
+        }
+        switch this.compute_tokens(toks, 0) {
+            .ok => v: do {
+                if v.float => x: and !(x - x == 0) {
+                    continue;                        // infinite or NaN: no literal for it
+                }
+                try this.put_out(name, try f"{try nox_name(a, name)} := {v&.text()};".allocate(a));
+            }
+            .err => e: do {
+                if e.alloc => failure: {
+                    return failure;
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// A function-like macro whose body is an expression, as a generic
+// procedure: every argument has the same type `T`, the result is `T` (or
+// `bool` for a comparison).
+Translator.macro_procedure := proc(this: *mut Self, name: *str) -> Result(Fail, *str) {
+    a := this*.a;
+    fm := this*.fn_macros&.get(name)? orelse return this.fail(f"`{name}`");
+    params := fm.params;
+    if params.len == 0 {
+        return Fail{ .unsupported = "no parameters"& };
+    }
+    for p: in params {
+        if p*.eq("..."&) or !is_ident(p*) {
+            return Fail{ .unsupported = "variadic arguments"& };
+        }
+    }
+    toks := try this.expand(fm.body, params, try with_name(a, std.mem.empty(*str), name), 0);
+    w := MacroWriter{ .params = params, .tr = this };
+    result := try w&.write(try this.parse(toks));
+    expr := result.text;
+    for p: in params {
+        n := p*;
+        if is_reserved(n) {
+            n = try f"{p*}_".allocate(a);
+        }
+        n = try nox_name(a, n);
+        if !n.eq(p*) {
+            expr = try replace_word(a, expr, p*, n);
+        }
+    }
+    args: List(*str) = .{ };
+    for p: in params {
+        n := p*;
+        if is_reserved(n) {
+            n = try f"{p*}_".allocate(a);
+        }
+        try args mut&.append(a, try f"{try nox_name(a, n)}: T".allocate(a));
+    }
+    ret := "bool"& if result.is_bool else "T"&;
+    return try f"with T: type \{ {try nox_name(a, name)} := proc({try join(a, args.elems, ", "&)}) -> {ret} \{ return {expr}; }; }".allocate(a);
+};
+
+// `re.sub(r'(?<![\w"])WORD(?![\w"])', new, text)`
+replace_word := proc(a: Allocator, text: *str, word: *str, new: *str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    i: usize = 0;
+    while i < text.len {
+        if text[i..].starts_with(word) {
+            before_ok := i == 0 or !ascii.is_ident(text[i - 1]*) and text[i - 1]* != '"';
+            end := i + word.len;
+            after_ok := end >= text.len or !ascii.is_ident(text[end]*) and text[end]* != '"';
+            if before_ok and after_ok {
+                try out mut&.extend(a, new);
+                i = end;
+                continue;
+            }
+        }
+        try out mut&.append(a, text[i]*);
+        i += 1;
+    }
+    return out.elems;
+};
+
+// The macros in `toks` expanded, as C's preprocessor does: a function-like
+// macro's arguments before they replace its parameters, and no macro again
+// inside its own expansion (`hidden`; `#define X X` stays `X`, glibc's
+// `_SC_...` constants). A macro procedure's `params` stay as they are.
+Translator.expand := proc(this: *mut Self, toks: *[]*str, params: *[]*str, hidden: *[]*str, depth: usize) -> Result(Fail, *[]*str) {
+    a := this*.a;
+    if depth > 20 {
+        return Fail{ .unsupported = "macros that expand too deeply"& };
+    }
+    out: List(*str) = .{ };
+    i: usize = 0;
+    while i < toks.len {
+        t := toks[i]*;
+        if t.eq("#"&) or t.eq("##"&) {
+            return Fail{ .unsupported = "# or ##"& };
+        }
+        if this*.fn_macros&.get(t)? => fm: and !one_of(t, params) and !one_of(t, hidden) and i + 1 < toks.len and toks[i + 1]*.eq("("&) {
+            j := i + 2;
+            depth_p: usize = 1;
+            args: List(*[]*str) = .{ };
+            cur: List(*str) = .{ };
+            while j < toks.len {
+                x := toks[j]*;
+                if x.eq("("&) {
+                    depth_p += 1;
+                } else if x.eq(")"&) {
+                    depth_p -= 1;
+                    if depth_p == 0 {
+                        break;
+                    }
+                }
+                if x.eq(","&) and depth_p == 1 {
+                    try args mut&.append(a, cur.elems);
+                    cur = .{ };
+                } else {
+                    try cur mut&.append(a, x);
+                }
+                j += 1;
+            }
+            try args mut&.append(a, cur.elems);
+            if args.elems.len != fm.params.len {
+                return this.fail(f"a call to {t} with {args.elems.len} arguments");
+            }
+            // the arguments are expanded first, then put in the body; next
+            // to `##` they go in as written, and the two tokens are pasted
+            // into one (`c ## ULL` of `0x20` is `0x20ULL`, SDL3's flags)
+            raw := try a.alloc(*[]*str, args.elems.len);
+            for arg: in args.elems, k: usize in 0.. {
+                raw[k]* = arg*;
+                arg* = try this.expand(arg*, params, hidden, depth + 1);
+            }
+            body: List(*str) = .{ };
+            for b: in fm.body, at: usize in 0.. {
+                pasted := (at > 0 and fm.body[at - 1]*.eq("##"&)) or (at + 1 < fm.body.len and fm.body[at + 1]*.eq("##"&));
+                found := false;
+                for mp: in fm.params, k: usize in 0.. {
+                    if mp*.eq(b*) and !found {
+                        // (no parentheses added, here or around an
+                        // expansion, as in C: they would end up in a paste
+                        // one macro further down)
+                        if pasted {
+                            try body mut&.extend(a, raw[k]*);
+                        } else {
+                            try body mut&.extend(a, args.elems[k]*);
+                        }
+                        found = true;
+                    }
+                }
+                if !found {
+                    try body mut&.append(a, b*);
+                }
+            }
+            joined: List(*str) = .{ };
+            m: usize = 0;
+            while m < body.elems.len {
+                x := body.elems[m]*;
+                if x.eq("##"&) and joined.elems.len > 0 and m + 1 < body.elems.len {
+                    left := joined mut&.pop()?;
+                    try joined mut&.append(a, try f"{left}{body.elems[m + 1]*}".allocate(a));
+                    m += 2;
+                    continue;
+                }
+                try joined mut&.append(a, x);
+                m += 1;
+            }
+            try out mut&.extend(a, try this.expand(joined.elems, params, try with_name(a, hidden, t), depth + 1));
+            i = j + 1;
+            continue;
+        }
+        if this.object_macro(t)? => mb: and mb.len > 0 and !one_of(t, params) and !one_of(t, hidden) {
+            try out mut&.extend(a, try this.expand(mb, params, try with_name(a, hidden, t), depth + 1));
+            i += 1;
+            continue;
+        }
+        try out mut&.append(a, t);
+        i += 1;
+    }
+    return out.elems;
+};
+
+// `names` and `name`.
+with_name := proc(a: Allocator, names: *[]*str, name: *str) -> Result(AllocError, *[]*str) {
+    out: List(*str) = .{ };
+    try out mut&.extend(a, names);
+    try out mut&.append(a, name);
+    return out.elems;
+};
+
+// ---------------------------------------------------- names
+
+// A C name as a Nox name: `@"..."` when it is a keyword or isn't one.
+nox_name := proc(a: Allocator, name: *str) -> Result(AllocError, *str) {
+    if is_reserved(name) or !is_ident(name) {
+        return f"@\"{name}\"".allocate(a);
+    }
+    return name;
+};
+
+field_name := proc(a: Allocator, name: ?*str) -> Result(AllocError, *str) {
+    // (`type` too: `e.@"type"`, as `x.type` is always the type of x)
+    return nox_name(a, name? orelse ""&);
+};
+
+Translator.tag_name := proc(this: *mut Self, kind: *str, name: *str) -> Result(AllocError, *str) {
+    tag := try f"{kind}_{name}".allocate(this*.a);
+    _ = try this*.tag_refs mut&.insert(this*.a, tag);
+    return tag;
+};
+
+// A type with its typedef names followed.
+Translator.resolve := proc(this: *Self, t: CType) -> CType {
+    r := t;
+    depth: usize = 0;
+    while depth < 50 {
+        n := r.named orelse break;
+        r = this*.typedefs&.get(n)? orelse break;
+        depth += 1;
+    }
+    return r;
+};
+
+Translator.param_names := proc(this: *mut Self, params: *[]Param) -> Result(AllocError, *[]*str) {
+    a := this*.a;
+    names: List(*str) = .{ };
+    seen: HashSet(*str) = .{ };
+    for p: in params, k: usize in 0.. {
+        n := p*.name? orelse ""&;
+        if n.len == 0 or is_reserved(n) or seen&.contains(n) or is_primitive(n) {
+            n = try f"p{k}".allocate(a);
+        }
+        _ = try seen mut&.insert(a, n);
+        try names mut&.append(a, try nox_name(a, n));
+    }
+    return names.elems;
+};
+
+Position := union { value:, param:, @"return": };
+
+// The Nox spelling of a C type: in a `param` arrays decay, a `return`
+// may be void.
+Translator.nox_type := proc(this: *mut Self, t: CType, position: Position) -> Result(Fail, *str) {
+    a := this*.a;
+    switch t {
+        .nox => n: do { return n }
+        .bad => why: do { return Fail{ .unsupported = why } }
+        .void do {
+            if position == .@"return" {
+                return "()"&;
+            }
+            return Fail{ .unsupported = "a value of type void"& };
+        }
+        .named => n: do { return try nox_name(a, n) }
+        .tag => tag: do { return try this.tag_name(tag.kind, tag.name) }
+        .array => arr: do {
+            if position == .param or arr*.len == null {
+                p := try a.create(Ptr);
+                p* = Ptr{ .elem = arr*.elem, .is_const = false };
+                return this.nox_type(CType{ .ptr = p }, .value);
+            }
+            n := arr*.len?;
+            return try f"[{n&.text()}]{try this.nox_type(arr*.elem, .value)}".allocate(a);
+        }
+        .ptr => p: do {
+            target := this.resolve(p*.elem);           // through typedefs: `typedef void lock_t;`
+            if target != .void and !is_func(target) {
+                target = p*.elem;                       // keep the typedef's name
+            }
+            if target.func => _ {
+                return try f"?*{try this.nox_type(target, .value)}".allocate(a);
+            }
+            if target == .void {
+                return "?[*]u8"& if p*.is_const else "?[*mut]u8"&;
+            }
+            inner := try this.nox_type(target, .value);
+            return try f"{"?[*]"& if p*.is_const else "?[*mut]"&}{inner}".allocate(a);
+        }
+        .func => f: do {
+            names := try this.param_names(f*.params);
+            ps: List(*str) = .{ };
+            for p: in f*.params, k: usize in 0.. {
+                try ps mut&.append(a, try f"{names[k]*}: {try this.nox_type(p*.t, .param)}".allocate(a));
+            }
+            if f*.variadic {
+                try ps mut&.append(a, ".."&);
+            }
+            r := try this.nox_type(f*.ret, .@"return");
+            if r.eq("()"&) {
+                return try f"proc({try join(a, ps.elems, ", "&)})".allocate(a);
+            }
+            return try f"proc({try join(a, ps.elems, ", "&)}) -> {r}".allocate(a);
+        }
+    }
+};
+
+is_func := proc(t: CType) -> bool {
+    if t.func => _ {
+        return true;
+    }
+    return false;
+};
+
+// ---------------------------------------------------- output
+
+// C pointers to an opaque struct (`DIR *`), and to its typedefs, as
+// single pointers (`?*mut DIR`): an opaque struct has no items to count.
+Translator.single_pointers := proc(this: *mut Self, opaque: *mut List(*str)) -> Result(AllocError) {
+    a := this*.a;
+    // `DIR := struct___dirstream;` names the same opaque struct
+    k: usize = 0;
+    while k < opaque*.elems.len {
+        tag := opaque*.elems[k]*;
+        for n: in this*.out_names.elems {
+            text := (this*.out&.get(n*))?;
+            if text.eq(try f"{n*} := {tag};".allocate(a)) {
+                try opaque.append(a, n*);
+            }
+        }
+        k += 1;
+    }
+    for n: in this*.out_names.elems {
+        text := (this*.out&.get(n*))?;
+        changed := text;
+        for name: in opaque*.elems {
+            changed = try replace_word(a, changed, try f"?[*mut]{name*}".allocate(a), try f"?*mut {name*}".allocate(a));
+            changed = try replace_word(a, changed, try f"?[*]{name*}".allocate(a), try f"?*{name*}".allocate(a));
+        }
+        if opaque*.elems.len > 0 {
+            try this*.out mut&.put(a, n*, changed);
+        }
+    }
+    return .ok;
+};
+
+Translator.source := proc(this: *mut Self) -> Result(AllocError, *str) {
+    a := this*.a;
+    refs: List(*str) = .{ };
+    it := this*.tag_refs&.iterator();
+    while it mut&.next()? => tag: {
+        try refs mut&.append(a, tag*);
+    }
+    std.sort.sort_by(refs.elems, proc(x: *str, y: *str) -> bool { return less(x, y) });
+    opaque: List(*str) = .{ };
+    for tag: in refs.elems {
+        if !this*.tag_defs&.contains(tag*) and !this*.out&.contains(tag*) {
+            // declared but never defined: opaque, only used through pointers
+            try this.put_out(tag*, try f"{tag*} := struct.opaque;".allocate(a));
+            try opaque mut&.append(a, tag*);
+        }
+    }
+    try this.single_pointers(opaque mut&);
+    out: List(u8) = .{ };
+    try out mut&.extend(a, "c := import(\"c\");\n"&);
+    for n: in this*.out_names.elems {
+        try out mut&.extend(a, (this*.out&.get(n*))?);
+        try out mut&.append(a, '\n');
+    }
+    // names starting with `__` are the C library's internals: there, not
+    // exported; the made-up names of anonymous structs are reached through
+    // their typedefs
+    exports: List(*str) = .{ };
+    for n: in this*.out_names.elems {
+        if !n*.starts_with("__"&) and !is_anon_tag(n*) {
+            try exports mut&.append(a, try nox_name(a, n*));
+        }
+    }
+    try out mut&.extend(a, try f"export \{ {try join(a, exports.elems, ", "&)} }\n".allocate(a));
+    return out.elems;
+};
+
+less := proc(x: *str, y: *str) -> bool {
+    n := x.len if x.len < y.len else y.len;
+    for k: in 0..n {
+        if x[k]* != y[k]* {
+            return x[k]* < y[k]*;
+        }
+    }
+    return x.len < y.len;
+};
+
+// `(struct|union|enum)_anon\d+`
+is_anon_tag := proc(n: *str) -> bool {
+    for kind: in ["struct_anon"&, "union_anon"&, "enum_anon"&]& {
+        if n.starts_with(kind*) and n.len > kind*.len and all_of(n[kind*.len..], ascii.is_digit&) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// A Nox string literal of `s`.
+quote := proc(a: Allocator, s: *str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    try out mut&.append(a, '"');
+    for c: in s {
+        if c* == '\\' {
+            try out mut&.extend(a, "\\\\"&);
+        } else if c* == '"' {
+            try out mut&.extend(a, "\\\""&);
+        } else {
+            try out mut&.append(a, c*);
+        }
+    }
+    try out mut&.append(a, '"');
+    return out.elems;
+};
+
+// The text of a C string literal token.
+unquote := proc(a: Allocator, token: *str) -> Result(Fail, *str) {
+    if token.len < 2 {
+        return Fail{ .unsupported = "a string literal"& };
+    }
+    body := token[1..token.len - 1];
+    out: List(u8) = .{ };
+    i: usize = 0;
+    while i < body.len {
+        c := body[i]*;
+        if c != '\\' or i + 1 >= body.len {
+            try out mut&.append(a, c);
+            i += 1;
+            continue;
+        }
+        e := body[i + 1]*;
+        if char_escape(e)? => v: and e != '0' {
+            try out mut&.append(a, u8.truncate(v));
+            i += 2;
+        } else if e == 'x' and i + 3 < body.len + 1 and i + 4 <= body.len and ascii.is_hex_digit(body[i + 2]*) and ascii.is_hex_digit(body[i + 3]*) {
+            iv := parse_int(body[i + 2..i + 4], 16)? orelse 0;
+            try out mut&.append(a, u8.truncate(iv));
+            i += 4;
+        } else if is_octal(e) {
+            j := i + 1;
+            while j < body.len and j < i + 4 and is_octal(body[j]*) {
+                j += 1;
+            }
+            iv := parse_int(body[i + 1..j], 8)? orelse 0;
+            try out mut&.append(a, u8.truncate(iv));
+            i = j;
+        } else {
+            try out mut&.append(a, c);
+            i += 1;
+        }
+    }
+    return out.elems;
+};
+
+// ------------------------------------------------------------ constant expressions
+//
+// One parser turns a C expression into a small tree (`CExpr`). Constants
+// (macros, enum values, array lengths, bitfield widths) are computed from it
+// with C's rules at the target's integer sizes (`Translator.compute`), and
+// the body of a function-like macro is written as Nox (`MacroWriter`).
+
+CExpr := union {
+    leaf: *str,                 // a number, a character, a string or a name
+    unary: *Unary,
+    binary: *Binary,
+    choice: *Choice,            // `c ? x : y`
+    cast: *Cast,                // `(unsigned char)x`
+    size_of: *[]*str,           // `sizeof(long)`: the type's words
+    call: *CCall,               // `f(x, y)`
+};
+Unary := struct { op: *str, x: CExpr };
+Binary := struct { op: *str, l: CExpr, r: CExpr };
+Choice := struct { c: CExpr, x: CExpr, y: CExpr };
+Cast := struct { words: *[]*str, x: CExpr };
+CCall := struct { name: *str, args: *[]CExpr };
+
+LEVELS: [10]*[]*str = [
+    ["||"&]&,
+    ["&&"&]&,
+    ["|"&]&,
+    ["^"&]&,
+    ["&"&]&,
+    ["=="&, "!="&]&,
+    ["<"&, ">"&, "<="&, ">="&]&,
+    ["<<"&, ">>"&]&,
+    ["+"&, "-"&]&,
+    ["*"&, "/"&, "%"&]&,
+];
+
+CParser := struct { toks: *[]*str, i: usize = 0, tr: *mut Translator };
+
+// The tokens as one expression.
+Translator.parse := proc(this: *mut Self, toks: *[]*str) -> Result(Fail, CExpr) {
+    p := CParser{ .toks = toks, .tr = this };
+    e := try p mut&.ternary();
+    if p.i != toks.len {
+        return p&.unexpected();
+    }
+    return e;
+};
+
+CParser.peek := proc(this: *Self) -> *str {
+    return this*.toks[this*.i]* if this*.i < this*.toks.len else ""&;
+};
+
+// Why the expression stops at the next token.
+CParser.unexpected := proc(this: *Self) -> Fail {
+    t := this.peek();
+    if t.len == 0 {
+        return Fail{ .unsupported = "an incomplete expression"& };
+    }
+    if t.eq("{"&) or t.eq(";"&) {
+        return Fail{ .unsupported = "statements"& };
+    }
+    return this*.tr.fail(f"`{t}`");
+};
+
+CParser.ternary := proc(this: *mut Self) -> Result(Fail, CExpr) {
+    c := try this.binary(0);
+    if !this.peek().eq("?"&) {
+        return c;
+    }
+    this*.i += 1;
+    x := try this.ternary();
+    if !this.peek().eq(":"&) {
+        return Fail{ .unsupported = "?:"& };
+    }
+    this*.i += 1;
+    y := try this.ternary();
+    n := try this*.tr*.a.create(Choice);
+    n* = Choice{ .c = c, .x = x, .y = y };
+    return CExpr{ .choice = n };
+};
+
+CParser.binary := proc(this: *mut Self, level: usize) -> Result(Fail, CExpr) {
+    if level == LEVELS.len {
+        return this.unary();
+    }
+    x := try this.binary(level + 1);
+    while one_of(this.peek(), LEVELS[level]) {
+        op := this*.toks[this*.i]*;
+        this*.i += 1;
+        y := try this.binary(level + 1);
+        n := try this*.tr*.a.create(Binary);
+        n* = Binary{ .op = op, .l = x, .r = y };
+        x = CExpr{ .binary = n };
+    }
+    return x;
+};
+
+CParser.unary := proc(this: *mut Self) -> Result(Fail, CExpr) {
+    a := this*.tr*.a;
+    t := this.peek();
+    if t.len == 0 {
+        return this.unexpected();
+    }
+    this*.i += 1;
+    if t.eq("sizeof"&) and this.peek().eq("("&) {
+        this*.i += 1;
+        if this.cast_words()? => words: {
+            this*.i += words.len + 1;
+            return CExpr{ .size_of = words };        // `sizeof(long)`
+        }
+        this*.i -= 1;
+    }
+    if t.eq("-"&) or t.eq("+"&) or t.eq("~"&) or t.eq("!"&) or t.eq("sizeof"&) {
+        n := try a.create(Unary);
+        n* = Unary{ .op = t, .x = try this.unary() };   // (`sizeof x`: the size of a value)
+        return CExpr{ .unary = n };
+    }
+    if t.eq("("&) {
+        if this.cast_words()? => words: and this*.i + words.len + 1 < this*.toks.len {
+            this*.i += words.len + 1;
+            n := try a.create(Cast);
+            n* = Cast{ .words = words, .x = try this.unary() };
+            return CExpr{ .cast = n };
+        }
+        e := try this.ternary();
+        if !this.peek().eq(")"&) {
+            return this.unexpected();
+        }
+        this*.i += 1;
+        return e;
+    }
+    if is_ident(t) and this.peek().eq("("&) {
+        this*.i += 1;
+        args: List(CExpr) = .{ };
+        while !this.peek().eq(")"&) {
+            if this*.i >= this*.toks.len {
+                return this.unexpected();
+            }
+            try args mut&.append(a, try this.ternary());
+            if this.peek().eq(","&) {
+                this*.i += 1;
+            }
+        }
+        this*.i += 1;
+        n := try a.create(CCall);
+        n* = CCall{ .name = t, .args = args.elems };
+        return CExpr{ .call = n };
+    }
+    return CExpr{ .leaf = t };
+};
+
+// At the token after `(`: the words of a type (`unsigned long`, `struct x *`),
+// or null when the parentheses hold an expression.
+CParser.cast_words := proc(this: *Self) -> ?*[]*str {
+    tr := this*.tr;
+    first := this.peek();
+    starts := one_of(first, BASE_WORDS&) or one_of(first, QUALIFIERS&) or tr*.typedefs&.contains(first);
+    if !starts and !first.eq("struct"&) and !first.eq("union"&) and !first.eq("enum"&) {
+        return null;
+    }
+    j := this*.i;
+    while j < this*.toks.len and !this*.toks[j]*.eq(")"&) {
+        w := this*.toks[j]*;
+        if !w.eq("*"&) and !is_ident(w) {
+            return null;
+        }
+        j += 1;
+    }
+    if j >= this*.toks.len {
+        return null;
+    }
+    return this*.toks[this*.i..j];
+};
+
+// ------------------------------------------------------------ computing constants
+
+// An object-like macro's value (as if in parentheses), or null when it
+// isn't a constant.
+Translator.compute_tokens := proc(this: *mut Self, toks: *[]*str, depth: usize) -> Result(Fail, Num) {
+    if depth > 20 {
+        return Fail{ .unsupported = "a recursive macro"& };
+    }
+    // function-like macros expanded first: `VK_MAKE_API_VERSION(0, 1, 1, 0)`
+    return this.compute(try this.parse(try this.expand(toks, std.mem.empty(*str), std.mem.empty(*str), 0)), depth);
+};
+
+Translator.compute := proc(this: *mut Self, e: CExpr, depth: usize) -> Result(Fail, Num) {
+    switch e {
+        .leaf => t: do {
+            if this*.enum_values&.get(t)? => v: {
+                return v;
+            }
+            if this.object_macro(t)? => body: {
+                return this.compute_tokens(body, depth + 1);
+            }
+            return this.number(t);
+        }
+        .unary => u: do { return this.unary(u*.op, try this.compute(u*.x, depth)) }
+        .binary => b: do {
+            if b*.op.eq("&&"&) or b*.op.eq("||"&) {
+                // the right side only counts when the left doesn't decide
+                l := (try this.compute(b*.l, depth)).truthy();
+                if l == b*.op.eq("||"&) {
+                    return bool_num(l);
+                }
+                return bool_num((try this.compute(b*.r, depth)).truthy());
+            }
+            l := try this.compute(b*.l, depth);
+            return this.arith(b*.op, l, try this.compute(b*.r, depth));
+        }
+        .choice => ch: do {
+            yes := (try this.compute(ch*.c, depth)).truthy();
+            v := try this.compute(ch*.x if yes else ch*.y, depth);
+            // of the type both sides meet in, when the other side has one
+            switch this.compute(ch*.y if yes else ch*.x, depth) {
+                .ok => other: do { return this.meet(v, other) }
+                .err => f: do {
+                    if f.alloc => failure: {
+                        return Fail{ .alloc = failure };
+                    }
+                    return v;
+                }
+            }
+        }
+        .cast => c: do { return this.cast(c*.words, try this.compute(c*.x, depth)) }
+        .size_of => words: do { return this.size_of(words) }
+        .call => c: do { return this.fail(f"a call to {c*.name}") }
+    }
+};
+
+// A C literal's value and type (`10u`, `0x7fffffffL`, `'a'`, `1.5f`).
+Translator.number := proc(this: *Self, t: *str) -> Result(Fail, Num) {
+    a := this*.a;
+    if t.len > 2 and t[0]* == '\'' and t[t.len - 1]* == '\'' {
+        // a character: an `int`
+        body := t[1..t.len - 1];
+        if body[0]* == '\\' and body.len >= 2 {
+            e := body[1]*;
+            if body.len == 2 and char_escape(e)? => v: {
+                return int_num(v);
+            }
+            digits := body[2..] if e == 'x' else body[1..];
+            if parse_int(digits, 16 if e == 'x' else 8)? => v: {
+                return int_num(v);
+            }
+        } else if body.len == 1 {
+            return int_num(i128.from(body[0]*));
+        }
+        return Fail{ .unsupported = try f"the constant {t}".allocate(a) };   // 'PSOC': its value is up to the compiler
+    }
+    s := t.trim_end("uUlL"&);
+    suffix := t[s.len..];
+    n: ?i128 = null;
+    decimal := false;
+    if s.len > 2 and s[0]* == '0' and (s[1]* == 'x' or s[1]* == 'X') {
+        n = parse_int(s[2..], 16);
+    } else if s.len > 0 and s[0]* == '0' {
+        n = parse_int(s, 8);
+    } else if s.len > 0 and ascii.is_digit(s[0]*) {
+        n = parse_int(s, 10);
+        decimal = true;
+    }
+    if n? => v: {
+        longs: u8 = 0;
+        unsigned := false;
+        for c: in suffix {
+            if c* == 'u' or c* == 'U' {
+                unsigned = true;
+            } else {
+                longs += 1;
+            }
+        }
+        if longs > 2 {
+            return Fail{ .unsupported = try f"the constant {t}".allocate(a) };
+        }
+        kind := this.literal_kind(v, decimal, unsigned, longs)? orelse return Fail{ .unsupported = "an integer too large"& };
+        return Num{ .int = .{ .value = v, .kind = kind } };
+    }
+    f := t.trim_end("fFlL"&);
+    if is_hex_float(f) or is_decimal_float(f) {
+        if f64.parse(f).ok => v: {
+            return Num{ .float = v };
+        }
+    }
+    return Fail{ .unsupported = try f"the constant {t}".allocate(a) };
+};
+
+// The type of an integer literal: the first of C's list that holds it
+// (C11 6.4.4.1): `int`, then `long`, `long long`, unsigned ones only for
+// hexadecimal and octal literals unless `u` asks for them; `l` and `ll`
+// start the list further. Like GCC, a decimal too large for any signed type
+// is `unsigned long long`.
+Translator.literal_kind := proc(this: *Self, v: i128, decimal: bool, unsigned: bool, longs: u8) -> ?IntKind {
+    rank := longs + 1;
+    while rank <= 3 {
+        s := IntKind{ .rank = rank, .signed = true };
+        if !unsigned and this.fits(v, s) {
+            return s;
+        }
+        u := IntKind{ .rank = rank, .signed = false };
+        if (unsigned or !decimal) and this.fits(v, u) {
+            return u;
+        }
+        rank += 1;
+    }
+    last := IntKind{ .rank = 3, .signed = false };
+    return last if this.fits(v, last) else null;
+};
+
+// The digits of `s` in `base` (null: not all digits, or too large).
+parse_int := proc(s: *str, base: u8) -> ?i128 {
+    if s.len == 0 {
+        return null;
+    }
+    v: i128 = 0;
+    for c: in s {
+        d: i128 = 0;
+        if ascii.is_digit(c*) {
+            d = i128.from(c* - '0');
+        } else if c* >= 'a' and c* <= 'f' {
+            d = i128.from(c* - 'a') + 10;
+        } else if c* >= 'A' and c* <= 'F' {
+            d = i128.from(c* - 'A') + 10;
+        } else {
+            return null;
+        }
+        if d >= i128.from(base) {
+            return null;
+        }
+        v = i128.checked.mul(v, i128.from(base))? orelse return null;
+        v = i128.checked.add(v, d)? orelse return null;
+    }
+    return v;
+};
+
+// The width of an integer type of C (`long` is 32 bits on Windows).
+Translator.bits := proc(this: *Self, k: IntKind) -> u8 {
+    sizes := this*.machine.sizes;
+    size := sizes.int if k.rank == 1 else sizes.long if k.rank == 2 else sizes.long_long;
+    return size * 8;
+};
+
+Translator.fits := proc(this: *Self, v: i128, k: IntKind) -> bool {
+    return wrap_bits(v, this.bits(k), k.signed) == v;
+};
+
+// `v` converted to `k`, as C converts: modulo 2^bits.
+Translator.wrap := proc(this: *Self, v: i128, k: IntKind) -> Num {
+    return Num{ .int = .{ .value = wrap_bits(v, this.bits(k), k.signed), .kind = k } };
+};
+
+wrap_bits := proc(v: i128, bits: u8, signed: bool) -> i128 {
+    one: i128 = 1;
+    r := v & ((one << u7.truncate(bits)) - 1);
+    if signed and r >= one << u7.truncate(bits - 1) {
+        r -= one << u7.truncate(bits);
+    }
+    return r;
+};
+
+// The type two operands are converted to (C's usual arithmetic
+// conversions): `-1 < 0u` compares two `unsigned int`s, so it is false.
+Translator.common := proc(this: *Self, x: IntKind, y: IntKind) -> IntKind {
+    if x.signed == y.signed {
+        return x if x.rank >= y.rank else y;
+    }
+    u := y if x.signed else x;
+    s := x if x.signed else y;
+    if u.rank >= s.rank {
+        return u;
+    }
+    if this.bits(s) > this.bits(u) {
+        return s;
+    }
+    return IntKind{ .rank = s.rank, .signed = false };
+};
+
+// `v` as the type it and `other` meet in (the two sides of `?:`).
+Translator.meet := proc(this: *Self, v: Num, other: Num) -> Num {
+    if v.int => m: and other.int => n: {
+        return this.wrap(m.value, this.common(m.kind, n.kind));
+    }
+    return Num{ .float = v.as_float() };
+};
+
+Translator.unary := proc(this: *Self, op: *str, x: Num) -> Result(Fail, Num) {
+    if op.eq("sizeof"&) {
+        return Fail{ .unsupported = "sizeof"& };
+    }
+    if op.eq("!"&) {
+        return bool_num(!x.truthy());
+    }
+    switch x {
+        .int => n: do {
+            if op.eq("-"&) {
+                return this.wrap(-n.value, n.kind);
+            }
+            if op.eq("~"&) {
+                return this.wrap(~n.value, n.kind);
+            }
+            return x;
+        }
+        .float => v: do {
+            if op.eq("-"&) {
+                return Num{ .float = -v };
+            }
+            if op.eq("~"&) {
+                return Fail{ .unsupported = "~ on a floating value"& };
+            }
+            return x;
+        }
+    }
+};
+
+// `x op y`: both converted to their common type, the result wrapped into
+// it (`0u - 1` is 4294967295); `/` and `%` round toward zero (`-7 % 3` is -1).
+Translator.arith := proc(this: *Self, op: *str, x: Num, y: Num) -> Result(Fail, Num) {
+    if x.int => m: and y.int => n: {
+        if op.eq("<<"&) or op.eq(">>"&) {
+            // of the left side's type; the count must be inside its width
+            bits := this.bits(m.kind);
+            if n.value < 0 or n.value >= i128.from(bits) {
+                return this.fail(f"a shift by {n.value}");
+            }
+            count := u7.truncate(n.value);
+            if op.eq(">>"&) {
+                return this.wrap(m.value >> count, m.kind);
+            }
+            kept := wrap_bits(m.value, bits - u8.truncate(n.value), false);     // the bits that stay
+            return this.wrap(kept << count, m.kind);
+        }
+        k := this.common(m.kind, n.kind);
+        p := wrap_bits(m.value, this.bits(k), k.signed);
+        q := wrap_bits(n.value, this.bits(k), k.signed);
+        if op.eq("=="&) {
+            return bool_num(p == q);
+        } else if op.eq("!="&) {
+            return bool_num(p != q);
+        } else if op.eq("<"&) {
+            return bool_num(p < q);
+        } else if op.eq(">"&) {
+            return bool_num(p > q);
+        } else if op.eq("<="&) {
+            return bool_num(p <= q);
+        } else if op.eq(">="&) {
+            return bool_num(p >= q);
+        } else if op.eq("+"&) {
+            return this.wrap(p + q, k);
+        } else if op.eq("-"&) {
+            return this.wrap(p - q, k);
+        } else if op.eq("*"&) {
+            return this.wrap(i128.wrapping.mul(p, q), k);
+        } else if op.eq("/"&) or op.eq("%"&) {
+            if q == 0 {
+                return Fail{ .unsupported = "a division by zero"& };
+            }
+            return this.wrap(p / q if op.eq("/"&) else p % q, k);
+        } else if op.eq("&"&) {
+            return this.wrap(p & q, k);
+        } else if op.eq("|"&) {
+            return this.wrap(p | q, k);
+        } else if op.eq("^"&) {
+            return this.wrap(p ^ q, k);
+        }
+        return this.fail(f"the operator {op}");
+    }
+    // a floating value on one side at least: both are doubles
+    p := x.as_float();
+    q := y.as_float();
+    if op.eq("=="&) {
+        return bool_num(p == q);
+    } else if op.eq("!="&) {
+        return bool_num(p != q);
+    } else if op.eq("<"&) {
+        return bool_num(p < q);
+    } else if op.eq(">"&) {
+        return bool_num(p > q);
+    } else if op.eq("<="&) {
+        return bool_num(p <= q);
+    } else if op.eq(">="&) {
+        return bool_num(p >= q);
+    } else if op.eq("+"&) {
+        return Num{ .float = p + q };
+    } else if op.eq("-"&) {
+        return Num{ .float = p - q };
+    } else if op.eq("*"&) {
+        return Num{ .float = p * q };
+    } else if op.eq("/"&) {
+        if q == 0 {
+            return Fail{ .unsupported = "a division by zero"& };
+        }
+        return Num{ .float = p / q };
+    }
+    return this.fail(f"{op} on a floating value");
+};
+
+// An integer type of C as the bindings write it: its width and signedness,
+// and the type it is computed in (narrower ones promote to `int`).
+IntType := struct { bits: u8, signed: bool, kind: IntKind };
+
+Translator.int_type := proc(this: *Self, nox: *str) -> ?IntType {
+    sizes := this*.machine.sizes;
+    promoted := IntKind{ .rank = 1, .signed = true };
+    if nox.eq("u8"&) or nox.eq("i8"&) {
+        return IntType{ .bits = 8, .signed = nox.eq("i8"&), .kind = promoted };
+    }
+    if nox.eq("c.short"&) or nox.eq("c.ushort"&) {
+        return IntType{ .bits = sizes.short * 8, .signed = nox.eq("c.short"&), .kind = promoted };
+    }
+    if nox.eq("i64"&) or nox.eq("u64"&) {
+        k := IntKind{ .rank = 2 if sizes.long == 8 else 3, .signed = nox.eq("i64"&) };
+        return IntType{ .bits = 64, .signed = k.signed, .kind = k };
+    }
+    names := ["c.int"&, "c.uint"&, "c.long"&, "c.ulong"&, "c.longlong"&, "c.ulonglong"&];
+    for name: in names&, k: usize in 0.. {
+        if nox.eq(name*) {
+            kind := IntKind{ .rank = u8.truncate(k / 2 + 1), .signed = k % 2 == 0 };
+            return IntType{ .bits = this.bits(kind), .signed = kind.signed, .kind = kind };
+        }
+    }
+    return null;
+};
+
+// The type that the words of a cast or `sizeof` name.
+Translator.word_type := proc(this: *mut Self, words: *[]*str) -> Result(Fail, CType) {
+    kept: List(*str) = .{ };
+    for w: in words {
+        if !one_of(w*, QUALIFIERS&) {
+            try kept mut&.append(this*.a, w*);
+        }
+    }
+    if kept.elems.len == 1 and this*.typedefs&.contains(kept.elems[0]*) {
+        return this.resolve(CType{ .named = kept.elems[0]* });
+    }
+    return this.base_type(kept.elems);
+};
+
+// `(T)x`: `x` converted to `T` (a pointer cast keeps the number).
+Translator.cast := proc(this: *mut Self, words: *[]*str, x: Num) -> Result(Fail, Num) {
+    if words.len > 0 and words[words.len - 1]*.eq("*"&) {
+        return x;
+    }
+    t := try this.word_type(words);
+    if t.ptr => _ {
+        return x;
+    }
+    return (try this.convert(t, x))? orelse return this.fail(f"a cast to {try join(this*.a, words, " "&)}");
+};
+
+// `x` converted to the number type `t` (as a cast or an initializer does),
+// or null if `t` isn't one.
+Translator.convert := proc(this: *Self, t: CType, x: Num) -> Result(Fail, ?Num) {
+    name := "c.int"&;                           // an enum's
+    if t.nox => n: {
+        name = n;
+    } else {
+        tag := t.tag orelse return null;
+        if !tag.kind.eq("enum"&) {
+            return null;
+        }
+    }
+    if name.eq("bool"&) {
+        return bool_num(x.truthy());
+    }
+    if name.starts_with("f"&) or name.eq("c.longdouble"&) {
+        return Num{ .float = x.as_float() };
+    }
+    it := this.int_type(name)? orelse return null;
+    v: i128 = 0;
+    switch x {
+        .int => n: do { v = n.value }
+        .float => f: do {
+            if !(f > -1e30 and f < 1e30) {
+                return Fail{ .unsupported = "a floating value out of range"& };
+            }
+            v = i128.from(f);                   // toward zero
+        }
+    }
+    return this.wrap(wrap_bits(v, it.bits, it.signed), it.kind);
+};
+
+// `sizeof(T)`: a `size_t`.
+Translator.size_of := proc(this: *mut Self, words: *[]*str) -> Result(Fail, Num) {
+    sizes := this*.machine.sizes;
+    size_t := IntKind{ .rank = 2 if sizes.long == sizes.pointer else 3, .signed = false };
+    size: u8 = 0;
+    if words.len > 0 and words[words.len - 1]*.eq("*"&) {
+        size = sizes.pointer;
+    } else {
+        t := try this.word_type(words);
+        if t.ptr => _ {
+            size = sizes.pointer;
+        } else {
+            name := t.nox orelse return Fail{ .unsupported = "sizeof"& };
+            if this.int_type(name)? => it: {
+                size = it.bits / 8;
+            } else if name.eq("bool"&) {
+                size = 1;
+            } else if name.eq("f32"&) {
+                size = 4;
+            } else if name.eq("f64"&) {
+                size = 8;
+            } else {
+                return Fail{ .unsupported = "sizeof"& };
+            }
+        }
+    }
+    return Num{ .int = .{ .value = i128.from(size), .kind = size_t } };
+};
+
+// ------------------------------------------------------------ macro bodies
+
+// A function-like macro's body written in Nox (`is_bool`: a comparison,
+// not a number).
+MacroWriter := struct { params: *[]*str, tr: *mut Translator };
+Written := struct { text: *str, is_bool: bool };
+
+MacroWriter.as_bool := proc(this: *Self, w: Written) -> Result(AllocError, *str) {
+    if w.is_bool {
+        return w.text;
+    }
+    return f"({w.text}) != 0".allocate(this*.tr*.a);
+};
+
+MacroWriter.write := proc(this: *Self, e: CExpr) -> Result(Fail, Written) {
+    tr := this*.tr;
+    a := tr*.a;
+    switch e {
+        .leaf => t: do { return this.leaf(t) }
+        .unary => u: do {
+            if u*.op.eq("sizeof"&) {
+                return tr.fail(f"`sizeof`");
+            }
+            v := try this.write(u*.x);
+            if u*.op.eq("!"&) {
+                if v.is_bool {
+                    return Written{ .text = try f"!({v.text})".allocate(a), .is_bool = true };
+                }
+                return Written{ .text = try f"({v.text}) == 0".allocate(a), .is_bool = true };
+            }
+            if v.is_bool {
+                return tr.fail(f"{u*.op} on a comparison");
+            }
+            sign := ""& if u*.op.eq("+"&) else u*.op;
+            return Written{ .text = try f"{sign}{v.text}".allocate(a), .is_bool = false };
+        }
+        .binary => b: do {
+            op := b*.op;
+            x := try this.write(b*.l);
+            y := try this.write(b*.r);
+            if op.eq("||"&) or op.eq("&&"&) {
+                word := "or"& if op.eq("||"&) else "and"&;
+                return Written{ .text = try f"({try this.as_bool(x)} {word} {try this.as_bool(y)})".allocate(a), .is_bool = true };
+            }
+            comparison := op.eq("=="&) or op.eq("!="&) or op.eq("<"&) or op.eq(">"&) or op.eq("<="&) or op.eq(">="&);
+            if x.is_bool or y.is_bool {
+                return Fail{ .unsupported = "comparing comparisons"& if comparison else "arithmetic on a comparison"& };
+            }
+            return Written{ .text = try f"({x.text} {op} {y.text})".allocate(a), .is_bool = comparison };
+        }
+        .choice => ch: do {
+            c := try this.write(ch*.c);
+            x := try this.write(ch*.x);
+            y := try this.write(ch*.y);
+            if x.is_bool != y.is_bool {
+                return Fail{ .unsupported = "?: mixing a comparison and a number"& };
+            }
+            return Written{ .text = try f"({x.text} if {try this.as_bool(c)} else {y.text})".allocate(a), .is_bool = x.is_bool };
+        }
+        .cast do { return Fail{ .unsupported = "a cast"& } }
+        .size_of => words: do {
+            v := try tr.size_of(words);
+            return Written{ .text = try f"{v&.text()}".allocate(a), .is_bool = false };
+        }
+        .call => c: do {
+            // a call to a translated function
+            if one_of(c*.name, this*.params) or !tr*.out&.contains(c*.name) or c*.name.starts_with("__"&) {
+                return tr.fail(f"`{c*.name}`");
+            }
+            args: List(*str) = .{ };
+            for arg: in c*.args {
+                try args mut&.append(a, (try this.write(arg*)).text);
+            }
+            return Written{ .text = try f"{try nox_name(a, c*.name)}({try join(a, args.elems, ", "&)})".allocate(a), .is_bool = false };
+        }
+    }
+};
+
+MacroWriter.leaf := proc(this: *Self, t: *str) -> Result(Fail, Written) {
+    tr := this*.tr;
+    a := tr*.a;
+    if one_of(t, this*.params) {
+        return Written{ .text = t, .is_bool = false };
+    }
+    if is_ident(t) {
+        if !tr*.out&.contains(t) or t.starts_with("__"&) {
+            return tr.fail(f"`{t}`");
+        }
+        return Written{ .text = try nox_name(a, t), .is_bool = false };
+    }
+    if t.starts_with("\""&) {
+        return Fail{ .unsupported = "a string"& };
+    }
+    v := try tr.number(t);
+    return Written{ .text = try f"{v&.text()}".allocate(a), .is_bool = false };
+};

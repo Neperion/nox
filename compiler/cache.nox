@@ -1,0 +1,533 @@
+// The compiler's cache: work that outlives a build, in a directory of the
+// user's: NOX_CACHE_DIR, else `$XDG_CACHE_HOME/nox` or `~/.cache/nox`
+// (`~/Library/Caches/nox` on macOS, `%LOCALAPPDATA%\nox\cache` on
+// Windows); NOX_CACHE=off turns it off. An entry is a file named by a
+// hash of everything that made it, so a stale entry is never found, only
+// left behind. It is written whole under a name of its own, then renamed,
+// so that builds running at the same time never read half of one.
+//
+// What it keeps: C headers after the C preprocessor (`import("x.h")`,
+// modules.Program.preprocess), and the objects of the C that stays with
+// `--backend native` (the runtime, the globals' data), each with the files
+// the C compiler read and where it looked. An entry is used only when
+// those files have the same contents, and no file of the same name has
+// appeared in a directory searched before theirs.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+
+export { Cache, open, where, Ran, Known }
+
+Cache := struct {
+    a: Allocator,
+    dir: *str,
+    files: std.HashMap(*str, Seen) = .{ },      // the files looked at in this build
+};
+
+// A file as this build found it: whether it is there, and its size and
+// the hash of its contents (once asked for).
+Seen := struct { there: bool, size: u64 = 0, hash: ?u64 = null };
+
+// What the preprocessor made (`ok`: it succeeded), and said: the files it
+// read (`-MD`) and where it looked for headers (`-v`).
+Ran := struct { ok: bool, text: *str, deps: *str, said: *str };
+
+// What an earlier build found for a header: its text, or the error that
+// it isn't there.
+Known := union { text: *str, missing: *str };
+
+// The first line of each kind of entry.
+HEADER := "nox c header 1"&;
+OBJECT := "nox c object 1"&;
+
+// The variables that change where the C preprocessor looks for headers.
+INCLUDE_VARIABLES := ["CPATH"&, "C_INCLUDE_PATH"&, "SDKROOT"&, "GCC_EXEC_PREFIX"&, "COMPILER_PATH"&];
+
+// The cache, or null when it is off (NOX_CACHE=off) or has no directory.
+open := proc(a: Allocator) -> Result(AllocError, ?*mut Cache) {
+    dir := (try where(a))? orelse return null;
+    c := try a.create(Cache);
+    c* = .{ .a = a, .dir = dir };
+    return c;
+};
+
+// NOX_CACHE_DIR, else the user's cache directory.
+where := proc(a: Allocator) -> Result(AllocError, ?*str) {
+    if std.os.getenv("NOX_CACHE"&)? => v: {
+        if v.eq("off"&) {
+            return null;
+        }
+    }
+    if std.os.getenv("NOX_CACHE_DIR"&)? => d: {
+        if d.len > 0 {
+            return d;
+        }
+    }
+    if builtin.target.os == .windows {
+        local := std.os.getenv("LOCALAPPDATA"&)? orelse return null;
+        return try std.path.join(a, [local, "nox"&, "cache"&]&[..]);
+    }
+    home := std.os.getenv("HOME"&)? orelse ""&;
+    if builtin.target.os == .macos {
+        if home.len == 0 {
+            return null;
+        }
+        return try std.path.join(a, [home, "Library"&, "Caches"&, "nox"&]&[..]);
+    }
+    if std.os.getenv("XDG_CACHE_HOME"&)? => xdg: {
+        if std.path.is_absolute(xdg) {
+            return try std.path.join(a, [xdg, "nox"&]&[..]);
+        }
+    }
+    if home.len == 0 {
+        return null;
+    }
+    return try std.path.join(a, [home, ".cache"&, "nox"&]&[..]);
+};
+
+// ------------------------------------------------------------ C headers
+
+// The header the preprocessor made earlier for this command and
+// `#include` line, if it would make the same again (or the error that it
+// isn't there, if it still isn't).
+Cache.header := proc(this: *mut Self, argv: *[]*str, input: *str) -> Result(AllocError, ?Known) {
+    a := this*.a;
+    key := (try this.header_key(argv, input))? orelse return null;
+    path := try std.path.join(a, [this*.dir, "c-headers"&, key]&[..]);
+    bytes: *str = std.fs.read_file(std.Stream.blocking(), a, path).ok orelse return null;
+    entry := (try parse_entry(a, bytes, HEADER))? orelse return null;
+    if entry.missing? => name: {
+        for d: in entry.dirs {
+            if (try this.seen(try f"{d*}/{name}".allocate(a), false)).there {
+                return null;
+            }
+        }
+        return Known{ .missing = entry.text };
+    }
+    if !(try this.unchanged(entry)) {
+        return null;
+    }
+    return Known{ .text = entry.text };
+};
+
+// Runs the preprocessor for `argv` (`cc -E ...`) on `input`, asking it
+// which files it reads and where it looks; null if it can't be run.
+Cache.preprocess := proc(this: *mut Self, argv: *[]*str, input: *str) -> Result(AllocError, ?Ran) {
+    a := this*.a;
+    s := std.Stream.blocking();
+    deps := try std.path.join(a, [std.fs.temp_dir(), try f"nox-deps-{std.random.os.next()#016x}.d".allocate(a)]&[..]);
+    words: List(*str) = .{ };
+    try words mut&.extend(a, argv);
+    try words mut&.extend(a, ["-v"&, "-MD"&, "-MF"&, deps]&[..]);
+    ran := std.process.run(s, a, words.elems, .{ .stdin = input }).ok orelse return null;
+    read := std.fs.read_file(s, a, deps);
+    _ = std.fs.delete_file(s, deps);
+    if ran.term != .{ .exited = 0 } {
+        return Ran{ .ok = false, .text = ""&, .deps = ""&, .said = ran.stderr };
+    }
+    listed: *str = read.ok orelse return null;
+    return Ran{ .ok = true, .text = ran.stdout, .deps = listed, .said = ran.stderr };
+};
+
+// When the preprocessor failed because the header itself isn't there
+// (`fatal error: sys/event.h: No such file or directory` at the
+// `#include` line), keeps that, with `message`, the error to give, for
+// the next build, and gives `message`; else null.
+Cache.keep_missing := proc(this: *mut Self, argv: *[]*str, input: *str, ran: Ran, message: *str) -> Result(AllocError, ?*str) {
+    a := this*.a;
+    if !input.starts_with("#include <"&) {
+        return null;
+    }
+    name := input["#include <".len..];
+    name = name[..name.index_of(">"&)? orelse return null];
+    with lines := ran.said.split("\n"&) while lines mut&.next()? => line: {
+        if line.index_of("error:"&) != null {
+            if !line.starts_with("<stdin>:1:"&) or (line.index_of("No such file"&) == null and line.index_of("not found"&) == null) {
+                return null;
+            }
+            break;
+        }
+    }
+    key := (try this.header_key(argv, input))? orelse return message;
+    dirs := try search_dirs(a, ran.said);
+    if dirs.len == 0 {
+        return message;
+    }
+    out: List(u8) = .{ };
+    try out mut&.extend(a, HEADER);
+    try out mut&.append(a, '\n');
+    for d: in dirs {
+        try out mut&.extend(a, try f"dir {d*}\n".allocate(a));
+    }
+    try out mut&.extend(a, try f"missing {name}\ntext\n{message}".allocate(a));
+    try this.write("c-headers"&, key, out.elems);
+    return message;
+};
+
+// Keeps `text`, the header `ran` made (cleaned by the caller), for the
+// next build.
+Cache.keep_header := proc(this: *mut Self, argv: *[]*str, input: *str, ran: Ran, text: *str) -> Result(AllocError) {
+    key := (try this.header_key(argv, input))? orelse return .ok;
+    if (try this.entry(HEADER, ran.said, ran.deps, null, []&, text))? => out: {
+        try this.write("c-headers"&, key, out);
+    }
+    return .ok;
+};
+
+// The name of a header's entry (`key`), with the current directory only
+// for a header next to the program (`#include "x.h"`).
+Cache.header_key := proc(this: *mut Self, argv: *[]*str, input: *str) -> Result(AllocError, ?*str) {
+    return this.key(HEADER, argv, input, input.starts_with("#include \""&));
+};
+
+// The name of an entry: a hash of its kind, the C compiler (its program's
+// contents and the command), the input, the variables that change where
+// it looks for headers, and with `here` the current directory.
+Cache.key := proc(this: *mut Self, kind: *str, argv: *[]*str, input: *str, here: bool) -> Result(AllocError, ?*str) {
+    a := this*.a;
+    exe: *str = (try std.process.find_program(std.Stream.blocking(), a, argv[0]*))? orelse return null;
+    program := try this.seen(exe, true);
+    hash := program.hash? orelse return null;
+    key: List(u8) = .{ };
+    try key mut&.extend(a, try f"{kind}\x00{program.size} {hash}\x00".allocate(a));
+    for w: in argv {
+        try key mut&.extend(a, w*);
+        try key mut&.append(a, 0);
+    }
+    try key mut&.extend(a, input);
+    for name: in INCLUDE_VARIABLES {
+        if std.os.getenv(name)? => v: {
+            try key mut&.extend(a, try f"\x00{name}={v}".allocate(a));
+        }
+    }
+    if here {
+        buffer: [std.os.path_max + 1]u8;
+        cwd := std.os.current_dir(buffer mut&).ok orelse return null;
+        try key mut&.append(a, 0);
+        try key mut&.extend(a, cwd);
+    }
+    digest := std.hash.hex(std.hash.sha256(key.elems));
+    name := try a.alloc(u8, 64);
+    for d: in digest&[..], k: usize in 0.. {
+        name[k]* = d*;
+    }
+    return name;
+};
+
+// ------------------------------------------------------------ C objects
+
+// The object the C compiler made earlier with `argv` (its command without
+// the input and the output) of the C `code`, if it would make the same
+// again.
+Cache.object := proc(this: *mut Self, argv: *[]*str, code: *str) -> Result(AllocError, ?*[]u8) {
+    a := this*.a;
+    key := (try this.key(OBJECT, argv, code, true))? orelse return null;
+    path := try std.path.join(a, [this*.dir, "c-objects"&, key]&[..]);
+    bytes: *str = std.fs.read_file(std.Stream.blocking(), a, path).ok orelse return null;
+    entry := (try parse_entry(a, bytes, OBJECT))? orelse return null;
+    if !(try this.unchanged(entry)) {
+        return null;
+    }
+    return entry.text;
+};
+
+// Keeps `object`, which `argv` made of `code` written to `source`, for
+// the next build: `deps` is what `-MD` listed; where the C compiler looks
+// for headers is asked of it (`-E -v` on nothing), and the headers `code`
+// asks about with `__has_include` and doesn't find are noted too.
+Cache.keep_object := proc(this: *mut Self, argv: *[]*str, code: *str, source: *str, deps: *str, object: *[]u8) -> Result(AllocError) {
+    a := this*.a;
+    key := (try this.key(OBJECT, argv, code, true))? orelse return .ok;
+    words: List(*str) = .{ };
+    try words mut&.extend(a, argv);
+    try words mut&.extend(a, ["-E"&, "-v"&, "-x"&, "c"&, "-"&]&[..]);
+    ran := std.process.run(std.Stream.blocking(), a, words.elems, .{ .stdin = ""& }).ok orelse return .ok;
+    if (try this.entry(OBJECT, ran.stderr, deps, source, try has_includes(a, code), object))? => out: {
+        try this.write("c-objects"&, key, out);
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ files read
+
+// Whether the files an entry was made from are as they were, none is now
+// found after another file of the same name, and no header it asked for
+// with `__has_include` has appeared.
+Cache.unchanged := proc(this: *mut Self, entry: Entry) -> Result(AllocError, bool) {
+    for name: in entry.absent {
+        for d: in entry.dirs {
+            if (try this.seen(try f"{d*}/{name*}".allocate(this*.a), false)).there {
+                return false;
+            }
+        }
+    }
+    for f: in entry.files {
+        now := try this.seen(f*.path, true);
+        if !now.there or now.size != f*.size or now.hash != f*.hash {
+            return false;
+        }
+    }
+    for f: in entry.files {
+        if try this.shadowed(f*.path, entry.dirs, entry.files) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// An entry of `kind` for `text`: where the C compiler looked (from what
+// `-v` made it say), the files `deps` lists (`-MD`) but `source`, and the
+// headers `asked` (`__has_include`) that it found nowhere; null when it
+// didn't say where it looked, or a file is gone.
+Cache.entry := proc(this: *mut Self, kind: *str, said: *str, deps: *str, source: ?*str, asked: *[]*str, text: *[]u8) -> Result(AllocError, ?*[]u8) {
+    a := this*.a;
+    dirs := try search_dirs(a, said);
+    if dirs.len == 0 {
+        return null;
+    }
+    out: List(u8) = .{ };
+    try out mut&.extend(a, try f"{kind}\n".allocate(a));
+    for d: in dirs {
+        try out mut&.extend(a, try f"dir {d*}\n".allocate(a));
+    }
+    for name: in asked {
+        found := false;
+        for d: in dirs {
+            if (try this.seen(try f"{d*}/{name*}".allocate(a), false)).there {
+                found = true;
+            }
+        }
+        if !found {
+            try out mut&.extend(a, try f"absent {name*}\n".allocate(a));
+        }
+    }
+    for path: in try dep_paths(a, deps) {
+        if source? => own: and path*.eq(own) {
+            continue;
+        }
+        f := try this.seen(path*, true);
+        if !f.there {
+            return null;
+        }
+        hash := f.hash? orelse return null;
+        try out mut&.extend(a, try f"file {f.size} {hash#016x} {path*}\n".allocate(a));
+    }
+    try out mut&.extend(a, "text\n"&);
+    try out mut&.extend(a, text);
+    return out.elems;
+};
+
+// Whether another file of the same name as `path` is now found first: in
+// a directory searched before its own, and not read by the preprocessor
+// itself (`#include_next` reads both).
+Cache.shadowed := proc(this: *mut Self, path: *str, dirs: *[]*str, files: *[]Dep) -> Result(AllocError, bool) {
+    own: usize = dirs.len;
+    longest: usize = 0;
+    for d: in dirs, k: usize in 0.. {
+        n := d*.len;
+        if n > longest and path.len > n and path.starts_with(d*) and std.path.is_separator(path[n]*) {
+            own = k;
+            longest = n;
+        }
+    }
+    if own == dirs.len {
+        return false;
+    }
+    name := path[longest + 1..];
+    for d: in dirs[..own] {
+        other := try f"{d*}/{name}".allocate(this*.a);
+        if (try this.seen(other, false)).there and !read_by(files, other) {
+            return true;
+        }
+    }
+    return false;
+};
+
+read_by := proc(files: *[]Dep, path: *str) -> bool {
+    for f: in files {
+        if f*.path.eq(path) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// ------------------------------------------------------------ entries
+
+// A file an entry depends on, as it was.
+Dep := struct { path: *str, size: u64, hash: u64 };
+
+// (`missing`: the header that isn't there, and `text` the error;
+// `absent`: the headers `__has_include` didn't find.)
+Entry := struct { dirs: *[]*str, files: *[]Dep, text: *str, missing: ?*str = null, absent: *[]*str = []& };
+
+// An entry's lines (`dir D`, `file SIZE HASH PATH`), then `text` and the
+// text; null if it isn't one.
+parse_entry := proc(a: Allocator, bytes: *str, kind: *str) -> Result(AllocError, ?Entry) {
+    dirs: List(*str) = .{ };
+    files: List(Dep) = .{ };
+    missing: ?*str = null;
+    absent: List(*str) = .{ };
+    at: usize = 0;
+    first := true;
+    while at < bytes.len {
+        end := at;
+        while end < bytes.len and bytes[end]* != '\n' {
+            end += 1;
+        }
+        line := bytes[at..end];
+        at = end + 1;
+        if first {
+            if !line.eq(kind) {
+                return null;
+            }
+            first = false;
+        } else if line.eq("text"&) {
+            text := bytes[at..] if at <= bytes.len else ""&;
+            return Entry{ .dirs = dirs.elems, .files = files.elems, .text = text, .missing = missing, .absent = absent.elems };
+        } else if line.starts_with("dir "&) {
+            try dirs mut&.append(a, line[4..]);
+        } else if line.starts_with("missing "&) {
+            missing = line["missing ".len..];
+        } else if line.starts_with("absent "&) {
+            try absent mut&.append(a, line["absent ".len..]);
+        } else if line.starts_with("file "&) {
+            rest := line[5..];
+            space := rest.index_of(" "&)? orelse return null;
+            size := u64.parse(rest[..space]).ok orelse return null;
+            rest = rest[space + 1..];
+            space2 := rest.index_of(" "&)? orelse return null;
+            hash := u64.parse(rest[..space2], 16).ok orelse return null;
+            try files mut&.append(a, .{ .path = rest[space2 + 1..], .size = size, .hash = hash });
+        } else {
+            return null;
+        }
+    }
+    return null;
+};
+
+// The headers C code asks about with `__has_include(<x.h>)`.
+has_includes := proc(a: Allocator, code: *str) -> Result(AllocError, *[]*str) {
+    out: List(*str) = .{ };
+    ask := "__has_include(<"&;
+    rest := code;
+    while rest.index_of(ask)? => at: {
+        rest = rest[at + ask.len..];
+        end := rest.index_of(">)"&)? orelse break;
+        try out mut&.append(a, rest[..end]);
+        rest = rest[end..];
+    }
+    return out.elems;
+};
+
+// The files a `-MD` list names (make's syntax: `-: a.h b.h \` lines).
+dep_paths := proc(a: Allocator, deps: *str) -> Result(AllocError, *[]*str) {
+    out: List(*str) = .{ };
+    at := (deps.index_of(": "&)? orelse return out.elems) + 2;
+    word: List(u8) = .{ };
+    while at <= deps.len {
+        c: u8 = ' ';
+        if at < deps.len {
+            c = deps[at]*;
+        }
+        at += 1;
+        if c == '\\' and at < deps.len and (deps[at]* == '\n' or deps[at]* == '\r') {
+            continue;                       // (a line that goes on)
+        }
+        if c == '\\' and at < deps.len and deps[at]* == ' ' {
+            try word mut&.append(a, ' ');
+            at += 1;
+            continue;
+        }
+        if c == '$' and at < deps.len and deps[at]* == '$' {
+            try word mut&.append(a, '$');
+            at += 1;
+            continue;
+        }
+        if c == ' ' or c == '\t' or c == '\n' or c == '\r' {
+            if word.elems.len > 0 {
+                try out mut&.append(a, word.elems);
+                word = .{ };
+            }
+            continue;
+        }
+        try word mut&.append(a, c);
+    }
+    return out.elems;
+};
+
+// Where the preprocessor looks for `#include <...>` headers, in order, as
+// `-v` lists them (gcc and clang alike).
+search_dirs := proc(a: Allocator, said: *str) -> Result(AllocError, *[]*str) {
+    out: List(*str) = .{ };
+    listing := false;
+    with lines := said.split("\n"&) while lines mut&.next()? => line0: {
+        line := line0.trim_end("\r"&);
+        if line.starts_with("#include <...> search starts here:"&) {
+            listing = true;
+        } else if line.starts_with("End of search list."&) {
+            listing = false;
+        } else if listing and line.starts_with(" "&) and !line.ends_with("(framework directory)"&) {
+            try out mut&.append(a, line.trim(" "&));
+        }
+    }
+    return out.elems;
+};
+
+// ------------------------------------------------------------ files
+
+// What this build finds at `path` (looked at once; its contents hashed
+// once, when `hashed`).
+Cache.seen := proc(this: *mut Self, path: *str, hashed: bool) -> Result(AllocError, Seen) {
+    a := this*.a;
+    s := std.Stream.blocking();
+    known := Seen{ .there = false };
+    if this*.files&.get(path)? => k: {
+        known = k;
+        if !hashed or !known.there or known.hash != null {
+            return known;
+        }
+    } else if std.fs.stat(s, path).ok => st: {
+        known = .{ .there = st.kind == .file, .size = st.size };
+    }
+    if hashed and known.there {
+        if std.fs.read_file(s, a, path).ok => bytes: {
+            known.size = u64.from(bytes.len);
+            known.hash = std.hash.bytes(bytes);
+            a.free(bytes);
+        } else {
+            known.there = false;
+        }
+    }
+    try this*.files mut&.put(a, path, known);
+    return known;
+};
+
+// Writes an entry whole: under a name of its own, then renamed. A cache
+// that can't be written only makes builds slower.
+Cache.write := proc(this: *Self, kind: *str, key: *str, bytes: *[]u8) -> Result(AllocError) {
+    a := this*.a;
+    s := std.Stream.blocking();
+    dir := try std.path.join(a, [this*.dir, kind]&[..]);
+    make_dirs(dir);
+    path := try std.path.join(a, [dir, key]&[..]);
+    tmp := try f"{path}.{std.random.os.next()#016x}.tmp".allocate(a);
+    if std.fs.write_file(s, tmp, bytes) != .ok or std.fs.rename(s, tmp, path) != .ok {
+        _ = std.fs.delete_file(s, tmp);
+    }
+    return .ok;
+};
+
+// Makes a directory, and those above it that are missing.
+make_dirs := proc(dir: *str) {
+    s := std.Stream.blocking();
+    if std.fs.exists(s, dir) {
+        return;
+    }
+    if std.path.parent(dir)? => up: {
+        if up.len > 0 and up.len < dir.len {
+            make_dirs(up);
+        }
+    }
+    _ = std.fs.make_dir(s, dir);
+};

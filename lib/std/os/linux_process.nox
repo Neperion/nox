@@ -1,0 +1,354 @@
+// What std's own start-up code keeps for the rest of std in a Linux
+// program built without the C library (std/start/linux.nox starts it
+// here): the environment, the auxiliary vector, each thread's
+// thread-local data, the crash handler, and the end of the program (what
+// runs then, and `exit`). Where the C library is linked, std asks it
+// instead. x86-64 for now.
+//
+// Nothing here may use thread-local data before `begin` made the first
+// thread's, nor run a check (a failed one would panic through code that
+// may not be ready).
+builtin := import("builtin");
+c := import("c");
+linux := import("linux.nox");
+SYS := linux.SYS;
+builtin.set_runtime_safety(false);
+
+export {
+    begin,
+    environment,
+    set_environment,
+    auxiliary,
+    new_tls,
+    tls_room,
+    place_tls,
+    thread_stack_size,
+    ALTERNATE,
+    crash_init,
+    crash_thread_init,
+    fiber_guard,
+    at_exit,
+    exit,
+    leave,
+}
+
+static environment_at: usize = 0;
+static auxiliary_at: usize = 0;
+
+// Keeps what the kernel put on the stack as the program started (the
+// argument count, the arguments, null, the environment, null, the
+// auxiliary vector) and makes the first thread's thread-local data.
+begin := proc(stack: [*]usize) {
+    argc := stack[0]*;
+    env := stack + (argc + 2);
+    k: usize = 0;
+    while env[k]* != 0 {
+        k += 1;
+    }
+    environment_at = usize.from(env);
+    auxiliary_at = usize.from(env + (k + 1));
+    limit: [2]u64 = [0, 0];
+    if linux.syscall(SYS.prlimit64, (0, 3, 0, usize.from(limit mut&[..].ptr))) == 0 and limit[0] != u64.max {
+        stack_limit = usize.from(limit[0]);   // RLIMIT_STACK
+    }
+    find_tls();
+    tp := new_tls()? orelse leave(127);
+    set_thread_pointer(tp);
+};
+
+static stack_limit: usize = 0;          // the main thread's stack size (none: 0)
+
+// The size of a new thread's stack: the main thread's (the C library's
+// choice too), 8 MiB if it has no limit.
+thread_stack_size := proc() -> usize {
+    if stack_limit >= 65536 and stack_limit <= 1 << 30 {
+        return stack_limit;
+    }
+    return 8 << 20;
+};
+
+// The environment: `NAME=value` strings, then null (null: none known).
+environment := proc() -> ?[*]?[*]u8 {
+    if environment_at == 0 {
+        return null;
+    }
+    return ([*]?[*]u8).from(environment_at);
+};
+
+// Replaces the environment (std.os.setenv's copy).
+set_environment := proc(env: [*]?[*]u8) {
+    environment_at = usize.from(env);
+};
+
+// The auxiliary vector: pairs of a type (`AT_PAGESZ`, 6) and its value,
+// ending with type 0 (null: none known).
+auxiliary := proc() -> ?[*]usize {
+    if auxiliary_at == 0 {
+        return null;
+    }
+    return ([*]usize).from(auxiliary_at);
+};
+
+// ------------------------------------------------------------ the end
+
+static exit_procs: [32]?*proc() = [null].repeat(32);
+static exit_count: usize = 0;
+
+// Runs `f` as the program ends (std.io's flush of what `print` holds),
+// the last given first; up to 32 of them.
+at_exit := proc(f: *proc()) {
+    k := builtin.atomic_rmw(exit_count mut&, .add, 1, .acq_rel);
+    if k < exit_procs.len {
+        exit_procs[k] = f;
+    }
+};
+
+// Ends the program with exit code `code`, after what at_exit was given
+// (C's `exit`).
+exit := proc(code: c.int) -> builtin.Never {
+    n := builtin.atomic_load(exit_count&, .acquire);
+    if n > exit_procs.len {
+        n = exit_procs.len;
+    }
+    while n > 0 {
+        n -= 1;
+        if exit_procs[n]? => f: {
+            exit_procs[n] = null;
+            f*();
+        }
+    }
+    leave(code);
+};
+
+// Ends every thread of the program at once, running nothing more (C's `_Exit`).
+leave := proc(code: c.int) -> builtin.Never {
+    while true {
+        _ = linux.syscall(SYS.exit_group, (usize.from(u8.truncate(code)),));
+    }
+};
+
+// ------------------------------------------------------------ thread-local data
+
+PT_PHDR := 6;
+PT_TLS := 7;
+AT_PHDR := 3;
+AT_PHENT := 4;
+AT_PHNUM := 5;
+
+// An ELF program header (64-bit).
+Phdr := struct.ordered {
+    kind: u32,
+    flags: u32,
+    offset: u64,
+    vaddr: u64,
+    paddr: u64,
+    filesz: u64,
+    memsz: u64,
+    alignment: u64,
+};
+
+// The program's thread-local data, as its PT_TLS header describes it:
+// where the first values are (`.tdata`), how many bytes of them, the
+// size of all of it (with `.tbss`, zeros), its alignment.
+Tls := struct { image: usize = 0, filesz: usize = 0, size: usize = 0, alignment: usize = 16 };
+
+static tls: Tls = .{ };
+
+// The space above the thread pointer: on x86-64, a word that points to
+// itself (what `%fs:0` reads) and room for what C compilers keep there.
+TCB := 64;
+
+// Finds the thread-local data in the program headers.
+find_tls := proc() {
+    phdr: usize = 0;
+    phent: usize = 56;
+    phnum: usize = 0;
+    aux := auxiliary()? orelse return;
+    k: usize = 0;
+    while aux[k]* != 0 {
+        value := aux[k + 1]*;
+        switch aux[k]* {
+            AT_PHDR do {
+                phdr = value;
+            }
+            AT_PHENT do {
+                phent = value;
+            }
+            AT_PHNUM do {
+                phnum = value;
+            }
+            else { }
+        }
+        k += 2;
+    }
+    bias: usize = 0;                     // where the program is against where it was linked
+    found: ?*Phdr = null;
+    for i: usize in 0..phnum {
+        p := (*Phdr).from(phdr + i * phent);
+        if p*.kind == PT_PHDR {
+            bias = phdr - usize.from(p*.vaddr);
+        } else if p*.kind == PT_TLS {
+            found = p;
+        }
+    }
+    if found? => p: {
+        alignment := usize.from(p*.alignment);
+        if alignment == 0 {
+            alignment = 1;
+        }
+        image := bias + usize.from(p*.vaddr);
+        // the data ends where the thread pointer is: its size rounded up
+        // so that the end is aligned as the header says (the linker
+        // counts the offsets from the thread pointer so)
+        size := ((image + usize.from(p*.memsz) + alignment - 1) & ~(alignment - 1)) - image;
+        if alignment < 16 {
+            alignment = 16;               // (the thread pointer's, at least)
+        }
+        tls = .{ .image = image, .filesz = usize.from(p*.filesz), .size = size, .alignment = alignment };
+    }
+};
+
+// A thread's thread-local data in new memory, its first values copied
+// in: its thread pointer (null: no memory for it).
+new_tls := proc() -> ?usize {
+    at := linux.mmap(0, tls_room(), linux.PROT.READ | linux.PROT.WRITE, linux.MAP.PRIVATE | linux.MAP.ANONYMOUS, -1, 0);
+    if linux.error_of(at) != null {
+        return null;
+    }
+    return place_tls(at);
+};
+
+// The bytes a thread's thread-local data takes, with what sits above the
+// thread pointer.
+tls_room := proc() -> usize {
+    return tls.size + tls.alignment + TCB;
+};
+
+// Makes a thread's thread-local data in the tls_room() bytes at `at`
+// (zeros): its thread pointer.
+place_tls := proc(at: usize) -> usize {
+    tp := (at + tls.size + tls.alignment - 1) & ~(tls.alignment - 1);
+    start := tp - tls.size;
+    for i: usize in 0..tls.filesz {
+        ([*mut]u8).from(start)[i]* = ([*]u8).from(tls.image)[i]*;
+    }
+    (*mut usize).from(tp)* = tp;
+    return tp;
+};
+
+set_thread_pointer := proc(tp: usize) {
+    if builtin.target.arch == .x86_64 {
+        _ = linux.syscall(SYS.arch_prctl, (0x1002, tp)); // ARCH_SET_FS
+    } else {
+        builtin.compile_error("a program without the C library is x86-64 only for now");
+    }
+};
+
+// ------------------------------------------------------------ crashes
+
+// A bad memory access or a stack overflow ends the program as a panic
+// does, with a message and the panic's exit code, after what `print`
+// holds is out (as prelude.c's nox_on_crash does where the C library is).
+static.thread stack_top: usize = 0;      // near the top of this thread's stack
+static.thread stack_size: usize = 0;     // its size (none known: 0)
+static.thread guard_at: usize = 0;       // the guard page below the running fiber's stack (std.stream.Evented)
+static.thread guard_size: usize = 0;
+static crashing: u32 = 0;
+ALTERNATE := 65536;                      // the stack each thread's handler runs on (its own may be full)
+
+SIGBUS := 7;
+SIGSEGV := 11;
+SA_SIGINFO := 4;
+SA_RESTORER := 0x04000000;
+SA_ONSTACK := 0x08000000;
+SA_NODEFER := 0x40000000;
+
+// The kernel's `sigaction` (x86-64).
+SigAction := struct.ordered {
+    handler: *proc(signal: c.int, info: [*]u8, context: [*]u8),
+    flags: usize,
+    restorer: *proc(),
+    mask: u64 = 0,
+};
+
+// `stack_t`: an alternate signal stack.
+SigStack := struct.ordered { sp: usize, flags: i32 = 0, size: usize };
+
+// Puts in the crash handler, for the first thread (its stack's top near
+// `top`); `restorer` takes a handler back to the kernel (`rt_sigreturn`).
+crash_init := proc(top: usize, restorer: *proc()) {
+    crash_thread_init(top, stack_limit, 0);
+    sa := SigAction{ .handler = on_crash&, .flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER | SA_RESTORER, .restorer = restorer };
+    _ = linux.syscall(SYS.rt_sigaction, (SIGSEGV, usize.from(sa&), 0, 8));
+    _ = linux.syscall(SYS.rt_sigaction, (SIGBUS, usize.from(sa&), 0, 8));
+};
+
+// A thread's side of the crash handler: where its stack starts, its
+// size, and the ALTERNATE bytes the handler runs on (0: new memory).
+crash_thread_init := proc(top: usize, size: usize, alternate: usize) {
+    stack_top = top;
+    stack_size = size;
+    at := alternate;
+    if at == 0 {
+        at = linux.mmap(0, ALTERNATE, linux.PROT.READ | linux.PROT.WRITE, linux.MAP.PRIVATE | linux.MAP.ANONYMOUS, -1, 0);
+        if linux.error_of(at) != null {
+            return;
+        }
+    }
+    ss := SigStack{ .sp = at, .size = ALTERNATE };
+    _ = linux.syscall(SYS.sigaltstack, (usize.from(ss&), 0));
+};
+
+// Where the guard page below the stack of the fiber about to run is
+// (none: 0), so that a fault there is a stack overflow.
+fiber_guard := proc(at: usize, size: usize) {
+    guard_at = at;
+    guard_size = size;
+};
+
+on_crash := proc(signal: c.int, info: [*]u8, context: [*]u8) {
+    if builtin.atomic_rmw(crashing mut&, .xchg, 1, .seq_cst) != 0 {
+        leave(c.int.from(builtin.panic_exit_code()));      // crashed again while reporting
+    }
+    at := (*usize).from(usize.from(info) + 16)*;    // si_addr
+    // a fault just below the stack (in its guard page) is an overflow
+    overflow := stack_size != 0 and at < stack_top and stack_top - at <= stack_size + 65536;
+    if at >= guard_at and at - guard_at < guard_size {
+        overflow = true;                 // a fiber's
+    }
+    if overflow {
+        write_text("panic: stack overflow\n"&);
+    } else {
+        write_text("panic: bus error at address 0x"& if signal == SIGBUS else "panic: segmentation fault at address 0x"&);
+        hex := "0123456789abcdef"&;
+        digits: [16]u8 = undefined;
+        n: usize = 0;
+        x := at;
+        while true {
+            digits[15 - n] = hex.ptr[x & 15]*;
+            n += 1;
+            x >>= 4;
+            if x == 0 {
+                break;
+            }
+        }
+        write_all(digits&[16 - n..].ptr, n);
+        write_text("\n"&);
+    }
+    exit(c.int.from(builtin.panic_exit_code()));
+};
+
+write_text := proc(s: *str) {
+    write_all(s.ptr, s.len);
+};
+
+write_all := proc(bytes: [*]u8, length: usize) {
+    done: usize = 0;
+    while done < length {
+        n := linux.write(2, bytes + done, length - done);
+        if linux.error_of(n) != null {
+            return;
+        }
+        done += n;
+    }
+};

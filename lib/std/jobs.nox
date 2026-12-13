@@ -1,0 +1,245 @@
+// A job system: worker threads that run short jobs, and groups to wait
+// for a set of them.
+//
+//   pool := try jobs.Pool.start(a, .{ });          // a worker per CPU, less one
+//   defer pool.stop();
+//   group := jobs.Group{ };
+//   for i: in 0..16 {
+//       try pool.spawn(group mut&, make_chunk, (world, i));
+//   }
+//   pool.wait(group mut&);                         // runs jobs while it waits
+//
+//   // a loop split into jobs of 64 items: f(start, end, args)
+//   try pool.each(items.len, 64, shade, (items, light));
+//
+// A job is a procedure and its arguments as a tuple, as for
+// `Thread.spawn`: what it shares is passed as pointers, which must
+// outlive the job (a `wait` on its group is the usual end). What it
+// returns is dropped. Jobs start in the order given, on whichever worker
+// is free; `wait` runs waiting jobs on the calling thread too, so a job
+// can spawn jobs and wait for them without tying up a worker.
+//
+// The allocator holds each job's arguments until it runs and is used
+// from every worker: it must be safe across threads (`std.heap.allocator`
+// is). Where the target has no threads (WebAssembly, a chip) the pool
+// has no workers and `spawn` runs the job right away, so the same code
+// works there, one job at a time.
+
+export { Pool, Options, Group }
+
+std := import("../std.nox");
+builtin := import("builtin");
+mem := import("mem.nox");
+thread := import("thread.nox");
+
+Result := std.Result;
+Allocator := mem.Allocator;
+AllocError := mem.AllocError;
+Thread := thread.Thread;
+SpawnError := thread.SpawnError;
+has_threads := thread.has_threads;
+
+Options := struct {
+    threads: ?usize = null,      // the workers (default: the CPUs less one, the caller being one; 0: none)
+};
+
+// Jobs waited for together: `.{ }`, then `spawn` into it and `wait`.
+// Stays where it is while its jobs run.
+Group := struct { pending: usize = 0 };
+
+// What the queue holds: a job's header, first in its own task (Pool.spawn).
+Job := struct {
+    run: *proc(job: *mut Job),           // runs it, and frees it
+    group: *mut Group,
+    next: ?*mut Job = null,
+};
+
+Pool := struct {
+    a: Allocator,
+    lock: thread.Mutex,
+    wake: thread.Condition,              // a job queued, a group done, or stopping
+    first: ?*mut Job = null,             // the queue, first in first out
+    last: ?*mut Job = null,
+    stopping: bool = false,
+    workers: *mut []Thread = undefined,
+    count: usize = 0,                    // the workers
+};
+
+// Starts the workers. The pool is made with `a`; `stop()` ends it.
+Pool.start := proc(a: Allocator, options: Options) -> Result(SpawnError, *mut Self) {
+    pool := a.create(Self).ok orelse return .out_of_memory;
+    count: usize = 0;
+    if has_threads {
+        pool* = .{ .a = a, .lock = thread.Mutex.new(), .wake = thread.Condition.new() };
+        count = options.threads? orelse thread.cpu_count() - 1;
+    } else {
+        pool* = .{ .a = a, .lock = undefined, .wake = undefined };
+    }
+    if count == 0 {
+        return pool;
+    }
+    workers: *mut []Thread = undefined;
+    switch a.alloc(Thread, count) {
+        .ok => w: do { workers = w }
+        .err do {
+            pool.drop_parts();
+            return .out_of_memory;
+        }
+    }
+    started: usize = 0;
+    while started < count {
+        switch Thread.spawn(a, work, (pool,)) {
+            .ok => t: do {
+                workers[started]* = t;
+                started += 1;
+            }
+            .err => e: do {
+                pool*.workers = workers;
+                pool*.count = started;
+                pool.stop();
+                return e;
+            }
+        }
+    }
+    pool*.workers = workers;
+    pool*.count = count;
+    return pool;
+};
+
+// Waits for the jobs queued to finish, ends the workers and frees the pool.
+Pool.stop := proc(this: *mut Self) {
+    a := this*.a;
+    if has_threads {
+        this*.lock mut&.lock();
+        this*.stopping = true;
+        this*.wake mut&.broadcast();
+        this*.lock mut&.unlock();
+        for t: in this*.workers[0..this*.count] {
+            t*.join();
+        }
+        if this*.count > 0 {
+            a.free(this*.workers);
+        }
+        // (with no workers, the queue is empty: `spawn` ran each job)
+    }
+    this.drop_parts();
+};
+
+Pool.drop_parts := proc(this: *mut Self) {
+    if has_threads {
+        this*.wake mut&.drop();
+        this*.lock mut&.drop();
+    }
+    this*.a.destroy(this);
+};
+
+// The workers (0: jobs run where they are spawned or waited for).
+Pool.thread_count := proc(this: *Self) -> usize {
+    return this*.count;
+};
+
+with A: type {
+    // Queues `f(args...)` as a job of `group`: `pool.spawn(g mut&, f, (x, y))`.
+    // Without workers it runs now, before `spawn` returns.
+    Pool.spawn := proc(this: *mut Self, group: *mut Group, f: compl, args: A) -> Result(AllocError) {
+        Task := struct { job: Job, args: A, a: Allocator };
+        if this*.count == 0 {
+            _ = builtin.call(f, args);
+            return .ok;
+        }
+        run := proc(job: *mut Job) {
+            task := (*mut Task).from(([*mut]u8).from(job));   // (the job is the task's first field)
+            copy := task*;
+            copy.a.destroy(task);
+            _ = builtin.call(f, copy.args);
+        };
+        task := try this*.a.create(Task);
+        task* = .{ .job = .{ .run = run&, .group = group }, .args = args, .a = this*.a };
+        this*.lock mut&.lock();
+        group*.pending += 1;
+        if this*.last? => last: {
+            last*.next = task*.job mut&;
+        } else {
+            this*.first = task*.job mut&;
+        }
+        this*.last = task*.job mut&;
+        this*.wake mut&.signal();
+        this*.lock mut&.unlock();
+        return .ok;
+    };
+
+    // `f(start, end, args)` over `0..count` cut into jobs of `grain` items
+    // (the last one shorter), and waits for them all. The calling thread
+    // takes its share.
+    Pool.each := proc(this: *mut Self, count: usize, grain: usize, f: compl, args: A) -> Result(AllocError) {
+        step := grain if grain > 0 else 1;
+        group := Group{ };
+        start: usize = 0;
+        while start < count {
+            end := start + step if count - start > step else count;
+            if this.spawn(group mut&, f, (start, end, args)).err => e: {
+                this.wait(group mut&);
+                return e;
+            }
+            start = end;
+        }
+        this.wait(group mut&);
+        return .ok;
+    };
+}
+
+// Until every job of `group` has finished: runs queued jobs (of any group)
+// meanwhile, and sleeps when there are none.
+Pool.wait := proc(this: *mut Self, group: *mut Group) {
+    if this*.count == 0 {
+        return;                                  // (each ran in `spawn`)
+    }
+    this*.lock mut&.lock();
+    while group*.pending > 0 {
+        if this.take()? => job: {
+            this.run(job);
+        } else {
+            this*.wake mut&.wait(this*.lock mut&);
+        }
+    }
+    this*.lock mut&.unlock();
+};
+
+// (locked) The first job queued, taken off the queue.
+Pool.take := proc(this: *mut Self) -> ?*mut Job {
+    job := this*.first? orelse return null;
+    this*.first = job*.next;
+    if this*.first == null {
+        this*.last = null;
+    }
+    return job;
+};
+
+// (locked) Runs `job` unlocked, then counts it done in its group, waking
+// the waiters when it was the last.
+Pool.run := proc(this: *mut Self, job: *mut Job) {
+    group := job*.group;
+    run := job*.run;
+    this*.lock mut&.unlock();
+    run*(job);
+    this*.lock mut&.lock();
+    group*.pending -= 1;
+    if group*.pending == 0 {
+        this*.wake mut&.broadcast();
+    }
+};
+
+// A worker: jobs until the pool stops and its queue is empty.
+work := proc(this: *mut Pool) {
+    this*.lock mut&.lock();
+    while true {
+        if this.take()? => job: {
+            this.run(job);
+        } else if this*.stopping {
+            break;
+        } else {
+            this*.wake mut&.wait(this*.lock mut&);
+        }
+    }
+    this*.lock mut&.unlock();
+};

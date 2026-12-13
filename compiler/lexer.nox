@@ -1,0 +1,706 @@
+// The lexer of the compiler written in Nox: source text to tokens. It
+// follows stage 0 (bootstrap/noxc/syntax/lexer.py) exactly; `nox tokens FILE`
+// (compiler/nox.nox) prints the tokens.
+//
+//   tokens := try lexer.tokenize(a, source);    // a: an arena, say
+//
+// No token spans two lines, so lines are lexed one by one. Format strings
+// are the only token with structure: the expressions in their `{ }` are
+// lexed in place, on the same line, so their columns are right.
+std := import("std.nox");
+using std.prelude;
+g := import("grammar.nox");
+ascii := std.ascii;
+unicode := std.unicode;
+
+export { Kind, Token, Part, Interp, Problem, Diagnostic, LexError, tokenize, is_space, reserved_name, plain_name, reserved_kind, reserved_message, plain_identifier }
+
+Kind := union {
+    ident: *str,          // the name (`@"..."` unescaped)
+    keyword: g.Keyword,
+    int:,                 // the value is the token's text
+    float:,
+    string: *[]u8,        // the bytes, escapes decoded
+    char: u32,            // the code point (the byte for one `\xNN`)
+    fstring: *[]Part,
+    label: *str,          // `@name`: the name
+    slabel: *str,         // `@@"..."`: the text
+    symbol: g.Symbol,
+    eof:,
+};
+
+// `line` and `col` count from 1; columns count code points. `text` is the
+// token as written.
+Token := struct { kind: Kind, line: u32, col: u32, text: *str };
+
+// A piece of an f-string: text (escapes decoded) or a `{expr#spec}`.
+Part := union { text: *[]u8, interp: Interp };
+
+// `{expr#spec}`: the tokens of `expr`, `spec` without spaces around it,
+// and for `{x = }` the text that is printed before the value.
+Interp := struct { tokens: *[]Token, spec: *str, debug: ?*str };
+
+Problem := union {
+    unterminated_literal:,
+    invalid_character: u32,      // the code point
+    missing_label_name:,
+    invalid_escape: *str,        // what follows the backslash
+    invalid_number: *str,        // the literal and the letters glued to it
+    unterminated_format:,
+    python_brace:,
+    unterminated_interpolation:,
+    empty_interpolation:,
+    char_length:,
+    invalid_utf8:,
+};
+
+Diagnostic := struct { problem: Problem, line: u32, col: u32 };
+
+LexError := union { alloc: AllocError, syntax: Diagnostic };
+
+// The message, as stage 0 words it: `f"{d.message()}"`.
+Diagnostic.message := proc(self: *Self) -> Format {
+    return Format.from(self, write_message&);
+};
+
+write_message := proc(d: *Diagnostic, out: *mut Formatter) {
+    switch d*.problem {
+        .unterminated_literal do { out.write("unterminated literal"&) }
+        .invalid_character => c: do {
+            if c > 0x20 and c < 0x7f {
+                out.print(f"invalid character '{u8.truncate(c)#c}'");
+            } else {
+                out.print(f"invalid character U+{c#04X}");
+            }
+        }
+        .missing_label_name do { out.write("expected a label name after '@'"&) }
+        .invalid_escape => e: do { out.print(f"invalid escape sequence \\{e}") }
+        .invalid_number => text: do { out.print(f"invalid number literal {text}") }
+        .unterminated_format do { out.write("unterminated format string"&) }
+        .python_brace do {
+            out.write("a literal '{' in a format string is written '\\{' ('{{' is Python's way)"&);
+        }
+        .unterminated_interpolation do { out.write("unterminated interpolation in format string"&) }
+        .empty_interpolation do { out.write("empty interpolation in format string"&) }
+        .char_length do { out.write("character literal must contain exactly one character"&) }
+        .invalid_utf8 do { out.write("invalid UTF-8"&) }
+    }
+};
+
+// The tokens of a whole source, ending with `.eof`. They point into
+// `source` and into memory from `a` (an arena suits: nothing is freed
+// separately).
+tokenize := proc(a: Allocator, source: *str) -> Result(LexError, *[]Token) {
+    tokens: List(Token) = .{ };
+    lx := Lexer{ .a = a, .line = source[0..0], .row = 0, .col_at = 0, .col = 1 };
+    // the whole source must be UTF-8 before any token counts
+    for pass: in 0..2 {
+        lx.row = 0;
+        start: usize = 0;
+        while true {
+            end := source[start..].index_of("\n"&)? orelse source.len - start;
+            lx.line = source[start..start + end];
+            lx.row += 1;
+            lx.col_at = 0;
+            lx.col = 1;
+            if pass == 0 {
+                try lx mut&.check_utf8();
+            } else {
+                try lx mut&.lex(lx.line, 0, tokens mut&);
+            }
+            if start + end == source.len {
+                break;
+            }
+            start += end + 1;
+        }
+    }
+    eof := Token{ .kind = .eof, .line = lx.row, .col = lx mut&.column(lx.line.len), .text = source[source.len..] };
+    try tokens mut&.append(a, eof);
+    return tokens.elems;
+};
+
+// Space, tab and CR (before a line's LF) separate tokens.
+is_space := proc(c: u8) -> bool {
+    return c == ' ' or c == '\t' or c == '\r';
+};
+
+// ------------------------------------------------------------ the lexer
+
+Lexer := struct {
+    a: Allocator,
+    line: *str,
+    row: u32,
+    col_at: usize,      // `col` is the column of byte `col_at` of the line
+    col: u32,
+};
+
+// The column of byte `i` of the line.
+Lexer.column := proc(this: *mut Self, i: usize) -> u32 {
+    if i < this*.col_at {
+        this*.col_at = 0;
+        this*.col = 1;
+    }
+    while this*.col_at < i {
+        if this*.line[this*.col_at]* & 0xc0 != 0x80 {
+            this*.col += 1;
+        }
+        this*.col_at += 1;
+    }
+    return this*.col;
+};
+
+Lexer.fail := proc(this: *mut Self, problem: Problem, i: usize) -> LexError {
+    return .{ .syntax = Diagnostic{ .problem = problem, .line = this*.row, .col = this.column(i) } };
+};
+
+Lexer.check_utf8 := proc(this: *mut Self) -> Result(LexError) {
+    line := this*.line;
+    i: usize = 0;
+    while i < line.len {
+        if line[i]* < 0x80 {
+            i += 1;
+        } else {
+            switch unicode.utf8_decode(line[i..]) {
+                .ok => d: do { i += d.len }
+                .err do { return this.fail(.invalid_utf8, i) }
+            }
+        }
+    }
+    return .ok;
+};
+
+// Appends the tokens of s[start..]: the line, or for an f-string's
+// `{expr}` the line cut after `expr`.
+Lexer.lex := proc(this: *mut Self, s: *str, start: usize, out: *mut List(Token)) -> Result(LexError) {
+    first := out.len();
+    i := start;
+    while true {
+        while i < s.len and is_space(s[i]*) {
+            i += 1;
+        }
+        if i == s.len or s[i..].starts_with(g.LINE_COMMENT&) {
+            return .ok;
+        }
+        after_dot := false;
+        if out.len() > first {
+            if out*.elems[out.len() - 1]*.kind.symbol => sym: {
+                after_dot = sym == .@".";
+            }
+        }
+        (kind:, end:) = try this.token(s, i, after_dot);
+        try out.append(this*.a, Token{ .kind = kind, .line = this*.row, .col = this.column(i), .text = s[i..end] });
+        i = end;
+    }
+};
+
+// The token at s[i] (not a space) and where it ends. After a `.`, a
+// keyword is a plain name (`x.type`) and there are no floats (`t.0.1` is
+// two tuple fields).
+Lexer.token := proc(this: *mut Self, s: *str, i: usize, after_dot: bool) -> Result(LexError, (Kind, usize)) {
+    c := s[i]*;
+    if c == '@' {
+        return this.at_sign(s, i);
+    }
+    if c == 'f' and i + 1 < s.len and s[i + 1]* == '"' {
+        (parts:, end:) = try this.fstring(s, i);
+        return (.{ .fstring = parts }, end);
+    }
+    if c == '`' {
+        return this.raw(s, i);
+    }
+    if c == '"' {
+        end := quoted_end(s, i)? orelse return this.fail(.unterminated_literal, i);
+        return (.{ .string = try this.unescape(s, i + 1, end - 1) }, end);
+    }
+    if c == '\'' {
+        end := quoted_end(s, i)? orelse return this.fail(.unterminated_literal, i);
+        return (.{ .char = try this.char_value(s, i, end) }, end);
+    }
+    if ascii.is_digit(c) {
+        return this.number(s, i, after_dot);
+    }
+    if ascii.is_ident_start(c) {
+        end := i + 1;
+        while end < s.len and ascii.is_ident(s[end]*) {
+            end += 1;
+        }
+        name := s[i..end];
+        if !after_dot {
+            for k: in KEYWORDS_BY_BYTE[c]& {
+                if k* == 255 {
+                    break;
+                }
+                if g.KEYWORDS[k*].tag_name().eq(name) {
+                    return (.{ .keyword = g.KEYWORDS[k*] }, end);
+                }
+            }
+        }
+        return (.{ .ident = name }, end);
+    }
+    if c < 128 {
+        for k: in SYMBOLS_BY_BYTE[c]& {
+            if k* == 255 {
+                break;
+            }
+            text := g.SYMBOLS[k*].tag_name();
+            if s[i..].starts_with(text) {
+                return (.{ .symbol = g.SYMBOLS[k*] }, i + text.len);
+            }
+        }
+    }
+    cp: u32 = u32.from(c);
+    if c >= 0x80 {
+        cp = unicode.utf8_decode(s[i..]).ok.code_point;      // the line is valid UTF-8
+    }
+    return this.fail(.{ .invalid_character = cp }, i);
+};
+
+// For each first byte, the indexes of the variants of U (the keywords,
+// the symbols) whose name starts with it, in their order (so symbols
+// longest first), then 255s: a lexer tries at most 4.
+by_first_byte := proc(U: type) -> [128][4]u8 {
+    out: [128][4]u8 = undefined;
+    for c: in 0..128 {
+        out[c] = [255, 255, 255, 255];
+    }
+    for v: in U.variants {
+        c := v.name[0];
+        k := 0;
+        while out[c][k] != 255 {
+            k += 1;
+        }
+        out[c][k] = u8.truncate(v.index);
+    }
+    return out;
+};
+KEYWORDS_BY_BYTE := by_first_byte(g.Keyword);
+SYMBOLS_BY_BYTE := by_first_byte(g.Symbol);
+
+// The end of the literal quoted by s[i] (`"` or `'`), past the closing
+// quote; a backslash takes the next character with it.
+quoted_end := proc(s: *str, i: usize) -> ?usize {
+    quote := s[i]*;
+    j := i + 1;
+    while j < s.len {
+        if s[j]* == '\\' {
+            j += 2;
+        } else if s[j]* == quote {
+            return j + 1;
+        } else {
+            j += 1;
+        }
+    }
+    return null;
+};
+
+// `@name`, `@"any name"`, `@@"a string label"`.
+Lexer.at_sign := proc(this: *mut Self, s: *str, i: usize) -> Result(LexError, (Kind, usize)) {
+    q := i + 2 if s[i + 1..].starts_with("@\""&) else i + 1;
+    if q < s.len and s[q]* == '"' {
+        if quoted_end(s, q)? => end: {
+            text := try this.unescape(s, q + 1, end - 1);
+            if q == i + 2 {
+                return (.{ .slabel = text }, end);
+            }
+            if reserved_name(text) {
+                // `@"i32"`: a name of its own, never the builtin `i32`
+                return (.{ .ident = try f"@\"{text}\"".allocate(this*.a) }, end);
+            }
+            return (.{ .ident = text }, end);
+        }
+    } else {
+        end := i + 1;
+        while end < s.len and ascii.is_ident(s[end]*) {
+            end += 1;
+        }
+        if end > i + 1 {
+            return (.{ .label = s[i + 1..end] }, end);
+        }
+    }
+    return this.fail(.missing_label_name, i);
+};
+
+// `` `raw text` ``: no escapes, a doubled backtick is one backtick. A
+// literal running to the end of the line ends at its last doubled
+// backtick, if any (as stage 0's regular expression backtracks).
+Lexer.raw := proc(this: *mut Self, s: *str, i: usize) -> Result(LexError, (Kind, usize)) {
+    last_pair: ?usize = null;
+    j := i + 1;
+    end: usize = 0;
+    @scan while true {
+        if j == s.len {
+            end = (last_pair? orelse return this.fail(.unterminated_literal, i)) + 1;
+            break @scan;
+        }
+        if s[j]* == '`' {
+            if j + 1 < s.len and s[j + 1]* == '`' {
+                last_pair = j;
+                j += 2;
+                continue;
+            }
+            end = j + 1;
+            break @scan;
+        }
+        j += 1;
+    }
+    body := s[i + 1..end - 1];
+    if body.index_of("``"&) == null {
+        return (.{ .string = body }, end);
+    }
+    bytes: List(u8) = .{ };
+    k: usize = 0;
+    while k < body.len {
+        try bytes mut&.append(this*.a, body[k]*);
+        k += 2 if body[k]* == '`' else 1;
+    }
+    return (.{ .string = bytes.elems }, end);
+};
+
+// The bytes of s[start..end] with escapes decoded (the text itself when
+// it has none).
+Lexer.unescape := proc(this: *mut Self, s: *str, start: usize, end: usize) -> Result(LexError, *[]u8) {
+    body := s[start..end];
+    if body.index_of("\\"&) == null {
+        return body;
+    }
+    bytes: List(u8) = .{ };
+    k: usize = 0;
+    while k < body.len {
+        c := body[k]*;
+        if c != '\\' {
+            try bytes mut&.append(this*.a, c);
+            k += 1;
+            continue;
+        }
+        e := body[k + 1]*;
+        k += 2;
+        found := false;
+        for esc: in g.ESCAPES& {
+            if esc*.letter == e {
+                try bytes mut&.append(this*.a, esc*.byte);
+                found = true;
+            }
+        }
+        if found {
+            continue;
+        }
+        if e == 'x' and k + 2 <= body.len and ascii.is_hex_digit(body[k]*) and ascii.is_hex_digit(body[k + 1]*) {
+            try bytes mut&.append(this*.a, u8.parse(body[k..k + 2], 16).ok);
+            k += 2;
+            continue;
+        }
+        if e == 'u' and k < body.len and body[k]* == '{' {
+            n: usize = 0;
+            while k + 1 + n < body.len and n < 6 and ascii.is_hex_digit(body[k + 1 + n]*) {
+                n += 1;
+            }
+            if n > 0 and k + 1 + n < body.len and body[k + 1 + n]* == '}' {
+                cp := u32.parse(body[k + 1..k + 1 + n], 16).ok;
+                buffer: [4]u8;
+                if unicode.utf8_encode(cp, buffer mut&).ok => len: {
+                    try bytes mut&.extend(this*.a, buffer[0..len]&);
+                    k += n + 2;
+                    continue;
+                }
+            }
+        }
+        // what follows the backslash, a whole character
+        len: usize = 1;
+        if e >= 0x80 {
+            len = unicode.utf8_decode(body[k - 1..]).ok.len;
+        }
+        return this.fail(.{ .invalid_escape = body[k - 1..k - 1 + len] }, start + k - 2);
+    }
+    return bytes.elems;
+};
+
+// A character literal's value: one byte (`'a'`, `'\xff'`), else the code
+// point of exactly one character (`'💯'`).
+Lexer.char_value := proc(this: *mut Self, s: *str, i: usize, end: usize) -> Result(LexError, u32) {
+    bytes := try this.unescape(s, i + 1, end - 1);
+    if bytes.len == 1 {
+        return u32.from(bytes[0]*);
+    }
+    if bytes.len > 1 {
+        if unicode.utf8_decode(bytes).ok => d: {
+            if d.len == bytes.len {
+                return d.code_point;
+            }
+        }
+    }
+    return this.fail(.char_length, i);
+};
+
+// ------------------------------------------------------------ numbers
+
+is_dec := proc(c: u8) -> bool { return c >= '0' and c <= '9' };
+is_bin := proc(c: u8) -> bool { return c == '0' or c == '1' };
+is_oct := proc(c: u8) -> bool { return c >= '0' and c <= '7' };
+
+// The end of the digits at s[i], with single `_` between them (i itself
+// when s[i] isn't a digit).
+digits_end := proc(s: *str, i: usize, is_digit: proc(c: u8) -> bool) -> usize {
+    if i >= s.len or !is_digit(s[i]*) {
+        return i;
+    }
+    j := i + 1;
+    while j < s.len {
+        if is_digit(s[j]*) {
+            j += 1;
+        } else if s[j]* == '_' and j + 1 < s.len and is_digit(s[j + 1]*) {
+            j += 2;
+        } else {
+            break;
+        }
+    }
+    return j;
+};
+
+// The end of `.digits` at s[i], or i.
+fraction_end := proc(s: *str, i: usize, is_digit: proc(c: u8) -> bool) -> usize {
+    if i < s.len and s[i]* == '.' {
+        end := digits_end(s, i + 1, is_digit);
+        if end > i + 1 {
+            return end;
+        }
+    }
+    return i;
+};
+
+// The end of an exponent (`e+10`, `p-3`: the letter is one of `letters`)
+// at s[i], or i.
+exponent_end := proc(s: *str, i: usize, letters: *str) -> usize {
+    if i < s.len and letters.index_of(s[i..i + 1]) != null {
+        j := i + 1;
+        if j < s.len and (s[j]* == '+' or s[j]* == '-') {
+            j += 1;
+        }
+        end := j;
+        while end < s.len and is_dec(s[end]*) {
+            end += 1;
+        }
+        if end > j {
+            return end;
+        }
+    }
+    return i;
+};
+
+Lexer.number := proc(this: *mut Self, s: *str, i: usize, after_dot: bool) -> Result(LexError, (Kind, usize)) {
+    kind: Kind = .int;
+    end := i;
+    prefix := s[i..std.math.min(i + 2, s.len)];
+    digits := digits_end(s, i + 2, ascii.is_hex_digit) if prefix.eq("0x"&) else i + 2;
+    if digits > i + 2 {
+        end = digits;
+        if !after_dot {
+            fraction := fraction_end(s, digits, ascii.is_hex_digit);
+            exponent := exponent_end(s, fraction, "pP"&);
+            if exponent > fraction or fraction > digits {
+                kind = .float;
+                end = exponent;
+            }
+        }
+    } else if prefix.eq("0b"&) and digits_end(s, i + 2, is_bin) > i + 2 {
+        end = digits_end(s, i + 2, is_bin);
+    } else if prefix.eq("0o"&) and digits_end(s, i + 2, is_oct) > i + 2 {
+        end = digits_end(s, i + 2, is_oct);
+    } else {
+        end = digits_end(s, i, is_dec);
+        if !after_dot {
+            fraction := fraction_end(s, end, is_dec);
+            exponent := exponent_end(s, fraction, "eE"&);
+            if exponent > end {
+                kind = .float;
+                end = exponent;
+            }
+        }
+    }
+    if end < s.len and ascii.is_ident(s[end]*) {
+        tail := end;
+        while tail < s.len and ascii.is_ident(s[tail]*) {
+            tail += 1;
+        }
+        return this.fail(.{ .invalid_number = s[i..tail] }, i);
+    }
+    return (kind, end);
+};
+
+// ------------------------------------------------------------ f-strings
+
+// f"..." at s[i]: its parts and where it ends. A lone `}` is text; `\{`
+// is a literal `{`.
+Lexer.fstring := proc(this: *mut Self, s: *str, i: usize) -> Result(LexError, (*[]Part, usize)) {
+    parts: List(Part) = .{ };
+    k := i + 2;
+    chunk := k;
+    while true {
+        if k >= s.len {
+            return this.fail(.unterminated_format, i);
+        }
+        c := s[k]*;
+        if c == '\\' {
+            k += 2;
+        } else if c == '"' or c == '{' {
+            if k > chunk {
+                try parts mut&.append(this*.a, .{ .text = try this.unescape(s, chunk, k) });
+            }
+            if c == '"' {
+                return (parts.elems, k + 1);
+            }
+            k = try this.interpolation(s, k, parts mut&);
+            chunk = k;
+        } else {
+            k += 1;
+        }
+    }
+};
+
+// `{expr#spec}` at s[i]: appends the part, returns where it ends.
+Lexer.interpolation := proc(this: *mut Self, s: *str, i: usize, parts: *mut List(Part)) -> Result(LexError, usize) {
+    if s[i..].starts_with("{{"&) {
+        return this.fail(.python_brace, i);
+    }
+    k := i + 1;
+    depth: isize = 0;
+    hash: ?usize = null;
+    @scan while true {
+        if k >= s.len {
+            return this.fail(.unterminated_interpolation, i);
+        }
+        c := s[k]*;
+        if c == '"' or c == '\'' {
+            if quoted_end(s, k)? => end: {
+                k = end;
+                continue;
+            }
+        }
+        if c == '(' or c == '[' or c == '{' {
+            depth += 1;
+        } else if c == ')' or c == ']' or c == '}' {
+            if depth == 0 and c == '}' {
+                break @scan;
+            }
+            depth -= 1;
+        } else if c == '#' and depth == 0 and hash == null {
+            hash = k;
+        }
+        k += 1;
+    }
+    expr_end := hash? orelse k;
+    spec := s[i..i];
+    if hash? => h: {
+        spec = trim_spaces(s[h + 1..k]);
+    }
+    // `{x = }`: the expression ends before the `=` (but `{a == b}` is no such thing)
+    debug: ?*str = null;
+    text := s[i + 1..expr_end];
+    trimmed := trim_spaces_end(text);
+    if trimmed.len > 0 and trimmed[trimmed.len - 1]* == '=' {
+        before := trimmed[0..trimmed.len - 1];
+        if before.len == 0 or "=!<>"&.index_of(before[before.len - 1..]) == null {
+            debug = text;
+            expr_end = i + 1 + trim_spaces_end(before).len;
+        }
+    }
+    tokens: List(Token) = .{ };
+    try this.lex(s[0..expr_end], i + 1, tokens mut&);
+    if tokens.elems.len == 0 {
+        return this.fail(.empty_interpolation, i);
+    }
+    try parts.append(this*.a, .{ .interp = Interp{ .tokens = tokens.elems, .spec = spec, .debug = debug } });
+    return k + 1;
+};
+
+trim_spaces_end := proc(text: *str) -> *str {
+    end := text.len;
+    while end > 0 and is_space(text[end - 1]*) {
+        end -= 1;
+    }
+    return text[0..end];
+};
+
+trim_spaces := proc(text: *str) -> *str {
+    start: usize = 0;
+    while start < text.len and is_space(text[start]*) {
+        start += 1;
+    }
+    return trim_spaces_end(text[start..]);
+};
+
+// The names only the language binds: the builtin types (`i32`, `str`,
+// `type`, ..., and every `i` or `u` followed by digits, `u7` as `u200`),
+// `Self` and `import`. Quoted, such a name is one of its own: the lexer
+// gives `@"i32"` the name `@"i32"` (quotes included), so it never meets
+// the builtin `i32`; `plain_name` gives back `i32` where a quoted name
+// only escapes a member (`x.@"type"`, a field `@"type": T`).
+reserved_name := proc(name: *[]u8) -> bool {
+    for d: in g.INTEGERS& {
+        if d*.name.eq(name) {
+            return true;
+        }
+    }
+    for d: in g.FLOATS& {
+        if d*.name.eq(name) {
+            return true;
+        }
+    }
+    for w: in RESERVED& {
+        if w*.eq(name) {
+            return true;
+        }
+    }
+    if name.len < 2 or (name[0]* != 'i' and name[0]* != 'u') {
+        return false;
+    }
+    for c: in name[1..] {
+        if !ascii.is_digit(c*) {
+            return false;
+        }
+    }
+    return true;
+};
+
+RESERVED: [7]*str = ["bool"&, "type"&, "str"&, "namespace"&, "int"&, "Self"&, "import"&];
+
+// `i32` for the `@"i32"` the lexer makes of a quoted reserved name, else
+// `name` itself.
+plain_name := proc(name: *str) -> *str {
+    if name.len > 3 and name.starts_with("@\""&) {
+        return name[2..name.len - 1];
+    }
+    return name;
+};
+
+// What a reserved name is, for messages: "a builtin type" (`i32`) or
+// "builtin" (`Self`, `import`).
+reserved_kind := proc(name: *str) -> *str {
+    if name.eq("Self"&) or name.eq("import"&) {
+        return "builtin"&;
+    }
+    if name.len > 1 and (name[0]* == 'i' or name[0]* == 'u') and ascii.is_digit(name[1]*) {
+        bits := u32.parse(name[1..], 10).ok orelse return "reserved for integer types"&;
+        if bits == 0 or bits > g.ODD_INT_MAX_BITS or name[1]* == '0' {
+            return "reserved for integer types"&;       // `u0`, `u07`, `u200`
+        }
+    }
+    return "a builtin type"&;
+};
+
+// The error for declaring a reserved name.
+reserved_message := proc(a: Allocator, name: *str) -> Result(AllocError, *str) {
+    return try f"'{name}' is {reserved_kind(name)}: name yours differently, or quote it (`@\"{name}\"`) to keep the name".allocate(a);
+};
+
+// Whether `name` is written as it is (`size`), not quoted (`@"..="`).
+plain_identifier := proc(name: *str) -> bool {
+    if name.len == 0 or !ascii.is_ident_start(name[0]*) {
+        return false;
+    }
+    for c: in name[1..] {
+        if !ascii.is_ident(c*) {
+            return false;
+        }
+    }
+    return true;
+};

@@ -1,0 +1,483 @@
+// The intermediate form of the native code generator: what lower.nox
+// makes of the typed form (compiler/typed.nox) of a procedure, and what a
+// machine target (x64.nox) turns into machine code.
+//
+// Values are numbered virtual registers of a machine type (`i32`, `f64`,
+// `ptr`, ...), each made by one instruction (or a parameter) and never
+// changed: locals that change live in slots. regalloc.nox counts on it.
+// Anything bigger (structs, unions, arrays, slices, optionals) lives in
+// memory: a stack slot of the procedure, or a place a pointer points to,
+// and is moved by `copy`. Addresses are computed from a base and an
+// offset (`load`/`store` take one), so a target can fold them into its
+// addressing modes.
+//
+// A procedure is a list of blocks, each a list of instructions and one
+// terminator (`jump`, `branch`, `ret`, `unreachable`). Nox has no `goto`:
+// every graph the lowering makes is reducible, and it marks loop headers,
+// which is what a structured target (WebAssembly, SPIR-V) needs.
+//
+// The C calling convention is the target's business: a call lists its
+// arguments as values, or as aggregates in memory with their scalar parts
+// (offset and type), from which a target classifies them.
+std := import("std.nox");
+using std.prelude;
+
+export {
+    Ty,
+    Val,
+    NONE,
+    Op,
+    Inst,
+    VOLATILE,
+    ATOMIC,
+    WEAK,
+    ORDER_RELAXED,
+    ORDER_ACQUIRE,
+    ORDER_RELEASE,
+    ORDER_ACQ_REL,
+    ORDER_SEQ_CST,
+    Term,
+    Branch,
+    Block,
+    Slot,
+    Part,
+    Agg,
+    Arg,
+    Call,
+    Assembly,
+    AsmOperand,
+    Param,
+    Func,
+    DebugVar,
+    Sym,
+    SymKind,
+    Data,
+    DataReloc,
+    Module,
+    ty_size,
+    is_float,
+    is_int,
+}
+
+// The machine type of a value. `ptr` is an address (as wide as the
+// target's pointers); `none` is no value. `i128` is two 64-bit halves
+// for a target, the low one first in memory; its division, multiplication
+// that checks, and conversions to and from floats are calls. `f16` is
+// only kept and moved (passed as C's `_Float16`): its arithmetic is in
+// `f32`, through calls that convert.
+Ty := union { none:, i8:, i16:, i32:, i64:, i128:, f16:, f32:, f64:, f80:, f128:, ptr: };
+
+// A virtual register: an index into `Func.vals`.
+Val := u32;
+NONE: u32 = 0xFFFF_FFFF;
+
+// The size in bytes of a value of type `t` (`ptr_size`: the target's
+// pointers).
+ty_size := proc(t: Ty, ptr_size: u32) -> u32 {
+    switch t {
+        .i8 do { return 1 }
+        .i16, .f16 do { return 2 }
+        .i32, .f32 do { return 4 }
+        .i64, .f64 do { return 8 }
+        .i128, .f80, .f128 do { return 16 }     // (an f80's 10 bytes, padded)
+        .ptr do { return ptr_size }
+        else { return 0 }
+    }
+};
+
+is_float := proc(t: Ty) -> bool {
+    return t == .f16 or t == .f32 or t == .f64 or t == .f80 or t == .f128;
+};
+
+is_int := proc(t: Ty) -> bool {
+    return t == .i8 or t == .i16 or t == .i32 or t == .i64 or t == .i128 or t == .ptr;
+};
+
+// What an instruction does. Operands are `a` and `b`, the result `dst`
+// (types: those of the values, `Func.vals`).
+Op := union {
+    iconst:,     // dst = imm (the low bits of it, for dst's type; a 16-byte value's high half in imm2)
+    fconst:,     // dst = the float whose bits are imm (an f32's in the low 32; f80 and f128: iconst)
+    mov:,        // dst = a
+    // integers, wrapping, of dst's type
+    add:,
+    sub:,
+    mul:,
+    sdiv:,
+    udiv:,
+    srem:,
+    urem:,
+    band:,
+    bor:,
+    bxor:,
+    shl:,
+    shr:,
+    sar:, // the amount (b) is below the width
+    neg:,
+    bnot:,
+    // dst = a op b, and dst2 (an i8) = 1 when the exact result doesn't fit
+    add_ovf_s:,
+    add_ovf_u:,
+    sub_ovf_s:,
+    sub_ovf_u:,
+    mul_ovf_s:,
+    mul_ovf_u:,
+    // floats (f16 and f128: the lowering calls helpers instead)
+    fadd:,
+    fsub:,
+    fmul:,
+    fdiv:,
+    fneg:,
+    fsqrt:,     // the square root, correctly rounded (`builtin.sqrt`)
+    // comparisons: dst (an i8) = 1 or 0; the operands' type is a's
+    eq:,
+    ne:,
+    slt:,
+    sle:,
+    sgt:,
+    sge:,
+    ult:,
+    ule:,
+    ugt:,
+    uge:,
+    feq:,
+    fne:,
+    flt:,
+    fle:,
+    fgt:,
+    fge:,
+    // conversions from a's type to dst's
+    sext:,
+    zext:,
+    trunc:, // integers
+    fext:,
+    ftrunc:, // to a wider float, to a narrower one (f16 and f128: calls)
+    s2f:,
+    u2f:,
+    f2s:,
+    f2u:, // between integers and floats (toward zero)
+    bits:,                               // the same bits (an f64 as an i64)
+    // memory
+    load:,       // dst = the value at a + imm
+    store:,      // the value at a + imm = b
+    slot:,       // dst = the address of slot imm
+    sym:,        // dst = the address of symbol imm, plus imm2
+    copy:,       // imm bytes from b to a (they don't overlap partly)
+    move:,       // c bytes (a value) from b to a, which may overlap (memmove)
+    fill:,       // imm bytes at a = imm2
+    call:,       // `call` (dst: its scalar result)
+    trap:,       // the program stops (a breakpoint in a debugger)
+    // atomics, the memory order in imm2 (ORDER_*); `load` and `store`
+    // with flags ATOMIC are the atomic load and store
+    xchg:,       // dst = the value at a, and b stored there
+    fetch_add:,  // dst = the value at a, and b added to it
+    cmpxchg:,    // dst = the value at a; when it was b, c stored there and
+    // dst2 (an i8) = 1 (the order on failure in imm)
+    fence:,      // memory order imm2 between what comes before and after
+    pause:,      // a spin-wait loop (`builtin.spin_hint`)
+    assembly:,   // inline assembly Func.assemblies[imm]: its inputs are call's args, its outputs stored at call's ret_to
+    frame:,      // dst = the frame pointer: where the caller's is kept, and after it where the call returns (builtin.call_stack)
+    line:,       // the code that follows comes from line imm of the procedure's file (debug builds)
+};
+
+// `Inst.flags`: a load or store that must happen as written.
+VOLATILE: u8 = 1;
+// an atomic load or store (the order in imm2)
+ATOMIC: u8 = 2;
+// a compare-exchange that may fail even though the value was the one
+// expected (`atomic_cmpxchg_weak`)
+WEAK: u8 = 4;
+
+// Memory orders (builtin.AtomicOrder), from the weakest.
+ORDER_RELAXED: i64 = 0;
+ORDER_ACQUIRE: i64 = 1;
+ORDER_RELEASE: i64 = 2;
+ORDER_ACQ_REL: i64 = 3;
+ORDER_SEQ_CST: i64 = 4;
+
+Inst := struct {
+    op: Op,
+    dst: Val = NONE,
+    dst2: Val = NONE,
+    a: Val = NONE,
+    b: Val = NONE,
+    c: Val = NONE,
+    imm: i64 = 0,
+    imm2: i64 = 0,
+    flags: u8 = 0,
+    call: ?*Call = null,
+};
+
+Branch := struct { cond: Val, yes: u32, no: u32 };
+
+// To block `to[index]` (an i64), or to the last of `to` when `index` is
+// past the others (as an unsigned number: a negative one is too).
+Table := struct { index: Val, to: *[]u32 };
+
+Term := union {
+    none:,                   // not ended yet
+    jump: u32,
+    branch: Branch,          // to `yes` when cond (an i8) isn't 0
+    table: Table,            // a jump table (a `switch`)
+    ret: Val,                // NONE: no value; an aggregate: its address
+    unreachable:,            // after a call that doesn't return
+};
+
+Block := struct {
+    insts: List(Inst) = .{ },
+    term: Term = .none,
+    loop_head: bool = false,     // a loop starts here: a `jump` back to it is a `continue`
+};
+
+// Memory of a procedure's frame.
+Slot := struct { size: u64, alignment: u32 };
+
+// A scalar inside an aggregate: what a target's calling convention looks
+// at to pass the aggregate in registers.
+Part := struct { offset: u64, ty: Ty };
+
+// An aggregate passed or returned by value: its size, alignment and parts
+// (none listed when it is bigger than any target passes in registers).
+Agg := struct { size: u64, alignment: u32, parts: *[]Part };
+
+// An argument of a call: a value, or (agg set) an aggregate in memory at
+// the address `val`.
+Arg := struct { val: Val, agg: ?*Agg = null };
+
+Call := struct {
+    sym: u32 = NONE,         // the procedure called, or
+    callee: Val = NONE,      // a pointer to it
+    args: *[]Arg,
+    ret_agg: ?*Agg = null,   // an aggregate result, stored at `ret_to`
+    ret_to: Val = NONE,
+    fixed: u32 = NONE,       // a C variadic procedure: its fixed arguments (the rest are `...`)
+    noreturn: bool = false,
+    key: ?usize = null,      // `nox stack`, a call through a pointer: its kind (cgen.StackInfo's key)
+};
+
+// Inline assembly (`builtin.assemble` in a procedure): the text, its
+// inputs (the instruction's call's args, in order) and outputs (stored at
+// call's ret_to, each at its offset), the registers it changes besides
+// them, and a slot of 8 bytes for each register that calls keep, where
+// those it changes are kept meanwhile (x64.nox Gen.assembly).
+Assembly := struct { text: *str, ins: *[]AsmOperand, outs: *[]AsmOperand, changes: *[]*str, save: u32 };
+
+// An operand: in the register named (`register`, the whole register's
+// name) or in one the code generator picks, which the text names as
+// `%[name]`. An output read and written is `tied` to that input.
+AsmOperand := struct { name: *str, register: ?*str, bytes: u8, float: bool, tied: ?usize = null, offset: u64 = 0 };
+
+// A parameter: a value, or an aggregate (agg set) copied into a slot of
+// the procedure at the start.
+Param := struct { val: Val = NONE, agg: ?*Agg = null, slot: u32 = NONE };
+
+Func := struct {
+    a: Allocator,
+    name: *str,              // its symbol
+    sym: u32,
+    file: *str = ""&,        // where it is written (debug information): its module
+    line: u32 = 0,           // and line (0: no line information)
+    stops: bool = true,      // a debugger stops on its lines (not an f-string's procedure's)
+    vars: List(DebugVar) = .{ },     // what a debugger shows of its frame
+    debug_ret: u32 = NONE,   // the debug information's type of its result (none: no result)
+    params: List(Param) = .{ },
+    ret: Ty = .none,         // a scalar result, or
+    ret_agg: ?*Agg = null,   // an aggregate one (a `ret` gives its address)
+    vals: List(Ty) = .{ },
+    slots: List(Slot) = .{ },
+    blocks: List(Block) = .{ },
+    assemblies: List(Assembly) = .{ },       // its inline assembly (op `assembly`)
+};
+
+// A parameter or local a debugger shows: its name, line, the debug
+// information's type (dwarf.nox) and the slot it is kept in.
+DebugVar := struct { name: *str, line: u32, ty: u32, slot: u32, param: bool };
+
+Func.val := proc(this: *mut Self, t: Ty) -> Result(AllocError, Val) {
+    try this*.vals mut&.append(this*.a, t);
+    return Val.truncate(this*.vals.elems.len - 1);
+};
+
+Func.slot := proc(this: *mut Self, size: u64, alignment: u32) -> Result(AllocError, u32) {
+    try this*.slots mut&.append(this*.a, .{ .size = size, .alignment = alignment });
+    return u32.truncate(this*.slots.elems.len - 1);
+};
+
+Func.block := proc(this: *mut Self) -> Result(AllocError, u32) {
+    try this*.blocks mut&.append(this*.a, .{ });
+    return u32.truncate(this*.blocks.elems.len - 1);
+};
+
+Func.ty := proc(this: *Self, v: Val) -> Ty {
+    return this*.vals.elems[usize.from(v)]*;
+};
+
+// ------------------------------------------------------------ the module
+
+SymKind := union { func:, data:, tls: };
+
+// A symbol of the object: defined by it (`defined`), or another object's
+// (`extern`: the C library's, or what the C backend writes).
+Sym := struct { name: *str, kind: SymKind, defined: bool = false, local: bool = false, hidden: bool = false };
+
+DataReloc := struct { offset: u64, sym: u32, addend: i64 };
+
+// Bytes of the object outside code: constants (`writable` false), globals,
+// zero-filled globals (`bytes` empty, `size` long).
+Data := struct {
+    sym: u32,
+    bytes: *[]u8,
+    size: u64,
+    alignment: u32,
+    writable: bool,
+    relocs: *[]DataReloc,
+    section: ?*str = null,   // `linksection(name)`
+};
+
+Module := struct {
+    a: Allocator,
+    ptr_size: u32 = 8,
+    syms: List(Sym) = .{ },
+    sym_index: std.HashMap(*str, u32) = .{ },
+    funcs: List(*mut Func) = .{ },
+    datas: List(Data) = .{ },
+};
+
+// The symbol named `name` (made the first time, as an extern one).
+Module.sym := proc(this: *mut Self, name: *str, kind: SymKind) -> Result(AllocError, u32) {
+    if this*.sym_index&.get(name)? => k: {
+        return k;
+    }
+    try this*.syms mut&.append(this*.a, .{ .name = name, .kind = kind });
+    k := u32.truncate(this*.syms.elems.len - 1);
+    try this*.sym_index mut&.put(this*.a, name, k);
+    return k;
+};
+
+// A symbol of this object only (a string, a constant), with a fresh name.
+Module.local_sym := proc(this: *mut Self, base: *str, kind: SymKind) -> Result(AllocError, u32) {
+    name := try f".L{base}.{this*.syms.elems.len}".allocate(this*.a);
+    k := try this.sym(name, kind);
+    this*.syms.elems[usize.from(k)]*.local = true;
+    this*.syms.elems[usize.from(k)]*.defined = true;
+    return k;
+};
+
+Module.new_func := proc(this: *mut Self, name: *str) -> Result(AllocError, *mut Func) {
+    k := try this.sym(name, .func);
+    this*.syms.elems[usize.from(k)]*.defined = true;
+    f := try this*.a.create(Func);
+    f* = Func{ .a = this*.a, .name = name, .sym = k };
+    try this*.funcs mut&.append(this*.a, f);
+    return f;
+};
+
+// Bytes as a read-only constant of this object: its symbol.
+Module.constant := proc(this: *mut Self, bytes: *[]u8, alignment: u32) -> Result(AllocError, u32) {
+    k := try this.local_sym("c"&, .data);
+    try this*.datas mut&.append(this*.a, .{ .sym = k, .bytes = bytes, .size = u64.from(bytes.len), .alignment = alignment, .writable = false, .relocs = []& });
+    return k;
+};
+
+// ------------------------------------------------------------ printing
+
+// The text of a procedure, one instruction a line (`nox ir`, and messages
+// of a target that fails).
+Func.dump := proc(this: *Self, m: *Module, out: *mut List(u8)) -> Result(AllocError) {
+    a := this*.a;
+    try out.extend(a, try f"proc {this*.name}(".allocate(a));
+    for p: in this*.params.elems, k: usize in 0.. {
+        if k > 0 {
+            try out.extend(a, ", "&);
+        }
+        if p*.agg? => g: {
+            try out.extend(a, try f"slot{p*.slot}: agg {g*.size}".allocate(a));
+        } else {
+            try out.extend(a, try f"v{p*.val}: {this.ty(p*.val)}".allocate(a));
+        }
+    }
+    ret_text := try f"{this*.ret}".allocate(a);
+    if this*.ret_agg? => g: {
+        ret_text = try f"agg {g*.size}".allocate(a);
+    }
+    try out.extend(a, try f") -> {ret_text}\n".allocate(a));
+    for s: in this*.slots.elems, k: usize in 0.. {
+        try out.extend(a, try f"  slot{k}: {s*.size} bytes, align {s*.alignment}\n".allocate(a));
+    }
+    for b: in this*.blocks.elems, k: usize in 0.. {
+        head := " (loop)"& if b*.loop_head else ""&;
+        try out.extend(a, try f"b{k}:{head}\n".allocate(a));
+        for i: in b*.insts.elems {
+            try out.extend(a, "    "&);
+            if i*.dst != NONE {
+                try out.extend(a, try f"v{i*.dst}: {this.ty(i*.dst)} = ".allocate(a));
+            }
+            try out.extend(a, try f"{i*.op}".allocate(a));
+            if i*.a != NONE {
+                try out.extend(a, try f" v{i*.a}".allocate(a));
+            }
+            if i*.b != NONE {
+                try out.extend(a, try f" v{i*.b}".allocate(a));
+            }
+            if i*.c != NONE {
+                try out.extend(a, try f" v{i*.c}".allocate(a));
+            }
+            if i*.op == .sym {
+                try out.extend(a, try f" {m*.syms.elems[usize.truncate(i*.imm)]*.name}+{i*.imm2}".allocate(a));
+            } else if i*.imm != 0 or i*.op == .iconst {
+                try out.extend(a, try f" #{i*.imm}".allocate(a));
+            }
+            if i*.op != .sym and i*.imm2 != 0 {
+                try out.extend(a, try f" #{i*.imm2}".allocate(a));
+            }
+            if i*.dst2 != NONE {
+                what := "swapped"& if i*.op == .cmpxchg else "overflow"&;
+                try out.extend(a, try f" ({what}: v{i*.dst2})".allocate(a));
+            }
+            if i*.call? => c: {
+                if c*.sym != NONE {
+                    try out.extend(a, try f" {m*.syms.elems[usize.from(c*.sym)]*.name}".allocate(a));
+                } else if c*.callee != NONE {
+                    try out.extend(a, try f" *v{c*.callee}".allocate(a));
+                }
+                try out.extend(a, "("&);
+                for arg: in c*.args, n: usize in 0.. {
+                    if n > 0 {
+                        try out.extend(a, ", "&);
+                    }
+                    if arg*.agg? => g: {
+                        try out.extend(a, try f"agg {g*.size} at v{arg*.val}".allocate(a));
+                    } else {
+                        try out.extend(a, try f"v{arg*.val}".allocate(a));
+                    }
+                }
+                try out.extend(a, ")"&);
+                if c*.ret_agg? => g: {
+                    try out.extend(a, try f" -> agg {g*.size} at v{c*.ret_to}".allocate(a));
+                }
+            }
+            try out.extend(a, "\n"&);
+        }
+        switch b*.term {
+            .none do { try out.extend(a, "    (no end)\n"&) }
+            .jump => t: do { try out.extend(a, try f"    jump b{t}\n".allocate(a)) }
+            .branch => br: do { try out.extend(a, try f"    branch v{br.cond} b{br.yes} b{br.no}\n".allocate(a)) }
+            .table => tb: do {
+                try out.extend(a, try f"    table v{tb.index}".allocate(a));
+                for to: in tb.to {
+                    try out.extend(a, try f" b{to*}".allocate(a));
+                }
+                try out.extend(a, "\n"&);
+            }
+            .ret => v: do {
+                if v == NONE {
+                    try out.extend(a, "    ret\n"&);
+                } else {
+                    try out.extend(a, try f"    ret v{v}\n".allocate(a));
+                }
+            }
+            .unreachable do { try out.extend(a, "    unreachable\n"&) }
+        }
+    }
+    return .ok;
+};

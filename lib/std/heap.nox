@@ -1,0 +1,1283 @@
+// Allocators. Each one gives an `Allocator` (std.mem) from its
+// `allocator()` method; code that allocates takes that interface.
+//
+//   allocator                std's own heap, on the system's pages: the
+//                            one to use (no C library needed)
+//   c_allocator              the C heap (malloc)
+//   wasm_allocator           WebAssembly's memory, without a C library
+//   FixedBufferAllocator     from one block of memory you provide
+//   ArenaAllocator           many allocations, freed together
+//   DebugAllocator           wraps another one and catches leaks, double
+//                            frees and frees of memory it didn't give out;
+//                            new and freed memory holds 0xAA bytes
+//   FailingAllocator         fails after a number of allocations (tests)
+
+export { allocator, thread_done, c_allocator, wasm_allocator, FixedBufferAllocator, ArenaAllocator, ResetMode, DebugAllocator, FailingAllocator }
+
+std := import("../std.nox");
+builtin := import("builtin");
+atomic := import("atomic.nox");
+mem := import("mem.nox");
+libc := import("libc.nox");
+HashMap := import("hash_map.nox").HashMap;
+List := import("list.nox").List;
+
+Allocator := mem.Allocator;
+VTable := mem.AllocatorVTable;
+
+// ------------------------------------------------------------------ C heap
+
+// The C heap: `malloc`, aligned up to 16 bytes.
+c_allocator := Allocator{ .ctx = 0, .vtable = c_vtable& };
+
+c_alloc := proc(ctx: usize, len: usize, alignment: usize) -> ?[*mut]u8 {
+    if builtin.target.os == .linux and !builtin.target.libc {
+        builtin.compile_error("std.heap.c_allocator is the C library's malloc, and this program is built without the C library (it uses no C): use std.heap.allocator, or link the C library with `-lc`");
+    }
+    if alignment > 16 {
+        std.panic("heap.c_allocator: alignment above 16 is not supported");
+    }
+    return libc.malloc(len if len > 0 else 1);
+};
+
+c_resize := proc(ctx: usize, memory: *mut []u8, alignment: usize, new_len: usize) -> ?[*mut]u8 {
+    return libc.realloc(memory.ptr, new_len if new_len > 0 else 1);
+};
+
+c_free := proc(ctx: usize, memory: *mut []u8, alignment: usize) {
+    libc.free(memory.ptr);
+};
+
+c_vtable := VTable{ .alloc = c_alloc&, .resize = c_resize&, .free = c_free& };
+
+// ------------------------------------------------------------------ std's heap
+
+// std's own heap, on the pages the system maps (`mmap`, `VirtualAlloc`),
+// without the C library. A request of up to 64 KiB gets a block of the
+// next power of two from 16 bytes, cut from a 64 KiB slab kept for that
+// size; a larger one gets pages of its own, given back when it is freed
+// (and moved without a copy when it grows, on Linux). Each thread works
+// in a slot of its own (free blocks and a slab per size, behind a spin
+// lock); one that finds its slot taken moves on to the next free one and
+// stays there, and a freed block joins the slot of the thread freeing it.
+// Slabs stay with the program. On WebAssembly it is `wasm_allocator`.
+// Under AddressSanitizer, `c_allocator` is the one it checks.
+allocator := Allocator{ .ctx = 0, .vtable = heap_vtable& };
+
+on_wasm := builtin.target.arch == .wasm32;
+heap_slab: usize = 64 * 1024;
+heap_classes := 13;                       // blocks of 16 bytes to 64 KiB
+heap_slots := 64;
+
+HeapSlot := struct {
+    lock: atomic.SpinLock = .{ },
+    free: [heap_classes]usize = [0].repeat(heap_classes),    // freed blocks, linked through their first word
+    next: [heap_classes]usize = [0].repeat(heap_classes),    // the slab's next unused block
+    end: [heap_classes]usize = [0].repeat(heap_classes),     // and where the slab ends
+};
+
+static heap_slot_list: [heap_slots]HeapSlot = [HeapSlot{ }].repeat(heap_slots);
+static.thread heap_slot_at: usize = 0;   // the slot this thread last worked in
+
+// The size class of `len` bytes aligned to `alignment`: a block of
+// `16 << class` bytes, or `heap_classes` for pages of its own.
+heap_class := proc(len: usize, alignment: usize) -> usize {
+    n := len if len > alignment else alignment;
+    size: usize = 16;
+    class: usize = 0;
+    while size < n and class < heap_classes {
+        size <<= 1;
+        class += 1;
+    }
+    return class;
+};
+
+// This thread's slot, locked: the one it used last if it is free, else
+// the next free one.
+heap_lock := proc() -> *mut HeapSlot {
+    at := heap_slot_at;
+    while !heap_slot_list[at].lock mut&.try_lock() {
+        at = (at + 1) % heap_slots;
+    }
+    heap_slot_at = at;
+    return heap_slot_list mut&[at];
+};
+
+// Each thread's own freed blocks of up to 4 KiB, used with no lock: of
+// each size at most `cache_most(class)` (16 KiB of them, 32 at most). A
+// thread with none takes a batch from its slot; one with too many gives
+// half back; a thread of std.thread gives all back when it ends.
+cached_classes := 9;                     // 16 bytes to 4 KiB
+static.thread cache_first: [cached_classes]usize = [0].repeat(cached_classes);
+static.thread cache_count: [cached_classes]usize = [0].repeat(cached_classes);
+
+cache_most := proc(class: usize) -> usize {
+    n := usize.from(1) << (10 - class);  // 16 KiB of blocks of `16 << class` bytes
+    return 32 if n > 32 else n;
+};
+
+// Up to `want` blocks of `class` from this thread's slot, linked through
+// their first word, and how many: freed ones first, then the slab's.
+HeapBatch := struct { first: usize, count: usize };
+
+heap_batch := proc(class: usize, want: usize) -> HeapBatch {
+    builtin.set_runtime_safety(false);   // (the heap's own lists: checked by the tests, as fast as in `fast`)
+    slot := heap_lock();
+    size := usize.from(16) << class;
+    out := HeapBatch{ .first = 0, .count = 0 };
+    while out.count < want {
+        block := slot*.free[class];
+        if block != 0 {
+            slot*.free[class] = (*usize).from(block)*;
+        } else if slot*.next[class] != slot*.end[class] {
+            block = slot*.next[class];
+            slot*.next[class] = block + size;
+        } else {
+            break;
+        }
+        (*mut usize).from(block)* = out.first;
+        out.first = block;
+        out.count += 1;
+    }
+    slot*.lock mut&.unlock();
+    return out;
+};
+
+// When this thread's slot has no block of `class`: one freed in another
+// slot that isn't busy (two tried), else a new slab for this slot. False
+// when the system has no memory left.
+heap_grow := proc(class: usize) -> bool {
+    at := heap_slot_at;
+    for _ in 0..2 {
+        at = (at + 1) % heap_slots;
+        other := heap_slot_list mut&[at];
+        if other*.lock mut&.try_lock() {
+            block := other*.free[class];
+            if block != 0 {
+                other*.free[class] = (*usize).from(block)*;
+            }
+            other*.lock mut&.unlock();
+            if block != 0 {
+                heap_give(class, block, block);
+                return true;
+            }
+        }
+    }
+    slab := map_pages(heap_slab)? orelse return false;
+    slot := heap_lock();
+    if slot*.next[class] == slot*.end[class] {
+        slot*.next[class] = slab;
+        slot*.end[class] = slab + heap_slab;
+        slot*.lock mut&.unlock();
+    } else {
+        slot*.lock mut&.unlock();        // it got one meanwhile (another slot)
+        unmap_pages(slab, heap_slab);
+    }
+    return true;
+};
+
+// Puts blocks of `class` (`first` to `last`, linked) into this thread's
+// slot.
+heap_give := proc(class: usize, first: usize, last: usize) {
+    builtin.set_runtime_safety(false);   // (the heap's own lists: checked by the tests, as fast as in `fast`)
+    slot := heap_lock();
+    (*mut usize).from(last)* = slot*.free[class];
+    slot*.free[class] = first;
+    slot*.lock mut&.unlock();
+};
+
+heap_alloc := proc(ctx: usize, len: usize, alignment: usize) -> ?[*mut]u8 {
+    builtin.set_runtime_safety(false);   // (the heap's own lists: checked by the tests, as fast as in `fast`)
+    if on_wasm {
+        return wasm_alloc(ctx, len, alignment);
+    } else {
+        class := heap_class(len, alignment);
+        if class == heap_classes {
+            return pages_alloc(len, alignment);
+        }
+        if class < cached_classes {
+            block := cache_first[class];
+            if block != 0 {
+                cache_first[class] = (*usize).from(block)*;
+                cache_count[class] -= 1;
+                return ([*mut]u8).from(block);
+            }
+        }
+        want := cache_most(class) / 2 + 1 if class < cached_classes else 1;
+        batch := heap_batch(class, want);
+        while batch.count == 0 {
+            if !heap_grow(class) {
+                return null;
+            }
+            batch = heap_batch(class, want);
+        }
+        block := batch.first;
+        if batch.count > 1 {
+            cache_first[class] = (*usize).from(block)*;   // the rest, for the next ones
+            cache_count[class] = batch.count - 1;
+        }
+        return ([*mut]u8).from(block);
+    }
+};
+
+heap_resize := proc(ctx: usize, memory: *mut []u8, alignment: usize, new_len: usize) -> ?[*mut]u8 {
+    if on_wasm {
+        return wasm_resize(ctx, memory, alignment, new_len);
+    } else {
+        class := heap_class(memory.len, alignment);
+        new_class := heap_class(new_len, alignment);
+        if class == new_class and class < heap_classes {
+            return memory.ptr;           // the same block fits it
+        }
+        if class == heap_classes and new_class == heap_classes {
+            return pages_resize(memory, new_len);
+        }
+        moved := heap_alloc(ctx, new_len, alignment)? orelse return null;
+        keep := memory.len if memory.len < new_len else new_len;
+        mem.copy(moved[0..keep], memory[0..keep]);
+        heap_free(ctx, memory, alignment);
+        return moved;
+    }
+};
+
+heap_free := proc(ctx: usize, memory: *mut []u8, alignment: usize) {
+    builtin.set_runtime_safety(false);   // (the heap's own lists: checked by the tests, as fast as in `fast`)
+    if on_wasm {
+        wasm_free(ctx, memory, alignment);
+    } else {
+        class := heap_class(memory.len, alignment);
+        block := usize.from(memory.ptr);
+        if class == heap_classes {
+            pages_free(memory);
+        } else if class < cached_classes {
+            (*mut usize).from(block)* = cache_first[class];
+            cache_first[class] = block;
+            cache_count[class] += 1;
+            if cache_count[class] > cache_most(class) {
+                // too many: half of them back to the slot
+                keep := cache_most(class) / 2;
+                last := block;
+                for _ in 1..cache_count[class] - keep {
+                    last = (*usize).from(last)*;
+                }
+                cache_first[class] = (*usize).from(last)*;
+                heap_give(class, block, last);
+                cache_count[class] = keep;
+            }
+        } else {
+            heap_give(class, block, block);
+        }
+    }
+};
+
+// Gives this thread's own free blocks back to its slot (a thread of
+// std.thread calls it as it ends: they would be lost with it).
+thread_done := proc() {
+    if !on_wasm {
+        for class: in 0..cached_classes {
+            first := cache_first[class];
+            if first != 0 {
+                last := first;
+                while (*usize).from(last)* != 0 {
+                    last = (*usize).from(last)*;
+                }
+                heap_give(class, first, last);
+                cache_first[class] = 0;
+                cache_count[class] = 0;
+            }
+        }
+    }
+};
+
+heap_vtable := VTable{ .alloc = heap_alloc&, .resize = heap_resize&, .free = heap_free& };
+
+// `len` bytes rounded up to whole pages.
+whole_pages := proc(len: usize) -> usize {
+    page := page_size();
+    used := len if len > 0 else 1;
+    return (used + page - 1) / page * page;
+};
+
+// The size of a block of pages of its own: a power of two from 128 KiB to
+// 32 MiB (so a freed one fits the next request of about its size, and a
+// growing one often grows in place), whole pages above.
+large_most: usize = 32 << 20;
+large_lists := 9;                         // 128 KiB to 32 MiB
+
+large_size := proc(len: usize) -> usize {
+    if len > large_most {
+        return whole_pages(len);
+    }
+    size: usize = 128 << 10;
+    while size < len {
+        size <<= 1;
+    }
+    return size;
+};
+
+large_list := proc(size: usize) -> usize {
+    k: usize = 0;
+    while (usize.from(128 << 10) << k) < size {
+        k += 1;
+    }
+    return k;
+};
+
+// Freed blocks of pages, kept (32 MiB in all) for the next request of
+// their size, linked through their first word: no system call, and their
+// pages are there already (a new mapping's fault in one by one).
+static kept_lock: atomic.SpinLock = .{ };
+static kept_first: [large_lists]usize = [0].repeat(large_lists);
+static kept_total: usize = 0;
+
+// A block of pages of its own.
+pages_alloc := proc(len: usize, alignment: usize) -> ?[*mut]u8 {
+    if alignment > page_size() {
+        std.panic(f"heap.allocator: alignment above a page ({page_size()} bytes) is not supported");
+    }
+    size := large_size(len);
+    if size <= large_most {
+        k := large_list(size);
+        kept_lock mut&.lock();
+        first := kept_first[k];
+        if first != 0 {
+            kept_first[k] = (*usize).from(first)*;
+            kept_total -= size;
+            kept_lock mut&.unlock();
+            return ([*mut]u8).from(first);
+        }
+        kept_lock mut&.unlock();
+    }
+    at := map_pages(size)? orelse return null;
+    return ([*mut]u8).from(at);
+};
+
+// Gives a block of pages back: kept if there is room, else unmapped.
+pages_free := proc(memory: *mut []u8) {
+    size := large_size(memory.len);
+    at := usize.from(memory.ptr);
+    if size <= large_most {
+        kept_lock mut&.lock();
+        if kept_total + size <= large_most {
+            k := large_list(size);
+            (*mut usize).from(at)* = kept_first[k];
+            kept_first[k] = at;
+            kept_total += size;
+            kept_lock mut&.unlock();
+            return;
+        }
+        kept_lock mut&.unlock();
+    }
+    unmap_pages(at, size);
+};
+
+// A block of pages grown or shrunk: in place when its size stays, moved by
+// the kernel on Linux (nothing copied), else shrunk in place or copied.
+pages_resize := proc(memory: *mut []u8, new_len: usize) -> ?[*mut]u8 {
+    size := large_size(memory.len);
+    new_size := large_size(new_len);
+    at := usize.from(memory.ptr);
+    if new_size == size {
+        return memory.ptr;
+    }
+    if linux {
+        moved := sys.mremap(at, size, new_size, sys.MREMAP_MAYMOVE);
+        if sys.error_of(moved) != null {
+            return null;
+        }
+        return ([*mut]u8).from(moved);
+    } else {
+        if new_size < size {
+            if windows {
+                _ = VirtualFree(([*mut]u8).from(at + new_size), size - new_size, MEM_DECOMMIT);
+            } else {
+                unmap_pages(at + new_size, size - new_size);
+            }
+            return memory.ptr;
+        }
+        moved := pages_alloc(new_len, 1)? orelse return null;
+        mem.copy(moved[0..memory.len], memory);
+        pages_free(memory);
+        return moved;
+    }
+};
+
+// `len` bytes of new pages (a multiple of the page size), or null.
+map_pages := proc(len: usize) -> ?usize {
+    if linux {
+        at := sys.mmap(0, len, sys.PROT.READ | sys.PROT.WRITE, sys.MAP.PRIVATE | sys.MAP.ANONYMOUS, -1, 0);
+        if sys.error_of(at) != null {
+            return null;
+        }
+        return at;
+    } else if windows {
+        at := VirtualAlloc(null, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)? orelse return null;
+        return usize.from(at);
+    } else if posix {
+        flags := posix_mman.MAP_PRIVATE | posix_mman.MAP_ANONYMOUS;
+        at := posix_mman.mmap(null, posix_mman.size_t.from(len), posix_mman.PROT_READ | posix_mman.PROT_WRITE, flags, -1, 0);
+        if at == null or usize.from(at?) == usize.max { // MAP_FAILED
+            return null;
+        }
+        return usize.from(at?);
+    } else {
+        builtin.compile_error("heap.allocator needs an OS's pages: a target without one (-freestanding) can use a FixedBufferAllocator");
+    }
+};
+
+// Gives pages back (on Windows, all of the mapping at `at`).
+unmap_pages := proc(at: usize, len: usize) {
+    if linux {
+        _ = sys.munmap(at, len);
+    } else if windows {
+        _ = VirtualFree(([*mut]u8).from(at), 0, MEM_RELEASE);
+    } else if posix {
+        _ = posix_mman.munmap(([*mut]u8).from(at), posix_mman.size_t.from(len));
+    }
+};
+
+// ------------------------------------------------------------------ WebAssembly
+
+// WebAssembly's memory (`memory.grow`), for wasm32-freestanding, which has
+// no C library (and works on wasm32-wasi too). A request of up to 32 KiB
+// gets a slot of the next power of two, from 16 bytes up, cut from a page
+// of 64 KiB; a larger one gets a power of two of whole pages. Freed
+// memory waits for the next request of its size: a Wasm memory never
+// shrinks. One thread at a time, like a Wasm module without threads.
+wasm_allocator := Allocator{ .ctx = 0, .vtable = wasm_vtable& };
+
+wasm_page: usize = 65536;
+wasm_small_sizes := 12;                  // 16 bytes to 32 KiB
+wasm_large_sizes := 17;                  // 1 to 65536 pages (all of wasm32's 4 GiB)
+
+// Free slots and runs of pages, by size, each linked through its first word.
+static wasm_free_small: [wasm_small_sizes]usize = [0].repeat(wasm_small_sizes);
+static wasm_free_large: [wasm_large_sizes]usize = [0].repeat(wasm_large_sizes);
+// The next unused slot of each small size in the page cut for it last (on
+// a page boundary: none left, take a new page).
+static wasm_next_slot: [wasm_small_sizes]usize = [0].repeat(wasm_small_sizes);
+
+extern nox_wasm_memory_grow: proc(pages: usize) -> usize;
+
+// The size a request of `len` bytes aligned to `alignment` gets, by its
+// index: a small one (`large` false) of `16 << index` bytes, or a large
+// one of `1 << index` pages.
+WasmSize := struct { large: bool, index: usize };
+
+wasm_size := proc(len: usize, alignment: usize) -> WasmSize {
+    if alignment > wasm_page {
+        std.panic("heap.wasm_allocator: alignment above 64 KiB is not supported");
+    }
+    n := len if len > alignment else alignment;
+    large := n > wasm_page / 2;
+    want := (n - 1) / wasm_page + 1 if large else n;      // pages, or bytes
+    have: usize = 1 if large else 16;
+    k: usize = 0;
+    while have < want {
+        have *= 2;
+        k += 1;
+    }
+    return .{ .large = large, .index = k };
+};
+
+// Pops the first address of a free list, or 0.
+wasm_pop := proc(list: *mut usize) -> usize {
+    first := list*;
+    if first != 0 {
+        list* = (*usize).from(first)*;
+    }
+    return first;
+};
+
+wasm_push := proc(list: *mut usize, address: usize) {
+    (*mut usize).from(address)* = list*;
+    list* = address;
+};
+
+// `1 << index` pages, from the free ones or new from the host (0 when it
+// has no more).
+wasm_pages := proc(index: usize) -> usize {
+    free := wasm_pop(wasm_free_large mut&[index]);
+    if free != 0 {
+        return free;
+    }
+    if builtin.target.arch == .wasm32 {
+        first := nox_wasm_memory_grow(usize.from(1) << index);
+        return 0 if first == usize.max else first * wasm_page;
+    } else {
+        std.panic("heap.wasm_allocator is for WebAssembly (--target wasm32-freestanding or wasm32-wasi)");
+    }
+};
+
+wasm_alloc := proc(ctx: usize, len: usize, alignment: usize) -> ?[*mut]u8 {
+    size := wasm_size(len, alignment);
+    address: usize = 0;
+    if size.large {
+        address = wasm_pages(size.index);
+    } else {
+        address = wasm_pop(wasm_free_small mut&[size.index]);
+        if address == 0 {
+            next := wasm_next_slot mut&[size.index];
+            if next* % wasm_page == 0 {
+                next* = wasm_pages(0);
+            }
+            if next* != 0 {
+                address = next*;
+                next* += usize.from(16) << size.index;
+            }
+        }
+    }
+    if address == 0 {
+        return null;
+    }
+    return ([*mut]u8).from(address);
+};
+
+wasm_resize := proc(ctx: usize, memory: *mut []u8, alignment: usize, new_len: usize) -> ?[*mut]u8 {
+    if wasm_size(memory.len, alignment) == wasm_size(new_len, alignment) {
+        return memory.ptr;               // the same slot or pages fit it
+    }
+    moved := wasm_alloc(ctx, new_len, alignment)? orelse return null;
+    keep := memory.len if memory.len < new_len else new_len;
+    mem.copy(moved[0..keep], memory[0..keep]);
+    wasm_free(ctx, memory, alignment);
+    return moved;
+};
+
+wasm_free := proc(ctx: usize, memory: *mut []u8, alignment: usize) {
+    size := wasm_size(memory.len, alignment);
+    address := usize.from(memory.ptr);
+    if size.large {
+        wasm_push(wasm_free_large mut&[size.index], address);
+    } else {
+        wasm_push(wasm_free_small mut&[size.index], address);
+    }
+};
+
+wasm_vtable := VTable{ .alloc = wasm_alloc&, .resize = wasm_resize&, .free = wasm_free& };
+
+// ------------------------------------------------------------------ fixed buffer
+
+// Allocations come from one block of memory; `free` only gives memory
+// back for the most recent allocation.
+FixedBufferAllocator := struct {
+    buffer: *mut []u8,
+    end: usize = 0,              // bytes in use
+};
+
+FixedBufferAllocator.new := proc(buffer: *mut []u8) -> Self {
+    return .{ .buffer = buffer };
+};
+
+FixedBufferAllocator.allocator := proc(this: *mut Self) -> Allocator {
+    return .{ .ctx = usize.from(this), .vtable = fixed_vtable& };
+};
+
+// Forgets every allocation.
+FixedBufferAllocator.reset := proc(this: *mut Self) {
+    this*.end = 0;
+};
+
+fixed_alloc := proc(ctx: usize, len: usize, alignment: usize) -> ?[*mut]u8 {
+    fba := (*mut FixedBufferAllocator).from(ctx);
+    base := usize.from(fba*.buffer.ptr);
+    start := mem.align_forward(base + fba*.end, alignment) - base;
+    if start > fba*.buffer.len or len > fba*.buffer.len - start {
+        return null;
+    }
+    fba*.end = start + len;
+    return fba*.buffer.ptr + start;
+};
+
+fixed_resize := proc(ctx: usize, memory: *mut []u8, alignment: usize, new_len: usize) -> ?[*mut]u8 {
+    fba := (*mut FixedBufferAllocator).from(ctx);
+    start := usize.from(memory.ptr) - usize.from(fba*.buffer.ptr);
+    if start + memory.len == fba*.end and new_len <= fba*.buffer.len - start {
+        fba*.end = start + new_len;           // the last allocation grows in place
+        return memory.ptr;
+    }
+    moved := fixed_alloc(ctx, new_len, alignment)? orelse return null;
+    keep := memory.len if memory.len < new_len else new_len;
+    mem.copy(moved[0..keep], memory[0..keep]);
+    return moved;
+};
+
+fixed_free := proc(ctx: usize, memory: *mut []u8, alignment: usize) {
+    fba := (*mut FixedBufferAllocator).from(ctx);
+    start := usize.from(memory.ptr) - usize.from(fba*.buffer.ptr);
+    if start + memory.len == fba*.end {
+        fba*.end = start;
+    }
+};
+
+fixed_vtable := VTable{ .alloc = fixed_alloc&, .resize = fixed_resize&, .free = fixed_free& };
+
+// ------------------------------------------------------------------ arena
+
+// Many allocations, freed all at once by `drop` (`free` does nothing).
+ArenaAllocator := struct {
+    child: Allocator,
+    chunk: ?*mut Chunk = null,   // the newest chunk; its memory follows the header
+    used: usize = 0,             // bytes used in it, the header included
+};
+
+// The start of each chunk of an arena.
+Chunk := struct { previous: ?*mut Chunk, len: usize };
+
+ArenaAllocator.new := proc(child: Allocator) -> Self {
+    return .{ .child = child };
+};
+
+ArenaAllocator.allocator := proc(this: *mut Self) -> Allocator {
+    return .{ .ctx = usize.from(this), .vtable = arena_vtable& };
+};
+
+// Frees every allocation made through the arena.
+ArenaAllocator.drop := proc(this: *mut Self) {
+    while this*.chunk? => chunk: {
+        this*.chunk = chunk*.previous;
+        memory := ([*mut]u8).from(chunk)[0..chunk*.len];
+        this*.child.vtable*.free*(this*.child.ctx, memory, Chunk.align);
+    }
+    this* = undefined;
+};
+
+// What `reset` keeps (Zig's `ArenaAllocator.ResetMode`).
+ResetMode := union {
+    free_all:,                   // everything goes back to the child allocator
+    retain_capacity:,            // the largest chunk stays, for the next round
+    retain_with_limit: usize,    // that chunk stays if it is at most this many bytes
+};
+
+// Frees every allocation made through the arena, which stays usable: for
+// work done in rounds (a request, a frame, a file), each round's memory
+// at once, without asking the child allocator again each time.
+ArenaAllocator.reset := proc(this: *mut Self, mode: ResetMode) {
+    keep: ?*mut Chunk = null;
+    if this*.chunk? => newest: { // the newest chunk is the largest
+        switch mode {
+            .free_all do { }
+            .retain_capacity do { keep = newest }
+            .retain_with_limit => limit: do {
+                if newest*.len <= limit { keep = newest }
+            }
+        }
+    }
+    while this*.chunk? => chunk: {
+        this*.chunk = chunk*.previous;
+        if keep != chunk {
+            memory := ([*mut]u8).from(chunk)[0..chunk*.len];
+            this*.child.vtable*.free*(this*.child.ctx, memory, Chunk.align);
+        }
+    }
+    if keep? => chunk: {
+        chunk*.previous = null;
+    }
+    this*.chunk = keep;
+    this*.used = Chunk.size;
+};
+
+// The bytes the arena holds from its child allocator (used or not).
+ArenaAllocator.capacity := proc(this: *Self) -> usize {
+    total: usize = 0;
+    next := this*.chunk;
+    while next? => chunk: {
+        total += chunk*.len;
+        next = chunk*.previous;
+    }
+    return total;
+};
+
+arena_alloc := proc(ctx: usize, len: usize, alignment: usize) -> ?[*mut]u8 {
+    arena := (*mut ArenaAllocator).from(ctx);
+    if arena*.chunk? => chunk: {
+        base := usize.from(chunk);
+        start := mem.align_forward(base + arena*.used, alignment) - base;
+        if start <= chunk*.len and len <= chunk*.len - start {
+            arena*.used = start + len;
+            return ([*mut]u8).from(chunk) + start;
+        }
+    }
+    // a new chunk, twice the previous one, and big enough
+    size: usize = 4096;
+    if arena*.chunk? => last: {
+        size = last*.len * 2;
+    }
+    while size < len + alignment + Chunk.size {
+        size *= 2;
+    }
+    raw := arena*.child.vtable*.alloc*(arena*.child.ctx, size, Chunk.align)? orelse return null;
+    chunk := (*mut Chunk).from(raw);
+    chunk* = .{ .previous = arena*.chunk, .len = size };
+    arena*.chunk = chunk;
+    // it fits: `size` has room for the header, the padding and `len`
+    base := usize.from(chunk);
+    start := mem.align_forward(base + Chunk.size, alignment) - base;
+    arena*.used = start + len;
+    return raw + start;
+};
+
+arena_resize := proc(ctx: usize, memory: *mut []u8, alignment: usize, new_len: usize) -> ?[*mut]u8 {
+    arena := (*mut ArenaAllocator).from(ctx);
+    if arena*.chunk? => chunk: {
+        // the last allocation grows (or shrinks) in place when it fits
+        p := usize.from(memory.ptr);
+        base := usize.from(chunk);
+        is_last := p >= base and p - base + memory.len == arena*.used;
+        if is_last and new_len <= chunk*.len - (p - base) {
+            start := p - base;
+            arena*.used = start + new_len;
+            return memory.ptr;
+        }
+    }
+    moved := arena_alloc(ctx, new_len, alignment)? orelse return null;
+    keep := memory.len if memory.len < new_len else new_len;
+    mem.copy(moved[0..keep], memory[0..keep]);
+    return moved;
+};
+
+arena_free := proc(ctx: usize, memory: *mut []u8, alignment: usize) { };
+
+arena_vtable := VTable{ .alloc = arena_alloc&, .resize = arena_resize&, .free = arena_free& };
+
+// ------------------------------------------------------------------ debug
+
+// Wraps another allocator and checks how it is used: freeing memory it
+// didn't give out (or freeing it twice) and freeing it with another size
+// panic; `drop` reports what was never freed and returns how many.
+//
+// In `debug` and `safe` builds, freed memory is filled with `0xAA` and held
+// back from the child allocator for a while (a quarantine: the last
+// `quarantine_frees` frees, at most `quarantine_bytes` bytes), so a stale
+// pointer keeps reading `0xAA` instead of the next owner's data. When a
+// block leaves the quarantine, it must still be all `0xAA`: anything else
+// is a write after free, and panics. `quarantine_frees = 0` turns it off
+// (small devices). Under AddressSanitizer (`--sanitize`) or Valgrind, held
+// memory is marked inaccessible, so they report a read of it too.
+//
+// Two options catch more, for more memory:
+//
+//   .reuse = false        freed memory is never given back before `drop`:
+//                         a stale pointer can't reach a later allocation,
+//                         and a write through one panics at `drop`
+//   .traces = false       no call stacks: by default (in `debug` and `safe`
+//                         builds), each allocation keeps the procedures
+//                         that made it, and each freed block those that
+//                         freed it, so a leak or a second free shows them
+//                         (`builtin.call_stack`; none on bare metal)
+//   .guard_pages = true   each allocation gets pages of its own, followed
+//                         by an inaccessible page, and freeing makes its
+//                         pages inaccessible: the next read or write of
+//                         freed memory (or past the end) faults where it
+//                         happens. A page or two per allocation, given back
+//                         at `drop`: for chasing one bug (Windows, Linux,
+//                         macOS, FreeBSD)
+DebugAllocator := struct {
+    child: Allocator,
+    live: HashMap(usize, Live) = .{ },       // address -> each live allocation
+    total: usize = 0,                        // allocations made
+    lock: atomic.SpinLock = .{ },            // threads may share it
+    quarantine_frees: usize = QUARANTINE,    // at most QUARANTINE
+    quarantine_bytes: usize = 1 << 20,
+    reuse: bool = true,
+    guard_pages: bool = false,
+    traces: bool = checked,
+    held: [QUARANTINE]Freed = undefined,     // a ring of freed blocks, oldest at `first`
+    held_count: usize = 0,
+    held_first: usize = 0,
+    held_size: usize = 0,
+    kept: List(Freed) = .{ },                // without reuse or with guard pages: every freed block
+    dropped: bool = false,                   // after `drop`: any use panics
+};
+
+QUARANTINE := 64;
+
+// A freed block in the quarantine.
+Freed := struct { address: usize, len: usize, alignment: usize, made: Trace = .{ }, freed: Trace = .{ } };
+
+Live := struct { size: usize, made: Trace = .{ } };
+
+// The procedures on the call stack (`builtin.call_stack`), innermost first.
+TRACE := 10;
+Trace := struct { at: [TRACE]usize = undefined, len: usize = 0 };
+
+// Where there are call stacks to read: checked builds with an OS (not
+// WebAssembly); elsewhere the code below isn't even compiled, so a `fast`
+// or bare-metal program carries no table of procedure names.
+traced := checked and builtin.target.os != .freestanding and builtin.target.arch != .wasm32;
+
+trace_here := proc(d: *DebugAllocator) -> Trace {
+    t := Trace{ };
+    if !traced {
+        return t;
+    } else {
+        if d*.traces {
+            t.len = builtin.call_stack(t.at mut&[..]);
+        }
+        return t;
+    }
+};
+
+// `trace` as lines, after `what`: the program's procedures, from the one
+// that called the allocator (the allocator's own left out).
+print_trace := proc(what: *str, trace: *Trace) {
+    if !traced {
+        return;
+    } else {
+        print_frames(what, trace);
+    }
+};
+
+print_frames := proc(what: *str, trace: *Trace) {
+    started := false;
+    for start: in trace*.at&[0..trace*.len] {
+        name := builtin.proc_name(start*);
+        if !started and (name.len == 0 or name.ends_with("(std/heap.nox)"&) or name.ends_with("(std/mem.nox)"&)) {
+            continue;
+        }
+        if name.len == 0 {
+            continue;                    // C's
+        }
+        if !started {
+            std.debug.println(f"    {what}:");
+            started = true;
+        }
+        std.debug.println(f"        {name}");
+    }
+};
+
+checked := builtin.mode == .debug or builtin.mode == .safe;
+
+// One thread at a time in the bookkeeping (short: a spin lock does).
+debug_lock := proc(d: *mut DebugAllocator) {
+    d*.lock mut&.lock();
+};
+
+debug_unlock := proc(d: *mut DebugAllocator) {
+    d*.lock mut&.unlock();
+};
+
+DebugAllocator.new := proc(child: Allocator) -> Self {
+    return .{ .child = child };
+};
+
+DebugAllocator.allocator := proc(this: *mut Self) -> Allocator {
+    return .{ .ctx = usize.from(this), .vtable = debug_vtable& };
+};
+
+// How many allocations are live.
+DebugAllocator.live_count := proc(this: *Self) -> usize {
+    return this*.live.count;
+};
+
+// Reports each allocation never freed on stderr, frees them, and returns
+// how many there were (0 when the program freed everything).
+DebugAllocator.drop := proc(this: *mut Self) -> usize {
+    with it := this*.live&.iterator() while it mut&.next()? => e: {
+        std.debug.println(f"leak: {e.value*.size} bytes at {e.key*#x#}");
+        print_trace("allocated in"&, e.value*.made&);
+    }
+    leaks := this.release();
+    this* = .{ .child = this*.child, .dropped = true };
+    return leaks;
+};
+
+// A use of the allocator after its `drop`: a panic (its bookkeeping is gone).
+debug_dropped := proc(d: *DebugAllocator, what: *str) {
+    if d*.dropped {
+        std.panic(f"DebugAllocator: {what} after its drop()");
+    }
+};
+
+// Like `drop`, without the report: frees what is left and returns how
+// many allocations that was.
+DebugAllocator.release := proc(this: *mut Self) -> usize {
+    while this*.held_count > 0 {
+        release_oldest(this);
+    }
+    for f: in this*.kept.elems {
+        give_back(this, f*);
+    }
+    this*.kept mut&.drop(this*.child);
+    this*.kept = .{ };
+    leaks := this*.live.count;
+    with it := this*.live&.iterator() while it mut&.next()? => e: {
+        memory := ([*mut]u8).from(e.key*)[0..e.value*.size];
+        if this*.guard_pages {
+            unmap_guarded(memory);
+        } else {
+            this*.child.vtable*.free*(this*.child.ctx, memory, 16);
+        }
+    }
+    this*.live mut&.drop(this*.child);
+    this*.live = .{ };
+    return leaks;
+};
+
+debug_alloc := proc(ctx: usize, len: usize, alignment: usize) -> ?[*mut]u8 {
+    d := (*mut DebugAllocator).from(ctx);
+    debug_dropped(d, "allocation"&);
+    p: [*mut]u8 = undefined;
+    if d*.guard_pages {
+        p = map_guarded(len, alignment)? orelse return null;
+    } else {
+        p = d*.child.vtable*.alloc*(d*.child.ctx, len, alignment)? orelse return null;
+    }
+    made := trace_here(d);
+    debug_lock(d);
+    defer debug_unlock(d);
+    if d*.live mut&.put(d*.child, usize.from(p), .{ .size = len, .made = made }) == .err {
+        if d*.guard_pages {
+            unmap_guarded(p[0..len]);
+        } else {
+            d*.child.vtable*.free*(d*.child.ctx, p[0..len], alignment);
+        }
+        return null;
+    }
+    d*.total += 1;
+    poison(p[0..len]);
+    return p;
+};
+
+// In `debug` and `safe` builds, memory the program may not read yet (just
+// allocated) or anymore (freed) holds `0xAA` bytes, as `undefined` does:
+// reading it shows garbage that is easy to recognize rather than plausible
+// old values. Valgrind is told it is undefined.
+poison := proc(memory: *mut []u8) {
+    if checked and memory.len > 0 {
+        _ = libc.memset(memory.ptr, 0xAA, memory.len);
+        nox_rt_mark_undefined(memory.ptr, memory.len);
+    }
+};
+
+// prelude.c: marks for AddressSanitizer and Valgrind (no-ops without them)
+extern nox_rt_mark_freed: proc(p: [*mut]u8, len: usize);
+extern nox_rt_mark_undefined: proc(p: [*mut]u8, len: usize);
+extern nox_rt_mark_defined: proc(p: [*mut]u8, len: usize);
+
+// The size the allocation at `memory` was given, or a panic.
+debug_check := proc(d: *mut DebugAllocator, memory: *mut []u8, what: *str) {
+    address := usize.from(memory.ptr);
+    size := (d*.live&.get(address)? orelse not_allocated(d, what, address)).size;
+    if size != memory.len {
+        std.panic(f"DebugAllocator: {what} of {memory.len} bytes, but the allocation has {size}");
+    }
+};
+
+not_allocated := proc(d: *mut DebugAllocator, what: *str, address: usize) -> builtin.Never {
+    problem: *str = "memory it didn't allocate, or already freed"&;
+    // freed before, if it is still remembered: where, and where it was made
+    found: ?Freed = null;
+    for k: in 0..d*.held_count {
+        f := d*.held[(d*.held_first + k) % QUARANTINE];
+        if f.address == address {
+            found = f;
+        }
+    }
+    for f: in d*.kept.elems {
+        if f*.address == address {
+            found = f*;
+        }
+    }
+    if found? => f: {
+        problem = "memory already freed"&;
+        std.debug.println(f"DebugAllocator: {what} of {problem} ({address#x#}, {f.len} bytes)");
+        print_trace("freed before in"&, f.freed&);
+        print_trace("allocated in"&, f.made&);
+    }
+    std.panic(f"DebugAllocator: {what} of {problem} ({address#x#})");
+};
+
+debug_resize := proc(ctx: usize, memory: *mut []u8, alignment: usize, new_len: usize) -> ?[*mut]u8 {
+    d := (*mut DebugAllocator).from(ctx);
+    debug_dropped(d, "resize"&);
+    if d*.guard_pages or !d*.reuse {
+        // never in place: the old address must not be used again
+        debug_lock(d);
+        debug_check(d, memory, "resize"&);
+        debug_unlock(d);
+        p := debug_alloc(ctx, new_len, alignment)? orelse return null;
+        n := new_len if new_len < memory.len else memory.len;
+        if n > 0 {
+            _ = libc.memmove(p, memory.ptr, n);
+        }
+        debug_free(ctx, memory, alignment);
+        return p;
+    }
+    debug_lock(d);
+    defer debug_unlock(d);
+    debug_check(d, memory, "resize"&);
+    old_len := memory.len;
+    p := d*.child.vtable*.resize*(d*.child.ctx, memory, alignment, new_len)? orelse return null;
+    made := d*.live&.get(usize.from(memory.ptr))?.made;
+    _ = d*.live mut&.remove(usize.from(memory.ptr));
+    _ = d*.live mut&.put(d*.child, usize.from(p), .{ .size = new_len, .made = made });   // fits: an entry was just removed
+    if new_len > old_len {
+        poison(p[old_len..new_len]);
+    }
+    return p;
+};
+
+debug_free := proc(ctx: usize, memory: *mut []u8, alignment: usize) {
+    d := (*mut DebugAllocator).from(ctx);
+    debug_dropped(d, "free"&);
+    gone := trace_here(d);
+    debug_lock(d);
+    defer debug_unlock(d);
+    debug_check(d, memory, "free"&);
+    made := d*.live&.get(usize.from(memory.ptr))?.made;
+    _ = d*.live mut&.remove(usize.from(memory.ptr));
+    freed := Freed{ .address = usize.from(memory.ptr), .len = memory.len, .alignment = alignment, .made = made, .freed = gone };
+    if d*.guard_pages {
+        close_guarded(memory);
+        if d*.kept mut&.append(d*.child, freed) == .err {
+            unmap_guarded(memory);       // no room to remember it: given back now
+        }
+        return;
+    }
+    poison(memory);
+    if !d*.reuse {
+        if d*.kept mut&.append(d*.child, freed) == .err {
+            d*.child.vtable*.free*(d*.child.ctx, memory, alignment);
+            return;
+        }
+        hide(memory);
+        return;
+    }
+    limit := d*.quarantine_frees if d*.quarantine_frees < QUARANTINE else QUARANTINE;
+    if !checked or limit == 0 or memory.len == 0 {
+        d*.child.vtable*.free*(d*.child.ctx, memory, alignment);
+        return;
+    }
+    while d*.held_count > 0 and (d*.held_count >= limit or d*.held_size + memory.len > d*.quarantine_bytes) {
+        release_oldest(d);
+    }
+    d*.held[(d*.held_first + d*.held_count) % QUARANTINE] = freed;
+    d*.held_count += 1;
+    d*.held_size += memory.len;
+    hide(memory);
+};
+
+// Held-back memory, for AddressSanitizer and Valgrind: inaccessible.
+hide := proc(memory: *mut []u8) {
+    if checked and memory.len > 0 {
+        nox_rt_mark_freed(memory.ptr, memory.len);
+    }
+};
+
+// Gives the oldest block of the quarantine back to the child allocator.
+release_oldest := proc(d: *mut DebugAllocator) {
+    f := d*.held[d*.held_first];
+    d*.held_first = (d*.held_first + 1) % QUARANTINE;
+    d*.held_count -= 1;
+    d*.held_size -= f.len;
+    give_back(d, f);
+};
+
+// What a freed block must still hold, compared 256 bytes at a time.
+POISONED: [256]u8 = [0xAA].repeat(256);
+
+// Gives a held block back, after checking that nothing wrote to it since
+// it was freed (guard pages: unmapped).
+give_back := proc(d: *mut DebugAllocator, f: Freed) {
+    memory := ([*mut]u8).from(f.address)[0..f.len];
+    if d*.guard_pages {
+        unmap_guarded(memory);
+        return;
+    }
+    if checked and f.len > 0 {
+        nox_rt_mark_defined(memory.ptr, memory.len);
+        // with memcmp, byte by byte only where a piece differs
+        at: usize = 0;
+        while at < memory.len {
+            n := POISONED.len if memory.len - at > POISONED.len else memory.len - at;
+            if libc.memcmp(memory[at..].ptr, (POISONED&)[0..].ptr, n) != 0 {
+                for b: in memory[at..at + n], i: in at.. {
+                    if b* != 0xAA {
+                        std.panic(f"DebugAllocator: write after free at byte {i} of the {f.len} bytes freed at {f.address#x#}");
+                    }
+                }
+            }
+            at += n;
+        }
+    }
+    d*.child.vtable*.free*(d*.child.ctx, memory, f.alignment);
+};
+
+debug_vtable := VTable{ .alloc = debug_alloc&, .resize = debug_resize&, .free = debug_free& };
+
+// ------------------------------------------------------------------ guard pages
+
+// `.guard_pages`: each allocation at the end of pages of its own, with one
+// inaccessible page after them. The block starts in its first page (it is
+// at most `alignment` bytes short of the last one's end), so the pages
+// follow from its address and length alone.
+windows := builtin.target.os == .windows;
+posix := builtin.target.os == .macos or builtin.target.os == .freebsd;
+linux := builtin.target.os == .linux;
+sys := import("os/linux.nox");
+posix_mman := import("sys/mman.h");
+posix_unistd := import("unistd.h");
+
+// Its pages: from the first to the end of the last (the guard page follows).
+Span := struct { base: usize, size: usize };
+
+span_of := proc(memory: *[]u8) -> Span {
+    page := page_size();
+    start := usize.from(memory.ptr);
+    base := start / page * page;
+    used := memory.len if memory.len > 0 else 1;
+    end := (start + used + page - 1) / page * page;
+    return .{ .base = base, .size = end - base };
+};
+
+map_guarded := proc(len: usize, alignment: usize) -> ?[*mut]u8 {
+    page := page_size();
+    if alignment > page {
+        std.panic(f"DebugAllocator: guard pages for an alignment of {alignment} (above a page)");
+    }
+    used := len if len > 0 else 1;
+    body := (used + alignment - 1) / alignment * alignment;
+    size := (body + page - 1) / page * page;
+    base: usize = 0;
+    if windows {
+        // reserved, and only the block's pages committed: the one after faults
+        at := VirtualAlloc(null, size + page, MEM_RESERVE, PAGE_NOACCESS)? orelse return null;
+        if VirtualAlloc(at, size, MEM_COMMIT, PAGE_READWRITE) == null {
+            _ = VirtualFree(at, 0, MEM_RELEASE);
+            return null;
+        }
+        base = usize.from(at);
+    } else if linux {
+        at := sys.mmap(0, size + page, sys.PROT.READ | sys.PROT.WRITE, sys.MAP.PRIVATE | sys.MAP.ANONYMOUS, -1, 0);
+        if sys.error_of(at) != null {
+            return null;
+        }
+        base = at;
+        if sys.error_of(sys.mprotect(base + size, page, sys.PROT.NONE)) != null {
+            _ = sys.munmap(at, size + page);
+            return null;
+        }
+    } else if posix {
+        flags := posix_mman.MAP_PRIVATE | posix_mman.MAP_ANONYMOUS;
+        at := posix_mman.mmap(null, posix_mman.size_t.from(size + page), posix_mman.PROT_READ | posix_mman.PROT_WRITE, flags, -1, 0);
+        if at == null or usize.from(at?) == usize.max { // MAP_FAILED
+            return null;
+        }
+        base = usize.from(at?);
+        if posix_mman.mprotect(([*mut]u8).from(base + size), posix_mman.size_t.from(page), posix_mman.PROT_NONE) != 0 {
+            _ = posix_mman.munmap(at?, posix_mman.size_t.from(size + page));
+            return null;
+        }
+    } else {
+        std.panic("DebugAllocator: guard pages need Windows, Linux, macOS or FreeBSD");
+    }
+    return ([*mut]u8).from(base + size - body);
+};
+
+// A freed block's pages become inaccessible (and their memory is released),
+// but stay reserved, so nothing else gets their addresses.
+close_guarded := proc(memory: *[]u8) {
+    s := span_of(memory);
+    if windows {
+        _ = VirtualFree(([*mut]u8).from(s.base), s.size, MEM_DECOMMIT);
+    } else if linux {
+        _ = sys.mprotect(s.base, s.size, sys.PROT.NONE);
+        _ = sys.madvise(s.base, s.size, sys.MADV_DONTNEED);
+    } else if posix {
+        at := ([*mut]u8).from(s.base);
+        _ = posix_mman.mprotect(at, posix_mman.size_t.from(s.size), posix_mman.PROT_NONE);
+        _ = posix_mman.madvise(at, posix_mman.size_t.from(s.size), posix_mman.MADV_DONTNEED);
+    }
+};
+
+unmap_guarded := proc(memory: *[]u8) {
+    s := span_of(memory);
+    if windows {
+        _ = VirtualFree(([*mut]u8).from(s.base), 0, MEM_RELEASE);
+    } else if linux {
+        _ = sys.munmap(s.base, s.size + page_size());
+    } else if posix {
+        _ = posix_mman.munmap(([*mut]u8).from(s.base), posix_mman.size_t.from(s.size + page_size()));
+    }
+};
+
+static page_bytes: usize = 0;
+
+page_size := proc() -> usize {
+    if linux {
+        return sys.page_size();
+    } else if posix {
+        if page_bytes == 0 {
+            n := posix_unistd.sysconf(posix_unistd._SC_PAGESIZE);
+            page_bytes = usize.from(n) if n > 0 else 4096;
+        }
+        return page_bytes;
+    } else {
+        return 4096;                     // Windows (and no OS: no guard pages)
+    }
+};
+
+MEM_COMMIT: u32 = 0x1000;
+MEM_RESERVE: u32 = 0x2000;
+MEM_DECOMMIT: u32 = 0x4000;
+MEM_RELEASE: u32 = 0x8000;
+PAGE_NOACCESS: u32 = 0x01;
+PAGE_READWRITE: u32 = 0x04;
+extern "kernel32" VirtualAlloc: proc.callconv(.winapi)(at: ?[*mut]u8, size: usize, kind: u32, protect: u32) -> ?[*mut]u8;
+extern "kernel32" VirtualFree: proc.callconv(.winapi)(at: [*mut]u8, size: usize, kind: u32) -> i32;
+
+// ------------------------------------------------------------------ failing
+
+// Passes allocations on to another allocator until `fail_after` of them
+// have succeeded, then fails: for testing what code does when memory runs
+// out (`FailingAllocator.new(std.testing.allocator, 3)`).
+FailingAllocator := struct {
+    child: Allocator,
+    fail_after: usize,
+    allocations: usize = 0,
+};
+
+FailingAllocator.new := proc(child: Allocator, fail_after: usize) -> Self {
+    return .{ .child = child, .fail_after = fail_after };
+};
+
+FailingAllocator.allocator := proc(this: *mut Self) -> Allocator {
+    return .{ .ctx = usize.from(this), .vtable = failing_vtable& };
+};
+
+failing_alloc := proc(ctx: usize, len: usize, alignment: usize) -> ?[*mut]u8 {
+    f := (*mut FailingAllocator).from(ctx);
+    if f*.allocations >= f*.fail_after {
+        return null;
+    }
+    f*.allocations += 1;
+    return f*.child.vtable*.alloc*(f*.child.ctx, len, alignment);
+};
+
+failing_resize := proc(
+    ctx: usize,
+    memory: *mut []u8,
+    alignment: usize,
+    new_len: usize,
+) -> ?[*mut]u8 {
+    f := (*mut FailingAllocator).from(ctx);
+    if new_len > memory.len and f*.allocations >= f*.fail_after {
+        return null;
+    }
+    if new_len > memory.len {
+        f*.allocations += 1;
+    }
+    return f*.child.vtable*.resize*(f*.child.ctx, memory, alignment, new_len);
+};
+
+failing_free := proc(ctx: usize, memory: *mut []u8, alignment: usize) {
+    f := (*mut FailingAllocator).from(ctx);
+    f*.child.vtable*.free*(f*.child.ctx, memory, alignment);
+};
+
+failing_vtable := VTable{
+    .alloc = failing_alloc&,
+    .resize = failing_resize&,
+    .free = failing_free&,
+};

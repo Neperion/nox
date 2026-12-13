@@ -1,0 +1,1197 @@
+// Modules and scopes of the compiler written in Nox (stage 0: the module
+// part of bootstrap/noxc/codegen/compiler.py and `Sym`/`Scope` in bootstrap/noxc/sema/values.py).
+//
+// Loading a file parses it, registers its top-level declarations in the
+// module's scope without evaluating any (they are evaluated on first use,
+// so their order doesn't matter), and loads the modules it imports at its
+// top level, depth first, as stage 0 does: the methods their `with` blocks
+// give to types exist once their module is imported. A declaration
+// attached to something (`X.name := ...`) waits in `pending` until `X` can
+// be evaluated; one in a `with` block is a generic, kept with its
+// parameters and guards.
+//
+//   program := Program{ .a = a, .types = types mut&, .lib_dirs = ["lib"&]& };
+//   module := try program mut&.load_file("main.nox"&);
+std := import("std.nox");
+using std.prelude;
+A := import("ast.nox");
+parser := import("parser.nox");
+lexer := import("lexer.nox");
+types := import("types.nox");
+g := import("grammar.nox");
+cheader := import("cheader.nox");
+cache := import("cache.nox");
+packages := import("packages.nox");
+
+export {
+    lib_dirs,
+    is_method_decl,
+    in_lib,
+    shown,
+    same_path,
+    path_ends_with,
+    Program,
+    Module,
+    Scope,
+    ScopeKind,
+    Sym,
+    SymKind,
+    Generic,
+    GenericParam,
+    Pending,
+    Run,
+    UsingItem,
+    LoadError,
+    Diagnostic,
+    Problem,
+    import_path,
+    is_conversion,
+    located,
+}
+
+Node := A.Node;
+Pos := A.Pos;
+Names := std.HashSet(*str);
+
+// ------------------------------------------------------------ errors
+
+Problem := union {
+    parse: parser.ParseError,
+    cannot_read: *str,                       // the path
+    not_a_nox_path: *str,                    // `import("x")` without `.nox`
+    module_not_found: ModuleNotFound,
+    package: PackageProblem,                 // `import("name")`: what build.nox says of `name`
+    c_header: CHeader,                       // a header the C compiler can't preprocess
+    no_export_list: *str,                    // the file's name
+    exported_not_declared: *str,
+    two_export_lists:,
+    top_level_underscore:,
+    builtin_redeclared: *str,                // `i32 := ...`
+    builtin_defined: *str,                   // the same, found when defining (stage 0's `Scope.define`)
+    already_declared: Already,
+    second_conversion: Conversion,
+    every_type_member: *str,                 // `with T: type { T.size := ... }`
+    invalid_target:,
+    with_using:,
+    with_item:,
+    statement_at_top_level:,
+};
+
+ModuleNotFound := struct { path: *str, searched: *[]*str };
+CHeader := struct { path: *str, message: *str };
+PackageProblem := struct { name: *str, message: *str };
+Conversion := struct { owner: *str, name: *str };
+Already := struct { name: *str, previous: *Sym };
+
+Diagnostic := struct { problem: Problem, pos: Pos, file: ?*str = null };   // file: null for the one loading it
+
+LoadError := union { alloc: AllocError, failed: Diagnostic };
+
+// The message, in stage 0's words (the first line of its error).
+Diagnostic.message := proc(self: *Self) -> Format {
+    return Format.from(self, write_message&);
+};
+
+write_message := proc(d: *Diagnostic, out: *mut Formatter) {
+    switch d*.problem {
+        .parse => e: do {
+            switch e {
+                .alloc do { out.print("out of memory") }
+                .lex => l: do { out.print(f"{l&.message()}") }
+                .syntax => s: do { out.print(f"{s&.message()}") }
+            }
+        }
+        .cannot_read => path: do { out.print(f"cannot read '{path}'") }
+        .not_a_nox_path => path: do { out.print(f"a module is imported by its file name: `import(\"{path}.nox\")`") }
+        .module_not_found => m: do { out.print(f"cannot find module '{m.path}'") }
+        .package => p: do { out.print(f"cannot import the package '{p.name}': {p.message}") }
+        .c_header => h: do { out.print(f"cannot import the C header '{h.path}': {h.message}") }
+        .no_export_list => name: do {
+            out.print(f"'{name}' has no `export ");
+            out.print("{ ... }` list, so importing it gives nothing");
+        }
+        .exported_not_declared => name: do { out.print(f"'{name}' is exported but not declared in this file") }
+        .two_export_lists do { out.print("a file has at most one `export { ... }` list") }
+        .top_level_underscore do { out.print("a top-level `_ := ...` is written without the `_ :=`") }
+        .builtin_redeclared, .builtin_defined => name: do {
+            out.print(f"'{name}' is {lexer.reserved_kind(name)}: name yours differently, or quote it (`@\"{name}\"`) to keep the name");
+        }
+        .already_declared => x: do { out.print(f"'{x.name}' is already declared") }
+        .second_conversion => c: do {
+            out.print(f"'{c.owner}.{c.name}' would give every type a second '{c.name}': the builtin conversion is '{c.name}' on numbers, pointers and optionals");
+        }
+        .every_type_member => name: do { out.print(f"'{name}' is already declared on every type (`T.{name}`)") }
+        .invalid_target do { out.print("invalid declaration target") }
+        .with_using do { out.print("`with using` scopes names in a procedure body") }
+        .with_item do { out.print("`with` at declaration level only takes generic parameters like `T: type`") }
+        .statement_at_top_level do { out.print("expected a declaration at this level (statements must be inside a procedure)") }
+    }
+};
+
+// stage 0's note, when it gives one.
+Diagnostic.note := proc(self: *Self, a: Allocator) -> Result(AllocError, ?*str) {
+    switch self*.problem {
+        .already_declared => x: do {
+            path := ""&;
+            if x.previous*.scope*.module? => m: {
+                path = m*.path;
+            }
+            return try f"previous declaration at {path}:{x.previous*.pos.line}:{x.previous*.pos.col}".allocate(a);
+        }
+        .no_export_list do { return "a file lists what other files can use in `export \{ ... }`"& }
+        .two_export_lists do { return "put every exported name in one list"& }
+        .top_level_underscore do { return "a call at the top level runs at compile time as it is: `check(...);`"& }
+        .with_using do { return "at declaration level, put `using` inside the procedure, or `using` the namespace for the whole file"& }
+        .builtin_redeclared => name: do {
+            if !lexer.reserved_kind(name).eq("a builtin type"&) {
+                return null;
+            }
+            return try f"a builtin type is only extended (`{name}.method := ...`) or imported extended (`{name} := import(\"m\").{name}`)".allocate(a);
+        }
+        .every_type_member => name: do {
+            return try f"quote the name to declare your own: `T.@\"{name}\" := ...`, reached as `T.@\"{name}\"` (a method, first parameter `Self` or `*Self`, needs no quotes)".allocate(a);
+        }
+        .module_not_found => m: do {
+            list := try m.searched.join(a, ", "&);
+            return try f"searched: {list}".allocate(a);
+        }
+        .parse => e: do {
+            if e.syntax => s: {
+                return s&.note();
+            }
+            return null;
+        }
+        else { return null }
+    }
+};
+
+fail := proc(problem: Problem, pos: Pos) -> LoadError {
+    return .{ .failed = .{ .problem = problem, .pos = pos } };
+};
+
+// A failure in the module at `file` (unless it already says where).
+located := proc(e: LoadError, file: *str) -> LoadError {
+    if e.failed => d: and d.file == null {
+        kept := d;
+        kept.file = file;
+        return .{ .failed = kept };
+    }
+    return e;
+};
+
+// ------------------------------------------------------------ symbols and scopes
+
+// `T: type` of a `with` block: a name and the type expression.
+GenericParam := struct { name: *str, type_expr: ?Node };
+
+// A declaration inside `with` blocks: instantiated with the parameters
+// bound, once its guards (`constraints`, the calls of the blocks) hold.
+Generic := struct {
+    params: *[]GenericParam,
+    decl: *A.Decl,
+    pos: Pos,
+    scope: *mut Scope,
+    constraints: *[]Node,
+    owner: ?Node,            // `T.name := ...`: the `T`
+};
+
+SymKind := union {
+    lazy: *A.Decl,           // a declaration evaluated on first use
+    generic: *mut List(Generic),
+    ext:,                    // a builtin type's name carrying what is attached to it here (`i32.m := ...`)
+    bound:,                  // a compile-time parameter, its value already known (decls.nox)
+    provided: *A.Decl,       // lib/builtin.nox without a value: what the compiler provides
+};
+
+Sym := struct {
+    name: *str,
+    pos: Pos,
+    kind: SymKind,
+    scope: *mut Scope,
+    ext: ?*mut std.HashMap(*str, *mut Sym) = null,   // declarations attached to a builtin type here
+};
+
+ScopeKind := union { universe:, module:, namespace:, @"proc":, block:, ct: };
+
+UsingItem := struct { value: Node, scope: *mut Scope };
+
+Scope := struct {
+    parent: ?*mut Scope,
+    kind: ScopeKind,
+    module: ?*mut Module = null,
+    syms: std.HashMap(*str, *mut Sym) = .{ },
+    usings: List(UsingItem) = .{ },
+    exports: ?*mut Names = null,
+    self_type: ?types.Type = null,           // what `Self` is here (a type's members, its attached declarations)
+};
+
+// What `Self` is in a scope: the nearest one's.
+Scope.get_self_type := proc(this: *Self) -> ?types.Type {
+    s: ?*Self = this;
+    while s? => sc: {
+        if sc*.self_type? => t: {
+            return t;
+        }
+        s = sc*.parent;
+    }
+    return null;
+};
+
+Scope.lookup_local := proc(this: *Self, name: *str) -> ?*mut Sym {
+    return this*.syms&.get(name);
+};
+
+// ------------------------------------------------------------ modules
+
+Module := struct {
+    path: *str,              // as found: relative to the current directory, normalized
+    source: *str,
+    tree: *[]Node,
+    scope: *mut Scope,
+    header: ?*str = null,    // a C header (`stdio.h`): its path is `<stdio.h>`, or the local file's
+};
+
+// `X.name := ...` outside a `with` block, waiting for `X`.
+Pending := struct { decl: *A.Decl, pos: Pos, scope: *mut Scope };
+
+// A top-level statement (`check(...);`), run at compile time.
+// `done`: run already (by the check before a build, Checker.reuse).
+Run := struct { expr: Node, pos: Pos, scope: *mut Scope, done: bool = false };
+
+ExportSite := struct { name: *str, scope: *mut Scope, pos: Pos };
+
+// Everything loaded for one compilation.
+Program := struct {
+    a: Allocator,
+    types: *mut types.Types,
+    lib_dirs: *[]*str,
+    modules: List(*mut Module) = .{ },          // in the order they were loaded
+    by_path: std.HashMap(*str, *mut Module) = .{ },     // by Program.key
+    pending: List(Pending) = .{ },
+    generic_methods: std.HashMap(*str, *mut List(Generic)) = .{ },
+    runs: List(Run) = .{ },
+    export_sites: List(ExportSite) = .{ },
+    builtin: ?*mut Module = null,               // `import("builtin")`, once asked for
+    as_builtin: bool = false,   // lib/builtin.nox checked as itself (`nox check`): what it only declares is provided
+    cc: ?*[]*str = null,                        // the C compiler for `import("x.h")` (none: such imports give null)
+    cache: ?*mut cache.Cache = null,            // headers preprocessed by earlier builds (none: preprocessed each time)
+    c_symbols: List(CSymbol) = .{ },            // C names of header declarations with an asm label
+    cwd: ?*str = null,                          // the current folder, once Program.key asked for it
+    manifests: std.HashMap(*str, *packages.Manifest) = .{ },   // build.nox files read, by path
+    manifest_of: std.HashMap(*str, ?*str) = .{ },   // a folder's nearest build.nox (null: none)
+    // `builtin.stack_need(f&)` of a procedure named in the code is known
+    // at compile time: the first compile asks (Decls.stack_asked, the
+    // answer a guess), the driver measures in the C it made (stack.nox) and
+    // compiles again with the answers here, by where each procedure is
+    // declared ("path:line:col").
+    stack_known: ?*std.HashMap(*str, u64) = null,
+};
+
+// A declaration of a C header whose C symbol isn't its name (`scanf` is
+// `__isoc99_scanf`).
+CSymbol := struct { module: *Module, name: *str, label: *str };
+
+// The standard library's folder: `lib` next to the compiler's executable
+// or in the folder above it (`bin/nox` finds the checkout's `lib/`), else
+// `lib` in the current folder. Found once; relative to the current
+// folder when below it, so messages show `lib/std/...` there.
+lib_dirs := proc(a: Allocator) -> Result(AllocError, *[]*str) {
+    if found_lib? => dirs: {
+        return dirs;
+    }
+    found_lib_dir[0] = "lib"&;
+    buffer: [std.os.path_max + 1]u8;
+    if std.os.exe_path(buffer mut&).ok => exe: {
+        if std.path.parent(exe)? => dir: {
+            for up: in [""&, ".."&] {
+                lib: *str = try std.path.join(a, [dir, up, "lib"&]&[..]);
+                if std.fs.exists(std.Stream.blocking(), try std.path.join(a, [lib, "builtin.nox"&]&[..])) {
+                    found_lib_dir[0] = try below_cwd(a, try std.path.normalize(a, lib));
+                    break;
+                }
+            }
+        }
+    }
+    found_lib = found_lib_dir&[0..];
+    return found_lib?;
+};
+
+static found_lib: ?*[]*str = null;
+static found_lib_dir: [1]*str = undefined;
+
+// `path` relative to the current folder when it is below it.
+below_cwd := proc(a: Allocator, path: *str) -> Result(AllocError, *str) {
+    buffer: [std.os.path_max + 1]u8;
+    cwd := std.os.current_dir(buffer mut&).ok orelse return path;
+    if path.eq(cwd) {
+        return "."&;
+    }
+    if path.len > cwd.len and path.starts_with(cwd) and std.path.is_separator(path[cwd.len]*) {
+        return path[cwd.len + 1..];
+    }
+    return path;
+};
+
+// Whether `path` is `expected`, written with `/`: on Windows `\` matches
+// it too (`lib\builtin.nox` is `lib/builtin.nox`).
+same_path := proc(path: *str, expected: *str) -> bool {
+    if path.len != expected.len {
+        return false;
+    }
+    for b: in path, k: usize in 0.. {
+        e := expected[k]*;
+        if b* != e and !(e == '/' and std.path.is_separator(b*)) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Whether `path` ends with `suffix`, written with `/` (as same_path).
+path_ends_with := proc(path: *str, suffix: *str) -> bool {
+    return path.len >= suffix.len and same_path(path[path.len - suffix.len..], suffix);
+};
+
+// The rest of `path` below a library folder (`std/io.nox`), or null.
+in_lib := proc(path: *str) -> ?*str {
+    for dir: in found_lib? orelse ["lib"&]&[..] {
+        if path.len > dir*.len and path.starts_with(dir*) and std.path.is_separator(path[dir*.len]*) {
+            return path[dir*.len + 1..];
+        }
+    }
+    return null;
+};
+
+// A file as messages show it (compile errors, the places of panics and
+// failed checks, `nox stack`): below the library directory
+// (`std/mem.nox`), else as found, relative to the current directory.
+shown := proc(path: *str) -> *str {
+    if in_lib(path)? => rest: {
+        return rest;
+    }
+    if path.starts_with("./"&) {
+        return path[2..];
+    }
+    return path;
+};
+
+// Loads a file given on the command line, and what it imports.
+Program.load_file := proc(this: *mut Self, path: *str) -> Result(LoadError, *mut Module) {
+    full := try std.path.normalize(this*.a, path);
+    return this.load(full, Pos{ .line = 0, .col = 0 });
+};
+
+// The file `path` as if `source` were its contents (`nox check` gives a
+// source with the lines that don't parse blanked out).
+Program.load_text := proc(this: *mut Self, path: *str, source: *str) -> Result(LoadError, *mut Module) {
+    full := try std.path.normalize(this*.a, path);
+    return this.load_source(full, source);
+};
+
+Program.load := proc(this: *mut Self, full: *str, at: Pos) -> Result(LoadError, *mut Module) {
+    switch std.fs.read_file(std.Stream.blocking(), this*.a, full) {
+        .ok => bytes: do { return this.load_source(full, bytes) }
+        .err => e: do {
+            if e.alloc => failure: {
+                return LoadError{ .alloc = failure };
+            }
+            return fail(.{ .cannot_read = full }, at);
+        }
+    }
+};
+
+Program.load_source := proc(this: *mut Self, full: *str, source: *str) -> Result(LoadError, *mut Module) {
+    tree: *[]Node = undefined;
+    switch parser.parse(this*.a, source) {
+        .ok => t: do { tree = t }
+        .err => e: do {
+            switch e {
+                .alloc => failure: do { return LoadError{ .alloc = failure } }
+                .lex => d: do { return located(fail(.{ .parse = e }, Pos{ .line = d.line, .col = d.col }), full) }
+                .syntax => d: do { return located(fail(.{ .parse = e }, d.pos), full) }
+            }
+        }
+    }
+    return this.add_module(full, source, tree, null);
+};
+
+// A file's key in `by_path`: its absolute path, so that a file is one
+// module however the imports spell it, as in stage 0 (`../lib/x.nox` from
+// a folder beside the library and `x.nox` found in the library are one
+// module, and so are a path relative to the current folder and the same
+// path written whole). A header's `<stdio.h>` stays a name.
+Program.key := proc(this: *mut Self, path: *str) -> Result(AllocError, *str) {
+    if path.starts_with("<"&) or std.path.is_absolute(path) {
+        return path;
+    }
+    if this*.cwd == null {
+        buffer: [std.os.path_max + 1]u8;
+        cwd := std.os.current_dir(buffer mut&).ok orelse return path;
+        this*.cwd = try this*.a.dupe(cwd);
+    }
+    return try std.path.normalize(this*.a, try std.path.join(this*.a, [this*.cwd?, path]&[..]));
+};
+
+// Registers a parsed module, then loads what it imports.
+Program.add_module := proc(this: *mut Self, full: *str, source: *str, tree: *[]Node, header: ?*str) -> Result(LoadError, *mut Module) {
+    a := this*.a;
+    scope := try a.create(Scope);
+    scope* = Scope{ .parent = null, .kind = .module };
+    module := try a.create(Module);
+    module* = Module{ .path = full, .source = source, .tree = tree, .scope = scope, .header = header };
+    scope*.module = module;
+    key := try this.key(full);
+    try this*.modules mut&.append(a, module);
+    try this*.by_path mut&.put(a, key, module);
+    if this.register(tree, scope, []&, []&).err => e: {
+        this.forget(module, key);
+        return located(e, full);
+    }
+    if this.check_exports(scope).err => e: {
+        this.forget(module, key);
+        return located(e, full);
+    }
+    if this.load_imports(tree, full).err => e: {
+        return located(e, full);
+    }
+    return module;
+};
+
+// A module that failed to register: not kept, so that importing it again
+// (when a name of it is used) gives the error, at its file, instead of a
+// module missing what came after the error.
+Program.forget := proc(this: *mut Self, module: *mut Module, key: *str) {
+    _ = this*.by_path mut&.remove(key);
+    if this*.modules.elems.len > 0 and this*.modules.elems[this*.modules.elems.len - 1]* == module {
+        _ = this*.modules mut&.pop();
+    }
+};
+
+// `import("stdio.h")`: a C header (next to the importing file, else the C
+// compiler's), preprocessed by the C compiler and translated into Nox
+// source (compiler/cheader.nox), loaded as a module named `<stdio.h>` (or
+// the local file's path). Stage 0: Compiler.import_c_header.
+Program.import_header := proc(this: *mut Self, path: *str, from: *str, at: Pos) -> Result(LoadError, *mut Module) {
+    a := this*.a;
+    s := std.Stream.blocking();
+    dir := std.path.parent(from)? orelse "."&;
+    local := try std.path.normalize(a, try std.path.join(a, [dir, path]&[..]));
+    include: *str = undefined;
+    name: *str = undefined;
+    if std.fs.exists(s, local) {
+        // stage 0 names it by its absolute path: a relative one finds the same file
+        include = try f"\"{try replace_byte(a, local, '\\', '/')}\"".allocate(a);
+        name = local;
+    } else {
+        include = try f"<{path}>".allocate(a);
+        name = include;
+    }
+    if this*.by_path&.get(try this.key(name))? => known: {
+        return known;
+    }
+    text := try this.preprocess(path, include, at);
+    tgt := this*.types*.target;
+    machine := cheader.Machine{ .windows = tgt.name.ends_with("-windows"&), .sizes = tgt.sizes };
+    translated := try cheader.translate(a, text, machine);
+    tree: *[]Node = undefined;
+    switch parser.parse(a, translated.source) {
+        .ok => t: do { tree = t }
+        .err => e: do {
+            switch e {
+                .alloc => failure: do { return LoadError{ .alloc = failure } }
+                .lex => d: do { return fail(.{ .parse = e }, Pos{ .line = d.line, .col = d.col }) }
+                .syntax => d: do { return fail(.{ .parse = e }, d.pos) }
+            }
+        }
+    }
+    module := try this.add_module(name, translated.source, tree, path);
+    for sym: in translated.symbols {
+        try this*.c_symbols mut&.append(a, CSymbol{ .module = module, .name = sym*.name, .label = sym*.label });
+    }
+    return module;
+};
+
+// The header after the C preprocessor, macros included (`cc -E -dD -P`),
+// kept in the cache for the next build when there is one.
+Program.preprocess := proc(this: *mut Self, path: *str, include: *str, at: Pos) -> Result(LoadError, *str) {
+    if !std.os.has_processes {
+        return try this.preprocessed_before(path, at);
+    }
+    a := this*.a;
+    argv: List(*str) = .{ };
+    try argv mut&.extend(a, this*.cc?);
+    try argv mut&.extend(a, ["-E"&, "-dD"&, "-P"&, "-x"&, "c"&, "-"&]&[..]);
+    input := try f"#include {include}\n".allocate(a);
+    if this*.cache? => c: {
+        if (try c.header(argv.elems, input))? => known: {
+            switch known {
+                .text => text: do { return text }
+                .missing => message: do { return fail(.{ .c_header = .{ .path = path, .message = message } }, at) }
+            }
+        }
+        if (try c.preprocess(argv.elems, input))? => ran: {
+            if ran.ok {
+                text := try replace_crlf(a, ran.text);
+                try c.keep_header(argv.elems, input, ran, text);
+                return text;
+            }
+            if (try c.keep_missing(argv.elems, input, ran, preprocessor_error(ran.said)))? => message: {
+                return fail(.{ .c_header = .{ .path = path, .message = message } }, at);
+            }
+        }
+    }
+    switch std.process.run(std.Stream.blocking(), a, argv.elems, .{ .stdin = input }) {
+        .ok => r: do {
+            if r.term == .{ .exited = 0 } {
+                return try replace_crlf(a, r.stdout);
+            }
+            return fail(.{ .c_header = .{ .path = path, .message = preprocessor_error(r.stderr) } }, at);
+        }
+        .err => e: do {
+            if e.alloc => failure: {
+                return LoadError{ .alloc = failure };
+            }
+            // (no C compiler here: `cc`, the default, not found)
+            message := try f"no C compiler to read it ('{argv.elems[0]*}': {e.describe()})".allocate(a);
+            return fail(.{ .c_header = .{ .path = path, .message = message } }, at);
+        }
+    }
+};
+
+// A compiler that can't run the C preprocessor (built for WebAssembly, as
+// in the website's playground) reads a header as preprocessed before, by
+// `cc -E -dD -P` for the target, from `headers/TARGET/PATH` in the library
+// folder (`lib/headers/x86_64-linux/sys/stat.h`).
+Program.preprocessed_before := proc(this: *mut Self, path: *str, at: Pos) -> Result(LoadError, *str) {
+    a := this*.a;
+    target := this*.types*.target.name;
+    for dir: in this*.lib_dirs {
+        file := try std.path.join(a, [dir*, "headers"&, target, path]&[..]);
+        if std.fs.read_file(std.Stream.blocking(), a, file).ok => text: {
+            return text;
+        }
+    }
+    message := try f"no C preprocessor here, and no copy of it preprocessed for {target}".allocate(a);
+    return fail(.{ .c_header = .{ .path = path, .message = message } }, at);
+};
+
+// What the C preprocessor said when it failed: its first line with
+// `error:` (without the `<stdin>:1:10: ` of the `#include` line), else its
+// last line ("compilation terminated." and "1 error generated." say little).
+preprocessor_error := proc(said: *str) -> *str {
+    last: *str = "the C preprocessor failed"&;
+    with lines := said.split("\n"&) while lines mut&.next()? => line: {
+        text := line.trim(" \t\r"&);
+        if text.len == 0 {
+            continue;
+        }
+        if text.index_of("error:"&)? => _ {
+            if text.starts_with("<stdin>:"&) {
+                if text.index_of(": "&)? => k: {
+                    return text[k + 2..];
+                }
+            }
+            return text;
+        }
+        last = text;
+    }
+    return last;
+};
+
+replace_byte := proc(a: Allocator, text: *str, from: u8, to: u8) -> Result(AllocError, *str) {
+    out := try a.alloc(u8, text.len);
+    for c: in text, k: usize in 0.. {
+        out[k]* = to if c* == from else c*;
+    }
+    return out;
+};
+
+// Python's universal newlines: `\r\n` and `\r` read as `\n`.
+replace_crlf := proc(a: Allocator, text: *str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    i: usize = 0;
+    while i < text.len {
+        c := text[i]*;
+        if c == '\r' {
+            try out mut&.append(a, '\n');
+            if i + 1 < text.len and text[i + 1]* == '\n' {
+                i += 1;
+            }
+        } else {
+            try out mut&.append(a, c);
+        }
+        i += 1;
+    }
+    return out.elems;
+};
+
+// `import("builtin")`: lib/builtin.nox, loaded on first use and kept out
+// of `modules` (stage 0 doesn't list it). Its declarations without a value
+// are what the compiler provides (stage 0's `bind_provided`): they become
+// `.provided` symbols, and the rest is registered as ordinary code.
+Program.builtin_module := proc(this: *mut Self) -> Result(LoadError, *mut Module) {
+    if this*.builtin? => m: {
+        return m;
+    }
+    a := this*.a;
+    full: ?*str = null;
+    for dir: in this*.lib_dirs {
+        candidate := try std.path.join(a, [dir*, "builtin.nox"&]&[..]);
+        if std.fs.exists(std.Stream.blocking(), candidate) {
+            full = try std.path.normalize(a, candidate);
+            break;
+        }
+    }
+    path := full? orelse return fail(.{ .cannot_read = "builtin.nox"& }, Pos{ .line = 0, .col = 0 });
+    source: *str = undefined;
+    switch std.fs.read_file(std.Stream.blocking(), a, path) {
+        .ok => bytes: do { source = bytes }
+        .err => e: do {
+            if e.alloc => failure: {
+                return LoadError{ .alloc = failure };
+            }
+            return fail(.{ .cannot_read = path }, Pos{ .line = 0, .col = 0 });
+        }
+    }
+    tree: *[]Node = undefined;
+    switch parser.parse(a, source) {
+        .ok => t: do { tree = t }
+        .err => e: do {
+            switch e {
+                .alloc => failure: do { return LoadError{ .alloc = failure } }
+                .lex => d: do { return fail(.{ .parse = e }, Pos{ .line = d.line, .col = d.col }) }
+                .syntax => d: do { return fail(.{ .parse = e }, d.pos) }
+            }
+        }
+    }
+    scope := try a.create(Scope);
+    scope* = Scope{ .parent = null, .kind = .module };
+    module := try a.create(Module);
+    module* = Module{ .path = path, .source = source, .tree = tree, .scope = scope };
+    scope*.module = module;
+    this*.builtin = module;
+    rest: List(Node) = .{ };
+    for st: in tree {
+        if provided(st*)? => d: {
+            if d*.target.kind.name => n: {
+                _ = try this.define(scope, n.name, st*.pos, .{ .provided = d });
+            }
+            continue;                    // `T.bits: int;`: a property of types
+        }
+        if st*.kind.@"with" => w: {
+            // `with T: type { T.bits: int; ... }`: properties, provided
+            if w*.body.kind.block => b: {
+                // (with the guards that say which kinds have them: `require(T.kind == .int)`)
+                all := true;
+                for inner: in b*.stmts {
+                    all = all and (provided(inner*) != null or is_guard(inner*));
+                }
+                if all {
+                    for inner: in b*.stmts {
+                        d := provided(inner*)? orelse continue;
+                        if d*.target.kind.name => n: {
+                            _ = try this.define(scope, n.name, inner*.pos, .{ .provided = d });
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        try rest mut&.append(a, st*);
+    }
+    try this.register(rest.elems, scope, []&, []&);
+    try this.check_exports(scope);
+    try this.load_imports(rest.elems, path);
+    return module;
+};
+
+// A call on its own in a `with` block: a guard (`require(...)`).
+is_guard := proc(n: Node) -> bool {
+    if n.kind.expr_stmt => e: {
+        return e*.expr.kind.call => _;
+    }
+    return false;
+};
+
+// A declaration without a value (not `extern`): provided by the compiler.
+provided := proc(n: Node) -> ?*A.Decl {
+    if n.kind.decl => d: {
+        if d*.value == null and !d*.is_extern {
+            return d;
+        }
+    }
+    return null;
+};
+
+// Where `import("path")` written in `from` finds its file: next to `from`,
+// then in the library directories.
+Program.find_module := proc(this: *mut Self, path: *str, from: *str, at: Pos) -> Result(LoadError, *str) {
+    if !path.ends_with(".nox"&) {
+        if path.index_of_scalar('/') == null and path.index_of_scalar('\\') == null and path.len > 0 {
+            return try this.find_package(path, from, at);
+        }
+        return fail(.{ .not_a_nox_path = path }, at);
+    }
+    a := this*.a;
+    dir := std.path.parent(from)? orelse "."&;
+    // `import("media/image.nox")`: a file of the package `media`
+    if path.index_of_scalar('/')? => slash: {
+        first := path[0..slash];
+        if first.len > 0 and first[0]* != '.' {
+            if (try this.package_named(first, from, at))? => p: {
+                local := try std.path.join(a, [dir, first]&[..]);
+                if std.fs.exists(std.Stream.blocking(), local) {
+                    message := try f"'{first}' is a package of {p.manifest} and a folder here ({local}): rename one".allocate(a);
+                    return fail(.{ .package = .{ .name = first, .message = message } }, at);
+                }
+                full := try std.path.join(a, [p.dir, path[slash + 1..]]&[..]);
+                if !std.fs.exists(std.Stream.blocking(), full) {
+                    message := try f"its folder ({p.dir}) has no {path[slash + 1..]}".allocate(a);
+                    return fail(.{ .package = .{ .name = first, .message = message } }, at);
+                }
+                return try std.path.normalize(a, full);
+            }
+        }
+    }
+    candidates: List(*str) = .{ };
+    try candidates mut&.append(a, try std.path.join(a, [dir, path]&[..]));
+    for lib: in this*.lib_dirs {
+        try candidates mut&.append(a, try std.path.join(a, [lib*, path]&[..]));
+    }
+    for c: in candidates.elems {
+        if std.fs.exists(std.Stream.blocking(), c*) {
+            return try std.path.normalize(a, c*);
+        }
+    }
+    return fail(.{ .module_not_found = .{ .path = path, .searched = candidates.elems } }, at);
+};
+
+// Where `import("name")` written in `from` finds its file: the package
+// `name` of the nearest build.nox above `from` (its `deps`), at its
+// `.root`, else `NAME.nox`, in the package's folder.
+Program.find_package := proc(this: *mut Self, name: *str, from: *str, at: Pos) -> Result(LoadError, *str) {
+    a := this*.a;
+    found := try this.package_named(name, from, at);
+    if found == null {
+        if (try packages.find_manifest(a, try this.key(from)))? => where: {
+            message := try f"{where} has no `.{name}` in its `deps`".allocate(a);
+            return fail(.{ .package = .{ .name = name, .message = message } }, at);
+        }
+        return fail(.{ .package = .{ .name = name, .message = "no build.nox above this file declares it (`deps := .{ .NAME = .{ .url = ..., .hash = ... } };`)"& } }, at);
+    }
+    p := found?;
+    root: *str = p.dep*.root? orelse try f"{name}.nox".allocate(a);
+    full := try std.path.join(a, [p.dir, root]&[..]);
+    if !std.fs.exists(std.Stream.blocking(), full) {
+        message := try f"its folder has no {root} (name its main file with `.root = \"FILE.nox\"` in {p.manifest})".allocate(a);
+        return fail(.{ .package = .{ .name = name, .message = message } }, at);
+    }
+    return try std.path.normalize(a, full);
+};
+
+// A package of the nearest build.nox above `from`, and its folder.
+Package := struct { dep: *packages.Dep, dir: *str, manifest: *str };
+
+// The package `name` that the nearest build.nox above `from` declares
+// (null: none there, or no build.nox), fetched.
+Program.package_named := proc(this: *mut Self, name: *str, from: *str, at: Pos) -> Result(LoadError, ?Package) {
+    a := this*.a;
+    from_dir := std.path.parent(try this.key(from))? orelse "."&;
+    where: ?*str = null;
+    if this*.manifest_of&.get(from_dir)? => known: {
+        where = known;
+    } else {
+        where = try packages.find_manifest(a, try this.key(from));
+        try this*.manifest_of mut&.put(a, from_dir, where);
+    }
+    if where == null {
+        return null;
+    }
+    path := where?;
+    m: *packages.Manifest = undefined;
+    if this*.manifests&.get(path)? => known: {
+        m = known;
+    } else {
+        switch packages.read_manifest(a, path, this*.types*.target.name) {
+            .ok => read: do {
+                fresh := try a.create(packages.Manifest);
+                fresh* = read;
+                try this*.manifests mut&.put(a, path, fresh);
+                m = fresh;
+            }
+            .err => e: do { return fail(.{ .package = .{ .name = name, .message = e.message } }, at) }
+        }
+    }
+    for d: in m*.deps.elems {
+        if !d*.name.eq(name) {
+            continue;
+        }
+        if d*.no_download? => target: {
+            message := try f"{path} has no download of it for {target} in its `.targets`".allocate(a);
+            return fail(.{ .package = .{ .name = name, .message = message } }, at);
+        }
+        in_cache := try packages.package_dir(a, m, d);
+        if in_cache == null {
+            return fail(.{ .package = .{ .name = name, .message = "there is no cache folder to fetch it into (set NOX_CACHE_DIR)"& } }, at);
+        }
+        dir := in_cache?;
+        if !std.fs.exists(std.Stream.blocking(), dir) {
+            message := try f"{path} declares it, but it isn't fetched: run `nox fetch`".allocate(a);
+            return fail(.{ .package = .{ .name = name, .message = message } }, at);
+        }
+        return Package{ .dep = d, .dir = dir, .manifest = path };
+    }
+    return null;
+};
+
+// The module of `import("path")` written in `from`, loaded once. The
+// compiler's own modules (`builtin`, `c`) and C headers give null for now;
+// "root" is the program's root file, even without an export list.
+Program.import_module := proc(this: *mut Self, path: *str, from: *str, at: Pos) -> Result(LoadError, ?*mut Module) {
+    if path.ends_with(".h"&) and this*.cc != null {
+        return try this.import_header(path, from, at);
+    }
+    if path.eq("builtin"&) or path.eq("c"&) or path.ends_with(".h"&) {
+        return null;
+    }
+    if path.eq("root"&) {
+        // the program's own file (the first loaded): what it exports, if
+        // anything (`export { options }` for std)
+        if this*.modules.elems.len > 0 {
+            return this*.modules.elems[0]*;
+        }
+        return null;
+    }
+    full := try this.find_module(path, from, at);
+    module := this*.by_path&.get(try this.key(full))? orelse try this.load(full, at);
+    if module*.scope*.exports == null {
+        return fail(.{ .no_export_list = std.path.basename(full) }, at);
+    }
+    return module;
+};
+
+// Loads the modules a module imports at its top level (in a declaration's
+// value, `import("x")` or `import("x").y.z`, and in a `using`). A path
+// that can't be loaded is reported where it is used, as in stage 0.
+Program.load_imports := proc(this: *mut Self, tree: *[]Node, from: *str) -> Result(AllocError) {
+    for st: in tree {
+        switch st*.kind {
+            .decl => d: do {
+                if d*.value? => v: {
+                    try this.import_in(v, from);
+                }
+            }
+            .@"using" => u: do { try this.import_in(u*.value, from) }
+            else { }
+        }
+    }
+    return .ok;
+};
+
+Program.import_in := proc(this: *mut Self, n: Node, from: *str) -> Result(AllocError) {
+    switch n.kind {
+        .call => c: do {
+            if import_path(c)? => path: {
+                switch this.import_module(path, from, n.pos) {
+                    .ok do { }
+                    .err => e: do {
+                        if e.alloc => failure: {
+                            return failure;
+                        }
+                    }
+                }
+            }
+        }
+        .member => m: do { try this.import_in(m*.target, from) }
+        else { }
+    }
+    return .ok;
+};
+
+// The path of `import("path")`, or null for another call.
+import_path := proc(c: *A.Call) -> ?*str {
+    name := c*.func.kind.name orelse return null;
+    if !name.name.eq("import"&) or c*.args.len == 0 {
+        return null;
+    }
+    lit := c*.args[0]*.kind.str_lit orelse return null;
+    return lit.value;
+};
+
+// Every exported name must be declared in the module.
+Program.check_exports := proc(this: *mut Self, scope: *mut Scope) -> Result(LoadError) {
+    for site: in this*.export_sites.elems {
+        if site*.scope == scope and scope.lookup_local(site*.name) == null {
+            return fail(.{ .exported_not_declared = site*.name }, site*.pos);
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ registering
+
+// Registers the declarations of a module or namespace body. Inside `with`
+// blocks, `params` are the generic parameters and `constraints` the calls
+// checked before a declaration is instantiated.
+Program.register := proc(
+    this: *mut Self,
+    stmts: *[]Node,
+    scope: *mut Scope,
+    params: *[]GenericParam,
+    constraints: *[]Node,
+) -> Result(LoadError) {
+    a := this*.a;
+    guards := constraints;
+    if params.len > 0 {
+        more: List(Node) = .{ };
+        try more mut&.extend(a, constraints);
+        for s: in stmts {
+            if s*.kind.expr_stmt => e: {
+                if e*.expr.kind.call => _ {
+                    try more mut&.append(a, e*.expr);
+                }
+            }
+        }
+        guards = more.elems;
+    }
+    for s: in stmts {
+        switch s*.kind {
+            .decl => d: do { try this.register_decl(d, s*.pos, scope, params, guards) }
+            .@"with" => w: do {
+                inner: List(GenericParam) = .{ };
+                try inner mut&.extend(a, params);
+                for item: in w*.items {
+                    switch item*.kind {
+                        .decl => d: do {
+                            name := d*.target.kind.name orelse return fail(.with_item, item*.pos);
+                            if d*.value != null {
+                                return fail(.with_item, item*.pos);
+                            }
+                            if lexer.reserved_name(name.name) {
+                                return fail(.{ .builtin_defined = name.name }, d*.target.pos);
+                            }
+                            try inner mut&.append(a, GenericParam{ .name = name.name, .type_expr = d*.type_expr });
+                        }
+                        .@"using" do { return fail(.with_using, item*.pos) }
+                        else { return fail(.with_item, item*.pos) }
+                    }
+                }
+                if w*.body.kind.block => b: {
+                    try this.register(b*.stmts, scope, inner.elems, guards);
+                } else {
+                    try this.register([w*.body]&[..], scope, inner.elems, guards);
+                }
+            }
+            .@"using" => u: do { try scope*.usings mut&.append(a, UsingItem{ .value = u*.value, .scope = scope }) }
+            .@"export" => e: do {
+                if scope*.exports != null {
+                    return fail(.two_export_lists, s*.pos);
+                }
+                names := try a.create(Names);
+                names* = .{ };
+                scope*.exports = names;
+                for n: in e*.names {
+                    if n*.kind.name => name: {
+                        _ = try names.insert(a, name.name);
+                        try this*.export_sites mut&.append(a, ExportSite{ .name = name.name, .scope = scope, .pos = n*.pos });
+                    }
+                }
+            }
+            .expr_stmt => e: do {
+                if params.len == 0 {
+                    try this*.runs mut&.append(a, Run{ .expr = e*.expr, .pos = s*.pos, .scope = scope });
+                }
+                // in a `with` block a call is a guard; anything else does nothing (a warning of the checker)
+            }
+            else { return fail(.statement_at_top_level, s*.pos) }
+        }
+    }
+    return .ok;
+};
+
+CONVERSIONS := ["from"&, "bitcast"&, "truncate"&];
+
+is_conversion := proc(name: *str) -> bool {
+    for c: in CONVERSIONS& {
+        if c*.eq(name) {
+            return true;
+        }
+    }
+    return false;
+};
+
+Program.is_builtin_name := proc(this: *mut Self, name: *str) -> Result(AllocError, bool) {
+    return (try this*.types.builtin(name)) != null;
+};
+
+Program.register_decl := proc(
+    this: *mut Self,
+    d: *A.Decl,
+    pos: Pos,
+    scope: *mut Scope,
+    params: *[]GenericParam,
+    constraints: *[]Node,
+) -> Result(LoadError) {
+    a := this*.a;
+    switch d*.target.kind {
+        .name => target: do {
+            name := target.name;
+            if name.eq("_"&) and params.len == 0 {
+                return fail(.top_level_underscore, pos);
+            }
+            if params.len > 0 {
+                g := Generic{ .params = params, .decl = d, .pos = pos, .scope = scope, .constraints = constraints, .owner = null };
+                if scope.lookup_local(name)? => existing: {
+                    if existing*.kind.generic => list: {
+                        try list.append(a, g);
+                        return .ok;
+                    }
+                    return fail(.{ .already_declared = .{ .name = name, .previous = existing } }, pos);
+                }
+                if lexer.reserved_name(name) {
+                    return fail(.{ .builtin_defined = name }, pos);
+                }
+                list := try a.create(List(Generic));
+                list* = .{ };
+                try list.append(a, g);
+                _ = try this.define(scope, name, pos, .{ .generic = list });
+                return .ok;
+            }
+            if lexer.reserved_name(name) {
+                // `i32 := import("m").i32;` imports an extended `i32`
+                same := false;
+                if d*.value? => v: {
+                    if v.kind.member => m: {
+                        if m*.name.name => member: {
+                            same = member.eq(name);
+                        }
+                    }
+                }
+                if !same and !(this*.as_builtin and d*.value == null) { // (lib/builtin.nox provides them: `i8: type;`)
+                    return fail(.{ .builtin_redeclared = name }, pos);
+                }
+            }
+            prev := scope.lookup_local(name);
+            ext: ?*mut std.HashMap(*str, *mut Sym) = null;
+            if prev? => p: {
+                if !(p*.kind.ext => _) {
+                    return fail(.{ .already_declared = .{ .name = name, .previous = p } }, pos);
+                }
+                ext = p*.ext;
+            }
+            sym := try this.define(scope, name, pos, .{ .lazy = d });
+            sym*.ext = ext;
+        }
+        .member => target: do {
+            name := target*.name.name orelse return fail(.invalid_target, pos);
+            owner := target*.target;
+            if params.len == 0 {
+                if owner.kind.name => o: {
+                    if (try this.is_builtin_name(o.name)) and scope.lookup_local(o.name) == null {
+                        // `i32.m := ...`: this module gets its own `i32` (importable) carrying `m`
+                        _ = try this.ext_sym(scope, o.name, pos);
+                    }
+                }
+                try this*.pending mut&.append(a, Pending{ .decl = d, .pos = pos, .scope = scope });
+                return .ok;
+            }
+            if owner.kind.name => o: and !target*.quoted and this.every_type_member(name) and !this.in_builtin(scope) and !is_method_decl(d) {
+                for p: in params {
+                    if p*.name.eq(o.name) {
+                        // `T.size` of every type: declared again
+                        return fail(.{ .every_type_member = name }, Pos{ .line = d*.target.pos.line, .col = d*.target.pos.col + 1 });
+                    }
+                }
+            }
+            if is_conversion(name) and !(this*.as_builtin and d*.value == null) { // (lib/builtin.nox declares them)
+                if owner.kind.name => o: {
+                    for p: in params {
+                        if p*.name.eq(o.name) {
+                            return fail(.{ .second_conversion = .{ .owner = o.name, .name = name } }, pos);
+                        }
+                    }
+                }
+            }
+            g := Generic{ .params = params, .decl = d, .pos = pos, .scope = scope, .constraints = constraints, .owner = owner };
+            if this*.generic_methods&.get(name)? => list: {
+                try list.append(a, g);
+                return .ok;
+            }
+            list := try a.create(List(Generic));
+            list* = .{ };
+            try list.append(a, g);
+            try this*.generic_methods mut&.put(a, name, list);
+        }
+        else { return fail(.invalid_target, pos) }
+    }
+    return .ok;
+};
+
+// `Stack(T).size := proc(this: *Self) -> usize`: a method (its first
+// parameter `Self`, `*Self`, `*mut Self` or the owner's own name) may take
+// the name of a type's builtin member: it is reached through values
+// (`s.size()`), while `Stack(i32).size` stays the builtin (and
+// `Stack(i32).@"size"` the method). Provisional (person, 2026-12-13).
+is_method_decl := proc(d: *A.Decl) -> bool {
+    v := d*.value? orelse return false;
+    lit := v.kind.proc_lit orelse return false;
+    if lit*.params.len == 0 {
+        return false;
+    }
+    te := lit*.params[0]*.type_expr? orelse return false;
+    if te.kind.ptr_type => p: {
+        te = p*.elem;
+    }
+    if te.kind.name => n: and n.name.eq("Self"&) {
+        return true;
+    }
+    if d*.target.kind.member => m: and m*.target.kind.name => owner: {
+        if te.kind.name => n: {
+            return n.name.eq(owner.name);
+        }
+    }
+    return false;
+};
+
+// `T.size`, `T.is`, ...: what every type binds (grammar/types.json).
+Program.every_type_member := proc(this: *Self, name: *str) -> bool {
+    for km: in g.TYPE_MEMBERS& {
+        if km*.kind.eq("every"&) {
+            for n: in km*.names {
+                if n*.eq(name) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+};
+
+// Whether `scope` is in lib/builtin.nox, which declares the builtin
+// members themselves.
+Program.in_builtin := proc(this: *Self, scope: *Scope) -> bool {
+    m := scope*.module? orelse return false;
+    if this*.builtin? => b: and b == m {
+        return true;
+    }
+    return this*.as_builtin and same_path(m*.path, "lib/builtin.nox"&);
+};
+
+Program.define := proc(this: *mut Self, scope: *mut Scope, name: *str, pos: Pos, kind: SymKind) -> Result(AllocError, *mut Sym) {
+    sym := try this*.a.create(Sym);
+    sym* = Sym{ .name = name, .pos = pos, .kind = kind, .scope = scope };
+    try scope*.syms mut&.put(this*.a, name, sym);
+    return sym;
+};
+
+// The symbol of a builtin type in `scope` that carries the declarations
+// attached to it there (made on the first `i32.name := ...`).
+Program.ext_sym := proc(this: *mut Self, scope: *mut Scope, name: *str, pos: Pos) -> Result(AllocError, *mut Sym) {
+    sym := scope.lookup_local(name)? orelse try this.define(scope, name, pos, .ext);
+    if sym*.ext == null {
+        table := try this*.a.create(std.HashMap(*str, *mut Sym));
+        table* = .{ };
+        sym*.ext = table;
+    }
+    return sym;
+};

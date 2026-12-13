@@ -1,0 +1,347 @@
+// Terminal input to events: the bytes a terminal sends for keys, the mouse
+// (SGR reports), pasted text (bracketed paste) and focus changes, the same
+// on Linux, macOS and Windows' console in virtual terminal mode. `Terminal`
+// (term.nox) feeds it what it reads; a program that gets the bytes another
+// way (a pty it runs, an SSH channel) can use it directly:
+//
+//   p: term.Parser = .{ };
+//   defer p mut&.drop(a);
+//   try p mut&.feed(a, bytes, now_ms);
+//   while p mut&.next(a, now_ms)? => e: { ... }
+//
+// A lone Escape can't be told from the start of a sequence until a moment
+// passes with nothing after it (`ESCAPE_WAIT_MS`); `next` takes the time
+// to decide that.
+std := import("../../std.nox");
+mem := import("../mem.nox");
+unicode := import("../unicode.nox");
+List := import("../list.nox").List;
+
+export { Event, Key, Code, Mods, Mouse, MouseKind, Size, Parser, ESCAPE_WAIT_MS }
+
+Allocator := mem.Allocator;
+AllocError := mem.AllocError;
+Result := std.Result;
+
+Mods := struct { shift: bool = false, alt: bool = false, ctrl: bool = false };
+
+Code := union {
+    char: u32,                   // a character (with Ctrl: the letter, in lower case)
+    enter:,
+    tab:,
+    backspace:,
+    escape:,
+    up:,
+    down:,
+    left:,
+    right:,
+    home:,
+    end:,
+    page_up:,
+    page_down:,
+    insert:,
+    delete:,
+    f: u8,                       // F1 to F12
+};
+
+Key := struct { code: Code, mods: Mods = .{ } };
+
+MouseKind := union { press:, release:, drag:, move:, scroll_up:, scroll_down: };
+
+// `col` and `row` count from 0; `button` is 0 for the left one, 1 the
+// middle, 2 the right (3 for `.move` with none held).
+Mouse := struct { kind: MouseKind, button: u8, col: u16, row: u16, mods: Mods };
+
+// A terminal's size in character cells.
+Size := struct { cols: u16, rows: u16 };
+
+Event := union {
+    key: Key,
+    mouse: Mouse,
+    paste: *[]u8,                // pasted text, whole; valid until the next `next`
+    resize: Size,                // `Terminal.next` only: the window's new size
+    focus: bool,                 // the window gained (true) or lost the focus
+};
+
+ESCAPE_WAIT_MS: u64 = 30;
+
+Parser := struct {
+    bytes: List(u8) = .{ },
+    at: usize = 0,
+    since_ms: u64 = 0,           // when the bytes waiting began to wait
+    pasting: bool = false,
+    paste: List(u8) = .{ },
+};
+
+Parser.drop := proc(this: *mut Self, a: Allocator) {
+    this*.bytes mut&.drop(a);
+    this*.paste mut&.drop(a);
+};
+
+// Adds bytes that arrived at `now_ms` (any clock in milliseconds).
+Parser.feed := proc(this: *mut Self, a: Allocator, bytes: *[]u8, now_ms: u64) -> Result(AllocError) {
+    if this*.at > 0 { // drop what was used
+        rest := this*.bytes.elems.len - this*.at;
+        for i: in 0..rest {
+            this*.bytes.elems[i]* = this*.bytes.elems[this*.at + i]*;
+        }
+        this*.bytes mut&.truncate(rest);
+        this*.at = 0;
+    }
+    if this*.bytes.elems.len == 0 {
+        this*.since_ms = now_ms;
+    }
+    try this*.bytes mut&.extend(a, bytes);
+    return .ok;
+};
+
+// Whether bytes wait for more (an Escape that may start a sequence): ask
+// `next` again `ESCAPE_WAIT_MS` later even if nothing arrives.
+Parser.pending := proc(this: *Self) -> bool {
+    return this*.at < this*.bytes.elems.len;
+};
+
+// The next event, or null when the bytes so far don't make one yet.
+Parser.next := proc(this: *mut Self, a: Allocator, now_ms: u64) -> Result(AllocError, ?Event) {
+    while this*.at < this*.bytes.elems.len {
+        rest := this*.bytes.elems[this*.at..];
+        if this*.pasting {
+            // everything up to ESC [ 2 0 1 ~ is text
+            if rest.index_of("\x1b[201~"&)? => end: {
+                try this*.paste mut&.extend(a, rest[0..end]);
+                this*.at += end + 6;
+                this*.pasting = false;
+                return Event{ .paste = this*.paste.elems };
+            }
+            keep := std.math.min(rest.len, 5); // may be the start of the end marker
+            try this*.paste mut&.extend(a, rest[0..rest.len - keep]);
+            this*.at += rest.len - keep;
+            return null;
+        }
+        got := parse(rest);
+        n := got.len;
+        event := got.event;
+        if n == 0 {
+            // incomplete: wait, unless it has waited long enough
+            if now_ms < this*.since_ms + ESCAPE_WAIT_MS {
+                return null;
+            }
+            n = 1;
+            event = key(.escape, .{ });
+            if rest.len > 1 and rest[1]* != 0x1b {
+                after := parse(rest[1..]); // Alt + what came after
+                if after.len > 0 and after.event? => ev: and ev.key => k: {
+                    k.mods.alt = true;
+                    n = after.len + 1;
+                    event = .{ .key = k };
+                }
+            }
+        }
+        this*.at += n;
+        this*.since_ms = now_ms;
+        if event? => e: {
+            if e == .paste {
+                this*.pasting = true;
+                this*.paste mut&.clear();
+                continue;
+            }
+            return e;
+        }
+    }
+    return null;
+};
+
+// How many bytes an event takes (0: not complete yet), and the event
+// (null: bytes to skip).
+Parsed := struct { len: usize = 0, event: ?Event = null };
+
+got := proc(len: usize, event: ?Event) -> Parsed {
+    return .{ .len = len, .event = event };
+};
+
+parse := proc(s: *[]u8) -> Parsed {
+    b := s[0]*;
+    if b == 0x1b {
+        if s.len == 1 {
+            return .{ };
+        }
+        n := s[1]*;
+        if n == '[' {
+            return csi(s);
+        }
+        if n == 'O' {
+            if s.len < 3 {
+                return .{ };
+            }
+            return got(3, ss3(s[2]*, .{ }));
+        }
+        if n == 0x1b {
+            return got(1, key(.escape, .{ }));
+        }
+        after := parse(s[1..]); // Alt + a key
+        if after.len == 0 {
+            return .{ };
+        }
+        if after.event? => ev: and ev.key => k: {
+            k.mods.alt = true;
+            return got(after.len + 1, .{ .key = k });
+        }
+        return got(after.len + 1, after.event);
+    }
+    if b == 13 or b == 10 {
+        return got(1, key(.enter, .{ }));
+    }
+    if b == 9 {
+        return got(1, key(.tab, .{ }));
+    }
+    if b == 127 or b == 8 {
+        return got(1, key(.backspace, .{ }));
+    }
+    if b == 0 {
+        return got(1, key(.{ .char = ' ' }, .{ .ctrl = true }));
+    }
+    if b < 27 {
+        return got(1, key(.{ .char = u32.from(b) + 'a' - 1 }, .{ .ctrl = true }));
+    }
+    if b < 32 {
+        // Ctrl + \ ] ^ _ (Ctrl+/ sends 31 too)
+        table: [4]u32 = ['\\', ']', '^', '/'];
+        return got(1, key(.{ .char = table[b - 28] }, .{ .ctrl = true }));
+    }
+    len: usize = 1 if b < 0x80 else 2 if b < 0xe0 else 3 if b < 0xf0 else 4;
+    if s.len < len {
+        return .{ };
+    }
+    if unicode.utf8_decode(s[0..len]).ok => d: {
+        return got(d.len, key(.{ .char = d.code_point }, .{ }));
+    }
+    return got(1, null);
+};
+
+key := proc(code: Code, mods: Mods) -> ?Event {
+    return .{ .key = .{ .code = code, .mods = mods } };
+};
+
+// xterm's modifier parameter: 1 + shift(1) + alt(2) + ctrl(4).
+mods_of := proc(p: u32) -> Mods {
+    m := p - 1 if p > 0 else 0;
+    return .{ .shift = m & 1 != 0, .alt = m & 2 != 0, .ctrl = m & 4 != 0 };
+};
+
+ss3 := proc(final: u8, mods: Mods) -> ?Event {
+    switch final {
+        'A' do { return key(.up, mods) }
+        'B' do { return key(.down, mods) }
+        'C' do { return key(.right, mods) }
+        'D' do { return key(.left, mods) }
+        'H' do { return key(.home, mods) }
+        'F' do { return key(.end, mods) }
+        'P' do { return key(.{ .f = 1 }, mods) }
+        'Q' do { return key(.{ .f = 2 }, mods) }
+        'R' do { return key(.{ .f = 3 }, mods) }
+        'S' do { return key(.{ .f = 4 }, mods) }
+        'Z' do { return key(.tab, .{ .shift = true }) }
+        'I' do { return .{ .focus = true } }
+        'O' do { return .{ .focus = false } }
+        else { return null }
+    }
+};
+
+// ESC [ parameters final
+csi := proc(s: *[]u8) -> Parsed {
+    params: [4]u32 = [0, 0, 0, 0];
+    count: usize = 0;
+    i: usize = 2;
+    private: u8 = 0;
+    if i < s.len and (s[i]* == '<' or s[i]* == '?' or s[i]* == '>') {
+        private = s[i]*;
+        i += 1;
+    }
+    while i < s.len {
+        b := s[i]*;
+        if b >= '0' and b <= '9' {
+            if count == 0 {
+                count = 1;
+            }
+            if count <= 4 {
+                p := params mut&[count - 1];
+                p* = u32.saturating.add(u32.saturating.mul(p*, 10), u32.from(b - '0'));
+            }
+        } else if b == ';' or b == ':' {
+            count += 1;
+            if count == 1 {
+                count = 2;
+            }
+        } else if b >= 0x40 and b <= 0x7e {
+            n := i + 1;
+            if private == '<' {
+                return got(n, mouse(params, b));
+            }
+            mods := mods_of(params[1]) if count >= 2 else Mods{ };
+            if b == '~' {
+                return got(n, tilde(params[0], mods));
+            }
+            if b == 'u' {
+                return got(n, unicode_key(params[0], mods)); // CSI code ; mods u (fixterms, kitty)
+            }
+            if b == 'Z' {
+                return got(n, key(.tab, .{ .shift = true }));
+            }
+            return got(n, ss3(b, mods));
+        } else if b < 0x20 or b > 0x7e {
+            return got(i, null);         // not a sequence after all: skip it
+        }
+        i += 1;
+        if i > 64 {
+            return got(i, null);
+        }
+    }
+    return .{ };
+};
+
+tilde := proc(n: u32, mods: Mods) -> ?Event {
+    switch n {
+        1, 7 do { return key(.home, mods) }
+        2 do { return key(.insert, mods) }
+        3 do { return key(.delete, mods) }
+        4, 8 do { return key(.end, mods) }
+        5 do { return key(.page_up, mods) }
+        6 do { return key(.page_down, mods) }
+        11..=15 do { return key(.{ .f = u8.truncate(n - 10) }, mods) }
+        17..=21 do { return key(.{ .f = u8.truncate(n - 11) }, mods) }
+        23, 24 do { return key(.{ .f = u8.truncate(n - 12) }, mods) }
+        200 do { return .{ .paste = ""& } }
+        else { return null }
+    }
+};
+
+unicode_key := proc(code: u32, mods: Mods) -> ?Event {
+    switch code {
+        13 do { return key(.enter, mods) }
+        9 do { return key(.tab, mods) }
+        27 do { return key(.escape, mods) }
+        127 do { return key(.backspace, mods) }
+        else {
+            ch := code + 32 if mods.ctrl and code >= 'A' and code <= 'Z' else code;
+            return key(.{ .char = ch }, mods);
+        }
+    }
+};
+
+// SGR mouse: ESC [ < button ; col ; row M (press) or m (release)
+mouse := proc(p: [4]u32, final: u8) -> ?Event {
+    b := p[0];
+    mods: Mods = .{ .shift = b & 4 != 0, .alt = b & 8 != 0, .ctrl = b & 16 != 0 };
+    col := u16.truncate(std.math.max(p[1], 1) - 1);
+    row := u16.truncate(std.math.max(p[2], 1) - 1);
+    button := u8.truncate(b & 3);
+    kind: MouseKind = .press;
+    if b & 64 != 0 {
+        kind = .scroll_up if b & 1 == 0 else .scroll_down;
+    } else if final == 'm' {
+        kind = .release;
+    } else if b & 32 != 0 {
+        kind = .move if button == 3 else .drag;
+    }
+    return .{ .mouse = .{ .kind = kind, .button = button, .col = col, .row = row, .mods = mods } };
+};

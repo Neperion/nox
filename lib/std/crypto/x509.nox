@@ -1,0 +1,613 @@
+// X.509 certificates (RFC 5280): parsing, signature checks, host names
+// and the path from a server's certificate to a trusted root.
+//
+//   cert := try x509.Certificate.parse(der_bytes);
+//   try x509.verify_chain(chain&, roots&, "example.com"&, now);
+//
+// A `Certificate` points into its DER bytes: keep them alive. Supported
+// keys: RSA (2048-4096 bits), ECDSA P-256/P-384, Ed25519. Name
+// constraints are checked for DNS names only; policies are ignored.
+
+export {
+    Certificate,
+    PublicKey,
+    SignatureAlgorithm,
+    CertificateError,
+    verify_chain,
+    verify_signature,
+    time_from_der,
+}
+
+std := import("../../std.nox");
+der := import("der.nox");
+rsa := import("rsa.nox");
+ecdsa := import("ecdsa.nox");
+ed25519 := import("ed25519.nox");
+sha512 := import("sha512.nox");
+hash := import("../hash.nox");
+net := import("../net.nox");
+
+Result := std.Result;
+
+CertificateError := union {
+    bad_encoding:,                    // not a certificate DER can describe
+    unsupported_algorithm:,           // a key or signature kind not handled here
+    bad_signature:,                   // not signed by the issuer's key
+    expired:,
+    not_yet_valid:,
+    unknown_issuer:,                  // no path to a trusted root
+    not_a_ca:,                        // an issuer that may not issue
+    wrong_host:,                      // not for the name connected to
+    path_too_long:,
+    unsupported_critical_extension:,
+    name_not_permitted:,              // outside an issuer's name constraints
+};
+
+CertificateError.describe := proc(self: Self) -> *str {
+    switch self {
+        .bad_encoding do { return "malformed certificate"& }
+        .unsupported_algorithm do { return "unsupported certificate algorithm"& }
+        .bad_signature do { return "bad certificate signature"& }
+        .expired do { return "certificate expired"& }
+        .not_yet_valid do { return "certificate not yet valid"& }
+        .unknown_issuer do { return "certificate issuer not trusted"& }
+        .not_a_ca do { return "certificate issuer is not a CA"& }
+        .wrong_host do { return "certificate is for another host"& }
+        .path_too_long do { return "certificate chain too long"& }
+        .unsupported_critical_extension do { return "unsupported critical certificate extension"& }
+        .name_not_permitted do { return "certificate name not permitted by its issuer"& }
+    }
+};
+
+PublicKey := union {
+    rsa: rsa.PublicKey,
+    ecdsa: struct { curve: ecdsa.Curve, point: *[]u8 },
+    ed25519: [32]u8,
+};
+
+SignatureAlgorithm := union {
+    rsa_pkcs1: rsa.Hash,
+    rsa_pss: rsa.Hash,
+    ecdsa: rsa.Hash,
+    ed25519:,
+    unsupported:,
+};
+
+Certificate := struct {
+    der: *[]u8,                 // the whole certificate
+    tbs: *[]u8,                 // the signed part
+    algorithm: SignatureAlgorithm,
+    signature: *[]u8,
+    serial: *[]u8,
+    issuer: *[]u8,              // the DER of the issuer's Name
+    subject: *[]u8,             // the DER of the subject's Name
+    not_before: i64,            // seconds since 1970 UTC
+    not_after: i64,
+    key: PublicKey,
+    is_ca: bool = false,
+    path_length: ?u32 = null,
+    may_sign_certificates: bool = true,   // keyUsage keyCertSign (or no keyUsage)
+    server_auth: bool = true,              // extKeyUsage allows TLS servers (or none given)
+    alt_names: ?*[]u8 = null,              // the contents of subjectAltName
+    name_constraints: ?*[]u8 = null,       // the contents of nameConstraints
+};
+
+// ------------------------------------------------------------ OIDs
+
+oid_rsa: [9]u8 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+oid_rsa_sha256: [9]u8 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+oid_rsa_sha384: [9]u8 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+oid_rsa_sha512: [9]u8 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+oid_rsa_pss: [9]u8 = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+oid_ec: [7]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+oid_p256: [8]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+oid_p384: [5]u8 = [0x2b, 0x81, 0x04, 0x00, 0x22];
+oid_ecdsa_sha256: [8]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+oid_ecdsa_sha384: [8]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+oid_ecdsa_sha512: [8]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
+oid_ed25519: [3]u8 = [0x2b, 0x65, 0x70];
+oid_sha256: [9]u8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+oid_sha384: [9]u8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+oid_sha512: [9]u8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+oid_alt_name: [3]u8 = [0x55, 0x1d, 0x11];
+oid_basic_constraints: [3]u8 = [0x55, 0x1d, 0x13];
+oid_key_usage: [3]u8 = [0x55, 0x1d, 0x0f];
+oid_ext_key_usage: [3]u8 = [0x55, 0x1d, 0x25];
+oid_name_constraints: [3]u8 = [0x55, 0x1d, 0x1e];
+oid_any_usage: [4]u8 = [0x55, 0x1d, 0x25, 0x00];
+oid_server_auth: [8]u8 = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+
+// ------------------------------------------------------------ parsing
+
+// `x` or a bad-encoding error.
+wrap := proc(T: type, x: Result(der.DerError, T)) -> Result(CertificateError, T) {
+    if x.err => _ {
+        return .bad_encoding;
+    }
+    return x.ok;
+};
+
+hash_of_oid := proc(oid: *[]u8) -> ?rsa.Hash {
+    if oid.eq(oid_sha256&[..]) {
+        return .sha256;
+    } else if oid.eq(oid_sha384&[..]) {
+        return .sha384;
+    } else if oid.eq(oid_sha512&[..]) {
+        return .sha512;
+    }
+    return null;
+};
+
+// An AlgorithmIdentifier of a signature.
+parse_algorithm := proc(e: der.Element) -> Result(CertificateError, SignatureAlgorithm) {
+    p := e.parser();
+    oid := (try wrap(der.Element, p mut&.expect(der.OID))).contents;
+    if oid.eq(oid_rsa_sha256&[..]) {
+        return .{ .rsa_pkcs1 = .sha256 };
+    } else if oid.eq(oid_rsa_sha384&[..]) {
+        return .{ .rsa_pkcs1 = .sha384 };
+    } else if oid.eq(oid_rsa_sha512&[..]) {
+        return .{ .rsa_pkcs1 = .sha512 };
+    } else if oid.eq(oid_ecdsa_sha256&[..]) {
+        return .{ .ecdsa = .sha256 };
+    } else if oid.eq(oid_ecdsa_sha384&[..]) {
+        return .{ .ecdsa = .sha384 };
+    } else if oid.eq(oid_ecdsa_sha512&[..]) {
+        return .{ .ecdsa = .sha512 };
+    } else if oid.eq(oid_ed25519&[..]) {
+        return .ed25519;
+    } else if oid.eq(oid_rsa_pss&[..]) {
+        // RSASSA-PSS-params: [0] hashAlgorithm (the rest must agree: MGF1
+        // with the same hash, salt as long as the digest)
+        params := try wrap(der.Element, p mut&.expect(der.SEQUENCE));
+        pp := params.parser();
+        h := try wrap(?der.Element, pp mut&.optional(der.context(0)));
+        if h? => he: {
+            hp := he.parser();
+            alg := try wrap(der.Element, hp mut&.expect(der.SEQUENCE));
+            ap := alg.parser();
+            hoid := try wrap(der.Element, ap mut&.expect(der.OID));
+            if hash_of_oid(hoid.contents)? => hh: {
+                return .{ .rsa_pss = hh };
+            }
+        }
+        return .unsupported;
+    }
+    return .unsupported;
+};
+
+// A SubjectPublicKeyInfo.
+parse_key := proc(e: der.Element) -> Result(CertificateError, PublicKey) {
+    p := e.parser();
+    alg := try wrap(der.Element, p mut&.expect(der.SEQUENCE));
+    bits := try wrap(*[]u8, (try wrap(der.Element, p mut&.expect(der.BIT_STRING))).bits());
+    ap := alg.parser();
+    oid := (try wrap(der.Element, ap mut&.expect(der.OID))).contents;
+    if oid.eq(oid_rsa&[..]) {
+        k := rsa.PublicKey.parse_der(bits);
+        if k.ok => key: {
+            return PublicKey{ .rsa = key };
+        }
+        return .unsupported_algorithm;
+    } else if oid.eq(oid_ec&[..]) {
+        curve := (try wrap(der.Element, ap mut&.expect(der.OID))).contents;
+        if curve.eq(oid_p256&[..]) {
+            return PublicKey{ .ecdsa = .{ .curve = .p256, .point = bits } };
+        } else if curve.eq(oid_p384&[..]) {
+            return PublicKey{ .ecdsa = .{ .curve = .p384, .point = bits } };
+        }
+        return .unsupported_algorithm;
+    } else if oid.eq(oid_ed25519&[..]) {
+        if bits.len != 32 {
+            return .bad_encoding;
+        }
+        k: [32]u8 = undefined;
+        for b: in bits, i: in 0.. {
+            k[i] = b*;
+        }
+        return PublicKey{ .ed25519 = k };
+    }
+    return .unsupported_algorithm;
+};
+
+digits := proc(t: *[]u8, at: usize, n: usize) -> ?i64 {
+    v: i64 = 0;
+    for i: in at..at + n {
+        c := t[i]*;
+        if c < '0' or c > '9' {
+            return null;
+        }
+        v = v * 10 + i64.from(c - '0');
+    }
+    return v;
+};
+
+// Days from 1970-01-01 to a date (proleptic Gregorian; Howard Hinnant's
+// days_from_civil).
+days_from_civil := proc(year: i64, month: i64, day: i64) -> i64 {
+    y := year - 1 if month <= 2 else year;
+    era := (y if y >= 0 else y - 399) / 400;
+    yoe := y - era * 400;
+    mp := month + 9 if month <= 2 else month - 3;
+    doy := (153 * mp + 2) / 5 + day - 1;
+    doe := yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+};
+
+// A UTCTime or GeneralizedTime (as certificates write them: seconds,
+// `Z`) as seconds since 1970.
+time_from_der := proc(e: der.Element) -> ?i64 {
+    t := e.contents;
+    year: i64 = 0;
+    at: usize = 0;
+    if e.tag == der.UTC_TIME and t.len == 13 {
+        yy := digits(t, 0, 2)?;
+        year = yy + 2000 if yy < 50 else yy + 1900;
+        at = 2;
+    } else if e.tag == der.GENERALIZED_TIME and t.len == 15 {
+        year = digits(t, 0, 4)?;
+        at = 4;
+    } else {
+        return null;
+    }
+    if t[t.len - 1]* != 'Z' {
+        return null;
+    }
+    month := digits(t, at, 2)?;
+    day := digits(t, at + 2, 2)?;
+    hour := digits(t, at + 4, 2)?;
+    minute := digits(t, at + 6, 2)?;
+    second := digits(t, at + 8, 2)?;
+    if month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60 {
+        return null;
+    }
+    return ((days_from_civil(year, month, day) * 24 + hour) * 60 + minute) * 60 + second;
+};
+
+Certificate.parse := proc(bytes: *[]u8) -> Result(CertificateError, Self) {
+    top := der.Parser.new(bytes);
+    cert := try wrap(der.Element, top mut&.expect(der.SEQUENCE));
+    if top&.finish() == .err {
+        return .bad_encoding;
+    }
+    cp := cert.parser();
+    tbs := try wrap(der.Element, cp mut&.expect(der.SEQUENCE));
+    outer_alg := try wrap(der.Element, cp mut&.expect(der.SEQUENCE));
+    sig := try wrap(*[]u8, (try wrap(der.Element, cp mut&.expect(der.BIT_STRING))).bits());
+    tp := tbs.parser();
+    _ = try wrap(?der.Element, tp mut&.optional(der.context(0)));     // version
+    serial := try wrap(der.Element, tp mut&.expect(der.INTEGER));
+    inner_alg := try wrap(der.Element, tp mut&.expect(der.SEQUENCE));
+    if !inner_alg.all.eq(outer_alg.all) {
+        return .bad_encoding;
+    }
+    issuer := try wrap(der.Element, tp mut&.expect(der.SEQUENCE));
+    validity := try wrap(der.Element, tp mut&.expect(der.SEQUENCE));
+    subject := try wrap(der.Element, tp mut&.expect(der.SEQUENCE));
+    spki := try wrap(der.Element, tp mut&.expect(der.SEQUENCE));
+    vp := validity.parser();
+    nb := try wrap(der.Element, vp mut&.next());
+    na := try wrap(der.Element, vp mut&.next());
+    out := Self{
+        .der = cert.all,
+        .tbs = tbs.all,
+        .algorithm = try parse_algorithm(outer_alg),
+        .signature = sig,
+        .serial = serial.contents,
+        .issuer = issuer.all,
+        .subject = subject.all,
+        .not_before = time_from_der(nb)? orelse return .bad_encoding,
+        .not_after = time_from_der(na)? orelse return .bad_encoding,
+        .key = try parse_key(spki),
+    };
+    // issuerUniqueID [1], subjectUniqueID [2]: skipped
+    _ = try wrap(?der.Element, tp mut&.optional(der.context_primitive(1)));
+    _ = try wrap(?der.Element, tp mut&.optional(der.context_primitive(2)));
+    if (try wrap(?der.Element, tp mut&.optional(der.context(3))))? => exts: {
+        ep := exts.parser();
+        list := try wrap(der.Element, ep mut&.expect(der.SEQUENCE));
+        lp := list.parser();
+        while !lp&.at_end() {
+            ext := try wrap(der.Element, lp mut&.expect(der.SEQUENCE));
+            xp := ext.parser();
+            oid := (try wrap(der.Element, xp mut&.expect(der.OID))).contents;
+            critical := false;
+            if (try wrap(?der.Element, xp mut&.optional(der.BOOLEAN)))? => b: {
+                critical = b.contents.len == 1 and b.contents[0]* != 0;
+            }
+            value := (try wrap(der.Element, xp mut&.expect(der.OCTET_STRING))).contents;
+            try out mut&.extension(oid, critical, value);
+        }
+    }
+    return out;
+};
+
+Certificate.extension := proc(this: *mut Self, oid: *[]u8, critical: bool, value: *[]u8) -> Result(CertificateError) {
+    p := der.Parser.new(value);
+    if oid.eq(oid_alt_name&[..]) {
+        names := try wrap(der.Element, p mut&.expect(der.SEQUENCE));
+        this*.alt_names = names.contents;
+    } else if oid.eq(oid_basic_constraints&[..]) {
+        bc := try wrap(der.Element, p mut&.expect(der.SEQUENCE));
+        bp := bc.parser();
+        if (try wrap(?der.Element, bp mut&.optional(der.BOOLEAN)))? => b: {
+            this*.is_ca = b.contents.len == 1 and b.contents[0]* != 0;
+        }
+        if (try wrap(?der.Element, bp mut&.optional(der.INTEGER)))? => n: {
+            this*.path_length = try wrap(u32, n.small());
+        }
+    } else if oid.eq(oid_key_usage&[..]) {
+        ku := try wrap(der.Element, p mut&.expect(der.BIT_STRING));
+        c := ku.contents;
+        // keyCertSign is bit 5 (counting from the first byte's high bit)
+        this*.may_sign_certificates = c.len >= 2 and c[1]* & 0x04 != 0;
+    } else if oid.eq(oid_ext_key_usage&[..]) {
+        eku := try wrap(der.Element, p mut&.expect(der.SEQUENCE));
+        ep := eku.parser();
+        ok := false;
+        while !ep&.at_end() {
+            u := (try wrap(der.Element, ep mut&.expect(der.OID))).contents;
+            if u.eq(oid_server_auth&[..]) or u.eq(oid_any_usage&[..]) {
+                ok = true;
+            }
+        }
+        this*.server_auth = ok;
+    } else if oid.eq(oid_name_constraints&[..]) {
+        nc := try wrap(der.Element, p mut&.expect(der.SEQUENCE));
+        this*.name_constraints = nc.contents;
+    } else if critical {
+        return .unsupported_critical_extension;
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ signatures
+
+// Checks that `signature` over `message` was made by `key` with `algorithm`.
+verify_signature := proc(algorithm: SignatureAlgorithm, message: *[]u8, signature: *[]u8, key: PublicKey) -> Result(CertificateError) {
+    switch algorithm {
+        .rsa_pkcs1 => h: do {
+            if key.rsa => k: {
+                if rsa.verify_pkcs1(h, signature, message, k) == .ok { return .ok }
+                return .bad_signature;
+            }
+        }
+        .rsa_pss => h: do {
+            if key.rsa => k: {
+                if rsa.verify_pss(h, signature, message, k) == .ok { return .ok }
+                return .bad_signature;
+            }
+        }
+        .ecdsa => h: do {
+            if key.ecdsa => k: {
+                d: [64]u8 = undefined;
+                n: usize = 0;
+                switch h {
+                    .sha256 do {
+                        x := hash.sha256(message);
+                        d[0..32] = x;
+                        n = 32;
+                    }
+                    .sha384 do {
+                        x := sha512.hash384(message);
+                        d[0..48] = x;
+                        n = 48;
+                    }
+                    .sha512 do {
+                        d = sha512.hash(message);
+                        n = 64;
+                    }
+                }
+                if ecdsa.verify(k.curve, k.point, d&[0..n], signature) == .ok { return .ok }
+                return .bad_signature;
+            }
+        }
+        .ed25519 do {
+            if key.ed25519 => k: {
+                if signature.len != 64 { return .bad_signature }
+                s: [64]u8 = undefined;
+                for b: in signature, i: in 0.. { s[i] = b* }
+                if ed25519.verify(s, message, k) == .ok { return .ok }
+                return .bad_signature;
+            }
+        }
+        .unsupported do { }
+    }
+    return .unsupported_algorithm;
+};
+
+// Checks that this certificate was signed with `issuer`'s key.
+Certificate.signed_by := proc(self: *Self, issuer: *Self) -> Result(CertificateError) {
+    return verify_signature(self*.algorithm, self*.tbs, self*.signature, issuer*.key);
+};
+
+// ------------------------------------------------------------ host names
+
+lower := proc(c: u8) -> u8 {
+    return c + 32 if c >= 'A' and c <= 'Z' else c;
+};
+
+equal_ignoring_case := proc(a: *[]u8, b: *[]u8) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    for x: in a, y: in b {
+        if lower(x*) != lower(y*) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Whether a DNS name of a certificate (maybe `*.example.com`) covers `host`.
+dns_matches := proc(pattern: *[]u8, host: *[]u8) -> bool {
+    h := host;
+    if h.len > 0 and h[h.len - 1]* == '.' {
+        h = h[0..h.len - 1];
+    }
+    if pattern.len >= 3 and pattern[0]* == '*' and pattern[1]* == '.' {
+        // one whole leftmost label, never the bare domain
+        dot := h.index_of_scalar('.')? orelse return false;
+        if dot == 0 {
+            return false;
+        }
+        return equal_ignoring_case(pattern[1..], h[dot..]);
+    }
+    return equal_ignoring_case(pattern, h);
+};
+
+// Whether the certificate is for `host` (a DNS name or an IP address),
+// from its subjectAltName (the common name isn't used, as in browsers).
+Certificate.matches_host := proc(self: *Self, host: *str) -> bool {
+    names := self*.alt_names? orelse return false;
+    ip := net.Address.parse(host, 0);
+    p := der.Parser.new(names);
+    while !p&.at_end() {
+        e := p mut&.next().ok orelse return false;
+        if e.tag == der.context_primitive(2) and ip == null {
+            if dns_matches(e.contents, host) {
+                return true;
+            }
+        } else if e.tag == der.context_primitive(7) {
+            if ip? => a: {
+                n: usize = 16 if a.ipv6 else 4;
+                if e.contents.len == n and e.contents.eq(a.bytes&[0..n]) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+};
+
+// Whether a DNS name is inside a name-constraint subtree (`example.com`
+// covers itself and its subdomains, `.example.com` only subdomains).
+in_subtree := proc(name: *[]u8, base: *[]u8) -> bool {
+    if base.len == 0 {
+        return true;
+    }
+    if name.len < base.len {
+        return false;
+    }
+    tail := name[name.len - base.len..];
+    if !equal_ignoring_case(tail, base) {
+        return false;
+    }
+    return base[0]* == '.' or name.len == base.len or name[name.len - base.len - 1]* == '.';
+};
+
+// Whether the subtrees `[n]` of a NameConstraints hold a DNS name that
+// covers `name`; null when they hold no DNS name at all.
+subtrees_cover := proc(constraints: *[]u8, which: u8, name: *[]u8) -> ?bool {
+    p := der.Parser.new(constraints);
+    while !p&.at_end() {
+        e := p mut&.next().ok orelse return false;
+        if e.tag == der.context(which) {
+            any := false;
+            sp := e.parser();
+            while !sp&.at_end() {
+                subtree := sp mut&.expect(der.SEQUENCE).ok orelse return false;
+                bp := subtree.parser();
+                b := bp mut&.next().ok orelse return false;
+                if b.tag == der.context_primitive(2) {
+                    any = true;
+                    if in_subtree(name, b.contents) {
+                        return true;
+                    }
+                }
+            }
+            return false if any else null;
+        }
+    }
+    return null;
+};
+
+// Whether the leaf's DNS names are allowed by an issuer's constraints:
+// none in an excluded subtree ([1]), and each in a permitted one ([0])
+// when the permitted subtrees name DNS names at all.
+names_permitted := proc(leaf: *Certificate, constraints: *[]u8) -> bool {
+    names := leaf*.alt_names? orelse return true;
+    p := der.Parser.new(names);
+    while !p&.at_end() {
+        e := p mut&.next().ok orelse return false;
+        if e.tag != der.context_primitive(2) {
+            continue;
+        }
+        if subtrees_cover(constraints, 1, e.contents) == true {
+            return false;
+        }
+        if subtrees_cover(constraints, 0, e.contents) == false {
+            return false;
+        }
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ chains
+
+valid_at := proc(c: *Certificate, now: i64) -> Result(CertificateError) {
+    if now < c*.not_before {
+        return .not_yet_valid;
+    }
+    if now > c*.not_after {
+        return .expired;
+    }
+    return .ok;
+};
+
+// Checks the certificates a server sent (its own first, then the ones
+// that sign it) against trusted `roots`, for `host` at time `now`
+// (seconds since 1970). The roots' own validity and signatures aren't
+// checked: being in the store is what makes them trusted.
+verify_chain := proc(chain: *[]Certificate, roots: *[]Certificate, host: *str, now: i64) -> Result(CertificateError) {
+    if chain.len == 0 {
+        return .unknown_issuer;
+    }
+    leaf := chain[0];
+    if !leaf.matches_host(host) {
+        return .wrong_host;
+    }
+    if !leaf*.server_auth {
+        return .wrong_host;
+    }
+    try valid_at(leaf, now);
+    current := leaf;
+    for depth: in 0..10 {
+        // a trusted root that signed it ends the path
+        for root: in roots {
+            if root*.subject.eq(current*.issuer) {
+                if current.signed_by(root) == .ok {
+                    if root*.name_constraints? => nc: {
+                        if !names_permitted(leaf, nc) { return .name_not_permitted }
+                    }
+                    return .ok;
+                }
+            }
+        }
+        // else one of the certificates sent
+        next: ?*Certificate = null;
+        for c: in chain[1..] {
+            if c != current and c*.subject.eq(current*.issuer) and current.signed_by(c) == .ok {
+                next = c;
+                break;
+            }
+        }
+        issuer := next? orelse return .unknown_issuer;
+        if !issuer*.is_ca or !issuer*.may_sign_certificates {
+            return .not_a_ca;
+        }
+        if issuer*.path_length? => n: {
+            if usize.from(n) < depth {
+                return .path_too_long;
+            }
+        }
+        if issuer*.name_constraints? => nc: {
+            if !names_permitted(leaf, nc) {
+                return .name_not_permitted;
+            }
+        }
+        try valid_at(issuer, now);
+        current = issuer;
+    }
+    return .path_too_long;
+};

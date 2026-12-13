@@ -1,0 +1,3178 @@
+// Top-level declarations of the compiler written in Nox: finding names
+// (through scopes, `using` and module exports) and evaluating the
+// declarations they name, on first use (stage 0: `lookup`, `ns_lookup`,
+// `resolve_sym` in bootstrap/noxc/codegen/compiler.py, and the type expressions of
+// bootstrap/noxc/codegen/expr.py).
+//
+// This is the part of compile-time evaluation that needs no procedure to
+// run: imports, namespaces, `using`, and type expressions (`*T`, `[N]T`,
+// `?T`, tuples, procedure types, structs and unions, whose fields and
+// variants are evaluated when the type is first looked into), and the
+// guards of generic code (`require(T.is.integer())`, with the reasons a
+// guard fails). Everything that runs (arithmetic, calls, the bodies of
+// type functions like `List(T)`) goes through `runner`: the checker
+// (compiler/check.nox) types it and the one compile-time interpreter
+// (compiler/ctrun.nox) runs it. Both use `Value` for what they compute.
+//
+//   d := Decls{ .program = program mut& };
+//   v := try d mut&.resolve(sym);           // a Value, or an error
+std := import("std.nox");
+builtin := import("builtin");
+ctfloat := import("ctfloat.nox");
+using std.prelude;
+A := import("ast.nox");
+lexer := import("lexer.nox");
+types := import("types.nox");
+modules := import("modules.nox");
+typed := import("typed.nox");
+G := import("grammar.nox");
+BigInt := std.math.big.BigInt;
+
+export { Decls, Placed, placed, without_of, sentinel_value, Runner, ByteRef, State, is_guard, TypedInt, Value, Reflected, DeclList, DeclRef, Arith, Namespace, ProcDef, EvalError, Diagnostic, Problem, Found, LiteralTypes, scope_module, same_values, type_kind, is_predicate, is_name, is_proc_type, fail, gap, elsewhere, type_member_named, value_member_named, builtin_member, clashes, raise_note, call_type_text }
+
+Node := A.Node;
+Pos := A.Pos;
+Type := types.Type;
+Scope := modules.Scope;
+Sym := modules.Sym;
+Generic := modules.Generic;
+Module := modules.Module;
+
+// `namespace { ... }`: declarations in a scope of their own.
+Namespace := struct { scope: *mut Scope, name: *str };
+
+// A compile-time value of a declaration.
+Value := union {
+    type_value: Type,
+    module: *mut Module,
+    namespace: *mut Namespace,
+    c_module:,               // `import("c")`
+    int: BigInt,             // an integer literal (`int`)
+    float: ctfloat.Float,    // a float known at compile time (exact: `compl f128`)
+    typed_int: TypedInt,     // an integer of a type (what `square(7)` gave)
+    str: *[]u8,              // a string known at compile time (a `str` argument)
+    @"null":,                // `null`
+    @"proc": *mut ProcDef,   // a procedure (its body is checked on its own)
+    intrinsic: *mut Sym,     // a procedure the compiler provides (`builtin.trap`)
+    fields: Type,            // `T.fields`: the list of a struct's fields
+    @"variants": Type,       // `T.variants`: the list of a union's variants
+    field: Reflected,        // an item of `T.fields`
+    variant: Reflected,      // an item of `T.variants`
+    @"decls": *DeclList,     // `T.decls`: the names of what is declared on a type
+    decl: DeclRef,           // an item of `T.decls`
+    arith: Arith,            // `i32.wrapping` (op null), `i32.wrapping.add`
+    bool: bool,              // `windows := builtin.target.os == .windows`
+    enum_lit: *str,          // `.windows`
+    @"tag": Tag,             // `builtin.target.os`: a variant without payload
+    extern_proc: *mut Sym,   // `extern exit: proc(status: c.int);`
+    // what the compile-time interpreter (ctrun.nox) also holds: memory as
+    // in Zig, every item a cell that pointers can point at
+    void:,
+    byte: ByteRef,           // `text[i]`: a `*u8` into the bytes of a string
+    aggregate: *mut []Value, // a struct, tuple or array: its items in order
+    ref: *mut Value,         // a pointer to a value
+    slice: *mut []Value,     // a slice of values (`*[]T`)
+    // a pointer to a global that exists only when the program runs
+    // (`buffer mut&`): an address C sets, which nothing reads through here
+    global_ref: GlobalRef,
+    // a pointer made from a number (`([*mut]T).from(T.align)[0..0]`, an
+    // empty slice that isn't null; `len`: as a slice)
+    raw_ptr: RawPtr,
+};
+
+RawPtr := struct { at: u64, len: ?u64 = null };
+
+// `len`: a slice of the global's array (`*mut []u8` of a `[4096]u8`).
+GlobalRef := struct { global: *typed.Global, len: ?u64 = null };
+
+ByteRef := struct { data: *[]u8, index: usize };
+
+TypedInt := struct { type_of: Type, value: BigInt };
+
+// A union value: its variant, and the cell of its payload (null: none).
+Tag := struct { type_of: Type, name: *str, payload: ?*mut Value = null };
+
+// An arithmetic mode of an integer type (`wrapping`, `saturating`,
+// `checked`), or one of its operations.
+Arith := struct { type_of: Type, mode: *str, op: ?*str };
+
+// `T.decls`: the names declared on `owner` as seen from `scope`.
+DeclList := struct { owner: Type, names: *[]*str, scope: *mut Scope };
+DeclRef := struct { list: *DeclList, index: usize };
+
+// The field or variant `index` of `owner`.
+Reflected := struct { owner: Type, index: usize };
+
+// A procedure literal with a body, where it was written.
+ProcDef := struct {
+    lit: *A.ProcLit,
+    scope: *mut Scope,
+    name: *str,
+    pos: Pos,
+    typed: ?Type = null,     // its declared type, for a literal that leaves types out (`F: proc(i32) -> i32 = proc(x:) -> ...`)
+};
+
+// A procedure whose stack `builtin.stack_need` asks for at compile time,
+// and where it is declared ("path:line:col"), the key of its answer.
+StackAsk := struct { def: *mut ProcDef, key: *str, ptr: Type };   // ptr: the type of `f&`
+
+// A call of a type function (`List(i32)`) and the type it made: the same
+// call gives the same type.
+Instance := struct { args: *[]Value, value: Value };
+
+// ------------------------------------------------------------ errors
+
+Problem := union {
+    undeclared: *str,
+    rebinds_builtin: *str,
+    variant_through_type: Attached,
+    depends_on_itself: *str,
+    not_declared_in: NotIn,
+    not_exported_by: NotIn,
+    expected_type:,
+    array_length:,
+    duplicate_field: *str,
+    duplicate_variant: *str,
+    untyped_param:,
+    noalias_in_proc_type:,
+    self_outside:,
+    attached_twice: Attached,
+    cannot_attach: *str,
+    text: *str,              // the checker's errors, already worded
+};
+
+Attached := struct { owner: Type, name: *str };
+
+NotIn := struct { name: *str, module: *str };
+
+Diagnostic := struct { problem: Problem, pos: Pos, notes: ?*[]*str = null, file: ?*str = null };
+
+EvalError := union {
+    alloc: AllocError,
+    load: modules.LoadError,
+    failed: Diagnostic,
+    elsewhere: Pos,          // not evaluated here: the checker does it (a run-time value, a call, ...)
+    unsupported: Pos,        // not handled by the compiler yet
+    cascade: Pos,            // follows from an error already kept (`nox check`): never shown
+};
+
+// Something the compiler doesn't handle yet. With NOX_GAPS set in the
+// environment, where in the compiler it was found goes to stderr.
+gap := proc(pos: Pos, where: *str = builtin.caller_location()&) -> EvalError {
+    if std.os.getenv("NOX_GAPS"&)? => _ {
+        eprintln(f"gap {pos.line}:{pos.col} at {where}");
+    }
+    return EvalError{ .unsupported = pos };
+};
+
+// What isn't done here, but by the caller another way: a value these
+// declarations don't evaluate (a global, a call, a union value, a member
+// that isn't a type's) is the checker's; code the compile-time
+// interpreter doesn't run runs at run time; a failed guard's error is
+// given at the type function's call. Unhandled, it stays an error
+// ("not supported yet").
+elsewhere := proc(pos: Pos) -> EvalError {
+    return EvalError{ .elsewhere = pos };
+};
+
+Diagnostic.message := proc(self: *Self) -> Format {
+    return Format.from(self, write_message&);
+};
+
+write_message := proc(d: *Diagnostic, out: *mut Formatter) {
+    switch d*.problem {
+        .undeclared => name: do {
+            if lexer.reserved_kind(name).eq("reserved for integer types"&) {
+                out.print(f"'{name}' is not an integer type: they go from `i1`/`u1` to `i{G.ODD_INT_MAX_BITS}`/`u{G.ODD_INT_MAX_BITS}`");
+            } else {
+                out.print(f"use of undeclared identifier '{name}'");
+            }
+        }
+        .variant_through_type => v: do {
+            n := v.name;
+            t := v.owner;
+            if !lexer.plain_identifier(n) {
+                out.print(f"'{t.name()}.@\"{n}\"': a variant is written `.@\"{n}\"` where the union is known (`x: {t.name()} = .@\"{n}\"`, `u == .@\"{n}\"`), else `{t.name()}\{ .@\"{n}\" }`");
+            } else {
+                out.print(f"'{t.name()}.{n}': a variant is written `.{n}` where the union is known (`x: {t.name()} = .{n}`, `u == .{n}`), else `{t.name()}\{ .{n} }`");
+            }
+        }
+        .rebinds_builtin => name: do { out.print(f"'{name}' can only name the builtin type, extended elsewhere: `{name} := import(\"m\").{name}`") }
+        .depends_on_itself => name: do { out.print(f"'{name}' depends on itself") }
+        .not_declared_in => n: do { out.print(f"'{n.name}' is not declared in module '{n.module}'") }
+        .not_exported_by => n: do { out.print(f"'{n.name}' is not exported by module '{n.module}'") }
+        .expected_type do { out.print("expected a type") }
+        .array_length do { out.print("array length must be a non-negative compile-time integer") }
+        .duplicate_field => name: do { out.print(f"duplicate field '{name}'") }
+        .duplicate_variant => name: do { out.print(f"duplicate variant '{name}'") }
+        .untyped_param do { out.print("procedure types need parameter types") }
+        .noalias_in_proc_type do { out.print("`noalias` belongs on a procedure, not in a procedure type") }
+        .self_outside do { out.print("'Self' can only be used in methods and type definitions") }
+        .attached_twice => x: do { out.print(f"'{x.name}' is already declared on '{x.owner.name()}'") }
+        .cannot_attach => name: do { out.print(f"cannot attach '{name}' to a value of this kind") }
+        .text => text: do { out.write(text) }
+    }
+};
+
+// The note for a problem found here, when it has one.
+Diagnostic.note := proc(self: *Self) -> ?*str {
+    switch self*.problem {
+        .not_exported_by do { return "a file shares only what its `export \{ ... }` lists"& }
+        .noalias_in_proc_type do { return "it isn't part of the type: a procedure with `noalias` parameters converts to the type without it"& }
+        else { return null }
+    }
+};
+
+fail := proc(problem: Problem, pos: Pos) -> EvalError {
+    return .{ .failed = .{ .problem = problem, .pos = pos } };
+};
+
+// What a type binds before anything is declared on it (`T.size`, `i32.min`,
+// `U.variants`), and what its values bind (`s.len`, `o.has`): the lists of
+// grammar/types.json, by kind. A declaration of the same name is an
+// error unless it is quoted (`S.@"size" := ...`): a quoted name is never
+// a builtin one.
+member_kind := proc(t: Type) -> *str {
+    k := type_kind(t);
+    return "pointer"& if k.eq("many_pointer"&) else k;
+};
+
+listed := proc(table: *[]G.KindMembers, kind: *str, name: *str) -> bool {
+    for km: in table {
+        if km*.kind.eq(kind) {
+            for n: in km*.names {
+                if n*.eq(name) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+};
+
+type_member_named := proc(t: Type, name: *str) -> bool {
+    return listed(G.TYPE_MEMBERS&, "every"&, name) or listed(G.TYPE_MEMBERS&, member_kind(t), name);
+};
+
+value_member_named := proc(t: Type, name: *str) -> bool {
+    if t*.kind.@"union" => u: and u*.raw {
+        return false;                // a C union: no tag
+    }
+    return listed(G.VALUE_MEMBERS&, member_kind(t), name);
+};
+
+// Whether `name` on `t` clashes with a builtin member for declaration `d`:
+// a type member doesn't for a method (above), a value member always does.
+clashes := proc(t: Type, name: *str, d: *A.Decl) -> bool {
+    if value_member_named(t, name) {
+        return true;
+    }
+    return type_member_named(t, name) and !modules.is_method_decl(d);
+};
+
+// `S.size := ...`: declared again (stage 0's builtin_member_error).
+// `every`: on the bare parameter of a `with` block (`T.size := ...`),
+// declared for every type. `pos` is the dot's: the error is at the name.
+builtin_member := proc(a: Allocator, t: Type, name: *str, pos: Pos, every: bool = false, owner_name: ?*str = null) -> Result(AllocError, EvalError) {
+    written: *str = "T"&;
+    if !every {
+        written = owner_name? orelse try t.name().allocate(a);
+    }
+    owner := "every type"& if every else try f"'{written}'".allocate(a);
+    if !std.ascii.is_ident_start(written[0]*) or written.starts_with("proc("&) {
+        written = try f"({written})".allocate(a);             // `(*[]u8).len`
+    }
+    base := written if type_member_named(t, name) else "x"&;
+    message := try f"'{name}' is already declared on {owner} (`{base}.{name}`)".allocate(a);
+    notes := try a.alloc(*str, 1);
+    notes[0]* = try f"quote the name to declare your own: `{written}.@\"{name}\" := ...`, reached as `{base}.@\"{name}\"`".allocate(a);
+    if type_member_named(t, name) {
+        // `S.size := proc(this: *Self)`: a method may take the name
+        notes[0]* = try f"{notes[0]*} (a method, first parameter `Self` or `*Self`, needs no quotes)".allocate(a);
+    }
+    return EvalError{ .failed = .{ .problem = .{ .text = message }, .pos = Pos{ .line = pos.line, .col = pos.col + 1 }, .notes = notes } };
+};
+
+// ------------------------------------------------------------ state
+
+// Where a top-level symbol stands.
+State := union { resolving:, done: Value, poisoned: };   // poisoned: a local whose declaration failed (`nox check`)
+
+// A struct or union type made by a `struct { }` or `union { }`
+// expression, whose members are evaluated when first needed.
+Members := union { @"struct": *A.StructType, @"union": *A.UnionType };
+LazyType := struct { members: Members, scope: *mut Scope, state: u8 = 0 };   // 0 waiting, 1 resolving, 2 done
+
+// What a name finds: a declaration, or a value of the universe.
+Found := union { sym: *mut Sym, value: Value };
+
+Decls := struct {
+    program: *mut modules.Program,
+    states: std.HashMap(*mut Sym, State) = .{ },
+    lazy: std.HashMap(Type, *mut LazyType) = .{ },
+    usings: std.HashMap(*modules.UsingItem, ?Value) = .{ },    // null: being evaluated
+    attached: std.HashMap(Type, *mut Table) = .{ },            // declarations attached to types (not builtin ones)
+    pending_done: usize = 0,                                    // `program.pending` items placed so far
+    labels: std.HashMap(*ProcDef, *str) = .{ },                 // instances of `with` block procedures: `copy[u8]`
+    instances: std.HashMap(*ProcDef, *mut List(Instance)) = .{ },  // what type functions made
+    // the type function or generic declaration a struct or union type came
+    // from (its address, as an id)
+    origins: std.HashMap(Type, usize) = .{ },
+    generics: std.HashMap(*A.Decl, *mut List(Instance)) = .{ },    // what `with` blocks' declarations gave
+    // `builtin.stack_need(f&)` of procedures named in the code, asked at
+    // compile time while the answers aren't known (Program.stack_known)
+    stack_asked: List(StackAsk) = .{ },
+    forward: std.HashSet(Type) = .{ },                          // `R: type;` in a body, not yet assigned
+    completed: std.HashSet(Type) = .{ },                        // types Decls.complete finished, and all they reach
+    unplaced: std.HashSet(*str) = .{ },                         // names of `X.name :=` whose `X` isn't evaluated here
+    runner: ?Runner = null,                                     // runs calls while compiling (the checker)
+    guard: ?Guard = null,                                       // the guard that failed last
+    trail: ?*mut List(Reason) = null,                           // where the reasons of false calls go
+    // the types integer and float literals among a call's arguments take
+    // when nothing else binds their parameter (`BigInt.from(a, 1)`: `i32`),
+    // for the argument types `of`
+    literal_types: ?LiteralTypes = null,
+    // guards that aren't `require(...)` (`T.supports(.neg);`): their value
+    // is discarded, a warning
+    discarded: List(Discarded) = .{ },
+};
+
+LiteralTypes := struct { of: *[]?Type, types: *[]?Type };
+
+Discarded := struct { node: Node, module: *Module, type_name: *str };
+
+Failed := struct { g: *modules.Generic, args: *[]Value, guard: Guard };
+
+// A guard that failed: why, and the `require(...)` call.
+Guard := struct { why: *str, at: Pos, start: Pos, path: *str, notes: *[]*str = []& };   // at: its `(`, start: its first token
+
+// Why a predicate is false (stage 0's trail): the call that was false and
+// the reasons inside it, or a fact (`Circle.area` is ...) when `children`
+// is null.
+Reason := struct { text: *str, children: ?*List(Reason) };
+
+// What runs an ordinary procedure while compiling (`SQUARE_7 :=
+// square(7)`): the checker, which types the call, with the interpreter.
+// `env` is the checker's address (decls.nox can't import check.nox).
+Runner := struct {
+    env: usize,
+    run: *proc(env: usize, def: *mut ProcDef, c: *A.Call, scope: *mut Scope, pos: Pos) -> Result(EvalError, Value),
+    // the body of a type function (`List(T)`), its parameters bound in
+    // the scope of `def`
+    body: *proc(env: usize, def: *mut ProcDef) -> Result(EvalError, Value),
+    // an expression of `scope` (`N + 1`)
+    eval: *proc(env: usize, n: Node, scope: *mut Scope) -> Result(EvalError, Value),
+};
+
+Table := std.HashMap(*str, *mut Sym);
+
+Decls.alloc := proc(this: *Self) -> Allocator {
+    return this*.program*.a;
+};
+
+Decls.types := proc(this: *Self) -> *mut types.Types {
+    return this*.program*.types;
+};
+
+// ------------------------------------------------------------ names
+
+// Finds a name through the scope chain, its `using` namespaces and the
+// universe (the builtin types).
+Decls.lookup := proc(this: *mut Self, name: *str, scope: *mut Scope, pos: Pos) -> Result(EvalError, Found) {
+    s: ?*mut Scope = scope;
+    while s? => sc: {
+        if sc*.syms&.get(name)? => sym: {
+            return Found{ .sym = sym };
+        }
+        for u: in sc*.usings.elems {
+            if (try this.using_target(u))? => ns: {
+                if (try this.ns_lookup(ns, name))? => sym: {
+                    return Found{ .sym = sym };
+                }
+            }
+        }
+        s = sc*.parent;
+    }
+    if (try this.types().builtin(name))? => t: {
+        return Found{ .value = .{ .type_value = t } };
+    }
+    if name.eq("import"&) {
+        // `load := import;`: lib/builtin.nox's
+        m := try this*.program.builtin_module();
+        if m*.scope*.syms&.get(name)? => sym: {
+            return Found{ .sym = sym };
+        }
+        return elsewhere(pos);
+    }
+    return fail(.{ .undeclared = name }, pos);
+};
+
+// The namespace of a `using`, evaluated once. While it is being evaluated
+// the `using` is skipped, so lookups fall through to outer scopes.
+Decls.using_target := proc(this: *mut Self, u: *modules.UsingItem) -> Result(EvalError, ?Value) {
+    if this*.usings&.get(u)? => known: {
+        return known;
+    }
+    try this*.usings mut&.put(this.alloc(), u, null);
+    switch this.eval_value(u*.value, u*.scope) {
+        .ok => v: do {
+            found: ?Value = v;
+            try this*.usings mut&.put(this.alloc(), u, found);
+            return found;
+        }
+        .err => e: do {
+            _ = this*.usings mut&.remove(u);
+            if e.failed => d: {
+                if d.problem.depends_on_itself => _ {
+                    return null;
+                }
+            }
+            return e;
+        }
+    }
+};
+
+// The name `m.name` looks up in a module or namespace: `m.@"i32"` is
+// m's own `@"i32"` (see lexer.reserved_name), not its extended `i32`.
+Decls.member_key := proc(this: *mut Self, name: *str, quoted: bool) -> Result(AllocError, *str) {
+    if quoted and lexer.reserved_name(name) {
+        return try f"@\"{name}\"".allocate(this.alloc());
+    }
+    return name;
+};
+
+// A name of a module (only what it exports) or namespace.
+Decls.ns_lookup := proc(this: *mut Self, ns: Value, name: *str) -> Result(EvalError, ?*mut Sym) {
+    switch ns {
+        .module => m: do {
+            exports := m*.scope*.exports? orelse return null;
+            if !exports.contains(name) {
+                return null;
+            }
+            return m*.scope*.syms&.get(name);
+        }
+        .namespace => n: do {
+            try this.resolve_pending();          // (`Temperature.to_kelvin := ...`)
+            if n*.scope*.syms&.get(name)? => sym: {
+                return sym;
+            }
+            for u: in n*.scope*.usings.elems {
+                if (try this.using_target(u))? => inner: {
+                    if (try this.ns_lookup(inner, name))? => sym: {
+                        return sym;
+                    }
+                }
+            }
+            return null;
+        }
+        else { return null }
+    }
+};
+
+// ------------------------------------------------------------ declarations
+
+// The value of a top-level symbol, evaluated on first use.
+Decls.resolve := proc(this: *mut Self, sym: *mut Sym) -> Result(EvalError, Value) {
+    if this*.states&.get(sym)? => state: {
+        switch state {
+            .resolving do { return fail(.{ .depends_on_itself = sym*.name }, sym*.pos) }
+            .done => v: do { return v }
+            .poisoned do { return EvalError{ .cascade = sym*.pos } }
+        }
+    }
+    a := this.alloc();
+    try this*.states mut&.put(a, sym, .resolving);
+    result := this.evaluate_sym(sym);
+    switch result {
+        .ok => v: do { try this*.states mut&.put(a, sym, .{ .done = v }) }
+        .err do { _ = this*.states mut&.remove(sym) }
+    }
+    return result;
+};
+
+Decls.evaluate_sym := proc(this: *mut Self, sym: *mut Sym) -> Result(EvalError, Value) {
+    switch sym*.kind {
+        .ext do { return Value{ .type_value = (try this.types().builtin(sym*.name))? } }
+        .generic do { return elsewhere(sym*.pos) }
+        .bound do { unreachable() }           // its value is in `states` from the start
+        .provided => d: do {
+            te := d*.type_expr? orelse return elsewhere(sym*.pos);
+            if te.kind.proc_lit => _ {
+                return Value{ .intrinsic = sym };
+            }
+            // `i32: type;`: a primitive type (the compiler's own types aren't yet)
+            if (try this.types().builtin(sym*.name))? => t: {
+                return Value{ .type_value = t };
+            }
+            if sym*.name.eq("Format"&) {
+                return Value{ .type_value = try this.types().get(.format) };
+            }
+            if (try this.types().descriptor(sym*.name))? => t: {
+                return Value{ .type_value = t };   // `builtin.Field`
+            }
+            return elsewhere(sym*.pos);
+        }
+        .lazy => d: do {
+            if d*.is_extern and !d*.is_static and !d*.is_thread {
+                if d*.type_expr? => te: and te.kind.proc_lit => _ {
+                    return Value{ .extern_proc = sym };
+                }
+            }
+            exported := false;
+            if d*.is_extern and !d*.is_static and !d*.is_thread and d*.value? => dv: and dv.kind.proc_lit => pl: {
+                exported = pl*.body != null;     // `extern f := proc(..) {..}`: C code calls it as `f`
+            }
+            if (d*.is_extern or d*.is_static) and !exported {
+                return elsewhere(sym*.pos);
+            }
+            value := d*.value? orelse return elsewhere(sym*.pos);
+            if d*.type_expr? => declared: and placed(declared).section != null {
+                return elsewhere(sym*.pos);      // `T: linksection(".rodata.lut") [256]u8 = ...`: data
+            }
+            if d*.type_expr? => declared: {
+                // only `X: type = ...` for now
+                t := try this.eval_type(declared, sym*.scope);
+                if t*.kind.@"proc" => _ and value.kind.proc_lit => pl: and pl*.body != null {
+                    // `DOUBLE: proc(i32) -> i32 = proc(x:) -> { ... }`: typed by its declaration
+                    v := try this.eval_value(value, sym*.scope);
+                    def := v.@"proc" orelse return elsewhere(sym*.pos);
+                    def*.typed = t;
+                    this.name_value(v, sym*.name);
+                    return v;
+                }
+                if t*.kind != .typetype {
+                    return elsewhere(sym*.pos);
+                }
+            }
+            if sym*.name.eq("Never"&) and this*.program*.builtin != null and sym*.scope*.module == this*.program*.builtin {
+                // `builtin.Never`, the empty union: the type of what doesn't return
+                return Value{ .type_value = try this.types().get(.never) };
+            }
+            v := try this.eval_value(value, sym*.scope);
+            if lexer.reserved_name(sym*.name) and this.in_table(sym) and !this*.program.in_builtin(sym*.scope) {
+                // `i32 := m.i32;` (the only form modules let through) is m's `i32`, nothing else
+                same := false;
+                if v.type_value => t: and (try this.types().builtin(sym*.name))? => w: {
+                    same = t == w;
+                }
+                if !same {
+                    return fail(.{ .rebinds_builtin = sym*.name }, sym*.pos);
+                }
+            }
+            this.name_value(v, sym*.name);
+            return v;
+        }
+    }
+};
+
+// Whether `sym` is a name of its scope (not a declaration attached to a
+// type, `S.i32 := ...`).
+Decls.in_table := proc(this: *Self, sym: *mut Sym) -> bool {
+    if sym*.scope*.self_type != null {
+        return false;                   // (an attached declaration's scope has the type as `Self`)
+    }
+    if sym*.scope*.syms&.get(sym*.name)? => s: {
+        return s == sym;
+    }
+    return false;
+};
+
+// A struct, union or namespace made by the declaration's own value takes
+// the declaration's name.
+Decls.name_value := proc(this: *Self, v: Value, name: *str) {
+    switch v {
+        .type_value => t: do {
+            switch t*.kind {
+                .@"struct" => s: do {
+                    if s*.name.eq("struct"&) {
+                        s*.name = name;
+                    }
+                }
+                .@"union" => u: do {
+                    if u*.name.eq("union"&) {
+                        u*.name = name;
+                    }
+                }
+                else { }
+            }
+        }
+        .namespace => n: do {
+            if n*.name.eq("namespace"&) {
+                n*.name = name;
+            }
+        }
+        .@"proc" => p: do {
+            if p*.name.eq("proc"&) {
+                p*.name = name;
+            }
+        }
+        else { }
+    }
+};
+
+// ------------------------------------------------------------ expressions
+
+Decls.eval_type := proc(this: *mut Self, n: Node, scope: *mut Scope) -> Result(EvalError, Type) {
+    v := try this.eval_value(n, scope);
+    what: ?*str = null;
+    a := this.alloc();
+    switch v {
+        .int => x: do { what = try f"the number {x&.fmt()}".allocate(a) }
+        .typed_int => x: do { what = try f"the number {x.value&.fmt()}".allocate(a) }
+        .bool => b: do { what = "'true'"& if b else "'false'"& }
+        else { }
+    }
+    if what? => w: {
+        file: ?*str = null;
+        if scope_module(scope)? => m: {
+            file = m*.path;
+        }
+        return EvalError{ .failed = .{ .problem = .{ .text = try f"expected a type, found {w}".allocate(a) }, .pos = n.pos, .file = file } };
+    }
+    return this.as_type(v, n.pos);
+};
+
+Decls.as_type := proc(this: *mut Self, v: Value, pos: Pos) -> Result(EvalError, Type) {
+    if v.type_value => t: {
+        return t;
+    }
+    return elsewhere(pos);
+};
+
+Decls.eval_value := proc(this: *mut Self, n: Node, scope: *mut Scope) -> Result(EvalError, Value) {
+    switch this.eval_node(n, scope) {
+        .ok => v: do { return v }
+        .err => e: do {
+            if e.failed => d: and d.file == null and scope_module(scope)? => m: {
+                // an error in another module's code (a type function's
+                // body, a `with` block's method): reported in its file
+                found := d;
+                found.file = m*.path;
+                return EvalError{ .failed = found };
+            }
+            return e;
+        }
+    }
+};
+
+Decls.eval_node := proc(this: *mut Self, n: Node, scope: *mut Scope) -> Result(EvalError, Value) {
+    ty := this.types();
+    a := this.alloc();
+    switch n.kind {
+        .name => name: do {
+            if name.name.eq("Self"&) {
+                t := scope.get_self_type()? orelse return fail(.self_outside, n.pos);
+                return Value{ .type_value = t };
+            }
+            switch try this.lookup(name.name, scope, n.pos) {
+                .sym => sym: do { return this.resolve(sym) }
+                .value => v: do { return v }
+            }
+        }
+        .str_lit => lit: do { return Value{ .str = lit.value } }
+        .bool_lit => lit: do { return Value{ .bool = lit.value } }
+        .null_lit do { return .@"null" }
+        .float_lit => lit: do {
+            f := (try ctfloat.parse(a, lit.text))? orelse return elsewhere(n.pos);
+            return Value{ .float = f.neg() if lit.negative else f };
+        }
+        .int_lit => lit: do {
+            value := BigInt.parse(a, lit.text, 0).ok orelse return elsewhere(n.pos);
+            if lit.negative {
+                value = try value.neg(a);
+            }
+            return Value{ .int = value };
+        }
+        .align_type do {
+            return EvalError{ .failed = .{ .problem = .{ .text = "`align(N)` goes on the type of a variable or a struct field: `x: align(16) [4]f32;`"& }, .pos = n.pos, .notes = align_type_note&[..] } };
+        }
+        .section_type do {
+            return EvalError{ .failed = .{ .problem = .{ .text = "`linksection(...)` goes on the type of a global: `static buf: linksection(\".dma\") [512]u8 = undefined;`"& }, .pos = n.pos } };
+        }
+        .call => c: do {
+            if modules.import_path(c)? => path: {
+                return this.import_text(path, scope, n.pos);
+            }
+            if c*.func.kind.name => f: and f.name.eq("import"&) and c*.args.len == 1 {
+                // `import(NAME)`, `import("a.nox" if web else "b.nox")`: any
+                // string known while compiling
+                path := (try this.eval_value(c*.args[0]*, scope)).str orelse return elsewhere(n.pos);
+                return this.import_text(path, scope, n.pos);
+            }
+            // a type function: `List(i32)`, `Result(AllocError, T)`
+            callee := try this.eval_value(c*.func, scope);
+            if callee.intrinsic => sym: {
+                if sym*.name.eq("read_file"&) and c*.args.len == 1 {
+                    path := (try this.eval_value(c*.args[0]*, scope)).str orelse return elsewhere(n.pos);
+                    m := scope_module(scope)? orelse return elsewhere(n.pos);
+                    return Value{ .str = try this.read_beside(m, path, c*.args[0]*.pos) };
+                }
+                if sym*.name.eq("compile_error"&) and c*.args.len == 1 {
+                    message := (try this.eval_value(c*.args[0]*, scope)).str orelse return elsewhere(n.pos);
+                    file: ?*str = null;
+                    if scope_module(scope)? => m: {
+                        file = m*.path;
+                    }
+                    return EvalError{ .failed = .{ .problem = .{ .text = message }, .pos = n.pos, .file = file } };
+                }
+                if sym*.name.eq("Vec"&) and c*.args.len == 2 {
+                    len := try this.eval_value(c*.args[0]*, scope);
+                    elem := try this.eval_value(c*.args[1]*, scope);
+                    return Value{ .type_value = try this.vec_type(len, elem, n.pos) };
+                }
+                if sym*.name.eq("Ended"&) and c*.args.len == 2 {
+                    return Value{ .type_value = try this.ended_of(c*.args, scope, n.pos) };
+                }
+                if (without_of(sym*.name))? => w: and c*.args.len == 1 {
+                    inner := try this.eval_value(c*.args[0]*, scope);
+                    return Value{ .type_value = try this.niched_type(w, inner, n.pos) };
+                }
+                return this.target_value(sym*.name, n.pos);
+            }
+            if callee.type_value => t: {
+                return fail(.{ .text = try call_type_text(a, t) }, c*.func.pos);
+            }
+            def := callee.@"proc" orelse return elsewhere(n.pos);
+            if def*.lit*.ret? => r: and !is_name(r, "type"&) and !(r.kind.compl_type => _) {
+                // an ordinary procedure, run while compiling
+                runner := this*.runner? orelse return elsewhere(n.pos);
+                return runner.run*(runner.env, def, c, scope, n.pos);
+            }
+            args := try a.alloc(Value, c*.args.len);
+            for arg: in c*.args, k: usize in 0.. {
+                args[k]* = try this.eval_value(arg*, scope);
+            }
+            return this.call_type_function(def, args, n.pos);
+        }
+        .member => m: do {
+            name := m*.name.name orelse return elsewhere(n.pos);
+            target: Value = undefined;
+            switch this.eval_value(m*.target, scope) {
+                .ok => v: do { target = v }
+                .err => e: do {
+                    if e.elsewhere => _ and this*.runner? => runner: {
+                        // `[WORDS.len]u8`: a member of a value (a constant
+                        // array), checked and run, as code is
+                        return runner.eval*(runner.env, n, scope);
+                    }
+                    return e;
+                }
+            }
+            switch target {
+                .module => mod: do {
+                    name = try this.member_key(name, m*.quoted);
+                    if (try this.ns_lookup(target, name))? => sym: {
+                        return this.resolve(sym);
+                    }
+                    module_name := std.path.stem(mod*.path);
+                    if mod*.scope*.syms&.contains(name) {
+                        return fail(.{ .not_exported_by = .{ .name = name, .module = module_name } }, n.pos);
+                    }
+                    return fail(.{ .not_declared_in = .{ .name = name, .module = module_name } }, n.pos);
+                }
+                .namespace do {
+                    if (try this.ns_lookup(target, try this.member_key(name, m*.quoted)))? => sym: {
+                        return this.resolve(sym);
+                    }
+                    return elsewhere(n.pos);
+                }
+                .type_value => t: do { return this.type_member(t, name, m*.quoted, scope, n.pos) }
+                .@"proc" => def: do {
+                    // `f.type`: the procedure's type
+                    if !name.eq("type"&) or m*.quoted {
+                        return elsewhere(n.pos);
+                    }
+                    return Value{ .type_value = try this.proc_type(def, n.pos) };
+                }
+                .c_module do {
+                    // `c.int`: C's types (its functions come with C headers)
+                    t := (try ty.c_type(name))? orelse return elsewhere(n.pos);
+                    return Value{ .type_value = t };
+                }
+                .field, .variant => r: do {
+                    // `f.value_type` of a step of `for f: in T.fields`
+                    if !name.eq("value_type"&) or m*.quoted {
+                        return elsewhere(n.pos);
+                    }
+                    if target == .variant {
+                        u := r.owner*.kind.@"union" orelse return elsewhere(n.pos);
+                        return Value{ .type_value = ty.payload(u*.variants[r.index]*)? orelse ty*.void_type };
+                    }
+                    if r.owner*.kind.tuple => elems: {
+                        return Value{ .type_value = elems[r.index]* };
+                    }
+                    st := r.owner*.kind.@"struct" orelse return elsewhere(n.pos);
+                    return Value{ .type_value = st*.fields[r.index]*.type_of };
+                }
+                else { return elsewhere(n.pos) }
+            }
+        }
+        .ptr_type => p: do {
+            (elem:, alignment:) = try this.pointee(p*.elem, scope);
+            return Value{ .type_value = try ty.get(.{ .ptr = .{ .elem = elem, .is_mut = p*.@"mut", .is_volatile = p*.@"volatile", .alignment = alignment } }) };
+        }
+        .many_ptr_type => p: do {
+            (elem:, alignment:) = try this.pointee(p*.elem, scope);
+            try this.no_opaque_items(elem, "many-item pointers"&, n.pos);
+            return Value{ .type_value = try ty.get(.{ .many_ptr = .{ .elem = elem, .is_mut = p*.@"mut", .is_volatile = p*.@"volatile", .alignment = alignment } }) };
+        }
+        .slice_type => s: do {
+            elem := try this.eval_type(s*.elem, scope);
+            try this.no_opaque_items(elem, "slices"&, n.pos);
+            return Value{ .type_value = try ty.get(.{ .unsized = elem }) };
+        }
+        .enum_lit => lit: do { return Value{ .enum_lit = lit.name } }
+        .if_expr => e: do {
+            // `usize if windows else posix.pthread_mutex_t`: only the branch taken
+            cond := (try this.eval_value(e*.cond, scope)).bool orelse return elsewhere(n.pos);
+            return this.eval_value(e*.then if cond else e*.else_, scope);
+        }
+        .binary, .unary, .index, .f_string do {
+            // `N + 1`, `~MASK`, `os == .windows`, `SQUARES[3]`: checked and run, as code is
+            runner := this*.runner? orelse return elsewhere(n.pos);
+            return runner.eval*(runner.env, n, scope);
+        }
+        .array_type => arr: do {
+            elem := try this.eval_type(arr*.elem, scope);
+            try this.no_opaque_items(elem, "arrays"&, n.pos);
+            length := arr*.length? orelse return elsewhere(n.pos);   // `[.]T`
+            v: Value = undefined;
+            switch this.eval_value(length, scope) {
+                .ok => known: do { v = known }
+                .err => e: do {
+                    runner := this*.runner? orelse return e;
+                    if !(e.elsewhere => _) {
+                        return e;
+                    }
+                    // `[N]u8` with `N: usize = 4;`: a typed constant, the checker's
+                    v = try runner.eval*(runner.env, length, scope);
+                }
+            }
+            if v.typed_int => n: {
+                v = Value{ .int = n.value };
+            }
+            count := v.int orelse return fail(.array_length, length.pos);
+            len := count.to(u64)? orelse return fail(.array_length, length.pos);
+            return Value{ .type_value = try ty.get(.{ .array = .{ .len = len, .elem = elem } }) };
+        }
+        .opt_type => o: do {
+            if o*.elem.kind.call => c: and c*.func.kind.name => called: and modules.import_path(c) == null {
+                if (this.eval_value(c*.func, scope)).ok => callee: and callee.type_value => _ {
+                    // `?H(null)`, meant as an empty `?H`
+                    w := called.name;
+                    return fail(.{ .text = try f"`?{w}(...)` is `?({w}(...))`, and a type isn't called: an empty `?{w}` is just `null`".allocate(a) }, n.pos);
+                }
+            }
+            elem := try this.eval_type(o*.elem, scope);
+            return Value{ .type_value = try ty.get(.{ .opt = elem }) };
+        }
+        .tuple_lit => t: do {
+            elems := try a.alloc(Type, t*.elems.len);
+            for e: in t*.elems, k: usize in 0.. {
+                elems[k]* = try this.eval_type(e*, scope);
+            }
+            if elems.len == 0 {
+                return Value{ .type_value = ty*.void_type };
+            }
+            return Value{ .type_value = try ty.get(.{ .tuple = elems }) };
+        }
+        .proc_lit => p: do {
+            if p*.body != null {
+                def := try a.create(ProcDef);
+                def* = ProcDef{ .lit = p, .scope = scope, .name = "proc"&, .pos = n.pos };
+                return Value{ .@"proc" = def };
+            }
+            callconv := try this.callconv(p*.callconv, scope);
+            for param: in p*.params {
+                if param*.type_expr == null {
+                    return fail(.untyped_param, n.pos);
+                }
+            }
+            for param: in p*.params {
+                if param*.@"noalias" {
+                    return fail(.noalias_in_proc_type, param*.pos);
+                }
+            }
+            params := try a.alloc(Type, p*.params.len);
+            for param: in p*.params, k: usize in 0.. {
+                params[k]* = try this.eval_type(param*.type_expr?, scope);
+            }
+            ret := ty*.void_type;
+            if p*.ret? => r: {
+                ret = try this.eval_type(r, scope);
+            }
+            return Value{ .type_value = try ty.get(.{ .@"proc" = .{ .params = params, .ret = ret, .callconv = callconv, .variadic = p*.variadic } }) };
+        }
+        .struct_type => s: do {
+            if s*.modifier? => m: {
+                if !(m.eq("packed"&) or m.eq("ordered"&) or m.eq("opaque"&)) {
+                    return elsewhere(n.pos);
+                }
+            }
+            is_opaque := s*.modifier != null and s*.modifier?.eq("opaque"&);
+            t := try ty.new_struct(.{
+                .name = "struct"&,
+                .packed = s*.modifier != null and s*.modifier?.eq("packed"&),
+                .ordered = is_opaque or s*.modifier != null and s*.modifier?.eq("ordered"&),
+                .opaque = is_opaque,
+            });
+            lazy := try a.create(LazyType);
+            lazy* = LazyType{ .members = .{ .@"struct" = s }, .scope = scope };
+            try this*.lazy mut&.put(a, t, lazy);
+            return Value{ .type_value = t };
+        }
+        .union_type => u: do {
+            if u*.variants.len == 0 and u*.modifier == null {
+                return Value{ .type_value = try ty.get(.never) };
+            }
+            if u*.modifier? => m: {
+                if !(m.eq("raw"&) or m.eq("tag"&) or m.eq("open"&)) {
+                    return elsewhere(n.pos);
+                }
+            }
+            t := try ty.new_union(.{ .name = "union"&, .raw = u*.modifier != null and u*.modifier?.eq("raw"&), .open = u*.modifier != null and u*.modifier?.eq("open"&) });
+            lazy := try a.create(LazyType);
+            lazy* = LazyType{ .members = .{ .@"union" = u }, .scope = scope };
+            try this*.lazy mut&.put(a, t, lazy);
+            return Value{ .type_value = t };
+        }
+        .namespace_lit => ns: do {
+            sc := try a.create(Scope);
+            sc* = Scope{ .parent = scope, .kind = .namespace, .module = scope*.module, .self_type = scope.get_self_type() };
+            try this*.program.register(ns*.body, sc, []&, []&);
+            out := try a.create(Namespace);
+            out* = Namespace{ .scope = sc, .name = "namespace"& };
+            return Value{ .namespace = out };
+        }
+        else { return elsewhere(n.pos) }
+    }
+};
+
+// Runs a procedure returning `type` at compile time: its parameters are
+// bound to the arguments (types, integers, bools, variants), and a body of
+// guards (`require(...)`, which the code stage 0 checked passes), constants,
+// `if`, `switch` and blocks runs until a `return <type expression>`. The
+// same arguments give the same type, named after the call (`List(i32)`).
+Decls.call_type_function := proc(this: *mut Self, def: *mut ProcDef, passed: *[]Value, pos: Pos) -> Result(EvalError, Value) {
+    a := this.alloc();
+    lit := def*.lit;
+    ret := lit*.ret? orelse return elsewhere(pos);
+    gives_type := is_name(ret, "type"&);
+    if !gives_type and !(ret.kind.compl_type => _) and !is_proc_type(ret) {
+        return elsewhere(pos);
+    }
+    if passed.len > lit*.params.len {
+        return elsewhere(pos);
+    }
+    sc := try a.create(Scope);
+    sc* = Scope{ .parent = def*.scope, .kind = .ct, .module = def*.scope*.module, .self_type = def*.scope.get_self_type() };
+    args := try a.alloc(Value, lit*.params.len);
+    for p: in lit*.params, k: usize in 0.. {
+        v: Value = undefined;
+        if k < passed.len {
+            v = passed[k]*;
+        } else if p*.default? => d: {
+            v = try this.eval_value(d, sc);
+        } else {
+            return elsewhere(pos);
+        }
+        switch v {
+            .type_value, .int, .bool, .enum_lit, .tag do { }
+            else { return elsewhere(pos) }
+        }
+        args[k]* = v;
+        if v.enum_lit => lit: and p*.type_expr? => te: {
+            // `.big` for a `mode: compl Endian`: that variant
+            inner := te;
+            if te.kind.compl_type => ct: {
+                inner = ct*.elem? orelse return elsewhere(pos);
+            }
+            ut := try this.eval_type(inner, sc);
+            if ut*.kind == .@"union" {
+                v = Value{ .tag = .{ .type_of = ut, .name = lit } };
+            }
+        }
+        name := p*.name? orelse continue;
+        sym := try this*.program.define(sc, name, p*.pos, .bound);
+        try this*.states mut&.put(a, sym, .{ .done = v });
+    }
+    known := this*.instances&.get(def);
+    if known? => list: {
+        for inst: in list*.elems {
+            if same_values(inst*.args, args) {
+                return inst*.value;
+            }
+        }
+    }
+    if lit*.body == null {
+        return elsewhere(pos);
+    }
+    runner := this*.runner? orelse return elsewhere(pos);
+    instance := try a.create(ProcDef);
+    instance* = ProcDef{ .lit = lit, .scope = sc, .name = def*.name, .pos = def*.pos };
+    this*.guard = null;
+    ran := runner.body*(runner.env, instance);
+    if ran.err => _ and this*.guard != null {
+        names := try a.alloc(*str, lit*.params.len);
+        for p: in lit*.params, k: usize in 0.. {
+            names[k]* = p*.name? orelse "_"&;
+        }
+        return this.guard_error(def*.name, names, args, pos, false);
+    }
+    value := try ran;
+    if !gives_type {
+        // `-> compl bool`: a value; `-> proc(i32) -> i32`: a procedure
+        switch value {
+            .bool, .int, .@"proc" do { }
+            else { return elsewhere(pos) }
+        }
+        try this.remember(def, args, value);
+        return value;
+    }
+    t := value.type_value orelse return elsewhere(pos);
+    // named after the call: `List(i32)`
+    name := try f"{def*.name}({(ValueList{ .items = passed })&.text()})".allocate(a);
+    switch t*.kind {
+        .@"struct" => st: do {
+            if st*.name.eq("struct"&) {
+                st*.name = name;
+            }
+        }
+        .@"union" => u: do {
+            if u*.name.eq("union"&) {
+                u*.name = name;
+            }
+        }
+        else { }
+    }
+    try this.remember(def, args, value);
+    return value;
+};
+
+// Whether a type expression is a procedure type (`proc(i32) -> i32`), whose
+// values are known at compile time.
+is_proc_type := proc(n: Node) -> bool {
+    pl := n.kind.proc_lit orelse return false;
+    return pl*.body == null;
+};
+
+// What a call run at compile time gave, for the same arguments next time.
+Decls.remember := proc(this: *mut Self, def: *mut ProcDef, args: *[]Value, value: Value) -> Result(EvalError) {
+    a := this.alloc();
+    list: *mut List(Instance) = undefined;
+    if this*.instances&.get(def)? => l: {
+        list = l;
+    } else {
+        list = try a.create(List(Instance));
+        list* = .{ };
+        try this*.instances mut&.put(a, def, list);
+    }
+    try list.append(a, Instance{ .args = try a.dupe(args), .value = value });
+    if value.type_value => t: {
+        try this*.origins mut&.put(a, t, usize.from(def));
+    }
+    return .ok;
+};
+
+// `require(ok)` or `require(ok, "why")`: whether `ok`; when not, `guard`
+// says why.
+Decls.guard_holds := proc(this: *mut Self, call: *A.Call, at: Pos, sc: *mut Scope) -> Result(EvalError, bool) {
+    a := this.alloc();
+    if call*.args.len == 0 {
+        return elsewhere(at);
+    }
+    cond := call*.args[0]*;
+    holds := false;
+    trail: List(Reason) = .{ };
+    saved_trail := this*.trail;
+    this*.trail = trail mut&;
+    decided := this.condition(cond, sc);
+    this*.trail = saved_trail;
+    switch decided {
+        .ok => b: do { holds = b }
+        .err => e: do {
+            if e.alloc => failure: {
+                return EvalError{ .alloc = failure };
+            }
+            // a guard not understood yet passes (the code stage 0 checked
+            // does), but an error in it (in a predicate it calls) is shown
+            switch this.eval_value(cond, sc) {
+                .ok => v: do { holds = v.bool orelse true }
+                .err => e2: do {
+                    if e2.alloc => failure: {
+                        return EvalError{ .alloc = failure };
+                    }
+                    if e2.failed => _ {
+                        return e2;
+                    }
+                    holds = true;
+                }
+            }
+        }
+    }
+    if holds {
+        return true;
+    }
+    m := scope_module(sc)? orelse return elsewhere(at);
+    text := arg_text(m*.source, at);
+    why: *str = try f"`{text}` is false".allocate(a);
+    notes: *[]*str = []&;
+    if call*.args.len >= 2 {
+        if (try this.eval_value(call*.args[1]*, sc)).str => given: {
+            why = given;
+        }
+    } else {
+        notes = try trail_notes(a, trail&, text);
+    }
+    this*.guard = Guard{ .why = why, .at = at, .start = call*.func.pos, .path = m*.path, .notes = notes };
+    return false;
+};
+
+// `because ... is false`, for every call that made a requirement false,
+// from the outside in. When the requirement is that one call, its own
+// line would repeat the message.
+trail_notes := proc(a: Allocator, trail: *List(Reason), text: *str) -> Result(AllocError, *[]*str) {
+    out: List(*str) = .{ };
+    if trail*.elems.len == 1 and !text.contains(" and "&) and !text.contains(" or "&) and !text.contains("!"&) {
+        if trail*.elems[0]*.children? => inner: {
+            try walk_reasons(a, inner, out mut&);
+        }
+    } else {
+        try walk_reasons(a, trail, out mut&);
+    }
+    return out.elems;
+};
+
+walk_reasons := proc(a: Allocator, reasons: *List(Reason), out: *mut List(*str)) -> Result(AllocError) {
+    for r: in reasons*.elems {
+        if r*.children? => inner: {
+            try out.append(a, try f"because `{r*.text}` is false".allocate(a));
+            try walk_reasons(a, inner, out);
+        } else {
+            try out.append(a, try f"because {r*.text}".allocate(a));
+        }
+    }
+    return .ok;
+};
+
+// The error at the call of `name` whose guard failed.
+// (A `with` block's guard is reported at its start.)
+Decls.guard_error := proc(this: *mut Self, name: *str, names: *[]*str, args: *[]Value, pos: Pos, at_start: bool) -> Result(EvalError, Value) {
+    a := this.alloc();
+    g := this*.guard? orelse return elsewhere(pos);
+    this*.guard = null;
+    parts: std.List(*str) = .{ };
+    for n: in names, k: usize in 0.. {
+        one := try a.alloc(Value, 1);
+        one[0]* = args[k]*;
+        try parts mut&.append(a, try f"{n*} = {(ValueList{ .items = one })&.text()}".allocate(a));
+    }
+    bound := try parts.elems.join(a, ", "&);
+    notes := try a.alloc(*str, g.notes.len + 1);
+    for n: in g.notes, k: usize in 0.. {
+        notes[k]* = n*;
+    }
+    at := g.start if at_start else g.at;
+    notes[g.notes.len]* = try f"required at {g.path}:{at.line}:{at.col}".allocate(a);
+    return EvalError{ .failed = .{ .problem = .{ .text = try f"'{name}' can't be used with {bound}: {g.why}".allocate(a) }, .pos = pos, .notes = notes } };
+};
+
+// The source of the first argument of the call whose `(` is at `at`.
+arg_text := proc(source: *str, at: Pos) -> *str {
+    line: u32 = 1;
+    i: usize = 0;
+    while i < source.len and line < at.line {
+        if source[i]* == '\n' {
+            line += 1;
+        }
+        i += 1;
+    }
+    i += usize.from(at.col);                     // past the `(` (columns count from 1)
+    start := i;
+    depth := 0;
+    quote: u8 = 0;
+    while i < source.len {
+        c := source[i]*;
+        if quote != 0 {
+            if c == '\\' {
+                i += 1;
+            } else if c == quote {
+                quote = 0;
+            }
+        } else if c == '"' or c == '\'' {
+            quote = c;
+        } else if c == '(' or c == '[' or c == '{' {
+            depth += 1;
+        } else if c == ')' or c == ']' or c == '}' {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+        } else if c == ',' and depth == 0 {
+            break;
+        }
+        i += 1;
+    }
+    return source[start..i];
+};
+
+is_name := proc(n: Node, name: *str) -> bool {
+    if n.kind.name => found: {
+        return found.name.eq(name);
+    }
+    return false;
+};
+
+// `require(...)`: a guard, which code stage 0 checked passes.
+is_guard := proc(s: Node) -> bool {
+    if s.kind.expr_stmt => e: {
+        if e*.expr.kind.call => c: {
+            if c*.func.kind.name => f: {
+                return f.name.eq("require"&);
+            }
+        }
+    }
+    return false;
+};
+
+// `builtin.read_file("data.txt")`: the file's bytes, read while compiling,
+// relative to the file that reads it (like `import`).
+Decls.read_beside := proc(this: *mut Self, m: *Module, path: *[]u8, pos: Pos) -> Result(EvalError, *[]u8) {
+    a := this.alloc();
+    dir := std.path.parent(m*.path)? orelse "."&;
+    full := try std.path.join(a, [dir, path]&);
+    switch std.fs.read_file(std.Stream.blocking(), a, full) {
+        .ok => bytes: do { return bytes }
+        .err => e: do {
+            // stage 0's words (Python's `strerror`)
+            why: ?*str = null;
+            if e.os => oe: {
+                switch oe {
+                    .not_found do { why = "No such file or directory"& }
+                    .access_denied do { why = "Permission denied"& }
+                    .is_a_directory do { why = "Is a directory"& }
+                    else { }
+                }
+            }
+            reason := why? orelse return elsewhere(pos);
+            text := try f"cannot read '{path}': {reason}".allocate(a);
+            return EvalError{ .failed = .{ .problem = .{ .text = text }, .pos = pos, .file = m*.path } };
+        }
+    }
+};
+
+// The pointee of `*align(16) T` and its alignment (0: T's own; a slice's
+// is its items'). `align(N)` only raises an alignment.
+Decls.pointee := proc(this: *mut Self, n: Node, scope: *mut Scope) -> Result(EvalError, (Type, u32)) {
+    al := n.kind.align_type orelse return (try this.eval_type(n, scope), u32.from(0));
+    alignment := try this.alignment(al*.@"align", scope);
+    elem := try this.eval_type(al*.elem, scope);
+    item := elem;
+    if elem*.kind.unsized => e: {
+        item = e;
+    }
+    natural := try this.natural_alignment(item, n.pos);
+    if u64.from(alignment) < natural {
+        text := try f"align({alignment}) is less than the alignment of '{item.name()}' ({natural})".allocate(this.alloc());
+        return EvalError{ .failed = .{ .problem = .{ .text = text }, .pos = n.pos, .notes = raise_note&[..] } };
+    }
+    return (elem, u32.from(0) if u64.from(alignment) == natural else alignment);
+};
+
+// `N` of `align(N)`: a power of two.
+Decls.alignment := proc(this: *mut Self, n: Node, scope: *mut Scope) -> Result(EvalError, u32) {
+    v := try this.eval_value(n, scope);
+    i := v.int orelse return elsewhere(n.pos);
+    k := i.to(u32)? orelse 0;
+    if k == 0 or k & (k - 1) != 0 {
+        return EvalError{ .failed = .{ .problem = .{ .text = try f"an alignment must be a power of two, not {i&.fmt()}".allocate(this.alloc()) }, .pos = n.pos } };
+    }
+    return k;
+};
+
+// The type a global is declared with and where it goes: `align(N)` and
+// `linksection(name)` before it, in either order.
+Placed := struct { elem: Node, @"align": ?Node = null, section: ?Node = null };
+
+placed := proc(te: Node) -> Placed {
+    out := Placed{ .elem = te };
+    while true {
+        if out.elem.kind.align_type => al: and out.@"align" == null {
+            out.@"align" = al*.@"align";
+            out.elem = al*.elem;
+        } else if out.elem.kind.section_type => st: and out.section == null {
+            out.section = st*.section;
+            out.elem = st*.elem;
+        } else {
+            return out;
+        }
+    }
+};
+
+// `name` of `linksection(name)`: a string known at compile time; null
+// for `""`, no section (`linksection(".vector_table" if cortex_m else "")`).
+Decls.section_name := proc(this: *mut Self, n: Node, scope: *mut Scope) -> Result(EvalError, ?*str) {
+    v := try this.eval_value(n, scope);
+    text := v.str orelse return EvalError{ .failed = .{ .problem = .{ .text = "a section's name is a string known at compile time: `linksection(\".dma\")`"& }, .pos = n.pos } };
+    if text.len == 0 {
+        return null;
+    }
+    for b: in text {
+        if b* < ' ' or b* == '"' or b* == '\\' or b* > '~' {
+            return EvalError{ .failed = .{ .problem = .{ .text = try f"a section's name is printable ASCII without quotes or backslashes, not \"{text}\"".allocate(this.alloc()) }, .pos = n.pos } };
+        }
+    }
+    return text;
+};
+
+static align_type_note: [1]*str = ["aligned pointer types (`*align(16) T`) are not implemented yet"&];
+static raise_note: [1]*str = ["`align(N)` raises the alignment; to lower it, use `struct.packed`"&];
+
+Decls.natural_alignment := proc(this: *mut Self, t: Type, pos: Pos) -> Result(EvalError, u64) {
+    try this.complete(t);
+    l := this.types().layout(t).ok orelse return elsewhere(pos);
+    return l.alignment;
+};
+
+// `Vec(3, f32)`: 1 to 256 integers of 8 to 64 bits, f32, f64 or bools,
+// stored in the next power of two of lanes (`Types.vec_lanes`).
+Decls.vec_type := proc(this: *mut Self, len: Value, elem: Value, pos: Pos) -> Result(EvalError, Type) {
+    n := (len.int orelse return elsewhere(pos)).to(u64)? orelse return elsewhere(pos);
+    t := elem.type_value orelse return elsewhere(pos);
+    if n == 0 or n > 256 {
+        return EvalError{ .failed = .{ .problem = .{ .text = try f"a vector holds 1 to 256 items, not {n}".allocate(this.alloc()) }, .pos = pos } };
+    }
+    ok := t == this.types()*.bool_type;
+    switch t*.kind {
+        .int => i: do { ok = i.bits == 8 or i.bits == 16 or i.bits == 32 or i.bits == 64 }
+        .float => f: do { ok = f.bits == 32 or f.bits == 64 }
+        else { }
+    }
+    if !ok {
+        return EvalError{ .failed = .{ .problem = .{ .text = try f"a vector holds integers of 8 to 64 bits, f32, f64 or bool, not '{t.name()}'".allocate(this.alloc()) }, .pos = pos } };
+    }
+    return try this.types().get(.{ .vec = .{ .len = n, .elem = t } });
+};
+
+// `NonZero`, `NonMax`, `NonNan`: the value each type goes without.
+without_of := proc(name: *str) -> ?types.Without {
+    if name.eq("NonZero"&) {
+        return .zero;
+    }
+    if name.eq("NonMax"&) {
+        return .max;
+    }
+    if name.eq("NonNan"&) {
+        return .nan;
+    }
+    return null;
+};
+
+// `Ended(T, s)`: `T` an integer type (`s` an integer it holds) or an
+// optional pointer type (`s` null).
+// `Ended(T, s)` from its arguments: `T` first (an integer type, or an
+// optional pointer type), then `s`, one of its values (or null).
+Decls.ended_of := proc(this: *mut Self, args: *[]Node, scope: *mut Scope, pos: Pos) -> Result(EvalError, Type) {
+    t := (try this.eval_value(args[0]*, scope)).type_value orelse return elsewhere(pos);
+    at := args[1]*.pos;
+    if t*.kind.int => i: and i.bits <= 64 {
+        n: BigInt = undefined;
+        switch try this.eval_value(args[1]*, scope) {
+            .int => k: do { n = k }
+            .typed_int => k: do { n = k.value }
+            else { return this.sentinel_error(try f"the sentinel of '{t.name()}' items is a '{t.name()}' value".allocate(this.alloc()), at) }
+        }
+        if !check_fits(n, i) {
+            return this.sentinel_error(try f"value {n&.fmt()} does not fit in '{t.name()}'".allocate(this.alloc()), at);
+        }
+        bits: u64 = 0;
+        if n.sign() >= 0 {
+            bits = n.to(u64)?;
+        } else {
+            bits = u64.bitcast(n.to(i64)?);
+            if i.bits < 64 {
+                bits &= (u64.from(1) << i.bits) - 1;
+            }
+        }
+        return try this.types().get(.{ .ended = .{ .elem = t, .sentinel = bits } });
+    }
+    if t*.kind.opt => e: {
+        if (this.types().is_ptr_like(e)).ok orelse false {
+            if (try this.eval_value(args[1]*, scope)) != .@"null" {
+                return this.sentinel_error(try f"the sentinel of '{t.name()}' items is null".allocate(this.alloc()), at);
+            }
+            return try this.types().get(.{ .ended = .{ .elem = t, .sentinel = 0 } });
+        }
+    }
+    return this.ended_error(t, pos);
+};
+
+Decls.sentinel_error := proc(this: *mut Self, text: *str, pos: Pos) -> Result(EvalError, Type) {
+    return EvalError{ .failed = .{ .problem = .{ .text = text }, .pos = pos } };
+};
+
+Decls.ended_error := proc(this: *mut Self, t: Type, pos: Pos) -> Result(EvalError, Type) {
+    text := try f"'Ended(T, s)' takes an integer type and one of its values (`Ended(u16, 0)`), or an optional pointer type and null (`Ended(?c.str, null)`), not '{t.name()}'".allocate(this.alloc());
+    return EvalError{ .failed = .{ .problem = .{ .text = text }, .pos = pos } };
+};
+
+// Whether an integer of type `t` (at most 64 bits) holds `n`.
+check_fits := proc(n: BigInt, t: types.Int) -> bool {
+    if n.sign() >= 0 {
+        return n.bit_len() <= usize.from(t.bits - 1 if t.signed else t.bits);
+    }
+    if !t.signed {
+        return false;
+    }
+    v := n.to(i64)? orelse return false;
+    return t.bits == 64 or v >= -(i64.from(1) << (t.bits - 1));
+};
+
+// `NonZero(T)` and `NonMax(T)`: `T` an integer type of up to 64 bits;
+// `NonNan(T)`: `f32` or `f64`.
+Decls.niched_type := proc(this: *mut Self, w: types.Without, inner: Value, pos: Pos) -> Result(EvalError, Type) {
+    t := inner.type_value orelse return elsewhere(pos);
+    ok := false;
+    switch t*.kind {
+        .int => i: do { ok = w != .nan and i.bits <= 64 }
+        .float => f: do { ok = w == .nan and (f.bits == 32 or f.bits == 64) }
+        else { }
+    }
+    if !ok {
+        want := "an integer type of up to 64 bits"& if w != .nan else "f32 or f64"&;
+        name := "NonZero"& if w == .zero else "NonMax"& if w == .max else "NonNan"&;
+        text := try f"'{name}' takes {want}, not '{t.name()}'".allocate(this.alloc());
+        return EvalError{ .failed = .{ .problem = .{ .text = text }, .pos = pos } };
+    }
+    return try this.types().get(.{ .niched = .{ .inner = t, .without = w } });
+};
+
+// `builtin.target_os()` and the like: the variant of the target's.
+Decls.target_value := proc(this: *mut Self, name: *str, pos: Pos) -> Result(EvalError, Value) {
+    if name.eq("target_cpu"&) {
+        return Value{ .str = this.types()*.target.cpu };
+    }
+    if name.eq("links_libc"&) {
+        return Value{ .bool = this.types()*.target.libc };
+    }
+    target := this.types()*.target.name;
+    dash := target.index_of("-"&)? orelse return elsewhere(pos);
+    type_name: *str = undefined;
+    variant: *str = undefined;
+    if name.eq("target_os"&) {
+        type_name = "Os"&;
+        variant = target[dash + 1..];
+    } else if name.eq("target_arch"&) {
+        type_name = "Arch"&;
+        variant = target[..dash];
+    } else if name.eq("target_endian"&) {
+        type_name = "Endian"&;
+        variant = "little"&;
+    } else {
+        return elsewhere(pos);
+    }
+    m := try this*.program.builtin_module();
+    sym := m*.scope*.syms&.get(type_name)? orelse return elsewhere(pos);
+    t := (try this.resolve(sym)).type_value orelse return elsewhere(pos);
+    return Value{ .tag = .{ .type_of = t, .name = variant } };
+};
+
+same_values := proc(x: *[]Value, y: *[]Value) -> bool {
+    if x.len != y.len {
+        return false;
+    }
+    for v: in x, k: usize in 0.. {
+        w := y[k]*;
+        switch v* {
+            .type_value => t: do {
+                if w.type_value != t {
+                    return false;
+                }
+            }
+            .int => n: do {
+                m := w.int orelse return false;
+                if !n.eq(m) {
+                    return false;
+                }
+            }
+            .str => text: do {
+                other := w.str orelse return false;
+                if !text.eq(other) {
+                    return false;
+                }
+            }
+            .@"proc" => def: do {
+                if w.@"proc" != def {
+                    return false;
+                }
+            }
+            .bool => b: do {
+                if w.bool != b {
+                    return false;
+                }
+            }
+            .tag, .enum_lit do {
+                // `.little` given or by default: the same variant
+                if !variant_name(v*).eq(variant_name(w)) {
+                    return false;
+                }
+            }
+            else { return false }
+        }
+    }
+    return true;
+};
+
+// Values as stage 0 writes them in a type's name (`HashMap(*str, i32)`).
+ValueList := struct { items: *[]Value };
+
+ValueList.text := proc(this: *Self) -> Format {
+    return Format.from(this, write_values&);
+};
+
+write_values := proc(l: *ValueList, out: *mut Formatter) {
+    for v: in l*.items, k: usize in 0.. {
+        if k > 0 {
+            out.print(", ");
+        }
+        switch v* {
+            .type_value => t: do { out.print(f"{t.name()}") }
+            .int => n: do { out.print(f"{n&.fmt()}") }
+            .bool => b: do { out.print("true" if b else "false") }
+            .tag, .enum_lit do { out.print(f".{variant_name(v*)}") }
+            else { out.print("?") }
+        }
+    }
+};
+
+// The name of a variant value (`.big`), empty for other values.
+variant_name := proc(v: Value) -> *str {
+    if v.@"tag" => t: {
+        return t.name;
+    }
+    return v.enum_lit orelse ""&;
+};
+
+scope_module := proc(scope: *Scope) -> ?*mut Module {
+    return scope*.module;
+};
+
+// ------------------------------------------------------------ members of types
+
+// Evaluates the fields or variants of a struct or union made here (once),
+// and those of every type it holds or points to, so that its layout can
+// be computed.
+Decls.complete := proc(this: *mut Self, t: Type) -> Result(EvalError) {
+    if this*.completed&.contains(t) {
+        return .ok;
+    }
+    seen: std.HashSet(Type) = .{ };
+    defer seen mut&.drop(this.alloc());
+    try this.complete_in(t, seen mut&);
+    with it := seen&.iterator() while it mut&.next()? => done: {
+        _ = try this*.completed mut&.insert(this.alloc(), done*);
+    }
+    return .ok;
+};
+
+Decls.complete_in := proc(this: *mut Self, t: Type, seen: *mut std.HashSet(Type)) -> Result(EvalError) {
+    if this*.completed&.contains(t) or !try seen.insert(this.alloc(), t) {
+        return .ok;
+    }
+    switch t*.kind {
+        .ptr, .many_ptr => p: do { try this.complete_in(p.elem, seen) }
+        .unsized => elem: do { try this.complete_in(elem, seen) }
+        .array, .vec => arr: do { try this.complete_in(arr.elem, seen) }
+        .ended => e: do { try this.complete_in(e.elem, seen) }
+        .opt => elem: do { try this.complete_in(elem, seen) }
+        .tuple => elems: do {
+            for e: in elems {
+                try this.complete_in(e*, seen);
+            }
+        }
+        .@"proc" => p: do {
+            for e: in p.params {
+                try this.complete_in(e*, seen);
+            }
+            try this.complete_in(p.ret, seen);
+        }
+        .@"struct" => s: do {
+            try this.resolve_members(t);
+            for f: in s*.fields {
+                try this.complete_in(f*.type_of, seen);
+            }
+        }
+        .@"union" => u: do {
+            try this.resolve_members(t);
+            for v: in u*.variants {
+                if v*.payload? => pt: {
+                    try this.complete_in(pt, seen);
+                }
+            }
+            if u*.tag_type? => tt: {
+                try this.complete_in(tt, seen);
+            }
+        }
+        else { }
+    }
+    return .ok;
+};
+
+// Evaluates the members of a type made by a `struct { }` or `union { }`
+// expression, unless it was done (or is being done) already.
+Decls.resolve_members := proc(this: *mut Self, t: Type) -> Result(EvalError) {
+    lazy := this*.lazy&.get(t)? orelse return .ok;
+    if lazy*.state != 0 {
+        return .ok;
+    }
+    lazy*.state = 1;
+    switch this.fill_members(t, lazy) {
+        .ok do { lazy*.state = 2 }
+        .err => e: do {
+            lazy*.state = 0;
+            return e;
+        }
+    }
+    return .ok;
+};
+
+// The default value written for field `index` of a struct
+// (`n: u32 = 1`), and the scope it is evaluated in; null without one.
+Decls.field_default := proc(this: *mut Self, t: Type, index: usize) -> Result(AllocError, ?FieldDefault) {
+    lazy := this*.lazy&.get(t)? orelse return null;
+    node := lazy*.members.@"struct" orelse return null;
+    if index >= node*.fields.len {
+        return null;
+    }
+    value := node*.fields[index]*.default? orelse return null;
+    sc := try this.alloc().create(Scope);
+    sc* = Scope{ .parent = lazy*.scope, .kind = .namespace, .module = lazy*.scope*.module, .self_type = t };
+    return FieldDefault{ .value = value, .scope = sc };
+};
+
+FieldDefault := struct { value: Node, scope: *mut Scope };
+
+// A type with no values at run time (`type`, `str`, a procedure type, ...):
+// a struct field can't have it.
+// Items of an opaque struct (`[2]Handle`, `[]Handle`, `[*]Handle`): an
+// error, since it has no size.
+Decls.no_opaque_items := proc(this: *mut Self, elem: Type, what: *str, pos: Pos) -> Result(EvalError) {
+    if types.is_opaque(elem) {
+        return fail(.{ .text = try f"'{elem.name()}' is opaque: it has no size, so no {what} of it, only `*{elem.name()}`".allocate(this.alloc()) }, pos);
+    }
+    return .ok;
+};
+
+// The mask of `struct.packed.ones_clear(0x1F)`: bits of the register
+// that a write of 1 clears (status flags), which a write to one field
+// writes as 0 rather than as it read them. Within the struct's bits.
+Decls.ones_clear := proc(this: *mut Self, mask: Node, fields: *[]types.Field, sc: *mut Scope) -> Result(EvalError, u64) {
+    a := this.alloc();
+    v := try this.eval_value(mask, sc);
+    n := v.int orelse (v.typed_int orelse return fail(.{ .text = "`ones_clear` takes a number: the mask of the bits a write of 1 clears"& }, mask.pos)).value;
+    bits: u64 = 0;
+    for f: in fields {
+        try this.complete(f*.type_of);
+        bits += this.types().packed_bits(f*.type_of).ok orelse return elsewhere(mask.pos);
+    }
+    m := n.to(u64)? orelse return fail(.{ .text = try f"the mask {n&.fmt()} doesn't fit in the struct's {bits} bits".allocate(a) }, mask.pos);
+    if bits < 64 and m >> u6.truncate(bits) != 0 {
+        return fail(.{ .text = try f"the mask 0x{m#x} has bits past the struct's {bits}".allocate(a) }, mask.pos);
+    }
+    return m;
+};
+
+no_field_type := proc(t: Type) -> bool {
+    switch t*.kind {
+        .typetype, .untyped_int, .untyped_float, .@"null", .enum_lit, .anon_lit, .namespace, .unsized, .@"proc" do { return true }
+        .array => arr: do { return no_field_type(arr.elem) }
+        .opt => elem: do { return no_field_type(elem) }
+        else { return false }
+    }
+};
+
+Decls.fill_members := proc(this: *mut Self, t: Type, lazy: *mut LazyType) -> Result(EvalError) {
+    a := this.alloc();
+    sc := try a.create(Scope);
+    sc* = Scope{ .parent = lazy*.scope, .kind = .namespace, .module = lazy*.scope*.module, .self_type = t };
+    switch lazy*.members {
+        .@"struct" => node: do {
+            fields := try a.alloc(types.Field, node*.fields.len);
+            for f: in node*.fields, k: usize in 0.. {
+                for g: in node*.fields[0..k] {
+                    if g*.name.eq(f*.name) {
+                        return fail(.{ .duplicate_field = f*.name }, f*.pos);
+                    }
+                }
+                te := f*.type_expr;
+                alignment: u32 = 0;
+                if te.kind.align_type => al: {
+                    if node*.modifier? => m: and m.eq("packed"&) {
+                        return fail(.{ .text = "a packed struct has no alignment between its fields"& }, f*.pos);
+                    }
+                    alignment = try this.alignment(al*.@"align", sc);
+                    te = al*.elem;
+                }
+                ft := try this.eval_type(te, sc);
+                if types.opaque_in(ft)? => o: {
+                    return fail(.{ .text = try f"field '{f*.name}' cannot hold '{o.name()}', which is opaque: only a pointer to it (`*{o.name()}`)".allocate(a) }, f*.pos);
+                }
+                if no_field_type(ft) {
+                    return fail(.{ .text = try f"field '{f*.name}' cannot have type '{ft.name()}'".allocate(a) }, f*.pos);
+                }
+                if alignment != 0 {
+                    natural := try this.natural_alignment(ft, f*.pos);
+                    if u64.from(alignment) < natural {
+                        text := try f"align({alignment}) is less than the alignment of '{ft.name()}' ({natural})".allocate(a);
+                        return EvalError{ .failed = .{ .problem = .{ .text = text }, .pos = f*.pos, .notes = raise_note&[..] } };
+                    }
+                }
+                left := false;
+                if f*.default? => d: and d.kind.@"undefined" => _ {
+                    left = true;
+                }
+                fields[k]* = types.Field{ .name = f*.name, .type_of = ft, .alignment = alignment, .is_using = f*.@"using", .has_default = f*.default != null, .left_undefined = left };
+            }
+            t*.kind.@"struct"*.fields = fields;
+            if node*.ones_clear? => mask: {
+                t*.kind.@"struct"*.ones_clear = try this.ones_clear(mask, fields, sc);
+            }
+        }
+        .@"union" => node: do {
+            u := t*.kind.@"union";
+            if node*.modifier? => m: {
+                if m.eq("tag"&) or m.eq("open"&) {
+                    // `union.tag(u8)`, `union.open(u8)`: the tag's integer type
+                    args := node*.modifier_args;
+                    usage := try f"union.{m}(T) takes one integer type".allocate(a);
+                    if args.len != 1 {
+                        at := args[1]*.pos if args.len > 1 else (node*.variants[0]*.pos if node*.variants.len > 0 else Pos{ .line = 0, .col = 0 });
+                        return fail(.{ .text = usage }, at);
+                    }
+                    tt := try this.eval_type(args[0]*, sc);
+                    if tt*.kind != .int {
+                        return fail(.{ .text = usage }, args[0]*.pos);
+                    }
+                    u*.tag_type = tt;
+                }
+            }
+            variants := try a.alloc(types.Variant, node*.variants.len);
+            next: u64 = 0;
+            for v: in node*.variants, k: usize in 0.. {
+                for w: in node*.variants[0..k] {
+                    if w*.name.eq(v*.name) {
+                        return fail(.{ .duplicate_variant = v*.name }, v*.pos);
+                    }
+                }
+                payload := this.types()*.void_type;
+                if v*.type_expr? => te: {
+                    if u*.open {
+                        return fail(.{ .text = try f"variant '{v*.name}' of an open union has a payload: an open union only names values of its tag".allocate(a) }, te.pos);
+                    }
+                    payload = try this.eval_type(te, sc);
+                }
+                tag := next;
+                if v*.value? => value: {
+                    tv := try this.eval_value(value, sc);
+                    n := tv.int orelse return fail(.{ .text = "union tag values must be integers"& }, value.pos);
+                    tag = n.to(u64)? orelse return elsewhere(value.pos);
+                }
+                variants[k]* = types.Variant{ .name = v*.name, .payload = payload, .tag = tag };
+                next = tag + 1;
+            }
+            u*.variants = variants;
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ attached declarations
+
+// Places the declarations attached to something (`X.name := ...`) that
+// are still waiting: `X` is evaluated, and the declaration goes into its
+// namespace, or into the table of the type. Those of a builtin type
+// (`i32.halve := ...`) go to the `i32` of their own scope.
+Decls.resolve_pending := proc(this: *mut Self) -> Result(EvalError) {
+    a := this.alloc();
+    while this*.pending_done < this*.program*.pending.elems.len {
+        p := this*.program*.pending.elems[this*.pending_done]*;
+        this*.pending_done += 1;
+        target := p.decl*.target.kind.member;
+        name := target*.name.name orelse return elsewhere(p.pos);
+        owner: Value = undefined;
+        switch this.eval_value(target*.target, p.scope) {
+            .ok => v: do { owner = v }
+            .err => e: do {
+                if e.elsewhere => _ {
+                    // not placed: `X` is a value the checker evaluates
+                    _ = try this*.unplaced mut&.insert(a, name);
+                    continue;
+                }
+                return e;
+            }
+        }
+        sub := try a.create(Scope);
+        sub* = Scope{ .parent = p.scope, .kind = .namespace, .module = p.scope*.module };
+        table: *mut Table = undefined;
+        switch owner {
+            .module => m: do {
+                sub*.self_type = p.scope.get_self_type();
+                table = m*.scope*.syms mut&;
+            }
+            .namespace => ns: do {
+                sub*.self_type = p.scope.get_self_type();
+                table = ns*.scope*.syms mut&;
+            }
+            .type_value => t: do {
+                sub*.self_type = t;
+                table = try this.attached_table(t, p.scope, p.pos);
+            }
+            else { return fail(.{ .cannot_attach = name }, p.pos) }
+        }
+        if table*&.get(name)? => existing: {
+            if existing*.pos.line == p.pos.line and existing*.pos.col == p.pos.col and existing*.scope*.module == p.scope*.module {
+                continue;
+            }
+            if owner.type_value => t: {
+                // at the second declaration's name, in its own file (`m.Point.len := ...` in another module)
+                at := Pos{ .line = p.decl*.target.pos.line, .col = p.decl*.target.pos.col + 1 };
+                notes: ?*[]*str = null;
+                if existing*.scope*.module? => first: {
+                    list := try a.alloc(*str, 1);
+                    list[0]* = try f"first declared at {first*.path}:{existing*.pos.line}:{existing*.pos.col}".allocate(a);
+                    notes = list;
+                }
+                file: ?*str = null;
+                if p.scope*.module? => here: {
+                    file = here*.path;
+                }
+                return EvalError{ .failed = .{ .problem = .{ .attached_twice = .{ .owner = t, .name = name } }, .pos = at, .notes = notes, .file = file } };
+            }
+            return elsewhere(p.pos);
+        }
+        if owner.type_value => t: and !target*.quoted and !this*.program.in_builtin(p.scope) {
+            if clashes(t, name, p.decl) {
+                return try builtin_member(a, t, name, p.decl*.target.pos);       // `T.size`: declared again
+            }
+        }
+        sym := try a.create(Sym);
+        sym* = Sym{ .name = name, .pos = p.pos, .kind = .{ .lazy = p.decl }, .scope = sub };
+        try table.put(a, name, sym);
+    }
+    return .ok;
+};
+
+// What `import(path)` gives, imported from the module of `scope`.
+Decls.import_text := proc(this: *mut Self, path: *str, scope: *mut Scope, pos: Pos) -> Result(EvalError, Value) {
+    if path.eq("builtin"&) {
+        return Value{ .module = try this*.program.builtin_module() };
+    }
+    if path.eq("c"&) {
+        return .c_module;
+    }
+    from := scope_module(scope)? orelse return elsewhere(pos);
+    switch this*.program.import_module(path, from*.path, pos) {
+        .ok => m: do {
+            found := m? orelse return elsewhere(pos);  // a C header
+            return Value{ .module = found };
+        }
+        .err => e: do { return EvalError{ .load = modules.located(e, from*.path) } }  // (where the import is written)
+    }
+};
+
+// `R: type;` in a body: a struct to come. `R.Node := ...` attaches to it,
+// and `R = struct {...}` fills it in (stage 0's `adopt`).
+Decls.forward_type := proc(this: *mut Self) -> Result(AllocError, Type) {
+    t := try this.types().new_struct(.{ .name = "struct"& });   // named like the struct it becomes
+    _ = try this*.forward mut&.insert(this.alloc(), t);
+    return t;
+};
+
+Decls.is_forward := proc(this: *Self, t: Type) -> bool {
+    return this*.forward&.contains(t);
+};
+
+// `R = struct {...}`: the forward-declared struct becomes that one, keeping
+// its identity and what was attached to it.
+Decls.adopt := proc(this: *mut Self, placeholder: Type, t: Type, pos: Pos) -> Result(EvalError) {
+    ph := placeholder*.kind.@"struct" orelse return elsewhere(pos);
+    s := t*.kind.@"struct" orelse return fail(.{ .text = "a forward-declared type must be assigned a struct or union type"& }, pos);
+    lazy := this*.lazy&.get(t)? orelse return elsewhere(pos);
+    if lazy*.state != 0 or this*.attached&.get(t) != null {
+        return elsewhere(pos);
+    }
+    name := ph*.name;
+    ph* = s*;
+    ph*.name = name;
+    try this*.lazy mut&.put(this.alloc(), placeholder, lazy);
+    _ = this*.forward mut&.remove(placeholder);
+    return .ok;
+};
+
+// `R.name := value;` in a body: attached to the type `R` like a declaration
+// at the top level.
+Decls.attach_local := proc(this: *mut Self, t: Type, name: *str, d: *A.Decl, scope: *mut Scope, pos: Pos) -> Result(EvalError) {
+    a := this.alloc();
+    table := try this.attached_table(t, scope, pos);
+    if table*&.get(name)? => existing: {
+        if existing*.pos.line == pos.line and existing*.pos.col == pos.col {
+            return .ok;                          // (checked once more)
+        }
+        return fail(.{ .attached_twice = .{ .owner = t, .name = name } }, pos);
+    }
+    if d*.target.kind.member => m: and !m*.quoted and clashes(t, name, d) {
+        owner_name: ?*str = null;
+        if this.is_forward(t) and m*.target.kind.name => o: {
+            owner_name = o.name;             // (`R: type;`: named once it is assigned)
+        }
+        return try builtin_member(a, t, name, d*.target.pos, false, owner_name);
+    }
+    sub := try a.create(Scope);
+    sub* = Scope{ .parent = scope, .kind = .ct, .module = scope*.module, .self_type = t };
+    sym := try a.create(Sym);
+    sym* = Sym{ .name = name, .pos = pos, .kind = .{ .lazy = d }, .scope = sub };
+    try table.put(a, name, sym);
+    return .ok;
+};
+
+// Where the declarations attached to a type go: its own table, or for a
+// builtin type the one of its name in `scope`.
+Decls.attached_table := proc(this: *mut Self, t: Type, scope: *mut Scope, pos: Pos) -> Result(EvalError, *mut Table) {
+    a := this.alloc();
+    if (try this.builtin_name(t))? => name: {
+        sym := try this*.program.ext_sym(scope, name, pos);
+        return sym*.ext?;
+    }
+    if this*.attached&.get(t)? => table: {
+        return table;
+    }
+    table := try a.create(Table);
+    table* = .{ };
+    try this*.attached mut&.put(a, t, table);
+    return table;
+};
+
+// A procedure's calling convention (`proc.callconv(.winapi)`): its name,
+// null for C's (which Nox procedures use too, so `.c` is the same type).
+Decls.callconv := proc(this: *mut Self, n: ?Node, scope: *mut Scope) -> Result(EvalError, ?*str) {
+    node := n? orelse return null;
+    v := try this.eval_value(node, scope);
+    name := v.enum_lit orelse (v.@"tag" orelse return elsewhere(node.pos)).name;
+    if name.eq("c"&) or name.eq("C"&) {
+        return null;
+    }
+    return name;
+};
+
+// The type of an ordinary procedure (`work.type`): unsupported for one
+// with compile-time parameters.
+Decls.proc_type := proc(this: *mut Self, def: *ProcDef, pos: Pos) -> Result(EvalError, Type) {
+    ty := this.types();
+    lit := def*.lit;
+    if lit*.variadic or lit*.ret_inferred {
+        return elsewhere(pos);
+    }
+    callconv := try this.callconv(lit*.callconv, def*.scope);
+    params := try this.alloc().alloc(Type, lit*.params.len);
+    for p: in lit*.params, k: usize in 0.. {
+        te := p*.type_expr? orelse return elsewhere(pos);
+        if te.kind == .compl_type {
+            return elsewhere(pos);
+        }
+        params[k]* = try this.eval_type(te, def*.scope);
+        if params[k]**.kind == .typetype or params[k]**.kind == .@"proc" {
+            return elsewhere(pos);
+        }
+    }
+    ret := ty*.void_type;
+    if lit*.ret? => r: {
+        ret = try this.eval_type(r, def*.scope);
+        if ret*.kind == .typetype {
+            return elsewhere(pos);
+        }
+    }
+    return try ty.get(.{ .@"proc" = .{ .params = params, .ret = ret, .callconv = callconv } });
+};
+
+// The name of a builtin type (`i32`, `bool`, `str`, ...), or null.
+Decls.builtin_name := proc(this: *mut Self, t: Type) -> Result(AllocError, ?*str) {
+    name := try f"{t.name()}".allocate(this.alloc());
+    if (try this.types().builtin(name)) == t {
+        return name;
+    }
+    return null;
+};
+
+// What a builtin type's name carries by that name (`i32.clamp`): attached
+// in its module, or in the module it was imported from (`i32 :=
+// import("m").i32;`), and so on.
+Decls.ext_get := proc(this: *mut Self, sym: *mut Sym, name: *str) -> Result(EvalError, ?*mut Sym) {
+    s := sym;
+    for _ in 0..64 {
+        if s*.ext? => table: and table*&.get(name)? => found: {
+            return found;
+        }
+        s = (try this.ext_base(s))? orelse return null;
+    }
+    return null;
+};
+
+// The builtin type name that `i32 := import("m").i32;` brings: m's `i32`.
+Decls.ext_base := proc(this: *mut Self, s: *mut Sym) -> Result(EvalError, ?*mut Sym) {
+    d := s*.kind.lazy orelse return null;
+    v := d*.value? orelse return null;
+    m := v.kind.member orelse return null;
+    member := m*.name.name orelse return null;
+    owner := this.eval_value(m*.target, s*.scope);
+    return this.ns_lookup(try owner, member);
+};
+
+// `T.decls` (stage 0's attached_names, then the methods of `with` blocks
+// that exist for `T`, not those every type has): the declarations
+// attached to `t` as seen from `scope`, in the order they were written.
+Decls.decl_list := proc(this: *mut Self, t: Type, scope: *mut Scope, pos: Pos) -> Result(EvalError, *DeclList) {
+    a := this.alloc();
+    try this.resolve_pending();
+    names: List(*str) = .{ };
+    if (try this.builtin_name(t))? => type_name: {
+        switch try this.lookup(type_name, scope, pos) {
+            .sym => sym: do {
+                s := sym;
+                for _ in 0..64 {
+                    if s*.ext? => table: {
+                        try add_names(a, names mut&, table);
+                    }
+                    s = (try this.ext_base(s))? orelse break;
+                }
+            }
+            .value do { }
+        }
+    } else if this*.attached&.get(t)? => table: {
+        try add_names(a, names mut&, table);
+    }
+    // the methods of `with` blocks, in the order their modules were loaded
+    found: List(*modules.Generic) = .{ };
+    it := this*.program*.generic_methods&.iterator();
+    while it mut&.next()? => entry: {
+        name := entry.key*;
+        list := entry.value*;
+        if list*.elems.len == 0 or contains_name(names.elems, name) or this.every_type_decl(list) {
+            continue;
+        }
+        switch this.generic_method(t, name, null, pos) {
+            .ok => v: do {
+                if v != null {
+                    try found mut&.append(a, list*.elems[0]);
+                }
+            }
+            .err => e: do {
+                if e.alloc => failure: {
+                    return EvalError{ .alloc = failure };
+                }
+            }
+        }
+    }
+    modules_list := this*.program*.modules.elems;
+    try std.sort.stable_sort_by(a, found.elems, proc(x: *modules.Generic, y: *modules.Generic) -> bool {
+        return earlier(modules_list, x*.scope*.module, x*.pos, y*.scope*.module, y*.pos);
+    });
+    for g: in found.elems {
+        name := (g**.decl*.target.kind.member orelse continue)*.name.name orelse continue;
+        try names mut&.append(a, name);
+    }
+    out := try a.create(DeclList);
+    out* = DeclList{ .owner = t, .names = names.elems, .scope = scope };
+    return out;
+};
+
+// Whether lib/builtin.nox attaches the method to every type, unconditionally
+// (`with T: type { T.is := ... }`): a property, not a declaration of the type.
+Decls.every_type_decl := proc(this: *mut Self, list: *List(modules.Generic)) -> bool {
+    for g: in list*.elems {
+        if g*.scope*.module != this*.program*.builtin or g*.constraints.len != 0 {
+            continue;
+        }
+        owner := g*.owner? orelse continue;
+        n := owner.kind.name orelse continue;
+        for p: in g*.params {
+            if p*.name.eq(n.name) {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+add_names := proc(a: Allocator, names: *mut List(*str), table: *Table) -> Result(AllocError) {
+    syms: List(*mut Sym) = .{ };
+    it := table.iterator();
+    while it mut&.next()? => entry: {
+        if !contains_name(names*.elems, entry.key*) {
+            try syms mut&.append(a, entry.value*);
+        }
+    }
+    try std.sort.stable_sort_by(a, syms.elems, proc(x:, y:) -> {
+        return x*.pos.line < y*.pos.line or x*.pos.line == y*.pos.line and x*.pos.col < y*.pos.col;
+    });
+    for sym: in syms.elems {
+        try names.append(a, sym**.name);
+    }
+    return .ok;
+};
+
+contains_name := proc(names: *[]*str, name: *str) -> bool {
+    for n: in names {
+        if n*.eq(name) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Whether `(m, p)` comes before `(n, q)`: modules in load order, then positions.
+earlier := proc(order: *[]*mut modules.Module, m: ?*mut modules.Module, p: Pos, n: ?*mut modules.Module, q: Pos) -> bool {
+    if m != n {
+        for x: in order {
+            if m == x* {
+                return true;
+            }
+            if n == x* {
+                return false;
+            }
+        }
+    }
+    return p.line < q.line or p.line == q.line and p.col < q.col;
+};
+
+// The declaration attached to `T` by that name (`T.name := ...`), if any.
+Decls.attached_sym := proc(this: *mut Self, t: Type, name: *str, scope: *mut Scope, pos: Pos) -> Result(EvalError, ?*mut Sym) {
+    try this.resolve_pending();
+    if (try this.builtin_name(t))? => type_name: {
+        // what this scope's `i32` carries, and the ones imported with it
+        switch try this.lookup(type_name, scope, pos) {
+            .sym => sym: do {
+                if (try this.ext_get(sym, name))? => found: {
+                    return found;
+                }
+            }
+            .value do { }
+        }
+    } else if this*.attached&.get(t)? => table: {
+        if table*&.get(name)? => found: {
+            return found;
+        }
+    }
+    return null;
+};
+
+// `T.name`: a declaration attached to `T`, or a builtin property.
+Decls.type_member := proc(this: *mut Self, t: Type, name: *str, quoted: bool, scope: *mut Scope, pos: Pos) -> Result(EvalError, Value) {
+    if name.eq("type"&) and !quoted {
+        return Value{ .type_value = try this.types().get(.typetype) };
+    }
+    // `T.size` is always the builtin; `T.@"size"` never is
+    builtin := !quoted and type_member_named(t, name);
+    if !builtin {
+        if (try this.attached_sym(t, name, scope, pos))? => found: {
+            return this.resolve(found);
+        }
+        if this*.unplaced&.contains(name) {
+            return elsewhere(pos);
+        }
+    }
+    if this*.program*.generic_methods&.contains(name) {
+        // a method of a `with` block (`List(T).append`), maybe; only
+        // lib/builtin.nox declares builtin ones (`T.is`)
+        if (try this.generic_method(t, name, null, pos, 1, builtin))? => found: {
+            return found;
+        }
+        if !(t*.kind.@"union" => _) and !builtin {
+            return elsewhere(pos);
+        }
+    }
+    if t*.kind.@"union" => u: and !builtin {
+        try this.resolve_members(t);
+        for v: in u*.variants {
+            if v*.name.eq(name) {
+                // variants aren't members of the type, so any name can be one (`size`, `kind`)
+                e := fail(.{ .variant_through_type = .{ .owner = t, .name = v*.name } }, pos);
+                if e.failed => d: and scope_module(scope)? => m: {
+                    found := d;
+                    found.file = m*.path;           // (a body checked from another module)
+                    return EvalError{ .failed = found };
+                }
+                return e;
+            }
+        }
+    }
+    if name.eq("return_type"&) and !quoted {
+        if t*.kind.@"proc" => p: {
+            return Value{ .type_value = p.ret };
+        }
+    }
+    if (name.eq("size"&) or name.eq("align"&)) and !quoted {
+        // `[T.size]u8`
+        try this.complete(t);
+        l := this.types().layout(t).ok orelse return elsewhere(pos);
+        return Value{ .int = try BigInt.from(this.alloc(), l.size if name.eq("size"&) else l.alignment) };
+    }
+    if name.eq("bits"&) and !quoted {
+        // `pointer_bits := usize.bits;`
+        switch t*.kind {
+            .int => i: do { return Value{ .int = try BigInt.from(this.alloc(), i.bits) } }
+            .float => f: do { return Value{ .int = try BigInt.from(this.alloc(), f.bits) } }
+            else { }
+        }
+    }
+    if name.eq("child"&) {
+        switch t*.kind {
+            .opt, .unsized => elem: do { return Value{ .type_value = elem } }
+            .ptr, .many_ptr => p: do { return Value{ .type_value = p.elem } }
+            .array, .vec => arr: do { return Value{ .type_value = arr.elem } }
+            .ended => e: do { return Value{ .type_value = e.elem } }
+            .niched => n: do { return Value{ .type_value = n.inner } }
+            else { }
+        }
+    }
+    if name.eq("sentinel"&) and !quoted and t*.kind.ended => e: {
+        return try sentinel_value(this.alloc(), e);
+    }
+    return elsewhere(pos);
+};
+
+// The value that ends an `Ended(T, s)`: `s` (its bits are kept as a u64).
+sentinel_value := proc(a: Allocator, e: types.Ended) -> Result(AllocError, Value) {
+    i := e.elem*.kind.int orelse return .@"null";
+    if i.signed and e.sentinel >> (i.bits - 1) & 1 == 1 {
+        // negative: sign-extend the bits
+        return Value{ .int = try BigInt.from(a, i64.bitcast(e.sentinel | (u64.max << (i.bits - 1) if i.bits < 64 else 0))) };
+    }
+    return Value{ .int = try BigInt.from(a, e.sentinel) };
+};
+
+// A declaration attached to `t` or made for it by a `with` block: one
+// candidate of stage 0's find_method. Null when there is none.
+Decls.find_method := proc(this: *mut Self, t: Type, name: *str, scope: *mut Scope, arg_types: ?*[]?Type, pos: Pos) -> Result(EvalError, ?Value) {
+    if (try this.own_method(t, name, scope, pos))? => found: {
+        return found;
+    }
+    return this.made_method(t, name, arg_types, pos);
+};
+
+// A declaration attached to `t` (`T.member := ...`; for a builtin type,
+// its extensions seen from `scope`). Null when there is none.
+Decls.own_method := proc(this: *mut Self, t: Type, name: *str, scope: *mut Scope, pos: Pos) -> Result(EvalError, ?Value) {
+    try this.resolve_pending();
+    if (try this.builtin_name(t))? => type_name: {
+        switch try this.lookup(type_name, scope, pos) {
+            .sym => sym: do {
+                if (try this.ext_get(sym, name))? => found: {
+                    return try this.resolve(found);
+                }
+            }
+            .value do { }
+        }
+    } else if this*.attached&.get(t)? => table: {
+        if table*&.get(name)? => found: {
+            return try this.resolve(found);
+        }
+    }
+    return null;
+};
+
+// A method a `with` block makes for `t` (Decls.generic_method), unless an
+// `X.name := ...` whose `X` the checker evaluates may be the one: an error
+// there. Null when there is none.
+Decls.made_method := proc(this: *mut Self, t: Type, name: *str, arg_types: ?*[]?Type, pos: Pos) -> Result(EvalError, ?Value) {
+    try this.resolve_pending();
+    if this*.unplaced&.contains(name) {
+        return elsewhere(pos);
+    }
+    if this*.program*.generic_methods&.contains(name) {
+        return this.generic_method(t, name, arg_types, pos);
+    }
+    return null;
+};
+
+// The method `name` that `with` blocks declare for `t`: the first one
+// whose owner (`List(T)` of `List(T).append := ...`) matches `t`, with
+// the parameters the match bound (stage 0: find_generic_method). Null
+// when none matches. Parameters the owner leaves unbound
+// (`Allocator.free` in `with T: type`) are inferred from `arg_types`,
+// the call's arguments after the receiver, as for `generic_call`.
+Decls.generic_method := proc(this: *mut Self, t: Type, name: *str, arg_types: ?*[]?Type, pos: Pos, first: usize = 1, only_builtin: bool = false) -> Result(EvalError, ?Value) {
+    a := this.alloc();
+    list := this*.program*.generic_methods&.get(name)? orelse return null;
+    for g: in list*.elems {
+        owner := g*.owner? orelse continue;
+        in_builtin := this*.program.in_builtin(g*.scope);
+        if only_builtin and !in_builtin {
+            continue;
+        }
+        bound := try a.alloc(?Value, g*.params.len);
+        for b: in bound {
+            b* = null;
+        }
+        if !(try this.unify(owner, .{ .type_value = t }, g*.params, bound, g*.scope)) {
+            continue;
+        }
+        if arg_types? => given: and !all_bound(bound) {
+            if !(try this.unify_params(g, first, given, bound)) {
+                return this.method_mismatch(g, t, name, first, given, pos);
+            }
+            for b: in bound, k: usize in 0.. {
+                if b* == null {
+                    // as for `generic_call`: no argument gives it
+                    return fail(.{ .text = try f"'{name}' of '{t.name()}': cannot infer '{g*.params[k]*.name}'".allocate(a) }, pos);
+                }
+            }
+        }
+        args := try a.alloc(Value, bound.len);
+        for b: in bound, k: usize in 0.. {
+            args[k]* = b*? orelse return elsewhere(pos);
+        }
+        if g*.constraints.len > 0 {
+            holds := try this.guards_hold(g, args);
+            if !holds and owner.kind.name => _ {
+                continue;        // `with T: type { T.add := ... }`: not a method of `t`
+            }
+            if !holds {
+                // `items.index_of_scalar(x)` of items without `==`: the guard says why
+                names := try a.alloc(*str, g*.params.len);
+                for p: in g*.params, k: usize in 0.. {
+                    names[k]* = p*.name;
+                }
+                return try this.guard_error(name, names, args, pos, true);
+            }
+        }
+        if g*.decl*.target.kind.member => m: and !m*.quoted and !in_builtin and clashes(t, name, g*.decl) {
+            return try builtin_member(a, t, name, g*.decl*.target.pos);     // `(*[]T).len := ...`
+        }
+        return try this.instantiate_generic(g, args, t, pos);
+    }
+    return null;
+};
+
+// The error of a call of generic method `name` of `t` whose arguments
+// (after the receiver) don't match the parameters of `g`: the first one
+// that doesn't match those before it, as for `generic_call`.
+Decls.method_mismatch := proc(this: *mut Self, g: *modules.Generic, t: Type, name: *str, first: usize, arg_types: *[]?Type, pos: Pos) -> Result(EvalError, ?Value) {
+    a := this.alloc();
+    owner := g*.owner? orelse return elsewhere(pos);
+    value := g*.decl*.value? orelse return elsewhere(pos);
+    lit := value.kind.proc_lit orelse return elsewhere(pos);
+    for at: in arg_types, k: usize in 0.. {
+        given := at*? orelse break;
+        fresh := try a.alloc(?Value, g*.params.len);
+        for b: in fresh {
+            b* = null;
+        }
+        if !(try this.unify(owner, .{ .type_value = t }, g*.params, fresh, g*.scope)) {
+            break;
+        }
+        if !(try this.unify_params(g, first, arg_types[..k + 1], fresh)) and first + k < lit*.params.len {
+            text := try f"'{name}' of '{t.name()}': an argument of type '{given.name()}' does not match parameter '{lit*.params[first + k]*.name}'".allocate(a);
+            return fail(.{ .text = text }, pos);
+        }
+    }
+    return elsewhere(pos);      // an error at the call
+};
+
+// "cannot call type ...": a type is built with `T{ ... }` (an aggregate)
+// or converted with `T.from(x)`.
+call_type_text := proc(a: Allocator, t: Type) -> Result(AllocError, *str) {
+    switch t*.kind {
+        .@"struct", .@"union", .array, .tuple, .vec do {
+            return try f"cannot call type '{t.name()}'; use `{t.name()}\{ ... }` or `{t.name()}.from(x)`".allocate(a);
+        }
+        else {
+            written := try t.name().allocate(a);
+            if !std.ascii.is_ident_start(written[0]*) or written.starts_with("proc("&) {
+                written = try f"({written})".allocate(a);       // `(*proc(u32)).from(x)`
+            }
+            return try f"cannot call type '{t.name()}'; convert with `{written}.from(x)`".allocate(a);
+        }
+    }
+};
+
+// Whether a `with` block declares `name` for types such as `t`: one
+// whose owner (`List(T)` of `List(T).append := ...`) matches `t`,
+// whatever its guards say.
+Decls.has_generic_method := proc(this: *mut Self, t: Type, name: *str) -> Result(EvalError, bool) {
+    a := this.alloc();
+    list := this*.program*.generic_methods&.get(name)? orelse return false;
+    for g: in list*.elems {
+        owner := g*.owner? orelse continue;
+        bound := try a.alloc(?Value, g*.params.len);
+        for b: in bound {
+            b* = null;
+        }
+        if try this.unify(owner, .{ .type_value = t }, g*.params, bound, g*.scope) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// `x.is_even()` on an `f64` where `with T: type { require(T.is.integer());
+// T.is_even := ... }` declares it: the method doesn't exist for `t`, and
+// the error names the requirement that left it out (none: no such block).
+Decls.excluded_method := proc(this: *mut Self, t: Type, name: *str, pos: Pos) -> Result(EvalError) {
+    a := this.alloc();
+    list := this*.program*.generic_methods&.get(name)? orelse return .ok;
+    for g: in list*.elems {
+        owner := g*.owner? orelse continue;
+        if g*.constraints.len == 0 or !(owner.kind.name => _) {
+            continue;
+        }
+        bound := try a.alloc(?Value, g*.params.len);
+        for b: in bound {
+            b* = null;
+        }
+        if !(try this.unify(owner, .{ .type_value = t }, g*.params, bound, g*.scope)) or !all_bound(bound) {
+            continue;
+        }
+        args := try a.alloc(Value, bound.len);
+        names := try a.alloc(*str, g*.params.len);
+        for b: in bound, k: usize in 0.. {
+            args[k]* = b*?;
+            names[k]* = g*.params[k]*.name;
+        }
+        if !(try this.guards_hold(g, args)) {
+            _ = try this.guard_error(name, names, args, pos, true);
+        }
+    }
+    return .ok;
+};
+
+// A call of a procedure declared in `with` blocks (`expect_equal(a, b)`):
+// its parameters inferred from the types of the arguments (null: not
+// known), by the first of the generics that matches and whose guards
+// hold (stage 0: unify each parameter's type with its argument's).
+Decls.generic_call := proc(this: *mut Self, list: *List(Generic), arg_types: *[]?Type, pos: Pos) -> Result(EvalError, ?Value) {
+    a := this.alloc();
+    failed: ?Failed = null;
+    // why each one doesn't match (stage 0 shows three)
+    errors: List(*str) = .{ };
+    all_known := true;
+    for at: in arg_types {
+        all_known = all_known and at* != null;
+    }
+    for g: in list*.elems {
+        value := g*.decl*.value? orelse continue;
+        if !(value.kind.proc_lit => _) and g*.decl*.target.kind.name => n: {
+            return fail(.{ .text = try f"'{n.name}' is not a procedure".allocate(a) }, pos);
+        }
+        lit := value.kind.proc_lit orelse continue;
+        if arg_types.len > lit*.params.len {
+            all_known = false;
+            continue;
+        }
+        bound := try a.alloc(?Value, g*.params.len);
+        for b: in bound {
+            b* = null;
+        }
+        if !(try this.unify_params(g, 0, arg_types, bound)) {
+            // the first argument that doesn't match those before it
+            for at: in arg_types, k: usize in 0.. {
+                t := at*? orelse break;
+                fresh := try a.alloc(?Value, g*.params.len);
+                for b: in fresh {
+                    b* = null;
+                }
+                if !(try this.unify_params(g, 0, arg_types[..k + 1], fresh)) {
+                    try errors mut&.append(a, try f"argument of type '{t.name()}' does not match parameter '{lit*.params[k]*.name}'".allocate(a));
+                    break;
+                }
+            }
+            continue;
+        }
+        missing: ?*str = null;
+        for b: in bound, k: usize in 0.. {
+            if b* == null and missing == null {
+                missing = g*.params[k]*.name;
+            }
+        }
+        if missing? => name: {
+            try errors mut&.append(a, try f"cannot infer '{name}'".allocate(a));
+            continue;
+        }
+        args := try a.alloc(Value, bound.len);
+        for b: in bound, k: usize in 0.. {
+            args[k]* = b*? orelse return elsewhere(pos);
+        }
+        if g*.constraints.len > 0 and !(try this.guards_hold(g, args)) {
+            if failed == null {
+                failed = .{ .g = g, .args = args, .guard = this*.guard? };
+            }
+            continue;
+        }
+        return try this.instantiate_generic(g, args, null, pos);
+    }
+    if failed? => f: {
+        // the first one that matched, whose guard failed
+        this*.guard = f.guard;
+        names := try a.alloc(*str, f.g*.params.len);
+        for p: in f.g*.params, k: usize in 0.. {
+            names[k]* = p*.name;
+        }
+        name := f.g*.decl*.target.kind.name orelse return null;
+        _ = try this.guard_error(name.name, names, f.args, pos, true);
+        return null;
+    }
+    if all_known and errors.elems.len > 0 and list*.elems.len > 0 {
+        name := list*.elems[0]*.decl*.target.kind.name orelse return null;
+        notes := errors.elems;
+        if notes.len > 3 {
+            notes = notes[..3];
+        }
+        text := try f"no matching instance of '{name.name}' for this call".allocate(a);
+        return EvalError{ .failed = .{ .problem = .{ .text = text }, .pos = pos, .notes = notes } };
+    }
+    return null;
+};
+
+// Unifies the types of a generic procedure's parameters, from `first`
+// on, with the types of the arguments (null: not known), binding its
+// parameters in `bound`. False: an argument doesn't match.
+Decls.unify_params := proc(this: *mut Self, g: *modules.Generic, first: usize, arg_types: *[]?Type, bound: *mut []?Value) -> Result(EvalError, bool) {
+    value := g*.decl*.value? orelse return false;
+    lit := value.kind.proc_lit orelse return false;
+    if first + arg_types.len > lit*.params.len {
+        return false;
+    }
+    for at: in arg_types, k: usize in 0.. {
+        t := at*? orelse continue;
+        te := lit*.params[first + k]*.type_expr? orelse return elsewhere(value.pos);
+        if !(try this.unify(te, .{ .type_value = t }, g*.params, bound, g*.scope)) {
+            return false;
+        }
+    }
+    // then the literals, by their default types, where that binds a
+    // parameter (otherwise the literal converts at the call)
+    if this*.literal_types? => lt: and lt.of.ptr == arg_types.ptr and arg_types.len <= lt.types.len {
+        for at: in arg_types, k: usize in 0.. {
+            if at* != null or all_bound(bound) {
+                continue;
+            }
+            t := lt.types[k]*? orelse continue;
+            te := lit*.params[first + k]*.type_expr? orelse continue;
+            trial := try this.alloc().alloc(?Value, bound.len);
+            for b: in bound, j: usize in 0.. {
+                trial[j]* = b*;
+            }
+            if try this.unify(te, .{ .type_value = t }, g*.params, trial, g*.scope) {
+                for b: in trial, j: usize in 0.. {
+                    bound[j]* = b*;
+                }
+            }
+        }
+    }
+    return true;
+};
+
+all_bound := proc(bound: *[]?Value) -> bool {
+    for b: in bound {
+        if b* == null {
+            return false;
+        }
+    }
+    return true;
+};
+
+// The declaration of a `with` block for the values of its parameters,
+// made once: evaluated in a scope binding them, where `Self` is the
+// owner type.
+Decls.instantiate_generic := proc(this: *mut Self, g: *modules.Generic, args: *[]Value, owner: ?Type, pos: Pos) -> Result(EvalError, Value) {
+    a := this.alloc();
+    known := this*.generics&.get(g*.decl);
+    if known? => list: {
+        for inst: in list*.elems {
+            if same_values(inst*.args, args) {
+                return inst*.value;
+            }
+        }
+    }
+    if g*.decl*.type_expr != null {
+        return elsewhere(pos);
+    }
+    value_node := g*.decl*.value? orelse return elsewhere(pos);
+    sc := try a.create(Scope);
+    sc* = Scope{ .parent = g*.scope, .kind = .ct, .module = g*.scope*.module, .self_type = owner };
+    if owner == null {
+        sc*.self_type = g*.scope.get_self_type();
+    }
+    for p: in g*.params, k: usize in 0.. {
+        sym := try this*.program.define(sc, p*.name, g*.pos, .bound);
+        try this*.states mut&.put(a, sym, .{ .done = args[k]* });
+    }
+    value := try this.eval_value(value_node, sc);
+    if value.@"proc" => def: and def*.name.eq("proc"&) {
+        // named as declared: `pair`, `Thread.spawn` (its last name, as methods are)
+        target := g*.decl*.target;
+        if target.kind.name => n: {
+            def*.name = n.name;
+        } else if target.kind.member => m: and m*.name.name => last: {
+            def*.name = last;
+            if owner? => o: {
+                def*.name = try f"{o.name()}.{last}".allocate(a);    // `Allocator.free`
+            }
+        }
+        if owner == null {
+            try this*.labels mut&.put(a, def, try f"{def*.name}[{(ValueList{ .items = args })&.text()}]".allocate(a));
+        }
+    }
+    list: *mut List(Instance) = undefined;
+    if known? => l: {
+        list = l;
+    } else {
+        list = try a.create(List(Instance));
+        list* = .{ };
+        try this*.generics mut&.put(a, g*.decl, list);
+    }
+    try list.append(a, Instance{ .args = args, .value = value });
+    if value.type_value => t: {
+        try this*.origins mut&.put(a, t, usize.from(g*.decl));
+    }
+    return value;
+};
+
+// Whether the guards of a `with` block (`require(T.kind == .int)`) hold
+// for these parameters. Only the simple conditions are evaluated so far
+// (`T.kind`, `T.child`, `T.is.integer()`, and, or, !); the rest is
+// unsupported until the compile-time interpreter.
+Decls.guards_hold := proc(this: *mut Self, g: *modules.Generic, args: *[]Value) -> Result(EvalError, bool) {
+    a := this.alloc();
+    sc := try a.create(Scope);
+    sc* = Scope{ .parent = g*.scope, .kind = .ct, .module = g*.scope*.module };
+    for p: in g*.params, k: usize in 0.. {
+        sym := try this*.program.define(sc, p*.name, g*.pos, .bound);
+        try this*.states mut&.put(a, sym, .{ .done = args[k]* });
+    }
+    for c: in g*.constraints {
+        call := c*.kind.call orelse return elsewhere(c*.pos);
+        required := try this.is_require(call*.func, sc);
+        if !required and call*.func.kind == .member {
+            // `T.supports(.neg);`: a bool, discarded
+            _ = try this.condition(c*, sc);
+            m := scope_module(g*.scope)? orelse return elsewhere(c*.pos);
+            try this*.discarded mut&.append(a, .{ .node = c*, .module = m, .type_name = "bool"& });
+            continue;
+        }
+        if !required or call*.args.len == 0 {
+            return elsewhere(c*.pos);
+        }
+        if !(try this.guard_holds(call, c*.pos, sc)) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Whether a callee is the builtin `require`: by name, or through the
+// builtin module (`builtin.require(...)`).
+Decls.is_require := proc(this: *mut Self, f: Node, sc: *mut Scope) -> Result(EvalError, bool) {
+    if is_name(f, "require"&) {
+        // the builtin's, or a name for it (`require := builtin.require;`)
+        v := try this.eval_value(f, sc);
+        def := v.@"proc" orelse return false;
+        return scope_module(def*.scope) == try this*.program.builtin_module();
+    }
+    m := f.kind.member orelse return false;
+    if !(m*.name.name orelse ""&).eq("require"&) {
+        return false;
+    }
+    owner := this.eval_value(m*.target, sc);
+    if owner.err => e: and e.alloc => failure: {
+        return EvalError{ .alloc = failure };
+    }
+    v := owner.ok orelse return false;
+    found := v.module orelse return false;
+    return found == try this*.program.builtin_module();
+};
+
+Decls.condition := proc(this: *mut Self, n: Node, sc: *mut Scope) -> Result(EvalError, bool) {
+    switch n.kind {
+        .binary => b: do {
+            if b*.op.eq("and"&) {
+                return (try this.condition(b*.left, sc)) and (try this.condition(b*.right, sc));
+            }
+            if b*.op.eq("or"&) {
+                return (try this.condition(b*.left, sc)) or (try this.condition(b*.right, sc));
+            }
+            if b*.op.eq("=="&) or b*.op.eq("!="&) {
+                same := try this.same_operands(b*.left, b*.right, sc);
+                return same == b*.op.eq("=="&);
+            }
+        }
+        .unary => u: do {
+            if u*.op.eq("!"&) {
+                return !(try this.condition(u*.operand, sc));
+            }
+        }
+        .call => c: do {
+            // `T.supports(.eq)`
+            if c*.args.len == 1 and c*.func.kind.member => m: {
+                if (m*.name.name orelse ""&).eq("supports"&) {
+                    op := c*.args[0]*.kind.enum_lit orelse return elsewhere(n.pos);
+                    t := try this.eval_type(m*.target, sc);
+                    return this.supports(t, op.name);
+                }
+            }
+            // `T.is.integer()`
+            if c*.args.len == 0 and c*.func.kind.member => m: {
+                if m*.target.kind.member => is: {
+                    if (is*.name.name orelse ""&).eq("is"&) {
+                        t := try this.eval_type(is*.target, sc);
+                        if m*.name.name => what: and is_predicate(t, what)? => known: {
+                            return known;
+                        }
+                    }
+                }
+            }
+            // `T.has.method("area", proc(T) -> f64)`
+            if c*.func.kind.member => m: and m*.target.kind.member => has: and (has*.name.name orelse ""&).eq("has"&) {
+                return this.type_has(has*.target, m*.name.name orelse ""&, c, sc, n.pos);
+            }
+            // a predicate: `numeric(T)`, `T.is.comparable()`
+            return this.predicate(c, sc, n.pos);
+        }
+        else { }
+    }
+    return elsewhere(n.pos);
+};
+
+// A module or `namespace { }`.
+is_namespace := proc(v: Value) -> bool {
+    switch v {
+        .module, .namespace do { return true }
+        else { return false }
+    }
+};
+
+// `T.has.method(name, signature)`, `T.has.field(name)`, `T.has.decl(name)`.
+Decls.type_has := proc(this: *mut Self, target: Node, what: *str, c: *A.Call, sc: *mut Scope, pos: Pos) -> Result(EvalError, bool) {
+    a := this.alloc();
+    if c*.args.len == 0 or c*.args.len > 2 {
+        return elsewhere(pos);
+    }
+    name := (try this.eval_value(c*.args[0]*, sc)).str orelse return elsewhere(pos);
+    held := try this.eval_value(target, sc);
+    if is_namespace(held) {
+        // `m.has.decl("x")` on a module or namespace
+        if !what.eq("decl"&) or c*.args.len != 1 {
+            return elsewhere(pos);
+        }
+        return (try this.ns_lookup(held, name)) != null;
+    }
+    t := try this.eval_type(target, sc);
+    wanted: ?Type = null;
+    if c*.args.len == 2 {
+        wanted = try this.eval_type(c*.args[1]*, sc);
+    }
+    actual: ?Type = null;
+    ok := false;
+    if what.eq("field"&) {
+        try this.resolve_members(t);
+        switch t*.kind {
+            .@"struct" => st: do {
+                for f: in st*.fields {
+                    if f*.name.eq(name) {
+                        actual = f*.type_of;
+                    }
+                }
+            }
+            .@"union" => u: do {
+                for v: in u*.variants {
+                    if v*.name.eq(name) {
+                        actual = this.types().payload(v*)? orelse this.types()*.void_type;
+                    }
+                }
+            }
+            else { }
+        }
+        ok = actual != null and (wanted == null or actual == wanted);
+    } else if what.eq("method"&) or what.eq("decl"&) {
+        found := try this.find_method(t, name, sc, null, pos);
+        if what.eq("decl"&) {
+            ok = found != null;
+        } else if found? => v: {
+            def := v.@"proc" orelse return elsewhere(pos);
+            actual = try this.proc_type(def, pos);
+            ok = wanted == null or actual == wanted;
+        }
+    } else {
+        return elsewhere(pos);
+    }
+    if !ok and this*.trail? => parent: {
+        args := try f"\"{name}\"".allocate(a);
+        if wanted? => w: {
+            args = try f"{args}, {w.name()}".allocate(a);
+        }
+        why := try a.create(List(Reason));
+        why* = .{ };
+        if actual? => at: {
+            try why.append(a, Reason{ .text = try f"`{t.name()}.{name}` is `{at.name()}`".allocate(a), .children = null });
+        }
+        try parent.append(a, Reason{ .text = try f"{t.name()}.has.{what}({args})".allocate(a), .children = why });
+    }
+    return ok;
+};
+
+// A call of a procedure that returns whether something holds, run here:
+// its body is `return <condition>;` (`numeric(T)`, `T.is.comparable()`).
+// When false, what it found false goes in the trail.
+Decls.predicate := proc(this: *mut Self, c: *A.Call, sc: *mut Scope, pos: Pos) -> Result(EvalError, bool) {
+    a := this.alloc();
+    callee := try this.eval_value(c*.func, sc);
+    def := callee.@"proc" orelse return elsewhere(pos);
+    lit := def*.lit;
+    body := lit*.body? orelse return elsewhere(pos);
+    if body*.stmts.len != 1 and lit*.params.len == c*.args.len {
+        // more than `return condition;`: run (without the reasons why not)
+        if this*.runner? => r: {
+            return (try r.run*(r.env, def, c, sc, pos)).bool orelse elsewhere(pos);
+        }
+    }
+    if body*.stmts.len != 1 or lit*.params.len != c*.args.len {
+        return elsewhere(pos);
+    }
+    ret := body*.stmts[0]*.kind.@"return" orelse return elsewhere(pos);
+    cond := ret*.value? orelse return elsewhere(pos);
+    inner := try a.create(Scope);
+    inner* = Scope{ .parent = def*.scope, .kind = .ct, .module = def*.scope*.module, .self_type = def*.scope.get_self_type() };
+    shown: List(*str) = .{ };
+    for p: in lit*.params, k: usize in 0.. {
+        v := try this.eval_value(c*.args[k]*, sc);
+        t := v.type_value orelse return elsewhere(pos);     // types only, for now
+        try shown mut&.append(a, try f"{t.name()}".allocate(a));
+        name := p*.name? orelse continue;
+        sym := try this*.program.define(inner, name, p*.pos, .bound);
+        try this*.states mut&.put(a, sym, .{ .done = v });
+    }
+    parent := this*.trail;
+    children := try a.create(List(Reason));
+    children* = .{ };
+    this*.trail = children if parent != null else null;
+    result := this.condition(cond, inner);
+    this*.trail = parent;
+    holds := try result;
+    if !holds and parent? => into: {
+        // `Money.is.comparable()`, `shape(Circle)`
+        text: *str = undefined;
+        if c*.func.kind.member => m: and m*.target.kind.member => ns: and ns*.name.name => nsn: {
+            owner := try this.eval_type(ns*.target, sc);
+            text = try f"{owner.name()}.{nsn}.{m*.name.name orelse ""&}()".allocate(a);
+        } else {
+            joined := try shown.elems.join(a, ", "&);
+            text = try f"{def*.name}({joined})".allocate(a);
+        }
+        try into.append(a, Reason{ .text = text, .children = children });
+    }
+    return holds;
+};
+
+// `T.kind == .int`, `V.child == bool`.
+Decls.same_operands := proc(this: *mut Self, l: Node, r: Node, sc: *mut Scope) -> Result(EvalError, bool) {
+    m := l.kind.member orelse return elsewhere(l.pos);
+    name := m*.name.name orelse return elsewhere(l.pos);
+    t := try this.eval_type(m*.target, sc);
+    if name.eq("kind"&) {
+        lit := r.kind.enum_lit orelse return elsewhere(r.pos);
+        return type_kind(t).eq(lit.name);
+    }
+    if name.eq("child"&) {
+        child: ?Type = null;
+        switch t*.kind {
+            .ptr, .many_ptr => p: do { child = p.elem }
+            .opt, .unsized => e: do { child = e }
+            .array, .vec => arr: do { child = arr.elem }
+            .ended => e: do { child = e.elem }
+            .niched => n: do { child = n.inner }
+            else { }
+        }
+        c := child? orelse return elsewhere(l.pos);
+        return c == try this.eval_type(r, sc);
+    }
+    return elsewhere(l.pos);
+};
+
+// `T.supports(.op)`: whether values of `t` accept an operation (stage 0:
+// type_supports; no operator overloading, so the kind of type decides).
+Decls.@"supports" := proc(this: *mut Self, t: Type, op: *str) -> Result(EvalError, bool) {
+    switch t*.kind {
+        .int => i: do {
+            if op.eq("neg"&) {
+                return i.signed;
+            }
+            for name: in ["add"&, "sub"&, "mul"&, "div"&, "rem"&, "bit_and"&, "bit_or"&, "bit_xor"&, "bit_not"&, "shl"&, "shr"&, "eq"&, "order"&] {
+                if op.eq(name) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .float do {
+            for name: in ["add"&, "sub"&, "mul"&, "div"&, "rem"&, "neg"&, "eq"&, "order"&] {
+                if op.eq(name) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .bool do { return op.eq("and"&) or op.eq("or"&) or op.eq("not"&) or op.eq("eq"&) }
+        .many_ptr do { return op.eq("add"&) or op.eq("sub"&) or op.eq("eq"&) or op.eq("order"&) }
+        .ptr do { return !types.is_slice(t) and op.eq("eq"&) }
+        .ended do { return op.eq("eq"&) }
+        .niched do { return op.eq("eq"&) or op.eq("order"&) }
+        .opt, .@"struct", .@"union", .array, .tuple, .@"proc" do {
+            return op.eq("eq"&) and !(try this.has_slice(t, 0));
+        }
+        else { return false }
+    }
+};
+
+// Whether a value of `t` holds a slice (which `==` can't compare).
+Decls.has_slice := proc(this: *mut Self, t: Type, depth: u32) -> Result(EvalError, bool) {
+    if depth > 20 {
+        return false;
+    }
+    switch t*.kind {
+        .ptr do { return types.is_slice(t) }
+        .array => arr: do { return this.has_slice(arr.elem, depth + 1) }
+        .opt => elem: do { return this.has_slice(elem, depth + 1) }
+        .tuple => elems: do {
+            for e: in elems {
+                if try this.has_slice(e*, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        .@"struct" => st: do {
+            try this.resolve_members(t);
+            for f: in st*.fields {
+                if try this.has_slice(f*.type_of, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        .@"union" => u: do {
+            try this.resolve_members(t);
+            if !u*.raw {
+                for v: in u*.variants {
+                    if v*.payload? => p: {
+                        if try this.has_slice(p, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        else { }
+    }
+    return false;
+};
+
+// `T.is.name()` of lib/builtin.nox.
+is_predicate := proc(t: Type, name: *str) -> ?bool {
+    kind := type_kind(t);
+    if name.eq("integer"&) { return kind.eq("int"&) }
+    if name.eq("float"&) { return kind.eq("float"&) }
+    if name.eq("number"&) { return kind.eq("int"&) or kind.eq("float"&) }
+    if name.eq("signed"&) {
+        if t*.kind.int => i: {
+            return i.signed;
+        }
+        return kind.eq("float"&);
+    }
+    if name.eq("unsigned"&) {
+        if t*.kind.int => i: {
+            return !i.signed;
+        }
+        return false;
+    }
+    if name.eq("boolean"&) { return kind.eq("bool"&) }
+    for same: in ["pointer"&, "many_pointer"&, "slice"&, "array"&, "optional"&, "struct"&, "union"&, "tuple"&, "proc"&] {
+        if name.eq(same) {
+            return kind.eq(same);
+        }
+    }
+    if name.eq("vector"&) { return kind.eq("vector"&) }
+    return null;
+};
+
+// What `T.kind` gives (a variant of `builtin.TypeKind`).
+type_kind := proc(t: Type) -> *str {
+    switch t*.kind {
+        .int do { return "int"& }
+        .float do { return "float"& }
+        .bool do { return "bool"& }
+        .void do { return "void"& }
+        .never, .@"union" do { return "union"& }
+        .ptr do { return "slice"& if types.is_slice(t) else "pointer"& }
+        .many_ptr do { return "many_pointer"& }
+        .array do { return "array"& }
+        .vec do { return "vector"& }
+        .ended do { return "ended"& }
+        .niched do { return "niched"& }
+        .opt do { return "optional"& }
+        .@"struct" do { return "struct"& }
+        .tuple do { return "tuple"& }
+        .@"proc" do { return "proc"& }
+        .unsized do { return "unsized"& }
+        else { return "comptime"& }
+    }
+};
+
+// Matches a pattern (`List(T)`, `*T`, `[]T`) against a value, binding
+// the parameters it names (stage 0: unify).
+Decls.unify := proc(this: *mut Self, pat: Node, v: Value, params: *[]modules.GenericParam, bound: *mut []?Value, scope: *mut Scope) -> Result(EvalError, bool) {
+    if pat.kind.name => n: {
+        for p: in params, k: usize in 0.. {
+            if p*.name.eq(n.name) {
+                if bound[k]*? => b: {
+                    return same_values([1]Value{ b }&, [1]Value{ v }&);
+                }
+                bound[k]* = v;
+                return true;
+            }
+        }
+    }
+    if v.type_value => t: {
+        switch pat.kind {
+            .ptr_type => p: do {
+                if t*.kind.ptr => q: {
+                    if p*.@"mut" and !q.is_mut {
+                        return false;
+                    }
+                    return this.unify(p*.elem, .{ .type_value = q.elem }, params, bound, scope);
+                }
+            }
+            .many_ptr_type => p: do {
+                if t*.kind.many_ptr => q: {
+                    return this.unify(p*.elem, .{ .type_value = q.elem }, params, bound, scope);
+                }
+            }
+            .slice_type => p: do {
+                if t*.kind.unsized => elem: {
+                    return this.unify(p*.elem, .{ .type_value = elem }, params, bound, scope);
+                }
+                if t*.kind.array => arr: {
+                    return this.unify(p*.elem, .{ .type_value = arr.elem }, params, bound, scope);
+                }
+            }
+            .opt_type => p: do {
+                if t*.kind.opt => elem: {
+                    return this.unify(p*.elem, .{ .type_value = elem }, params, bound, scope);
+                }
+            }
+            .array_type => p: do {
+                // `[N][N]T`: the length too
+                if t*.kind.array => arr: {
+                    if p*.length? => len: {
+                        if !(try this.unify(len, .{ .int = try BigInt.from(this.alloc(), arr.len) }, params, bound, scope)) {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                    return this.unify(p*.elem, .{ .type_value = arr.elem }, params, bound, scope);
+                }
+            }
+            .call => c: do {
+                if mentions(c*.func, params) {
+                    return false;
+                }
+                f := (try this.eval_value(c*.func, scope)).@"proc" orelse return false;
+                list := this*.instances&.get(f)? orelse return false;
+                for inst: in list*.elems {
+                    if inst*.value.type_value != t {
+                        continue;
+                    }
+                    if c*.args.len > inst*.args.len {
+                        return false;
+                    }
+                    for arg: in c*.args, k: usize in 0.. {
+                        if !(try this.unify(arg*, inst*.args[k]*, params, bound, scope)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            }
+            else { }
+        }
+    }
+    if mentions(pat, params) {
+        // `t: V.child` after `a: V`: the parameters it names are bound
+        // by then, and it is a type like any other
+        return this.unify_derived(pat, v, params, bound, scope);
+    }
+    pv := try this.eval_value(pat, scope);
+    return same_values([1]Value{ pv }&, [1]Value{ v }&);
+};
+
+// A pattern computed from parameters bound already (`V.child`, `T.Item`):
+// its value, in a scope binding them, is `v`'s. False while one it names
+// is unbound.
+Decls.unify_derived := proc(this: *mut Self, pat: Node, v: Value, params: *[]modules.GenericParam, bound: *mut []?Value, scope: *mut Scope) -> Result(EvalError, bool) {
+    a := this.alloc();
+    unbound: List(modules.GenericParam) = .{ };
+    for p: in params, k: usize in 0.. {
+        if bound[k]* == null {
+            try unbound mut&.append(a, p*);
+        }
+    }
+    if unbound.elems.len == params.len or mentions(pat, unbound.elems) {
+        return false;
+    }
+    sc := try a.create(Scope);
+    sc* = Scope{ .parent = scope, .kind = .ct, .module = scope*.module, .self_type = scope.get_self_type() };
+    for p: in params, k: usize in 0.. {
+        b := bound[k]*? orelse continue;
+        sym := try this*.program.define(sc, p*.name, pat.pos, .bound);
+        try this*.states mut&.put(a, sym, .{ .done = b });
+    }
+    pv := try this.eval_value(pat, sc);
+    return same_values([1]Value{ pv }&, [1]Value{ v }&);
+};
+
+// Whether a pattern names one of the parameters (patterns of kinds not
+// looked into count as naming one).
+mentions := proc(n: Node, params: *[]modules.GenericParam) -> bool {
+    switch n.kind {
+        .name => found: do {
+            for p: in params {
+                if p*.name.eq(found.name) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .ptr_type => p: do { return mentions(p*.elem, params) }
+        .many_ptr_type => p: do { return mentions(p*.elem, params) }
+        .slice_type => p: do { return mentions(p*.elem, params) }
+        .opt_type => p: do { return mentions(p*.elem, params) }
+        .array_type => p: do {
+            if p*.length? => len: and mentions(len, params) {
+                return true;
+            }
+            return mentions(p*.elem, params);
+        }
+        .member => m: do { return mentions(m*.target, params) }
+        .call => c: do {
+            if mentions(c*.func, params) {
+                return true;
+            }
+            for arg: in c*.args {
+                if mentions(arg*, params) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .int_lit do { return false }
+        else { return true }
+    }
+};

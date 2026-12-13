@@ -1,0 +1,2304 @@
+// The checker (compiler/check.nox): statements, `if`, `switch`, loops,
+// declarations of locals, assignments, conditions and `=>`.
+std := import("std.nox");
+using std.prelude;
+A := import("ast.nox");
+lexer := import("lexer.nox");
+types := import("types.nox");
+decls := import("decls.nox");
+T := import("typed.nox");
+BigInt := std.math.big.BigInt;
+check := import("check.nox");
+modules := import("modules.nox");
+lint := import("lint.nox");
+using check;
+export { Checker }
+
+Checker := check.Checker;
+
+// ------------------------------------------------------------ statements
+
+Checker.stmt := proc(this: *mut Self, n: Node) -> Result(CheckError, ?Stmt) {
+    switch n.kind {
+        .decl => d: do { return this.local_decl(d, n.pos) }
+        .@"using" => u: do {
+            // `using i32.wrapping;`: its operations by name, to the block's end
+            e := try this.expr(u*.value, null);
+            cv := e*.value? orelse return unsupported(n.pos);
+            if cv != .module and cv != .namespace {
+                _ = cv.arith orelse return unsupported(n.pos);
+            }
+            try this*.frame*.usings mut&.append(this*.a, cv);
+            return null;
+        }
+        .assign => asg: do {
+            if asg*.op.eq("="&) and asg*.target.kind.name => tn: and this.frame_lookup(tn.name)? => b: and b.constant => c: {
+                if c*.value? => cv: and cv.type_value => ph: and this*.d.is_forward(ph) {
+                    // `R = struct {...}` after `R: type;`
+                    value := try this.expr(asg*.value, null);
+                    t := (value*.value? orelse return fail_with(asg*.value.pos, "a forward-declared type must be assigned a struct or union type"&)).type_value orelse return fail_with(asg*.value.pos, "a forward-declared type must be assigned a struct or union type"&);
+                    try this*.d.adopt(ph, t, asg*.value.pos);
+                    return null;
+                }
+            }
+            if asg*.target.kind.tuple_lit => targets: {
+                return Stmt{ .destructure = try this.destructure(targets, asg, n.pos) };
+            }
+            return Stmt{ .assign = try this.assign(asg, n.pos) };
+        }
+        .expr_stmt => e: do {
+            if (try this.reflected_set(e*.expr))? => asg: {
+                return Stmt{ .assign = asg };
+            }
+            value := try this.expr(e*.expr, null);
+            t := settle(value*.type_of);
+            if t*.kind == .never {
+                this*.flow.dead = true;          // a call that never returns
+            } else if t*.kind != .void and e*.expr.kind != .bind and !(comptime_only(t) and t*.kind != .untyped_int and t*.kind != .untyped_float) {
+                try this.warn(e*.expr.pos, try f"the result of this expression ('{t.name()}') is discarded".allocate(this*.a), discard_note&[..]);
+            }
+            return Stmt{ .expr = value };
+        }
+        .block => b: do {
+            if b*.label == null {
+                return Stmt{ .block = try this.block(b*.stmts) };
+            }
+            t := try this.enter_target(b*.label, false);
+            stmts := try this.block(b*.stmts);
+            this.leave_target();
+            this*.flow.dead = this*.flow.dead and !t*.live_break;
+            labeled := try this*.a.create(T.Labeled);
+            labeled* = T.Labeled{ .label = b*.label?, .body = stmts };
+            return Stmt{ .labeled = labeled };
+        }
+        .@"with" => w: do {
+            // `with i := 0 while ... { }`: a block holding the items and the statement
+            _ = try this.push();
+            defer this.pop();
+            out: List(Stmt) = .{ };
+            for item: in w*.items {
+                if item*.kind != .decl and item*.kind != .@"using" and item*.kind != .assign {
+                    return fail_with(item*.pos, "`with` expects declarations like `x := value` or `using namespace`"&);
+                }
+                if (try this.stmt(item*))? => st: {
+                    try out mut&.append(this*.a, st);
+                }
+            }
+            if (try this.stmt(w*.body))? => st: {
+                try out mut&.append(this*.a, st);
+            }
+            return Stmt{ .block = out.elems };
+        }
+        .@"if" => i: do { return this.if_stmt(i) }
+        .@"while" => w: do {
+            _ = try this.push();
+            defer this.pop();
+            entry := try this.flow_state();
+            conds := try this.conds(w*.cond);
+            t := try this.enter_target(w*.label, true);
+            body := try this.block(w*.body*.stmts);
+            this.leave_target();
+            // the body may not run (it initializes nothing after the loop);
+            // `while true` runs it, and goes on only from its `break`s (what
+            // they all initialized is initialized), or never ends
+            if always_true(conds) and !entry.dead {
+                try this.flow_join(t*.exits.elems);
+            } else {
+                try this.flow_after_loop(entry);
+            }
+            this*.flow.dead = entry.dead or always_true(conds) and !t*.broken;
+            out := try this*.a.create(T.While);
+            out* = T.While{ .conds = conds, .body = body, .label = w*.label };
+            return Stmt{ .@"while" = out };
+        }
+        .@"for" => f: do {
+            entry := try this.flow_state();  // the body may not run
+            if reflected_loop(f) {
+                if (try this.unrolled(f, n.pos))? => u: {
+                    try this.flow_after_loop(entry);
+                    return Stmt{ .unrolled = u };
+                }
+            }
+            loop := try this.for_stmt(f, n.pos);
+            try this.flow_after_loop(entry);
+            return Stmt{ .loop = loop };
+        }
+        .@"switch" => sw: do {
+            if (try this.known_switch(sw, n.pos))? => taken: {
+                return taken;
+            }
+            return Stmt{ .@"switch" = try this.switch_stmt(sw, n.pos) };
+        }
+        .@"return" => r: do {
+            if this*.flow.in_defer {
+                return fail_with(n.pos, "cannot return from inside a defer"&);
+            }
+            value: ?*Expr = null;
+            if r*.value? => v: {
+                if this*.ret*.kind == .void {
+                    return fail_with(v.pos, try f"procedure '{this*.def*.name}' does not return a value".allocate(this*.a));
+                }
+                value = try this.convert(try this.expr(v, this*.ret), this*.ret, v.pos);
+                try this.escaping_address(value?, v.pos);
+                if this*.ret*.kind == .format {
+                    // only `Format.from(p, write)`: an f-string points
+                    // into this frame, and so would `p` if it were a local's
+                    from := false;
+                    if value?*.kind.call => c: and c*.callee.intrinsic => i: and i.eq("format_from"&) {
+                        from = true;
+                        try this.escaping_address(c*.args[0]*, c*.args[0]**.pos);
+                    }
+                    if !from {
+                        return fail_with(v.pos, "a procedure can return a Format only from `Format.from(value, write)`: an f-string points to the values it prints, in this procedure's frame"&);
+                    }
+                }
+            } else if this*.ret*.kind != .void and !this*.quiet {
+                return fail_with(n.pos, try f"missing return value of type '{this*.ret.name()}'".allocate(this*.a), try this.note1(try this.return_hint(this*.ret)));
+            }
+            this*.flow.dead = true;
+            return Stmt{ .@"return" = .{ .value = value, .pos = n.pos } };
+        }
+        .@"break" => b: do {
+            if this*.flow.in_defer {
+                return fail_with(n.pos, "cannot break out of a defer"&);
+            }
+            if b*.label? => label: and this.labeled_defer(label) {
+                return Stmt{ .cancel = label };       // and goes on
+            }
+            t := try this.target(b*.label, n.pos, "break"&);
+            t*.broken = true;
+            if !this*.flow.dead {
+                try t*.exits mut&.append(this*.a, try this.flow_state());
+            }
+            if !t*.is_loop and !this*.flow.dead {
+                t*.live_break = true;
+            }
+            this*.flow.dead = true;
+            return Stmt{ .@"break" = b*.label };
+        }
+        .@"continue" => c: do {
+            if c*.value? => v: {
+                // a labeled `switch` again, on another value
+                if this*.flow.in_defer {
+                    return fail_with(n.pos, "cannot continue out of a defer"&);
+                }
+                only := "`continue` with a value only works on labeled switches"&;
+                label := c*.label? orelse return fail_with(n.pos, only);
+                t := try this.target(label, n.pos, "continue"&);
+                st := t*.subject? orelse return fail_with(n.pos, only);
+                value := try this.convert(try this.expr(v, st), st, v.pos);
+                this*.flow.dead = true;
+                again := try this*.a.create(T.Again);
+                again* = T.Again{ .label = label, .value = value };
+                return Stmt{ .again = again };
+            }
+            if this*.flow.in_defer {
+                return fail_with(n.pos, "cannot continue out of a defer"&);
+            }
+            t := try this.target(c*.label, n.pos, "continue"&);
+            if t*.subject != null {
+                return fail_with(n.pos, "`continue` on a labeled switch needs a value"&);
+            }
+            if !t*.is_loop {
+                label := c*.label? orelse ""&;
+                return fail_with(n.pos, try f"'@{label}' is not a loop".allocate(this*.a));
+            }
+            this*.flow.dead = true;
+            return Stmt{ .@"continue" = c*.label };
+        }
+        .@"defer" => d: do {
+            if this*.flow.in_defer {
+                return fail_with(n.pos, "defer inside a defer is not allowed"&);
+            }
+            nodes := try this*.a.alloc(Node, 1);
+            nodes[0]* = d*.body;
+            saved := this*.flow;
+            this*.flow.in_defer = true;
+            saved_frame := this*.defer_frame;
+            this*.defer_frame = this*.frame;
+            body_result := this.block(nodes);
+            this*.defer_frame = saved_frame;
+            body := try body_result;
+            this*.flow.dead = saved.dead;
+            this*.flow.in_defer = saved.in_defer;
+            if d*.label? => label: {
+                try this*.frame*.defers mut&.append(this*.a, label);
+            }
+            out := try this*.a.create(T.Defer);
+            out* = T.Defer{ .body = body, .label = d*.label };
+            return Stmt{ .@"defer" = out };
+        }
+        .@"export" do { return fail_with(n.pos, "export is only allowed at module level"&) }
+        else { return unsupported(n.pos) }
+    }
+};
+
+// Whether a labeled defer of an enclosing block has this label.
+Checker.labeled_defer := proc(this: *mut Self, label: *str) -> bool {
+    f: ?*mut Frame = this*.frame;
+    while f? => frame: {
+        for x: in frame*.defers.elems {
+            if x*.eq(label) {
+                return true;
+            }
+        }
+        f = frame*.parent;
+    }
+    return false;
+};
+
+// `switch` at run time (stage 0's `stmt_Switch`): on a union's variants,
+// or on values and ranges of numbers, bools, strings.
+// A `switch` on a value known at compile time (`switch T.kind { }`):
+// only the arm it takes is checked. Null when the subject isn't known
+// (it is then checked again by switch_stmt; noting twice is harmless).
+Checker.known_switch := proc(this: *mut Self, sw: *A.Switch, pos: Pos) -> Result(CheckError, ?Stmt) {
+    if sw*.label != null {
+        return null;
+    }
+    subject := try this.expr(sw*.subject, null);
+    if subject*.value == null {
+        return null;
+    }
+    v := subject*.value?;
+    if v.bool => b: and b {
+        return this.switch_true(sw);
+    }
+    picks := false;
+    if v.enum_lit => _ and (subject*.type_of*.kind == .@"union" or subject*.type_of*.kind == .enum_lit) {
+        picks = true;                            // (`switch .a { }`: the literal itself)
+    }
+    for arm: in sw*.arms {
+        picks = picks and !arm*.by_ref and arm*.capture == null;
+    }
+    if !picks {
+        if comptime_only(subject*.type_of) {
+            return unsupported(pos);
+        }
+        // a known number or optional (`n := 5;` that nothing changes),
+        // arms that capture: every arm is checked, as at run time
+        return null;
+    }
+    name := v.enum_lit orelse return unsupported(pos);
+    taken: ?*A.SwitchArm = null;
+    for arm: in sw*.arms {
+        if arm*.patterns.len == 0 {
+            if taken == null {
+                taken = arm;
+            }
+            continue;
+        }
+        for p: in arm*.patterns {
+            lit := p*.kind.enum_lit orelse return unsupported(p*.pos);
+            if lit.name.eq(name) {
+                taken = arm;
+            }
+        }
+    }
+    has_else := false;
+    for arm: in sw*.arms {
+        has_else = has_else or arm*.patterns.len == 0;
+    }
+    if !has_else and subject*.type_of*.kind.@"union" => u: {
+        // every variant needs a prong, whatever the value
+        try this*.d.resolve_members(subject*.type_of);
+        if u*.open {
+            return fail_with(pos, try open_switch(this*.a, subject*.type_of), try this.note1("add an `else { }` prong"&));
+        }
+        missing: List(*str) = .{ };
+        for var: in u*.variants {
+            named := false;
+            for arm: in sw*.arms {
+                for p: in arm*.patterns {
+                    if p*.kind.enum_lit => lit: and lit.name.eq(var*.name) {
+                        named = true;
+                    }
+                }
+            }
+            if !named {
+                try missing mut&.append(this*.a, try f".{var*.name}".allocate(this*.a));
+            }
+        }
+        if missing.elems.len > 0 {
+            list := try missing.elems.join(this*.a, ", "&);
+            return fail_with(pos, try f"switch on '{subject*.type_of.name()}' is not exhaustive: missing {list}".allocate(this*.a), try this.note1("add the missing prongs or an `else \{ }` prong"&));
+        }
+    }
+    arm := taken? orelse return fail_with(pos, "no switch prong matches this compile-time value"&);
+    _ = try this.push();
+    body := this.block(arm*.body*.stmts);
+    this.pop();
+    return Stmt{ .block = try body };
+};
+
+// `switch true { x < 0 do { } x == 0 do { } else { } }`: the first prong
+// with a pattern that holds, as an `if` chain.
+Checker.switch_true := proc(this: *mut Self, sw: *A.Switch) -> Result(CheckError, ?Stmt) {
+    a := this*.a;
+    chain: ?Node = null;
+    k := sw*.arms.len;
+    while k > 0 {
+        k -= 1;
+        arm := sw*.arms[k];
+        if arm*.by_ref or arm*.capture != null {
+            return unsupported(arm*.pos);
+        }
+        block := try a.create(A.Block);
+        block* = arm*.body*;
+        if arm*.patterns.len == 0 {
+            chain = Node{ .pos = arm*.pos, .kind = .{ .block = block } };
+            continue;
+        }
+        cond := arm*.patterns[0]*;
+        for p: in arm*.patterns[1..] {
+            either := try a.create(A.Binary);
+            either* = A.Binary{ .op = "or"&, .left = cond, .right = p* };
+            cond = Node{ .pos = p*.pos, .kind = .{ .binary = either } };
+        }
+        i := try a.create(A.If);
+        i* = A.If{ .cond = cond, .then = block, .else_ = chain, .label = null };
+        chain = Node{ .pos = arm*.pos, .kind = .{ .@"if" = i } };
+    }
+    return this.stmt(chain? orelse return null);
+};
+
+Checker.switch_stmt := proc(this: *mut Self, sw: *A.Switch, pos: Pos) -> Result(CheckError, *T.Switch) {
+    ty := this.types();
+    subject := try this.expr(sw*.subject, null);
+    by_ref := false;
+    for arm: in sw*.arms {
+        by_ref = by_ref or arm*.by_ref;
+    }
+    if subject*.value != null and subject*.kind.local => _ and !comptime_only(subject*.type_of) {
+        // a known number or optional (`n := 5;` that nothing changes):
+        // switched on at run time, as known_switch leaves it
+        run := subject*;
+        run.value = null;
+        subject = try this.make(run);
+    }
+    if subject*.value != null and !by_ref and sw*.label == null {
+        return unsupported(pos);                 // chosen at compile time
+    }
+    t := settle(subject*.type_of);
+    if t*.kind == .opt and sw*.subject.kind.name => n: {
+        return fail_with(sw*.subject.pos, try f"cannot switch on an optional ('{t.name()}')".allocate(this*.a), try this.note1(try f"test it with `if {n.name}? => v: \{ } else \{ }`".allocate(this*.a)));
+    }
+    switch t*.kind {
+        .untyped_int, .untyped_float, .opt, .enum_lit, .anon_lit, .@"null", .never do { return unsupported(pos) }
+        else { }
+    }
+    if comptime_only(t) or is_literal(subject) {
+        return unsupported(pos);
+    }
+    if sw*.label != null {
+        // `@sw switch x { ... continue @sw y; ... }`: again on another value
+        target := try this.enter_target(sw*.label, false);
+        target*.subject = t;
+    }
+    defer if sw*.label != null {
+        this.leave_target();
+    };
+    if by_ref and (!subject*.place or !subject*.is_mut) {
+        return fail_with(sw*.subject.pos, "switch prongs with `mut&` need a mutable lvalue subject"&);
+    }
+    u: ?*types.Union = null;
+    if t*.kind.@"union" => tu: {
+        try this*.d.resolve_members(t);
+        if !tu*.raw {
+            u = tu;
+        }
+    }
+    arms := try this*.a.alloc(T.SwitchArm, sw*.arms.len);
+    before := try this.flow_state();
+    arm_states: List(FlowState) = .{ };
+    covered: std.HashSet(*str) = .{ };
+    has_else := false;
+    has_true := false;
+    has_false := false;
+    k: usize = 0;
+    // the arms with patterns first, then `else`, as stage 0 checks them
+    for pass: in 0..2 {
+        for arm: in sw*.arms {
+            if (arm*.patterns.len == 0) != (pass == 1) {
+                continue;
+            }
+            patterns := try this*.a.alloc(T.Pattern, arm*.patterns.len);
+            payload: ?Type = null;
+            for p: in arm*.patterns, j: usize in 0.. {
+                if u? => tu: {
+                    lit_name: *str = undefined;
+                    if p*.kind.enum_lit => lit: {
+                        lit_name = lit.name;
+                    } else {
+                        // `Self.integer`, `Item.a`: a variant named with its union
+                        like := try f"expected a variant of '{t.name()}' like `.name`".allocate(this*.a);
+                        m := p*.kind.member orelse return fail_with(p*.pos, like);
+                        owner := try this.expr(m*.target, null);
+                        named := (owner*.value? orelse return fail_with(p*.pos, like)).type_value orelse return fail_with(p*.pos, like);
+                        if settle(named) != t or m*.quoted {
+                            return fail_with(p*.pos, like);
+                        }
+                        lit_name = m*.name.name orelse return fail_with(p*.pos, like);
+                    }
+                    lit := A.EnumLit{ .name = lit_name };
+                    found := false;
+                    for var: in tu*.variants {
+                        if var*.name.eq(lit.name) {
+                            found = true;
+                            _ = try covered mut&.insert(this*.a, var*.name);
+                            if ty.payload(var*)? => pt: {
+                                payload = pt;
+                            }
+                        }
+                    }
+                    if !found {
+                        names: List(*str) = .{ };
+                        for var: in tu*.variants {
+                            try names mut&.append(this*.a, var*.name);
+                        }
+                        note := try f"variants: {try names.elems.join(this*.a, ", "&)}".allocate(this*.a);
+                        return fail_with(p*.pos, try f"'{t.name()}' has no variant '{lit.name}'".allocate(this*.a), try this.note1(note));
+                    }
+                    patterns[j]* = .{ .variant = lit.name };
+                } else if p*.kind.range => r: {
+                    lo: ?*Expr = null;
+                    hi: ?*Expr = null;
+                    if r*.lo? => n: {
+                        lo = try this.convert(try this.expr(n, t), t, p*.pos);
+                    }
+                    if r*.hi? => n: {
+                        hi = try this.convert(try this.expr(n, t), t, p*.pos);
+                    }
+                    patterns[j]* = .{ .range = .{ .lo = lo, .hi = hi, .inclusive = r*.inclusive } };
+                } else {
+                    v := try this.expr(p*, t);
+                    if t == ty*.bool_type {
+                        if v*.value? => c: {
+                            b := c.bool orelse return unsupported(p*.pos);
+                            if b {
+                                has_true = true;
+                            } else {
+                                has_false = true;
+                            }
+                        }
+                    }
+                    patterns[j]* = .{ .value = try this.convert(v, t, p*.pos) };
+                }
+            }
+            if arm*.patterns.len == 0 {
+                has_else = true;
+            }
+            _ = try this.push();
+            defer this.pop();
+            capture: ?*mut Local = null;
+            unpack: ?*A.TupleLit = null;
+            if arm*.capture? => c: {
+                ct := t;
+                if u != null {
+                    ct = payload? orelse return fail_with(arm*.pos, "this prong has no payload to capture"&);
+                }
+                if arm*.by_ref {
+                    ct = try ty.get(.{ .ptr = .{ .elem = ct, .is_mut = true } });
+                }
+                switch c.kind {
+                    .decl => d: do {
+                        target := d*.target.kind.name orelse return unsupported(c.pos);
+                        if target.name.eq("_"&) or d*.type_expr != null {
+                            return unsupported(c.pos);
+                        }
+                        local := try this*.a.create(Local);
+                        local* = Local{ .name = target.name, .pos = c.pos, .type_of = ct, .is_mut = true };
+                        try this*.frame*.names mut&.put(this*.a, target.name, .{ .local = local });
+                        capture = local;
+                    }
+                    .name => n: do {
+                        if !n.name.eq("_"&) {
+                            return unsupported(c.pos);
+                        }
+                    }
+                    .tuple_lit => tl: do {
+                        // `.pair => (a:, b:)`: the payload, taken apart
+                        if arm*.by_ref {
+                            return unsupported(c.pos);
+                        }
+                        local := try this*.a.create(Local);
+                        local* = Local{ .name = "(capture)"&, .pos = c.pos, .type_of = ct, .is_mut = false };
+                        try this*.frame*.names mut&.put(this*.a, local*.name, .{ .local = local });
+                        capture = local;
+                        unpack = tl;
+                    }
+                    else { return unsupported(c.pos) }
+                }
+            }
+            try this.flow_set(before);
+            pre: ?*T.Destructure = null;
+            if unpack? => tl: {
+                asg := A.Assign{ .op = "="&, .target = arm*.capture?, .value = Node{ .pos = arm*.capture?.pos, .kind = .{ .name = .{ .name = "(capture)"& } } } };
+                pre = try this.destructure(tl, asg&, arm*.capture?.pos);
+            }
+            body := try this.block(arm*.body*.stmts);
+            if pre? => d: {
+                with_pre := try this*.a.alloc(Stmt, body.len + 1);
+                with_pre[0]* = .{ .destructure = d };
+                for st: in body, j: usize in 1.. {
+                    with_pre[j]* = st*;
+                }
+                body = with_pre;
+            }
+            try arm_states mut&.append(this*.a, try this.flow_state());
+            arms[k]* = T.SwitchArm{ .patterns = patterns, .capture = capture, .body = body, .by_ref = arm*.by_ref };
+            k += 1;
+        }
+    }
+    if !has_else {
+        if u? => tu: and tu*.open {
+            return fail_with(pos, try open_switch(this*.a, t), try this.note1("add an `else { }` prong"&));
+        }
+        if u? => tu: {
+            missing: List(*str) = .{ };
+            for var: in tu*.variants {
+                if !covered&.contains(var*.name) {
+                    try missing mut&.append(this*.a, try f".{var*.name}".allocate(this*.a));
+                }
+            }
+            if missing.elems.len > 0 {
+                list := try missing.elems.join(this*.a, ", "&);
+                return fail_with(pos, try f"switch on '{t.name()}' is not exhaustive: missing {list}".allocate(this*.a), try this.note1("add the missing prongs or an `else \{ }` prong"&));
+            }
+        } else if !(t == ty*.bool_type and has_true and has_false) {
+            return fail_with(pos, "switch must be exhaustive; add an `else \{ }` prong"&);
+        }
+    }
+    if arm_states.elems.len > 0 {
+        try this.flow_join(arm_states.elems);
+    }
+    out := try this*.a.create(T.Switch);
+    out* = T.Switch{ .subject = subject, .by_ref = by_ref, .arms = arms, .label = sw*.label };
+    return out;
+};
+
+// `x := v`, `x: T = v`, `x: T;`, and constants (`Node := A.Node;`).
+attach_text := "can only attach declarations to types and namespaces"&;
+
+Checker.local_decl := proc(this: *mut Self, d: *A.Decl, pos: Pos) -> Result(CheckError, ?Stmt) {
+    if d*.is_static and !d*.is_thread and !d*.is_extern {
+        return this.static_local(d, pos);
+    }
+    if d*.is_static or d*.is_thread or d*.is_extern {
+        return unsupported(pos);
+    }
+    if d*.target.kind.member => m: and d*.type_expr == null and d*.value != null {
+        // `R.Node := struct {...};`: attached to a type known here
+        owner := try this.expr(m*.target, null);
+        cv := owner*.value? orelse return fail_with(pos, attach_text);
+        if cv.namespace => _ {
+            return unsupported(pos);
+        }
+        t := cv.type_value orelse return fail_with(pos, attach_text);
+        member := m*.name.name orelse return unsupported(pos);
+        try this*.d.attach_local(t, member, d, this.scope(), d*.target.pos);
+        return null;
+    }
+    if d*.target.kind.tuple_lit => _ {
+        // `(a:, b:) := f();`: the `:` inside already declares
+        return fail_with(pos, "a tuple is taken apart with `=`: `(a:, b:) = f();` (each `name:` declares one)"&);
+    }
+    target := d*.target.kind.name orelse return unsupported(pos);
+    name := target.name;
+    if name.eq("_"&) {
+        return fail_with(pos, "`_` is never declared: it is a sink you assign to"&, sink_note&[..]);
+    }
+    if lexer.reserved_name(name) {
+        return fail_with(pos, try lexer.reserved_message(this*.a, name));
+    }
+    if d*.type_expr == null and d*.value? => v: and v.kind.proc_lit => pl: and pl*.body != null {
+        // `f := proc(...) { ... }`: a procedure known at compile time,
+        // checked here (it may use the locals around it)
+        if try this.uses_locals(pl) {
+            try this*.closure_names mut&.append(this*.a, name);
+        }
+        def := try this.local_proc(name, pl, v.pos);
+        e := try this.constant(v.pos, try this.types().get(.comptime), .{ .@"proc" = def });
+        try this*.frame*.names mut&.put(this*.a, name, .{ .constant = e });
+        return null;
+    }
+    declared: ?Type = null;
+    alignment: u32 = 0;
+    if d*.type_expr? => te: and te.kind.align_type => al: {
+        // `v: align(16) [8]f32`: `v&` is a `*align(16) [8]f32`
+        alignment = try this*.d.alignment(al*.@"align", this.scope());
+        t := try this*.d.eval_type(al*.elem, this.scope());
+        if comptime_only(t) {
+            return unsupported(pos);
+        }
+        natural := try this*.d.natural_alignment(t, pos);
+        if u64.from(alignment) < natural {
+            return fail_with(te.pos, try f"align({alignment}) is less than the alignment of '{t.name()}' ({natural})".allocate(this*.a), decls.raise_note&[..]);
+        }
+        declared = t;
+    }
+    if declared == null and d*.type_expr? => te: and te.kind.array_type => arr: and arr*.length == null {
+        declared = try this.inferred_array(arr, d*.value, this.scope(), pos);
+    }
+    if declared == null and d*.type_expr != null {
+        te := d*.type_expr?;
+        evaluated := this*.d.eval_type(te, this.scope());
+        if evaluated.err => e: and e.failed => failure: and failure.problem.undeclared => missing: {
+            if this.frame_lookup(missing)? => b: and b.local => _ {
+                notes: *[]*str = []&;
+                if this*.flow.changed&.contains(missing) {
+                    notes = try this.note1(try f"'{missing}' is changed (or pointed to) in this procedure: only a local that nothing changes keeps a value known at compile time".allocate(this*.a));
+                }
+                return fail_with(failure.pos, try f"'{missing}' is a runtime variable".allocate(this*.a), notes);
+            }
+        }
+        t := try evaluated;
+        if t*.kind.@"proc" => want: and d*.value? => v: and v.kind.proc_lit => pl: and pl*.body != null {
+            // `half: proc(i32) -> i32 = proc(x:) -> { ... };`: typed by its declaration
+            if try this.uses_locals(pl) {
+                try this*.closure_names mut&.append(this*.a, name);
+            }
+            def := try this.typed_closure(v, pl, want);
+            e := try this.constant(v.pos, try this.types().get(.comptime), .{ .@"proc" = def });
+            try this*.frame*.names mut&.put(this*.a, name, .{ .constant = e });
+            return null;
+        }
+        if t*.kind == .typetype and d*.value == null {
+            // `R: type;`: a struct to come (`R.Node := ...`, then `R = struct {...}`)
+            e := try this.constant(pos, t, .{ .type_value = try this*.d.forward_type() });
+            try this*.frame*.names mut&.put(this*.a, name, .{ .constant = e });
+            try this.scope_constant(name, d*.target.pos, e);
+            return null;
+        }
+        if comptime_only(t) {
+            if d*.value? => v: and v.kind != .@"undefined" {
+                e := try this.expr(v, null);
+                if (t*.kind == .untyped_int or t*.kind == .untyped_float) and e*.value == null {
+                    return fail_with(pos, try f"variable '{name}' cannot have type '{t.name()}' at runtime".allocate(this*.a), sized_note&[..]);
+                }
+                if e*.value != null and settle(e*.type_of) == t {
+                    // `N: int = 4;`, `T: type = i32;`: a local constant
+                    try this*.frame*.names mut&.put(this*.a, name, .{ .constant = e });
+                    try this.scope_constant(name, d*.target.pos, e);
+                    return null;
+                }
+                if t*.kind.@"proc" => _ and e*.value? => ev: and ev.@"proc" => def: {
+                    // `f: proc(a: i8) -> i8 = add;`: a procedure, known at compile time
+                    if (try this.generic_mask(def)) != null {
+                        return fail_with(v.pos, try f"'{def*.name}' has compile-time parameters and cannot be used as a value".allocate(this*.a));
+                    }
+                    sig := try this.signature(def);
+                    pt := try this.types().get(.{ .@"proc" = .{ .params = sig.params, .ret = sig.ret, .callconv = sig.callconv } });
+                    if pt != t {
+                        return fail_with(v.pos, try f"procedure '{def*.name}' has type '{pt.name()}', expected '{t.name()}'".allocate(this*.a));
+                    }
+                    try this*.frame*.names mut&.put(this*.a, name, .{ .constant = e });
+                    try this.scope_constant(name, d*.target.pos, e);
+                    return null;
+                }
+            }
+            return unsupported(pos);
+        }
+        declared = t;
+    }
+    initial: ?*Expr = null;
+    if d*.value? => v: {
+        if v.kind == .@"undefined" {
+            if declared == null {
+                return fail_with(v.pos, "`undefined` has no type to give: `x: T = undefined;`"&);
+            }
+        } else {
+            e := try this.expr(v, declared);
+            if declared == null and is_constant(e) {
+                if v.kind == .struct_type or v.kind == .union_type {
+                    // named after the constant, as at the top level
+                    if e*.value? => cv: and cv.type_value => made: {
+                        switch made*.kind {
+                            .@"struct" => st: do { st*.name = name }
+                            .@"union" => un: do { un*.name = name }
+                            else { }
+                        }
+                    }
+                }
+                try this*.frame*.names mut&.put(this*.a, name, .{ .constant = e });
+                try this.scope_constant(name, d*.target.pos, e);
+                return null;
+            }
+            initial = e;
+        }
+    }
+    t: Type = undefined;
+    later := false;
+    if declared? => dt: {
+        try this.no_opaque(dt, pos);
+        t = dt;
+        if initial? => e: {
+            initial = try this.convert(e, dt, d*.value?.pos);
+        }
+    } else if initial? => e: {
+        t = try this.local_type(e, name, pos);
+        if settle(t)*.kind.unsized => _ {
+            message := try f"variable '{name}' cannot have type '{t.name()}' at runtime".allocate(this*.a);
+            if e*.place {
+                // `glyph := FONT[a..b];`: the part itself, which has no size
+                return fail_with(pos, message, try this.note1(try f"keep its address instead: `{name} := ...&` is a '*{t.name()}'".allocate(this*.a)));
+            }
+            return fail_with(pos, message);
+        }
+        try this.no_opaque(t, pos);
+        if t*.kind == .flex and (settle(e*.type_of)*.kind == .untyped_int or settle(e*.type_of)*.kind == .untyped_float) and e*.value != null {
+            try this*.flex_literals mut&.append(this*.a, .{ .value = e, .type_of = t });   // checked once `t` is decided
+        }
+        if e*.kind == .array_anon or e*.kind == .tuple_anon or e*.kind == .anon {
+            initial = try this.convert(e, t, d*.value?.pos);
+        }
+    } else if d*.is_static {
+        return unsupported(pos);
+    } else {
+        t = this.types()*.void_type;                 // `x:;`: its first assignment decides
+        later = true;
+    }
+    if holds_format(t, 0) {
+        return fail_with(pos, try f"an f-string can't be kept in variable '{name}': it points to the values it prints".allocate(this*.a), keep_format_notes&[..]);
+    }
+    local := try this*.a.create(Local);
+    local* = Local{ .name = name, .pos = pos, .type_of = t, .is_mut = true, .alignment = alignment, .later = later };
+    try this*.frame*.names mut&.put(this*.a, name, .{ .local = local });
+    if initial? => e: and e*.value != null and !this*.flow.changed&.contains(name) and !has_flex(t) {
+        // `os := builtin.target.os;`, nothing changing it: its value is
+        // known wherever it is read (`if os == .windows` picks its branch
+        // while compiling), and in types (`buf: [n]u8`)
+        local*.known = e;
+        try this.scope_constant(name, d*.target.pos, e);
+    }
+    if initial? => e: and !this*.flow.assigned&.contains(name) {
+        if (try this.local_address(e))? => held: {
+            try this*.flow.holds mut&.put(this*.a, local, held);
+        }
+        try this.note_borrow(local, d*.value?);
+    }
+    if initial == null {
+        is_empty := false;
+        if settle(t)*.kind.array => arr: {
+            is_empty = arr.len == 0;
+        }
+        if !is_empty {
+            try this*.flow.uninit mut&.append(this*.a, local);   // `x: T;`: no value yet
+        }
+    }
+    return Stmt{ .local = .{ .local = local, .value = initial } };
+};
+
+// A declaration's value that makes it a constant, not a variable: a type,
+// procedure, module or namespace, or a string literal.
+is_constant := proc(e: *Expr) -> bool {
+    switch e*.type_of*.kind {
+        .typetype, .comptime, .namespace do { return true }
+        else { }
+    }
+    if e*.kind == .constant {
+        if e*.value? => v: {
+            if v.str => _ {
+                return true;
+            }
+            // `fs := T.fields`, `f := fs[0]`: reflection, only at compile time
+            t := settle(e*.type_of);
+            return (t*.kind.@"struct" => _ or t*.kind.array => _) and comptime_only(t);
+        }
+    }
+    return false;
+};
+
+// The type a local takes from its value.
+// `static count: u32 = 0;` in a body: a global only this block names,
+// its value known at compile time.
+Checker.static_local := proc(this: *mut Self, d: *A.Decl, pos: Pos) -> Result(CheckError, ?Stmt) {
+    target := d*.target.kind.name orelse return unsupported(pos);
+    te := d*.type_expr? orelse return unsupported(pos);
+    value := d*.value? orelse return unsupported(pos);
+    alignment: u32 = 0;
+    placed_in: ?*str = null;
+    where := decls.placed(te);
+    te = where.elem;
+    if where.@"align"? => n: {
+        // `static table: align(32) [8]u16 = ...;`
+        alignment = try this*.d.alignment(n, this.scope());
+    }
+    if where.section? => n: {
+        // `static buf: linksection(".dma") [64]u8 = undefined;`
+        if d*.is_thread {
+            return fail_with(pos, "`linksection(...)` goes on a `static` or a constant, not a thread's"&);
+        }
+        placed_in = try this*.d.section_name(n, this.scope());
+    }
+    t := try this*.d.eval_type(te, this.scope());
+    if comptime_only(t) {
+        return unsupported(pos);
+    }
+    converted: ?*Expr = null;                    // null: `undefined`, set before any read
+    if value.kind != .@"undefined" {
+        init := try this.expr(value, null);
+        if init*.value == null {
+            return unsupported(pos);
+        }
+        converted = try this.convert(init, t, value.pos);
+    }
+    g := try this*.a.create(T.Global);
+    g* = T.Global{ .name = target.name, .pos = pos, .type_of = t, .init = converted, .is_static = true, .alignment = alignment, .section = placed_in, .is_thread = d*.is_thread };
+    try this*.frame*.names mut&.put(this*.a, target.name, .{ .global = g });
+    return null;
+};
+
+Checker.local_type := proc(this: *mut Self, e: *Expr, name: *str, pos: Pos) -> Result(CheckError, Type) {
+    t := settle(e*.type_of);
+    if e*.kind.array_anon => elems: {
+        if (try this.flex_array(elems))? => arr: {
+            return arr;
+        }
+    }
+    if e*.kind == .array_anon or e*.kind == .tuple_anon or e*.kind == .anon {
+        try this.no_unsized_items(e);
+        return (try this.default_type(e))? orelse unsupported(pos);
+    }
+    switch t*.kind {
+        .untyped_int do { return try this.types().new_flex(false) }
+        .untyped_float do { return try this.types().new_flex(true) }
+        .@"null" do { return fail_with(e*.pos, "cannot infer a type for 'null'; add a type like `x: ?T = null`"&) }
+        .enum_lit do {
+            if e*.value? => v: and v.enum_lit => lit: {
+                return fail_with(e*.pos, try f"cannot infer the type of '.{lit}'; add a type annotation".allocate(this*.a));
+            }
+            return unsupported(pos);
+        }
+        .void, .never do { return fail_with(pos, try f"cannot declare '{name}' with no value (the expression returns nothing)".allocate(this*.a)) }
+        .anon_lit, .typetype, .comptime, .namespace do {
+            return fail_with(e*.pos, try f"{try this.described(e, t)} only exists at compile time".allocate(this*.a));
+        }
+        else { return t }
+    }
+};
+
+// `a := [1, n]` of untyped numbers and inferred locals: an array of a
+// placeholder they share, so the array's uses decide its items' type
+// (stage 0: local_array_type). Null when an item has a type of its own.
+Checker.flex_array := proc(this: *mut Self, elems: *[]*Expr) -> Result(CheckError, ?Type) {
+    if elems.len == 0 {
+        return null;
+    }
+    is_float := false;
+    for x: in elems {
+        et := settle(x**.type_of);
+        if et*.kind == .untyped_float {
+            is_float = true;
+        } else if et*.kind.flex => f: {
+            is_float = is_float or f*.is_float;
+        } else if et*.kind != .untyped_int {
+            return null;
+        }
+    }
+    ty := this.types();
+    elem := try ty.new_flex(is_float);
+    for x: in elems {
+        if x**.type_of*.kind.flex => f: and !bind(f, elem) {
+            return null;
+        }
+    }
+    return try ty.get(.{ .array = .{ .len = elems.len, .elem = elem } });
+};
+
+// `(a:, b, _) = value`: a tuple taken apart.
+Checker.destructure := proc(this: *mut Self, targets: *A.TupleLit, asg: *A.Assign, pos: Pos) -> Result(CheckError, *T.Destructure) {
+    if !asg*.op.eq("="&) {
+        return fail_with(pos, "compound assignment cannot destructure"&);
+    }
+    value := try this.expr(asg*.value, null);
+    if value*.kind.tuple_anon => _ {
+        value = try this.convert(value, (try this.default_type(value))? orelse return unsupported(pos), pos);
+    }
+    vt := settle(value*.type_of);
+    n := targets*.elems.len;
+    elems: *[]Type = []&;
+    if vt*.kind.array => arr: {
+        // `(r:, g:, b:, a:) = rgba`: the items of an array
+        if arr.len != u64.from(n) {
+            return fail_with(pos, try f"cannot destructure {arr.len} values into {n}".allocate(this*.a));
+        }
+        same := try this*.a.alloc(Type, n);
+        for x: in same {
+            x* = arr.elem;
+        }
+        elems = same;
+    } else if vt*.kind.@"struct" => st: {
+        // `(x:, y:) = point`: the fields that hold something, in order
+        try this*.d.resolve_members(vt);
+        kept: List(Type) = .{ };
+        for f: in st*.fields {
+            if settle(f*.type_of) != this.types()*.void_type {
+                try kept mut&.append(this*.a, f*.type_of);
+            }
+        }
+        if kept.elems.len != n {
+            return fail_with(pos, try f"cannot destructure {kept.elems.len} fields into {n}".allocate(this*.a));
+        }
+        elems = kept.elems;
+    } else {
+        elems = vt*.kind.tuple orelse return fail_with(pos, try f"cannot destructure a value of type '{vt.name()}'".allocate(this*.a));
+    }
+    if elems.len != n {
+        return fail_with(pos, try f"cannot destructure {elems.len} values into {n}".allocate(this*.a));
+    }
+    out := try this*.a.alloc(T.Unpacked, elems.len);
+    // the new names are declared once every target is checked
+    names: List(*mut Local) = .{ };
+    for target: in targets*.elems, k: usize in 0.. {
+        t := elems[k]*;
+        n := target*;
+        if n.kind.name => nm: {
+            if nm.name.eq("_"&) {
+                out[k]* = .ignore;
+                continue;
+            }
+        }
+        if n.kind.decl => d: {
+            if d*.type_expr != null or d*.value != null {
+                return unsupported(n.pos);
+            }
+            nm := d*.target.kind.name orelse return unsupported(n.pos);
+            if lexer.reserved_name(nm.name) {
+                return fail_with(d*.target.pos, try lexer.reserved_message(this*.a, nm.name));
+            }
+            local := try this*.a.create(Local);
+            local* = Local{ .name = nm.name, .pos = n.pos, .type_of = t, .is_mut = true };
+            try names mut&.append(this*.a, local);
+            out[k]* = .{ .local = local };
+            continue;
+        }
+        place := try this.expr(n, t);
+        if !place*.place or !place*.is_mut {
+            return unsupported(n.pos);           // an error: not something that can be assigned
+        }
+        if !(try this.converts_type(t, place*.type_of)) {
+            return unsupported(n.pos);
+        }
+        out[k]* = .{ .place = place };
+    }
+    for local: in names.elems {
+        try this*.frame*.names mut&.put(this*.a, local**.name, .{ .local = local* });
+    }
+    d := try this*.a.create(T.Destructure);
+    d* = T.Destructure{ .value = value, .targets = out };
+    return d;
+};
+
+// Whether a value of type `s` (not a literal) goes where a `t` is expected
+// without changing its representation: for now only the same type, or a
+// placeholder binding to it.
+Checker.converts_type := proc(this: *mut Self, s: Type, t: Type) -> Result(CheckError, bool) {
+    a := settle(s);
+    b := settle(t);
+    if a == b {
+        return true;
+    }
+    // placeholders on either side, also inside (`[3]{integer}`)
+    return unify_flex(a, b, true);
+};
+
+Checker.assign := proc(this: *mut Self, asg: *A.Assign, pos: Pos) -> Result(CheckError, T.Assign) {
+    if asg*.value.kind == .@"undefined" and !asg*.op.eq("="&) {
+        return fail_with(pos, "`undefined` is only assigned with `=`"&);
+    }
+    if asg*.target.kind.name => n: {
+        if n.name.eq("_"&) {
+            value := try this.expr(asg*.value, null);
+            if is_literal(value) and !is_str_constant(value) {
+                // `_ = .{ ... };`: of its default type (`_ = .a;` has none)
+                value = try this.convert(value, try this.local_type(value, "_"&, pos), asg*.value.pos);
+            }
+            return T.Assign{ .op = asg*.op, .target = value, .value = value };
+        }
+    }
+    switch asg*.target.kind {
+        .name, .deref, .index do { }
+        .member do { }
+        .call => c: do {
+            hint := ""&;
+            if c*.func.kind.member => m: and m*.name.name => mn: and mn.eq("get"&) {
+                hint = ": `f.set(x mut&, v)` sets a member found by reflection"&;
+            }
+            return fail_with(asg*.target.pos, try f"cannot assign to the result of a call{hint}".allocate(this*.a));
+        }
+        else { return fail_with(asg*.target.pos, "cannot assign to this expression"&) }
+    }
+    first_write := false;
+    if asg*.op.eq("="&) and asg*.target.kind.name => n: and this.frame_lookup(n.name)? => b: and b.local => l: and l*.later {
+        // `x:;` then `x = value;`: typed as `x := value;` would be
+        value := try this.expr(asg*.value, null);
+        t := try this.local_type(value, l*.name, pos);
+        if settle(t)*.kind.unsized => _ or comptime_only(settle(t)) and t*.kind != .flex {
+            return fail_with(pos, try f"variable '{l*.name}' cannot have type '{t.name()}' at runtime".allocate(this*.a));
+        }
+        l*.type_of = t;
+        l*.later = false;
+        first_write = true;
+    }
+    if asg*.op.eq("="&) and asg*.target.kind != .name and asg*.value.kind != .@"undefined" {
+        // writing a field or element initializes, from here on
+        root := asg*.target;
+        while true {
+            if root.kind.member => m: {
+                root = m*.target;
+            } else if root.kind.index => i: {
+                root = i*.target;
+            } else {
+                break;
+            }
+        }
+        if root.kind.name => n: and this.frame_lookup(n.name)? => b: and b.local => l: {
+            this.forget(l);
+            if !contains(this*.flow.touched.elems, l) {
+                try this*.flow.touched mut&.append(this*.a, l);
+            }
+        }
+    }
+    // `x = v` (or `x = undefined`) doesn't read `x`
+    saved_meta := this*.flow.meta_read;
+    this*.flow.meta_read = saved_meta or asg*.op.eq("="&) and asg*.target.kind == .name;
+    target_result := this.expr(asg*.target, null);
+    this*.flow.meta_read = saved_meta;
+    target := try target_result;
+    if asg*.op.eq("="&) and target*.kind.payload => m: and m.value*.place and m.value*.is_mut {
+        // `u.name = v`: `u` becomes that variant, holding `v`
+        ut := settle(m.value*.type_of);
+        u := ut*.kind.@"union" orelse return unsupported(pos);
+        if u*.raw {
+            return unsupported(pos);
+        }
+        value := try this.expr(asg*.value, target*.type_of);
+        inner := try this.convert(value, target*.type_of, asg*.value.pos);
+        return T.Assign{ .op = asg*.op, .target = m.value, .value = try this.converted(inner, ut, .{ .variant = m.name }) };
+    }
+    if asg*.op.eq("="&) and target*.kind.is_variant => m: and m.value*.place and m.value*.is_mut {
+        // `u.name = ();` of a variant without payload: `u` becomes it
+        ut := settle(m.value*.type_of);
+        u := ut*.kind.@"union" orelse return unsupported(pos);
+        if u*.raw {
+            return unsupported(pos);
+        }
+        value := try this.expr(asg*.value, null);
+        if settle(value*.type_of) != this.types()*.void_type {
+            return unsupported(asg*.value.pos);
+        }
+        lit := try this.constant(asg*.value.pos, try this.types().get(.enum_lit), .{ .enum_lit = m.name });
+        return T.Assign{ .op = asg*.op, .target = m.value, .value = try this.converted(lit, ut, .{ .variant = m.name }) };
+    }
+    if is_union_value(target) {
+        return unsupported(pos);
+    }
+    if asg*.target.kind == .name and target*.kind.local => l: {
+        this.reassigned(l);                      // holds something else now
+    }
+    if asg*.target.kind.name => n: and target*.kind == .constant and this.frame_lookup(n.name) == null {
+        return fail_with(asg*.target.pos, try f"cannot assign to constant '{n.name}'".allocate(this*.a), try this.note1("top-level declarations are constants; declare it `static` to make it a mutable global"&));
+    }
+    is_range := false;
+    if asg*.target.kind.index => i: {
+        is_range = i*.index.kind == .range;      // `a[2..4] = ...`: a copy
+    }
+    if is_range and asg*.op.eq("="&) and settle(target*.type_of)*.kind.ptr => p: and is_slice(settle(target*.type_of)) {
+        // `out[8..24] = src`: a copy into the slice (same lengths, at run time)
+        if !p.is_mut {
+            return fail_with(pos, "cannot copy into an immutable slice"&);
+        }
+        want := try this.types().get(.{ .ptr = .{ .elem = p.elem } });
+        value := try this.convert(try this.expr(asg*.value, want), want, asg*.value.pos);
+        return T.Assign{ .op = asg*.op, .target = target, .value = value };
+    }
+    if !target*.place and asg*.target.kind != .name and !is_range and settle(target*.type_of)*.kind != .flex {
+        if asg*.target.kind.member => m: and !m*.quoted and (m*.name.name orelse ""&).eq("type"&) {
+            // `e.type = 3` for a field named `type` (a C struct's too)
+            return fail_with(asg*.target.pos, "cannot assign to `x.type`, the type of `x`"&, try this.note1("a field named `type` is written `x.@\"type\"`"&));
+        }
+        return fail_with(asg*.target.pos, "cannot assign to this expression"&);
+    }
+    if asg*.value.kind == .@"undefined" {
+        // only a local (`x = undefined;`) or what a `*mut` points to
+        if asg*.target.kind.name => n: and !(target*.kind.local => _) {
+            return fail_with(asg*.target.pos, try f"only a local variable can be made undefined, not '{n.name}'".allocate(this*.a));
+        }
+        if target*.kind.deref => operand: {
+            ot := settle(operand*.type_of);
+            writable := false;
+            if ot*.kind.ptr => op: and op.is_mut and !is_slice(ot) {
+                writable = true;
+            }
+            if !writable {
+                return fail_with(asg*.target.pos, try f"`p* = undefined;` needs a writable pointer ('*mut T'), not '{ot.name()}'".allocate(this*.a));
+            }
+        } else if !(asg*.target.kind.name => _) {
+            return fail_with(asg*.target.pos, "only a whole variable (`x = undefined;`) or what a pointer points to (`p* = undefined;`) can be made undefined"&);
+        }
+    }
+    if target*.place and !target*.is_mut and asg*.target.kind != .name {
+        return fail_with(asg*.target.pos, "cannot assign to an immutable value"&, try this.note1("write through a `*mut` pointer (`x mut&`) to modify"&));
+    }
+    if !target*.place or !target*.is_mut {
+        return unsupported(pos);
+    }
+    if asg*.value.kind == .@"undefined" {
+        if comptime_only(settle(target*.type_of)) {
+            return unsupported(pos);
+        }
+        if asg*.target.kind.deref => d: {
+            if target*.kind.deref => operand: {
+                try this.note(d*.target, operand);
+            }
+        }
+        value := try this.make(Expr{ .pos = asg*.value.pos, .type_of = target*.type_of, .kind = .@"undefined" });
+        if target*.kind.local => l: {
+            try this.make_undefined(l, pos);
+        }
+        return T.Assign{ .op = asg*.op, .target = target, .value = value };
+    }
+    want := target*.type_of;
+    if is_range and settle(want)*.kind == .unsized {
+        // `a[i..j] = s`: a copy from a slice of the same items
+        want = try this.types().get(.{ .ptr = .{ .elem = settle(want) } });
+    }
+    value := try this.expr(asg*.value, want);
+    if asg*.op.eq("="&) {
+        converted := try this.convert(value, want, asg*.value.pos);
+        try this.stored_address(target, converted);
+        try this.param_store(asg, converted);
+        if asg*.target.kind == .name and target*.kind.local => l: {
+            try this.inner_address(l, converted, asg*.value.pos);
+        }
+        if settle(converted*.type_of)*.kind == .never {
+            this*.flow.dead = true;
+        } else {
+            try this.written(target, false);
+        }
+        return T.Assign{ .op = asg*.op, .target = target, .value = converted };
+    }
+    t := settle(target*.type_of);
+    if t*.kind == .vec {
+        // `v += w`, `v *= 2`: item by item, of the target's type
+        e := try this.vec_binary(asg*.op[..asg*.op.len - 1], target, value, pos);
+        if settle(e*.type_of) != t {
+            return unsupported(pos);
+        }
+        return T.Assign{ .op = asg*.op, .target = target, .value = (try this.vec_operand(value, t, pos))? orelse return unsupported(pos) };
+    }
+    if asg*.op.eq("<<="&) or asg*.op.eq(">>="&) {
+        // `x <<= 32`: as `x << 32` is
+        shifted := try this.shift(target, value, asg*.op[..2], pos, null);
+        b := shifted*.kind.binary orelse return unsupported(pos);
+        return T.Assign{ .op = asg*.op, .target = target, .value = b.right };
+    }
+    if t*.kind == .many_ptr and (asg*.op.eq("+="&) or asg*.op.eq("-="&)) {
+        // `p += 1`: as `p + 1` is
+        vt := settle(value*.type_of);
+        if vt*.kind == .untyped_int or vt*.kind == .flex or vt*.kind == .int {
+            // the pointer keeps its type, as `p = p + n` must
+            moved := try this.offset_pointer(target, value, asg*.op[..1], pos);
+            _ = try this.convert(moved, t, pos);
+        }
+        if vt*.kind == .untyped_int or vt*.kind == .flex {
+            value = try this.convert(value, (try this.types().builtin("isize"&))?, pos);
+        } else if vt*.kind != .int {
+            return fail_with(pos, try f"invalid operands to '{asg*.op[..1]}': '{t.name()}' and '{vt.name()}'".allocate(this*.a));
+        }
+        return T.Assign{ .op = asg*.op, .target = target, .value = value };
+    }
+    if !is_numeric(t) {
+        return fail_with(pos, try f"'{asg*.op}' expects a number, found '{t.name()}'".allocate(this*.a));
+    }
+    if (asg*.op.eq("/="&) or asg*.op.eq("%="&)) and is_integer(t) and value*.value? => v: and v.int => n: and n.is_zero() {
+        return fail_with(pos, "division by zero"&);
+    }
+    return T.Assign{ .op = asg*.op, .target = target, .value = try this.convert(value, target*.type_of, asg*.value.pos) };
+};
+
+is_union_value := proc(e: *Expr) -> bool {
+    return e*.kind.payload => _ or e*.kind.is_variant => _;
+};
+
+// A literal that a conversion types (stage 0's `v.lit`).
+is_str_constant := proc(e: *Expr) -> bool {
+    if e*.value? => k: {
+        return k.str => _;
+    }
+    return false;
+};
+
+Checker.if_stmt := proc(this: *mut Self, i: *A.If) -> Result(CheckError, ?Stmt) {
+    if i*.label != null {
+        return unsupported(i*.cond.pos);
+    }
+    if i*.cond.kind == .bind or bind_chain(i*.cond) {
+        _ = try this.push();
+        conds := try this.conds(i*.cond);
+        before := try this.flow_state();
+        then := try this.block(i*.then*.stmts);
+        this.pop();
+        return Stmt{ .@"if" = try this.if_out(conds, then, before, i*.else_) };
+    }
+    cond := try this.condition(i*.cond);
+    if cond*.value == null and known_call(cond) {
+        // `v.name&.eq("key"&)` in a step of `for v: in T.variants`: run
+        // while compiling, as stage 0 does, so the other steps are pruned
+        if this.run(cond).ok => v: and v.bool => _ {
+            cond = try this.make(T.Expr{ .pos = cond*.pos, .type_of = cond*.type_of, .kind = cond*.kind, .value = v });
+        }
+    }
+    if cond*.value? => v: {
+        // known at compile time: only the branch taken is checked
+        taken := v.bool orelse return unsupported(i*.cond.pos);
+        if taken {
+            if i*.else_? => e: {
+                try pruned_names(Node, this*.a, e, this*.pruned_names mut&);
+                try this.note_branch(e.pos, true);
+            }
+            try this.note_branch(i*.then*.pos, false);
+            return Stmt{ .block = try this.block(i*.then*.stmts) };
+        }
+        try pruned_names(*A.Block, this*.a, i*.then, this*.pruned_names mut&);
+        try this.note_branch(i*.then*.pos, true);
+        if i*.else_? => e: {
+            try this.note_branch(e.pos, false);
+            return this.stmt(e);
+        }
+        return null;
+    }
+    if decided(cond)? => taken: {
+        // `x and T == bool`: known, but `x` still runs first
+        out: List(Stmt) = .{ };
+        try out mut&.append(this*.a, .{ .expr = cond });
+        if taken {
+            try out mut&.append(this*.a, .{ .block = try this.block(i*.then*.stmts) });
+        } else if i*.else_? => e: {
+            if (try this.stmt(e))? => s: {
+                try out mut&.append(this*.a, s);
+            }
+        }
+        return Stmt{ .block = out.elems };
+    }
+    before := try this.flow_state();
+    then := try this.block(i*.then*.stmts);
+    one := try this*.a.alloc(T.Cond, 1);
+    one[0]* = .{ .expr = cond };
+    return Stmt{ .@"if" = try this.if_out(one, then, before, i*.else_) };
+};
+
+// Where a branch known at compile time is, pruned or taken
+// (Checker.pruned_at): "path:line:col" of the module being checked.
+Checker.note_branch := proc(this: *mut Self, pos: A.Pos, pruned: bool) -> Result(AllocError) {
+    path := ""&;
+    if this*.referrer? => def: {
+        if decls.scope_module(def*.scope)? => m: {
+            path = m*.path;
+        }
+    } else if this*.home? => m: {
+        path = m*.path;
+    }
+    key := try branch_key(this*.a, path, pos);
+    if pruned {
+        _ = try this*.pruned_at mut&.insert(this*.a, key);
+    } else {
+        _ = try this*.taken_at mut&.insert(this*.a, key);
+    }
+    return .ok;
+};
+
+branch_key := proc(a: Allocator, path: *str, pos: A.Pos) -> Result(AllocError, *str) {
+    return try f"{path}:{pos.line}:{pos.col}".allocate(a);
+};
+
+// The names a branch pruned while compiling mentions, plain (`f()`) or
+// after a dot (`x.f()`): Checker.pruned_names.
+pruned_names := proc(N: type, a: Allocator, v: N, out: *mut lint.Names) -> Result(AllocError) {
+    try lint.nodes(N, v, proc(n:) -> {
+        if n.kind.name => name: {
+            _ = try out.insert(a, name.name);
+        } else if n.kind.member => m: and m*.name.name => name: {
+            _ = try out.insert(a, name);
+        }
+        return true;
+    });
+    return .ok;
+};
+
+// `while true`: one condition, `true` itself.
+always_true := proc(conds: *[]T.Cond) -> bool {
+    if conds.len != 1 {
+        return false;
+    }
+    e := conds[0]*.expr orelse return false;
+    if e*.value? => v: and v.bool => b: {
+        return b;
+    }
+    return false;
+};
+
+// Whether a condition is an `and` chain with a declaring `=>` in it
+// (`if a and x => v: { }`, stage 0's `bind_chain`).
+bind_chain := proc(n: Node) -> bool {
+    if n.kind.binary => b: {
+        if b*.op.eq("and"&) {
+            return declares(b*.left) or declares(b*.right);
+        }
+    }
+    return false;
+};
+
+declares := proc(n: Node) -> bool {
+    if n.kind.bind => b: {
+        return b*.capture.kind == .decl;
+    }
+    return bind_chain(n);
+};
+
+// The tests of a condition in order: the terms of an `and` chain with a
+// binding, or the condition itself. Names bound go in the current frame.
+Checker.conds := proc(this: *mut Self, n: Node) -> Result(CheckError, *[]T.Cond) {
+    out: List(T.Cond) = .{ };
+    try this.add_conds(n, bind_chain(n), out mut&);
+    return out.elems;
+};
+
+Checker.add_conds := proc(this: *mut Self, n: Node, chain: bool, out: *mut List(T.Cond)) -> Result(CheckError) {
+    if chain {
+        if n.kind.binary => b: {
+            if b*.op.eq("and"&) {
+                try this.add_conds(b*.left, true, out);
+                return this.add_conds(b*.right, true, out);
+            }
+        }
+    }
+    if n.kind.bind => b: {
+        try out.append(this*.a, .{ .bind = try this.binding(b, n.pos) });
+    } else {
+        try out.append(this*.a, .{ .expr = try this.condition(n) });
+    }
+    return .ok;
+};
+
+// (`before`: whether the `if` itself runs; the `then` branch is checked)
+Checker.if_out := proc(this: *mut Self, conds: *[]T.Cond, then: *[]Stmt, before: FlowState, else_node: ?Node) -> Result(CheckError, *T.If) {
+    after_then := try this.flow_state();
+    try this.flow_set(before);
+    else_: *[]Stmt = []&;
+    if else_node? => e: {
+        if (try this.stmt(e))? => s: {
+            one := try this*.a.alloc(Stmt, 1);
+            one[0]* = s;
+            else_ = one;
+        }
+    }
+    try this.flow_join([after_then, try this.flow_state()]&[..]);
+    out := try this*.a.create(T.If);
+    out* = T.If{ .conds = conds, .then = then, .else_ = else_ };
+    return out;
+};
+
+// `x => name:` in a condition: what `x` gives is a new local of the
+// block (`=> name: T` converts it), `=> name` assigns it to a variable.
+Checker.binding := proc(this: *mut Self, b: *A.Bind, pos: Pos) -> Result(CheckError, *T.Fallible) {
+    f := try this.fallible(b*.value, false, "=>"&);
+    switch b*.capture.kind {
+        .decl => d: do {
+            target := d*.target.kind.name orelse return unsupported(pos);
+            if target.name.eq("_"&) {
+                return fail_with(b*.capture.pos, "`_` is never declared: it is a sink you assign to"&, bind_sink_note&[..]);
+            }
+            t := f*.value_type;
+            if d*.type_expr? => te: {
+                t = try this*.d.eval_type(te, this.scope());
+                if t != f*.value_type {
+                    return unsupported(pos);
+                }
+            }
+            if t == this.types()*.void_type {
+                return f;                        // a variant without payload: nothing to name
+            }
+            local := try this*.a.create(Local);
+            local* = Local{ .name = target.name, .pos = b*.capture.pos, .type_of = t, .is_mut = true };
+            try this*.frame*.names mut&.put(this*.a, target.name, .{ .local = local });
+            f*.capture = local;
+        }
+        .name => n: do {
+            if n.name.eq("_"&) or f*.value_type == this.types()*.void_type {
+                return f;
+            }
+            // `=> i`: what it gives, assigned to an existing variable
+            local := try this*.a.create(Local);
+            local* = Local{ .name = "(capture)"&, .pos = b*.capture.pos, .type_of = f*.value_type, .is_mut = false };
+            try this*.frame*.names mut&.put(this*.a, local*.name, .{ .local = local });
+            f*.capture = local;
+            asg := A.Assign{ .op = "="&, .target = b*.capture, .value = Node{ .pos = b*.capture.pos, .kind = .{ .name = .{ .name = "(capture)"& } } } };
+            store := try this*.a.create(T.Assign);
+            store* = try this.assign(asg&, b*.capture.pos);
+            f*.assign = store;
+        }
+        .tuple_lit => tl: do {
+            // `=> (x:, _)`: what it gives, taken apart
+            local := try this*.a.create(Local);
+            local* = Local{ .name = "(capture)"&, .pos = b*.capture.pos, .type_of = f*.value_type, .is_mut = false };
+            try this*.frame*.names mut&.put(this*.a, local*.name, .{ .local = local });
+            f*.capture = local;
+            asg := A.Assign{ .op = "="&, .target = b*.capture, .value = Node{ .pos = b*.capture.pos, .kind = .{ .name = .{ .name = "(capture)"& } } } };
+            f*.unpack = try this.destructure(tl, asg&, b*.capture.pos);
+        }
+        else { return unsupported(pos) }
+    }
+    return f;
+};
+
+// What `?`, `orelse` and `=>` apply to: `x?`, `u.variant`, `a[i]`.
+Checker.fallible := proc(this: *mut Self, n: Node, by_ref: bool, op: *str = "orelse"&) -> Result(CheckError, *mut T.Fallible) {
+    ty := this.types();
+    out := try this*.a.create(T.Fallible);
+    switch n.kind {
+        .addr_of => p: do {
+            if !p*.@"mut" or by_ref {
+                return this.whole_fallible(n, op);
+            }
+            return this.fallible(p*.target, true, op);
+        }
+        .unwrap => u: do {
+            subject := try this.expr(u*.target, null);
+            elem := subject*.type_of*.kind.opt orelse return this.not_optional(subject, n.pos);
+            vt := elem;
+            if by_ref {
+                if !subject*.place {
+                    return fail_with(n.pos, "cannot take a pointer into a temporary optional"&);
+                }
+                vt = try ty.get(.{ .ptr = .{ .elem = elem, .is_mut = subject*.is_mut } });
+            }
+            out* = T.Fallible{ .how = .optional, .subject = subject, .index = null, .value_type = vt, .by_ref = by_ref };
+            return out;
+        }
+        .member => m: do {
+            name := m*.name.name orelse return this.whole_fallible(n, op);
+            subject := try this.expr(m*.target, null);
+            t := subject*.type_of;
+            is_mut := subject*.is_mut;
+            place := subject*.place;
+            if t*.kind.ptr => p: {
+                if p.elem*.kind == .@"union" {
+                    t = p.elem;
+                    is_mut = p.is_mut;
+                    place = true;
+                }
+            }
+            u := t*.kind.@"union" orelse return this.whole_fallible(n, op);
+            try this*.d.resolve_members(t);
+            if u*.raw {
+                return this.whole_fallible(n, op);
+            }
+            for var: in u*.variants {
+                if var*.name.eq(name) {
+                    vt := ty.payload(var*)? orelse ty*.void_type;
+                    if by_ref {
+                        if !place {
+                            return fail_with(n.pos, "cannot take a pointer into a temporary union"&);
+                        }
+                        if !is_mut {
+                            return fail_with(n.pos, "cannot take a mutable pointer into an immutable union"&);
+                        }
+                        vt = try ty.get(.{ .ptr = .{ .elem = vt, .is_mut = true } });
+                    }
+                    out* = T.Fallible{ .how = .{ .variant = name }, .subject = subject, .index = null, .value_type = vt, .by_ref = by_ref };
+                    return out;
+                }
+            }
+            return this.whole_fallible(n, op);
+        }
+        .index => i: do {
+            if by_ref or i*.index.kind == .range {
+                return unsupported(n.pos);
+            }
+            subject := try this.expr(i*.target, null);
+            usize_type := (try ty.builtin("usize"&))?;
+            index := try this.convert(try this.expr(i*.index, usize_type), usize_type, i*.index.pos);
+            vt: Type = undefined;
+            switch subject*.type_of*.kind {
+                .ptr => p: do {
+                    elem := p.elem*.kind.unsized orelse return unsupported(n.pos);
+                    vt = try ty.get(.{ .ptr = .{ .elem = elem, .is_mut = p.is_mut } });
+                }
+                .array => arr: do { vt = arr.elem }
+                else { return unsupported(n.pos) }
+            }
+            out* = T.Fallible{ .how = .item, .subject = subject, .index = index, .value_type = vt, .by_ref = false };
+            return out;
+        }
+        else { return this.whole_fallible(n, op) }
+    }
+};
+
+// `orelse` (or `=>`) after a whole optional or Result.
+Checker.whole_fallible := proc(this: *mut Self, n: Node, op: *str) -> Result(CheckError, *mut T.Fallible) {
+    whole := settle((try this.expr(n, null))*.type_of);
+    text := try this.source_text(n);
+    if text.index_of(try f" {op}".allocate(this*.a))? => at: {
+        text = text[..at];
+    }
+    text = text.trim(" \t\r"&);
+    if text.ends_with(" mut&"&) {
+        text = text[..text.len - 5];
+    }
+    if whole*.kind == .opt {
+        return fail_with(n.pos, try f"'{op}' needs an expression that may fail to give a value; unwrap the optional with `?`".allocate(this*.a), try this.note1(try f"write `{text}? {op} ...`".allocate(this*.a)));
+    }
+    if whole*.kind == .@"union" {
+        return fail_with(n.pos, try f"'{op}' needs an expression that may fail to give a value; read the success value with `.ok`".allocate(this*.a), try this.note1(try f"write `{text}.ok {op} ...`".allocate(this*.a)));
+    }
+    return fail_with(n.pos, try f"expected an optional or a union variant, found '{whole.name()}'".allocate(this*.a));
+};
+
+// The source of an expression, from its start to the `;` of its line,
+// for messages.
+Checker.source_text := proc(this: *mut Self, n: Node) -> Result(AllocError, *str) {
+    m := decls.scope_module(this*.def*.scope)? orelse return ""&;
+    return text_of(m*.source, n);
+};
+
+// `m.name` that module `m` doesn't give.
+Checker.not_in_module := proc(this: *mut Self, v: Value, name: *str, pos: Pos) -> CheckError {
+    m := v.module orelse return unsupported(pos);
+    module_name := std.path.stem(m*.path);
+    if m*.scope*.syms&.contains(name) {
+        return decls.fail(.{ .not_exported_by = .{ .name = name, .module = module_name } }, pos);
+    }
+    return decls.fail(.{ .not_declared_in = .{ .name = name, .module = module_name } }, pos);
+};
+
+// `x?` of something else.
+Checker.not_optional := proc(this: *mut Self, e: *Expr, pos: Pos) -> CheckError {
+    t := e*.type_of;
+    if t*.kind.flex => f: {
+        if f.root()*.bound != null {
+            return unsupported(pos);
+        }
+        // `x := 1; x?`: stage 0 names the literal's type
+        return fail_with(pos, "'?' expects an optional, found '{integer}'"&);
+    }
+    if comptime_only(t) {
+        return unsupported(pos);
+    }
+    switch f"'?' expects an optional, found '{t.name()}'".allocate(this*.a) {
+        .ok => text: do { return fail_with(pos, text) }
+        .err => failure: do { return CheckError{ .alloc = failure } }
+    }
+};
+
+Checker.condition := proc(this: *mut Self, n: Node) -> Result(CheckError, *Expr) {
+    e := try this.expr(n, this.types()*.bool_type);
+    t := settle(e*.type_of);
+    if t != this.types()*.bool_type {
+        switch t*.kind {
+            .int, .float, .vec, .ptr, .many_ptr, .opt, .@"struct", .@"union", .array, .untyped_int, .untyped_float do {
+                notes: *[]*str = []&;
+                if t*.kind == .vec {
+                    notes = mask_note&[..];
+                }
+                return fail_with(n.pos, try f"condition must be a bool, found '{t.name()}'".allocate(this*.a), notes);
+            }
+            else { return unsupported(n.pos) }
+        }
+    }
+    return e;
+};
+
+// `for x: in a, i: in 0.. { }`: ranges, arrays, slices, in lockstep
+// (stage 0's `for_loop`).
+// `for f: in T.fields { }` (`T.variants`): unrolled. Null when the list
+// isn't one of those.
+reflected_loop := proc(f: *A.For) -> bool {
+    if f*.items.len != 1 {
+        return false;
+    }
+    if f*.items[0]*.iterable.kind.member => m: {
+        if m*.name.name => name: {
+            return name.eq("fields"&) or name.eq("variants"&) or name.eq("decls"&);
+        }
+    }
+    return false;
+};
+
+Checker.unrolled := proc(this: *mut Self, f: *A.For, pos: Pos) -> Result(CheckError, ?*T.Unrolled) {
+    item := f*.items[0]*;
+    list := try this.expr(item.iterable, null);
+    cv := list*.value? orelse return null;       // a run-time list named `fields`
+    if item.step != null or item.capture_type != null or item.capture.destructure => _ {
+        return fail_with(item.pos, "a loop over a compile-time list takes one plain capture"&);
+    }
+    if item.capture.assign => target: {
+        name := "x"&;
+        if target.kind.name => n: {
+            name = n.name;
+        }
+        return fail_with(item.pos, "a loop over a compile-time list declares its capture"&, try this.note1(try f"write `{name}:` (its items are compile-time values)".allocate(this*.a)));
+    }
+    owner: Type = undefined;
+    n: usize = 0;
+    is_variant := false;
+    declared: ?*decls.DeclList = null;
+    switch cv {
+        .decls => list: do {
+            // `for d: in T.decls { }`
+            declared = list;
+            owner = list*.owner;
+            n = list*.names.len;
+        }
+        .fields => t: do {
+            owner = t;
+            n = (try this.reflected_len(cv, pos))?;
+        }
+        .variants => t: do {
+            owner = t;
+            n = (try this.reflected_len(cv, pos))?;
+            is_variant = true;
+        }
+        else { return unsupported(pos) }
+    }
+    item_type := try this.reflection_type(is_variant);
+    if declared != null {
+        item_type = (try this.types().descriptor("Decl"&))?;
+    }
+    steps := try this*.a.alloc(*[]Stmt, n);
+    for step: in steps, k: usize in 0.. {
+        _ = try this.push();
+        if item.capture.declare => name: {
+            r := decls.Reflected{ .owner = owner, .index = k };
+            value: decls.Value = .{ .field = r };
+            if is_variant {
+                value = .{ .variant = r };
+            }
+            if declared? => list: {
+                value = .{ .decl = .{ .list = list, .index = k } };
+            }
+            e := try this.constant(item.pos, item_type, value);
+            try this*.frame*.names mut&.put(this*.a, name, .{ .constant = e });
+            // and for types written in the body (`proc(*mut f.value_type) -> ()`)
+            try this.scope_bind(this*.frame, name, item.pos, .{ .done = value });
+        }
+        loop := try this.enter_target(f*.label, true);
+        _ = loop;
+        body := this.block(f*.body*.stmts);
+        this.leave_target();
+        this.pop();
+        step* = try body;
+    }
+    out := try this*.a.create(T.Unrolled);
+    out* = T.Unrolled{ .steps = steps, .label = f*.label };
+    return out;
+};
+
+// `d.name`, `d.index`, `d.value_type` of an item of `T.decls`: its type is
+// that of `T.name` (a method's procedure type), found when asked.
+Checker.decl_member := proc(this: *mut Self, r: decls.DeclRef, name: *str, pos: Pos) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    item_name := r.list*.names[r.index]*;
+    if name.eq("name"&) {
+        return this.made(pos, item_name, "made"&);
+    }
+    if name.eq("index"&) {
+        return this.constant(pos, try ty.get(.untyped_int), .{ .int = try BigInt.from(this*.a, r.index) });
+    }
+    if name.eq("value_type"&) {
+        owner := try this.constant(pos, try ty.get(.typetype), .{ .type_value = r.list*.owner });
+        member := try this.member_of(owner, item_name, false, pos);
+        return this.member_of(member, "type"&, false, pos);
+    }
+    return unsupported(pos);
+};
+
+// The comptime-only types of `T.fields` and `T.variants` items.
+Checker.reflection_type := proc(this: *mut Self, is_variant: bool) -> Result(AllocError, Type) {
+    return (try this.types().descriptor("Variant"& if is_variant else "Field"&))?;
+};
+
+// How many items `T.fields` (`T.variants`) has: null when `T` has none.
+Checker.reflected_len := proc(this: *mut Self, v: decls.Value, pos: Pos) -> Result(CheckError, ?usize) {
+    switch v {
+        .fields => t: do {
+            switch t*.kind {
+                .@"struct" => st: do {
+                    try this*.d.resolve_members(t);
+                    return st*.fields.len;
+                }
+                .tuple => elems: do { return elems.len }
+                else { return null }
+            }
+        }
+        .decls => list: do { return list*.names.len }
+        .variants => t: do {
+            if t*.kind.@"union" => u: {
+                try this*.d.resolve_members(t);
+                return u*.variants.len;
+            }
+            if t*.kind == .never {
+                return 0;                        // the union without variants
+            }
+            return null;
+        }
+        else { return unsupported(pos) }
+    }
+};
+
+// `T.fields` and `T.variants` (stage 0: a compile-time list).
+Checker.reflected_list := proc(this: *mut Self, t: Type, is_variant: bool, pos: Pos) -> Result(CheckError, ?*Expr) {
+    v: decls.Value = .{ .fields = t };
+    if is_variant {
+        v = .{ .variants = t };
+    }
+    n := (try this.reflected_len(v, pos))? orelse return null;
+    // stage 0 types an empty list `[0]type`
+    elem := try this.types().get(.typetype);
+    if n > 0 {
+        elem = try this.reflection_type(is_variant);
+    }
+    list := try this.types().get(.{ .array = .{ .len = n, .elem = elem } });
+    return try this.constant(pos, list, v);
+};
+
+// `f.name`, `f.value_type`, `f.index`, `f.has_default`, `f.offset`; `v.tag`
+// of a variant.
+Checker.reflected_member := proc(this: *mut Self, r: decls.Reflected, is_variant: bool, name: *str, pos: Pos) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    item_name: *str = undefined;
+    value_type: Type = ty*.void_type;
+    has_default := false;
+    tag: u64 = 0;
+    if is_variant {
+        u := r.owner*.kind.@"union" orelse return unsupported(pos);
+        var := u*.variants[r.index]*;
+        item_name = var.name;
+        value_type = ty.payload(var)? orelse ty*.void_type;
+        tag = var.tag;
+    } else if r.owner*.kind.tuple => elems: {
+        // `tup.type.fields[1]`: an element, named by its index
+        item_name = try f"{r.index}".allocate(this*.a);
+        value_type = elems[r.index]*;
+    } else {
+        st := r.owner*.kind.@"struct" orelse return unsupported(pos);
+        f := st*.fields[r.index]*;
+        item_name = f.name;
+        value_type = f.type_of;
+        has_default = f.has_default;
+    }
+    if name.eq("name"&) {
+        return this.made(pos, item_name, "made"&);
+    }
+    if name.eq("value_type"&) {
+        return this.constant(pos, try ty.get(.typetype), .{ .type_value = value_type });
+    }
+    if name.eq("index"&) {
+        return this.constant(pos, try ty.get(.untyped_int), .{ .int = try BigInt.from(this*.a, r.index) });
+    }
+    if is_variant and name.eq("tag"&) {
+        return this.constant(pos, try ty.get(.untyped_int), .{ .int = try BigInt.from(this*.a, tag) });
+    }
+    if !is_variant and name.eq("has_default"&) {
+        return this.constant(pos, ty*.bool_type, .{ .bool = has_default });
+    }
+    if !is_variant and name.eq("offset"&) {
+        return this.field_offset(r, pos);
+    }
+    if !is_variant and name.eq("default"&) and has_default {
+        return this.field_default(r.owner, r.index, value_type, pos);
+    }
+    if name.eq("get"&) or name.eq("set"&) or is_variant and name.eq("active"&) {
+        return unsupported(pos);                 // called: reflected_get, reflected_set, variant_active
+    }
+    owner := "Variant"& if is_variant else "Field"&;
+    rest := "tag, get, set and active"& if is_variant else "has_default, offset, default, get and set"&;
+    return fail_with(pos, try f"'{owner}' has no member '{name}' (it has name, value_type, {rest})".allocate(this*.a));
+};
+
+// `f.offset`: where a struct's field starts, in bytes (tuples too).
+Checker.field_offset := proc(this: *mut Self, r: decls.Reflected, pos: Pos) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    bits: u64 = 0;
+    if r.owner*.kind.tuple => elems: {
+        if elems[r.index]* != ty*.void_type {
+            members := try ty.tuple_members(elems[..r.index + 1]);
+            defer this*.a.free(members);
+            offs := ty.offsets(members).ok orelse return unsupported(pos);
+            defer this*.a.free(offs);
+            bits = 8 * offs[offs.len - 1]*;
+        }
+    } else {
+        st := r.owner*.kind.@"struct" orelse return unsupported(pos);
+        bits = ty.field_bit_offset(st, r.index).ok orelse return unsupported(pos);
+        if bits % 8 != 0 {
+            f := st*.fields[r.index]*;
+            return fail_with(pos, try f"field '{f.name}' of a packed struct starts at bit {bits}, inside a byte: it has no byte offset".allocate(this*.a));
+        }
+    }
+    return this.constant(pos, try ty.get(.untyped_int), .{ .int = try BigInt.from(this*.a, bits / 8) });
+};
+
+// The default value of field `index` of struct `t` (of type `ft`), checked
+// where the struct is declared.
+Checker.field_default := proc(this: *mut Self, t: Type, index: usize, ft: Type, pos: Pos) -> Result(CheckError, *Expr) {
+    found := (try this*.d.field_default(t, index))? orelse return unsupported(pos);
+    if found.value.kind == .@"undefined" {
+        return this.make(Expr{ .pos = found.value.pos, .type_of = ft, .kind = .@"undefined" });
+    }
+    saved := try this.enter(found.scope, this*.def*.lit);
+    e := this.expr(found.value, ft);
+    converted := e;
+    if e.ok => v: {
+        converted = this.convert(v, ft, found.value.pos);
+    }
+    this.leave(saved);
+    return converted;
+};
+
+// `f.set(p, v);` with `f` from `T.fields` (or `T.variants`): the
+// assignment `p*.name = v;` (stage 0's member_set). Null for other statements.
+Checker.reflected_set := proc(this: *mut Self, n: Node) -> Result(CheckError, ?T.Assign) {
+    c := n.kind.call orelse return null;
+    m := c*.func.kind.member orelse return null;
+    if m*.quoted or !(m*.name.name orelse ""&).eq("set"&) {
+        return null;
+    }
+    owner := m*.target.kind.name orelse return null;
+    b := this.frame_lookup(owner.name)? orelse return null;
+    k := b.constant orelse return null;
+    kv := k*.value? orelse return null;
+    r: decls.Reflected = undefined;
+    switch kv {
+        .field, .variant => found: do { r = found }
+        else { return null }
+    }
+    if c*.args.len != 2 {
+        return fail_with(n.pos, "'set' takes a pointer to the value and the new member value: `f.set(x mut&, v)`"&);
+    }
+    name: *str = undefined;
+    switch r.owner*.kind {
+        .@"struct" => st: do { name = st*.fields[r.index]*.name }
+        .@"union" => u: do { name = u*.variants[r.index]*.name }
+        else { return unsupported(n.pos) }
+    }
+    at := c*.args[0]*.pos;
+    pt := settle((try this.expr(c*.args[0]*, null))*.type_of);
+    p := pt*.kind.ptr orelse return fail_with(at, try f"'set' changes the value through a pointer: `f.set(x mut&, v)`, not '{pt.name()}'".allocate(this*.a));
+    if !p.is_mut {
+        return fail_with(at, try f"'set' needs a writable pointer ('*mut {p.elem.name()}')".allocate(this*.a));
+    }
+    if settle(p.elem) != r.owner {
+        what := "variant"& if r.owner*.kind == .@"union" else "field"&;
+        return fail_with(at, try f"this {what} belongs to '{r.owner.name()}', not '{p.elem.name()}'".allocate(this*.a));
+    }
+    a := this*.a;
+    deref := try a.create(A.Deref);
+    deref* = A.Deref{ .target = c*.args[0]* };
+    member := try a.create(A.Member);
+    member* = A.Member{ .target = Node{ .pos = n.pos, .kind = .{ .deref = deref } }, .name = .{ .name = name }, .quoted = true };
+    asg := try a.create(A.Assign);
+    asg* = A.Assign{ .op = "="&, .target = Node{ .pos = n.pos, .kind = .{ .member = member } }, .value = c*.args[1]* };
+    return try this.assign(asg, n.pos);
+};
+
+// `f.get(v)`: the field of `v`; `var.get(u)`: the payload of `u`'s variant.
+// `var.active(u)` (`var` an item of `U.variants`): whether `u` holds
+// that variant, as `u == .name` tests it.
+Checker.variant_active := proc(this: *mut Self, r: decls.Reflected, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    if c*.args.len != 1 {
+        return fail_with(pos, "'active' takes the union value to test"&);
+    }
+    value := try this.expr(c*.args[0]*, r.owner);
+    vt := settle(value*.type_of);
+    if vt*.kind.ptr => p: and p.elem == r.owner {
+        value = try this.make(Expr{ .pos = value*.pos, .type_of = p.elem, .kind = .{ .deref = value }, .place = true, .is_mut = p.is_mut });
+        vt = p.elem;
+    }
+    if vt != r.owner {
+        return fail_with(c*.args[0]*.pos, try f"this variant belongs to '{r.owner.name()}', not '{vt.name()}'".allocate(this*.a));
+    }
+    u := r.owner*.kind.@"union" orelse return unsupported(pos);
+    var := u*.variants[r.index]*;
+    return this.make(Expr{ .pos = pos, .type_of = this.types()*.bool_type, .kind = .{ .is_variant = .{ .value = value, .name = var.name } } });
+};
+
+// `U.tag_of(u)`: the tag of the variant `u` holds, an integer of
+// `U.tag_type` (known for `U.tag_of(.eof)`).
+Checker.tag_of := proc(this: *mut Self, t: Type, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    ty := this.types();
+    u := t*.kind.@"union" orelse return unsupported(pos);
+    if c*.args.len != 1 {
+        return fail_with(pos, try f"'tag_of' takes a value of '{t.name()}'".allocate(this*.a));
+    }
+    try this*.d.resolve_members(t);
+    if c*.args[0]*.kind.enum_lit => lit: {
+        // `U.tag_of(.name)`: that variant's tag, with a payload or not
+        for var: in u*.variants {
+            if var*.name.eq(lit.name) {
+                return this.constant(pos, try ty.tag_type(u), .{ .int = try BigInt.from(this*.a, var*.tag) });
+            }
+        }
+    }
+    value := try this.expr(c*.args[0]*, t);
+    known: ?Value = null;
+    vt := settle(value*.type_of);
+    if vt*.kind.ptr => p: and p.elem == t {
+        value = try this.make(Expr{ .pos = value*.pos, .type_of = p.elem, .kind = .{ .deref = value }, .place = true, .is_mut = p.is_mut });
+    } else {
+        value = try this.convert(value, t, c*.args[0]*.pos);
+    }
+    return this.make(Expr{ .pos = pos, .type_of = try ty.tag_type(u), .kind = .{ .tag = value }, .value = known });
+};
+
+Checker.reflected_get := proc(this: *mut Self, r: decls.Reflected, is_variant: bool, c: *A.Call, pos: Pos) -> Result(CheckError, *Expr) {
+    if c*.args.len != 1 {
+        return fail_with(pos, "'get' takes the value to read the member of"&);
+    }
+    value := try this.expr(c*.args[0]*, r.owner);
+    vt := settle(value*.type_of);
+    if vt*.kind.ptr => p: and p.elem == r.owner {
+        // through a pointer, as `p.x` reads `p*.x`
+        value = try this.make(Expr{ .pos = value*.pos, .type_of = p.elem, .kind = .{ .deref = value }, .place = true, .is_mut = p.is_mut });
+        vt = p.elem;
+    }
+    if vt != r.owner {
+        what := "variant"& if is_variant else "field"&;
+        return fail_with(c*.args[0]*.pos, try f"this {what} belongs to '{r.owner.name()}', not '{vt.name()}'".allocate(this*.a));
+    }
+    if is_variant {
+        u := r.owner*.kind.@"union" orelse return unsupported(pos);
+        var := u*.variants[r.index]*;
+        if this.types().payload(var)? => p: {
+            return this.make(Expr{ .pos = pos, .type_of = p, .kind = .{ .payload = .{ .value = value, .name = var.name } }, .place = value*.place, .is_mut = value*.is_mut });
+        }
+        // without a payload: whether it is that variant, as `u.name` is
+        return this.make(Expr{ .pos = pos, .type_of = this.types()*.bool_type, .kind = .{ .is_variant = .{ .value = value, .name = var.name } } });
+    }
+    if r.owner*.kind.tuple => elems: {
+        // `second.get(tup)`: the element `tup.1`
+        name := try f"{r.index}".allocate(this*.a);
+        return this.make(Expr{ .pos = pos, .type_of = elems[r.index]*, .kind = .{ .member = .{ .value = value, .name = name } }, .place = value*.place, .is_mut = value*.is_mut });
+    }
+    st := r.owner*.kind.@"struct" orelse return unsupported(pos);
+    f := st*.fields[r.index]*;
+    return this.make(Expr{ .pos = pos, .type_of = f.type_of, .kind = .{ .member = .{ .value = value, .name = f.name } }, .place = value*.place, .is_mut = value*.is_mut });
+};
+
+Checker.for_stmt := proc(this: *mut Self, f: *A.For, pos: Pos) -> Result(CheckError, *T.Loop) {
+    ty := this.types();
+    _ = try this.push();
+    defer this.pop();
+    items := try this*.a.alloc(T.LoopItem, f*.items.len);
+    types_of := try this*.a.alloc(Type, f*.items.len);
+    for item: in f*.items, k: usize in 0.. {
+        step: i64 = 1;
+        if item*.step? => sn: {
+            se := try this.expr(sn, (try ty.builtin("isize"&))?);
+            need := "range step must be a compile-time integer"& if item*.iterable.kind.range => _ else "step must be a positive compile-time integer"&;
+            n := (se*.value? orelse return fail_with(sn.pos, need)).int orelse return fail_with(sn.pos, need);
+            step = n.to(i64)? orelse return fail_with(sn.pos, "step is too large"&);
+            if step == 0 {
+                return fail_with(sn.pos, "step cannot be 0"&);
+            }
+            if step < 0 and !(item*.iterable.kind.range => _) {
+                return fail_with(sn.pos, "negative steps are only supported on ranges"&);
+            }
+            if step < 0 and item*.iterable.kind.range*.hi == null {
+                return fail_with(item*.pos, "a reverse range needs an end"&);
+            }
+        }
+        capture_type: ?Type = null;
+        if item*.capture_type? => te: {
+            capture_type = try this*.d.eval_type(te, this.scope());
+        }
+        if item*.capture.assign => target: and capture_type == null and item*.iterable.kind.range => _ {
+            // `for i in 0..n`: the items have the type of `i`
+            capture_type = (try this.expr(target, null))*.type_of;
+        }
+        if item*.iterable.kind.range => r: {
+            lo: ?*Expr = null;
+            hi: ?*Expr = null;
+            if r*.lo? => n: {
+                lo = try this.expr(n, capture_type);
+            }
+            if r*.hi? => n: {
+                hi = try this.expr(n, capture_type);
+            }
+            t := (try ty.builtin("usize"&))?;
+            if capture_type? => ct: {
+                t = ct;
+            } else {
+                // the first bound with an integer type decides, else usize
+                if hi? => e: {
+                    if e*.type_of*.kind == .int {
+                        t = e*.type_of;
+                    }
+                }
+                if lo? => e: {
+                    if e*.type_of*.kind == .int {
+                        t = e*.type_of;
+                    }
+                }
+            }
+            if t*.kind != .int {
+                return fail_with(item*.pos, try f"range capture must be an integer, found '{t.name()}'".allocate(this*.a));
+            }
+            start: *Expr = undefined;
+            if lo? => e: {
+                start = try this.convert(e, t, r*.lo?.pos);
+            } else {
+                start = try this.constant(item*.pos, t, .{ .int = BigInt.parse(this*.a, "0"&, 10).ok });
+            }
+            end: ?*Expr = null;
+            if hi? => e: {
+                end = try this.convert(e, t, r*.hi?.pos);
+            }
+            items[k]* = T.LoopItem{ .local = null, .over = start, .end = end, .is_range = true, .inclusive = r*.inclusive, .step = step };
+            types_of[k]* = t;
+            continue;
+        }
+        over := try this.expr(item*.iterable, null);
+        if over*.value != null and (is_numeric(over*.type_of) or over*.type_of == this.types()*.bool_type) {
+            return fail_with(item*.iterable.pos, try f"cannot iterate over a value of type '{over*.type_of.name()}'".allocate(this*.a), try this.note1("iterate arrays, slices (`*[]T`), `x mut&` for pointers, or ranges `a..b`"&));
+        }
+        if over*.value != null and !(over*.value?.str => _ and settle(over*.type_of)*.kind == .unsized) {
+            return unsupported(item*.pos);       // a compile-time list
+        }
+        if over*.kind.array_anon => elems: {
+            // `for x: in [a, b]`: the array the literal makes (of the
+            // capture's type when it has one: `for n: usize in [0, 2]`)
+            at: Type = undefined;
+            if capture_type? => ct: {
+                at = try ty.get(.{ .array = .{ .len = elems.len, .elem = ct } });
+            } else {
+                try this.no_unsized_items(over);
+                at = (try this.default_type(over))? orelse return unsupported(item*.pos);
+            }
+            over = try this.convert(over, at, item*.pos);
+        }
+        t: Type = undefined;
+        cannot := try f"cannot iterate over a value of type '{over*.type_of.name()}'".allocate(this*.a);
+        how := try this.note1("iterate arrays, slices (`*[]T`), `x mut&` for pointers, or ranges `a..b`"&);
+        switch over*.type_of*.kind {
+            .array => arr: do { t = arr.elem }
+            .unsized => e: do { t = e }          // `cands[0..n]` of an array: its items
+            .ptr => p: do {
+                elem: Type = undefined;
+                switch p.elem*.kind {
+                    .array => arr: do { elem = arr.elem }
+                    .unsized => e: do { elem = e }
+                    else { return fail_with(item*.iterable.pos, cannot, how) }
+                }
+                t = try ty.get(.{ .ptr = .{ .elem = elem, .is_mut = p.is_mut, .is_volatile = p.is_volatile } });
+            }
+            else { return fail_with(item*.iterable.pos, cannot, how) }
+        }
+        if capture_type? => ct: and ct != t {
+            return fail_with(item*.pos, try f"the items are '{t.name()}', not '{ct.name()}'".allocate(this*.a), try this.note1("a capture's type must be the items' own (or convert each one in the body)"&));
+        }
+        items[k]* = T.LoopItem{ .local = null, .over = over, .end = null, .is_range = false, .inclusive = false, .step = step };
+        types_of[k]* = t;
+    }
+    bounded := false;
+    for item: in items {
+        bounded = bounded or !item*.is_range or item*.end != null;
+    }
+    if !bounded {
+        return fail_with(pos, "for loop has no bounded iterable (all ranges are open-ended)"&);
+    }
+    // the captures are declared once every item is checked
+    _ = try this.push();
+    defer this.pop();
+    sets: List(T.Stmt) = .{ };
+    for item: in f*.items, k: usize in 0.. {
+        if item*.capture.assign => target: {
+            // `for i in 0..n`: the item in a hidden local, assigned to `i`
+            // first thing on each pass
+            hidden := try f"for item {k}".allocate(this*.a);
+            local := try this*.a.create(Local);
+            local* = Local{ .name = hidden, .pos = item*.pos, .type_of = types_of[k]*, .is_mut = true };
+            try this*.frame*.names mut&.put(this*.a, hidden, .{ .local = local });
+            items[k]*.local = local;
+            asg := try this*.a.create(A.Assign);
+            asg* = A.Assign{ .op = "="&, .target = target, .value = A.Node{ .pos = target.pos, .kind = .{ .name = .{ .name = hidden } } } };
+            try sets mut&.append(this*.a, .{ .assign = try this.assign(asg, target.pos) });
+            continue;
+        }
+        items[k]*.local = try this.capture_local(item*.capture, types_of[k]*, item*.pos);
+    }
+    out := try this*.a.create(T.Loop);
+    _ = try this.enter_target(f*.label, true);
+    body := try this.block(f*.body*.stmts);
+    this.leave_target();
+    if sets.elems.len > 0 {
+        try sets mut&.extend(this*.a, body);
+        body = sets.elems;
+    }
+    out* = T.Loop{ .items = items, .body = body, .label = f*.label };
+    return out;
+};
+
+Checker.capture_local := proc(this: *mut Self, c: A.Capture, t: Type, pos: Pos) -> Result(CheckError, ?*mut Local) {
+    switch c {
+        .ignore do { return null }
+        .declare => name: do {
+            local := try this*.a.create(Local);
+            local* = Local{ .name = name, .pos = pos, .type_of = t, .is_mut = true };
+            try this*.frame*.names mut&.put(this*.a, name, .{ .local = local });
+            return local;
+        }
+        else { return unsupported(pos) }
+    }
+};
+
+// A compile-time float without a fraction (`2.0`): the integer it is,
+// which converts to an integer type (null: not one).
+Checker.integral := proc(this: *mut Self, e: *Expr) -> Result(AllocError, ?BigInt) {
+    v := e*.value? orelse return null;
+    fl := v.float orelse return null;
+    f := fl.finite orelse return null;
+    (num:, den:) = try f.fraction(this*.a);
+    (q:, rest:) = try num.div_trunc(this*.a, den);
+    if !rest.is_zero() {
+        return null;
+    }
+    if f.neg {
+        return try q.neg(this*.a);
+    }
+    return q;
+};
+
+// The common type of two values (`a + b`, a range's bounds).
+Checker.peer := proc(this: *mut Self, l: *Expr, r: *Expr, op: *str, pos: Pos) -> Result(CheckError, Type) {
+    lt := settle(l*.type_of);
+    rt := settle(r*.type_of);
+    if lt*.kind.flex => _ {
+        return this.flex_peer(lt, rt, op, pos);
+    }
+    if rt*.kind.flex => _ {
+        return this.flex_peer(rt, lt, op, pos);
+    }
+    if is_untyped(lt) and is_untyped(rt) {
+        if lt*.kind == .untyped_float or rt*.kind == .untyped_float {
+            return try this.types().get(.untyped_float);
+        }
+        return try this.types().get(.untyped_int);
+    }
+    if is_untyped(lt) {
+        if lt*.kind == .untyped_float and rt*.kind.int => _ and (try this.integral(l)) == null {
+            return fail_with(pos, try f"cannot mix a float with a fraction and '{rt.name()}'".allocate(this*.a));
+        }
+        return rt;
+    }
+    if is_untyped(rt) {
+        if rt*.kind == .untyped_float and lt*.kind.int => _ and (try this.integral(r)) == null {
+            return fail_with(pos, try f"cannot mix '{lt.name()}' and a float with a fraction".allocate(this*.a));
+        }
+        return lt;
+    }
+    if lt == rt {
+        return lt;
+    }
+    if lt*.kind.int => li: {
+        if rt*.kind.int => ri: {
+            if fits_const(l, ri) {
+                return rt;
+            }
+            if fits_const(r, li) {
+                return lt;
+            }
+            if widens(li, ri) {
+                return rt;
+            }
+            if widens(ri, li) {
+                return lt;
+            }
+            return this.mismatched(l, r, op, pos);
+        }
+        if rt*.kind.float => rf: {
+            if int_fits_float(li, rf) {
+                return rt;
+            }
+        }
+        return this.mismatched(l, r, op, pos);
+    }
+    if lt*.kind.float => lf: {
+        if rt*.kind.float => rf: {
+            return lt if lf.bits >= rf.bits else rt;
+        }
+        if rt*.kind.int => ri: {
+            if int_fits_float(ri, lf) {
+                return lt;
+            }
+        }
+    }
+    return this.mismatched(l, r, op, pos);
+};
+
+// Operands of two number types that don't meet.
+Checker.mismatched := proc(this: *mut Self, l: *Expr, r: *Expr, op: *str, pos: Pos) -> Result(CheckError, Type) {
+    if l*.type_of*.kind == .flex or r*.type_of*.kind == .flex {
+        return unsupported(pos);                 // stage 0 names the inferred local
+    }
+    return fail_with(pos, try f"mismatched operand types '{settle(l*.type_of).name()}' and '{settle(r*.type_of).name()}' for '{op}'; convert one side with T.from(x)".allocate(this*.a));
+};
+
+// A placeholder meets another operand: it is bound to the other's type.
+Checker.flex_peer := proc(this: *mut Self, flex: Type, other: Type, op: *str, pos: Pos) -> Result(CheckError, Type) {
+    f := flex*.kind.flex orelse unreachable();
+    if is_untyped(other) {
+        if other*.kind == .untyped_float and !f*.is_float {
+            return fail_with(pos, try f"cannot mix an integer variable and a float literal in '{op}'".allocate(this*.a));
+        }
+        return flex;
+    }
+    if !bind(f, other) {
+        return fail_with(pos, try f"mismatched operand types '{flex.name()}' and '{other.name()}' for '{op}'".allocate(this*.a));
+    }
+    return settle(flex);
+};
+
+// `min..max` of an integer type, for messages.
+Checker.int_range := proc(this: *Self, t: types.Int) -> Result(AllocError, *str) {
+    a := this*.a;
+    one := try BigInt.from(a, 1);
+    bits := usize.from(t.bits) - (1 if t.signed else 0);
+    max := try (try one.shl(a, bits)).sub(a, one);
+    min := try BigInt.from(a, 0);
+    if t.signed {
+        min = try (try one.shl(a, bits)).neg(a);
+    }
+    return f"{min&.fmt()}..{max&.fmt()}".allocate(a);
+};
+
+// A switch on an open union without `else`.
+open_switch := proc(a: std.mem.Allocator, t: types.Type) -> Result(std.mem.AllocError, *str) {
+    return try f"switch on '{t.name()}' is not exhaustive: an open union can hold values it doesn't name".allocate(a);
+};
+
+// `[.]T`: as long as the literal it is given (or the `str` known at
+// compile time: `builtin.read_file(...)`), for locals and globals alike.
+Checker.inferred_array := proc(this: *mut Self, arr: *A.ArrayType, value: ?Node, scope: *mut modules.Scope, pos: Pos) -> Result(CheckError, Type) {
+    needs := "'[.]T' needs an array literal initializer"&;
+    v := value? orelse return fail_with(pos, needs);
+    len: usize = 0;
+    if v.kind.array_lit => lit: {
+        len = lit*.elems.len;
+    } else if v.kind.tuple_lit => tl: {
+        len = tl*.elems.len;
+    } else {
+        switch this*.d.eval_value(v, scope) {
+            .ok => known: do { len = (known.str orelse return fail_with(pos, needs)).len }
+            .err => e: do {
+                if e == .failed or e == .alloc {
+                    return e;
+                }
+                return fail_with(pos, needs);
+            }
+        }
+    }
+    elem := try this*.d.eval_type(arr*.elem, scope);
+    return try this.types().get(.{ .array = .{ .len = len, .elem = elem } });
+};

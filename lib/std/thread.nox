@@ -1,0 +1,446 @@
+// Threads of the OS, and what they share: `Mutex` and `Condition`
+// (atomics are in std/atomic.nox). POSIX threads, Win32's, or, on Linux
+// without the C library, the kernel's own (`clone` and `futex`).
+//
+//   t := try Thread.spawn(a, worker, (queue&, 4));
+//   ...
+//   t.join();
+//
+// A thread runs a procedure with the arguments given as a tuple (Nox has
+// no closures): what it needs is passed in, usually pointers to what it
+// shares, which must then outlive it.
+
+export { Thread, SpawnError, Mutex, Condition, cpu_count, has_threads }
+
+std := import("../std.nox");
+builtin := import("builtin");
+mem := import("mem.nox");
+heap := import("heap.nox");
+c := import("c");
+
+Result := std.Result;
+Allocator := mem.Allocator;
+windows := builtin.target.os == .windows;
+// WASI (preview 1) and targets without an OS have one thread: starting a
+// thread, or making a `Mutex` or `Condition`, is a compile error there.
+has_threads := builtin.target.os != .wasi and builtin.target.os != .freestanding;
+
+no_threads := proc(what: str) -> builtin.Never {
+    builtin.compile_error(f"{what}: the target's OS ({builtin.target.os}) has no threads");
+};
+
+// POSIX: from the C library's own header, so the sizes are right everywhere.
+posix := import("pthread.h");
+unistd := import("unistd.h");
+
+// Linux without the C library: threads made with `clone`, waiting and
+// waking with `futex` (std's start-up code makes each thread's
+// thread-local data: std/os/linux_process.nox).
+own_threads := builtin.target.os == .linux and !builtin.target.libc;
+linux := import("os/linux.nox");
+process_state := import("os/linux_process.nox");
+
+// A running thread. Each one is joined once (it then is gone) or detached.
+Thread := struct { handle: usize };
+
+SpawnError := union {
+    out_of_memory:,
+    system_resources:,            // too many threads, or no memory for its stack
+    unexpected: i32,
+};
+
+// What the error means, in a few words: `e.describe()`.
+SpawnError.describe := proc(self: Self) -> *str {
+    switch self {
+        .out_of_memory do { return "out of memory"& }
+        .system_resources do { return "too many threads"& }
+        .unexpected do { return "could not start a thread"& }
+    }
+};
+
+with A: type {
+    // Starts `f(args...)` on a new thread: `Thread.spawn(a, f, (x, y))`.
+    // `a` holds a copy of `args` until the thread has started using it.
+    // What `f` returns is dropped.
+    Thread.spawn := proc(a: Allocator, f: compl, args: A) -> Result(SpawnError, Thread) {
+        Task := struct { args: A, a: Allocator };
+        if !has_threads {
+            no_threads("Thread.spawn");
+        }
+        task := a.create(Task).ok orelse return .out_of_memory;
+        task* = .{ .args = args, .a = a };
+        if !has_threads {
+            no_threads("Thread.spawn");
+        } else if own_threads {
+            entry := proc(ctx: usize) -> c.int {
+                t := (*mut Own).from(ctx);
+                if builtin.mode == .debug or builtin.mode == .safe {
+                    process_state.crash_thread_init(t*.top, t*.size, t*.top);
+                }
+                job_at := (*mut Task).from(t*.task);
+                job := job_at*;
+                job.a.destroy(job_at);
+                _ = builtin.call(f, job.args);
+                heap.thread_done();
+                own_finish(t);
+            };
+            if own_spawn(entry&, usize.from(task))? => handle: {
+                return Thread{ handle };
+            }
+            a.destroy(task);
+            return .system_resources;
+        } else if windows {
+            entry := proc.callconv(.winapi)(ctx: ?[*mut]u8) -> u32 {
+                nox_rt_thread_start();
+                t := (*mut Task).from(ctx?);
+                job := t*;
+                job.a.destroy(t);
+                _ = builtin.call(f, job.args);
+                heap.thread_done();
+                return 0;
+            };
+            handle := CreateThread(null, 0, entry&, ([*mut]u8).from(task), 0, null);
+            if handle == null {
+                a.destroy(task);
+                return .system_resources;
+            }
+            return Thread{ usize.from(handle?) };
+        } else {
+            entry := proc(ctx: ?[*mut]u8) -> ?[*mut]u8 {
+                nox_rt_thread_start();
+                t := (*mut Task).from(ctx?);
+                job := t*;
+                job.a.destroy(t);
+                _ = builtin.call(f, job.args);
+                heap.thread_done();
+                return null;
+            };
+            id: c.ulong = 0;
+            code := posix.pthread_create(id mut&, null, entry&, ([*mut]u8).from(task));
+            if code != 0 {
+                a.destroy(task);
+                return .system_resources if code == 11 or code == 35 else .{ .unexpected = i32.from(code) };
+            }
+            return Thread{ usize.from(id) };
+        }
+    };
+}
+
+// Waits for the thread to finish.
+Thread.join := proc(self: Self) {
+    if !has_threads {
+        // none was started (`Thread.spawn` is a compile error there)
+    } else if own_threads {
+        t := (*mut Own).from(self.handle);
+        own_wait(t);
+        _ = linux.munmap(t*.base, t*.total);
+    } else if windows {
+        _ = WaitForSingleObject(([*mut]u8).from(self.handle), 0xffff_ffff);
+        _ = CloseHandle(([*mut]u8).from(self.handle));
+    } else {
+        _ = posix.pthread_join(c.ulong.from(self.handle), null);
+    }
+};
+
+// Lets the thread run on its own: it can't be joined any more.
+Thread.detach := proc(self: Self) {
+    if !has_threads {
+        // none was started (`Thread.spawn` is a compile error there)
+    } else if own_threads {
+        t := (*mut Own).from(self.handle);
+        if builtin.atomic_rmw(t*.state mut&, .xchg, DETACHED, .acq_rel) == FINISHED {
+            own_wait(t);                         // (it ended already: its memory goes here)
+            _ = linux.munmap(t*.base, t*.total);
+        }
+    } else if windows {
+        _ = CloseHandle(([*mut]u8).from(self.handle));
+    } else {
+        _ = posix.pthread_detach(c.ulong.from(self.handle));
+    }
+};
+
+// How many threads can run at once (logical CPUs), at least 1.
+cpu_count := proc() -> usize {
+    if !has_threads {
+        return 1;
+    } else if builtin.target.os == .linux {
+        // the CPUs this process may run on (as Go counts them; with or
+        // without the C library, whose sysconf counts every CPU online)
+        mask: [128]u64 = [0].repeat(128);
+        n := linux.syscall(linux.SYS.sched_getaffinity, (0, 128 * 8, usize.from(mask mut&[..].ptr)));
+        if linux.error_of(n) != null {
+            return 1;
+        }
+        count: usize = 0;
+        for word: in mask {
+            bits := word;
+            while bits != 0 {
+                bits &= bits - 1;
+                count += 1;
+            }
+        }
+        return count if count > 0 else 1;
+    } else if windows {
+        return usize.from(std.math.max(GetActiveProcessorCount(0xffff), 1));
+    } else {
+        n := unistd.sysconf(unistd._SC_NPROCESSORS_ONLN);
+        return usize.from(n) if n > 0 else 1;
+    }
+};
+
+// ------------------------------------------------------------ Mutex
+
+// Mutual exclusion: one thread at a time between `lock` and `unlock`.
+// Make it where it will stay (`m := Mutex.new();`), and don't copy it
+// once used.
+Mutex := struct { impl: MutexImpl };
+MutexImpl := usize if windows or !has_threads else u32 if own_threads else posix.pthread_mutex_t;    // an SRWLOCK is a pointer
+
+Mutex.new := proc() -> Self {
+    m: Self;
+    if !has_threads {
+        no_threads("Mutex");
+    } else if own_threads {
+        m.impl = 0;                              // unlocked
+    } else if windows {
+        m.impl = 0;                              // SRWLOCK_INIT
+    } else {
+        _ = posix.pthread_mutex_init(m.impl mut&, null);
+    }
+    return m;
+};
+
+Mutex.drop := proc(this: *mut Self) {
+    if !windows and !own_threads {
+        _ = posix.pthread_mutex_destroy(this*.impl mut&);
+    }
+    this* = undefined;
+};
+
+Mutex.lock := proc(this: *mut Self) {
+    if own_threads {
+        own_lock(this*.impl mut&);
+    } else if windows {
+        AcquireSRWLockExclusive(this*.impl mut&);
+    } else {
+        _ = posix.pthread_mutex_lock(this*.impl mut&);
+    }
+};
+
+// Locks it if no other thread holds it: whether it did.
+Mutex.try_lock := proc(this: *mut Self) -> bool {
+    if own_threads {
+        return builtin.atomic_cmpxchg(this*.impl mut&, 0, 1, .acquire, .relaxed) == null;
+    } else if windows {
+        return TryAcquireSRWLockExclusive(this*.impl mut&) != 0;
+    } else {
+        return posix.pthread_mutex_trylock(this*.impl mut&) == 0;
+    }
+};
+
+Mutex.unlock := proc(this: *mut Self) {
+    if own_threads {
+        own_unlock(this*.impl mut&);
+    } else if windows {
+        ReleaseSRWLockExclusive(this*.impl mut&);
+    } else {
+        _ = posix.pthread_mutex_unlock(this*.impl mut&);
+    }
+};
+
+// ------------------------------------------------------------ Condition
+
+// Waiting until another thread says something changed, with a `Mutex`:
+//
+//   m.lock();
+//   while !ready { cond.wait(m mut&); }
+//   m.unlock();
+Condition := struct { impl: ConditionImpl };
+ConditionImpl := usize if windows or !has_threads else u32 if own_threads else posix.pthread_cond_t;  // a CONDITION_VARIABLE is a pointer
+
+Condition.new := proc() -> Self {
+    cv: Self;
+    if !has_threads {
+        no_threads("Condition");
+    } else if own_threads {
+        cv.impl = 0;                             // how many times it was signaled
+    } else if windows {
+        cv.impl = 0;                             // CONDITION_VARIABLE_INIT
+    } else {
+        _ = posix.pthread_cond_init(cv.impl mut&, null);
+    }
+    return cv;
+};
+
+Condition.drop := proc(this: *mut Self) {
+    if !windows and !own_threads {
+        _ = posix.pthread_cond_destroy(this*.impl mut&);
+    }
+    this* = undefined;
+};
+
+// Unlocks `m`, waits to be woken, and locks `m` again. It can also wake
+// for no reason, so wait in a loop that checks what it waits for.
+Condition.wait := proc(this: *mut Self, m: *mut Mutex) {
+    if own_threads {
+        // asleep unless signaled after the count was read
+        seen := builtin.atomic_load(this*.impl&, .acquire);
+        m.unlock();
+        _ = futex(this*.impl mut&, FUTEX_WAIT | FUTEX_PRIVATE, seen);
+        m.lock();
+    } else if windows {
+        _ = SleepConditionVariableSRW(this*.impl mut&, m*.impl mut&, 0xffff_ffff, 0);
+    } else {
+        _ = posix.pthread_cond_wait(this*.impl mut&, m*.impl mut&);
+    }
+};
+
+// Wakes one waiting thread.
+Condition.signal := proc(this: *mut Self) {
+    if own_threads {
+        _ = builtin.atomic_rmw(this*.impl mut&, .add, 1, .release);
+        _ = futex(this*.impl mut&, FUTEX_WAKE | FUTEX_PRIVATE, 1);
+    } else if windows {
+        WakeConditionVariable(this*.impl mut&);
+    } else {
+        _ = posix.pthread_cond_signal(this*.impl mut&);
+    }
+};
+
+// Wakes every waiting thread.
+Condition.broadcast := proc(this: *mut Self) {
+    if own_threads {
+        _ = builtin.atomic_rmw(this*.impl mut&, .add, 1, .release);
+        _ = futex(this*.impl mut&, FUTEX_WAKE | FUTEX_PRIVATE, u32.from(i32.max));
+    } else if windows {
+        WakeAllConditionVariable(this*.impl mut&);
+    } else {
+        _ = posix.pthread_cond_broadcast(this*.impl mut&);
+    }
+};
+
+// In noxc's runtime: sets up what the crash handler needs in a new thread
+// (debug and safe builds; nothing otherwise).
+extern nox_rt_thread_start: proc();
+
+// ------------------------------------------------------------ Linux without the C library
+
+// A thread of std's own: one mapping holds its stack (a guard page below
+// it), the stack its crash handler runs on (above it), its thread-local
+// data, and this.
+Own := struct {
+    tid: u32 = 0,                        // the kernel's id; 0 once it has ended (CLONE_CHILD_CLEARTID)
+    state: u32 = RUNNING,
+    base: usize,                         // the mapping
+    total: usize,
+    top: usize,                          // the top of the stack
+    size: usize,                         // the stack's size
+    task: usize,                         // what to run (`Task`)
+};
+
+RUNNING: u32 = 0;
+DETACHED: u32 = 1;                       // nobody will join it: it unmaps itself as it ends
+FINISHED: u32 = 2;                       // its procedure returned
+
+// clone's VM, FS, FILES, SIGHAND, THREAD, SYSVSEM, SETTLS, PARENT_SETTID,
+// CHILD_CLEARTID
+CLONE_THREAD_FLAGS := 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x80000 | 0x100000 | 0x200000;
+
+FUTEX_WAIT := 0;
+FUTEX_WAKE := 1;
+FUTEX_PRIVATE := 128;
+
+futex := proc(word: *mut u32, op: usize, value: u32) -> usize {
+    return linux.syscall(linux.SYS.futex, (usize.from(word), op, usize.from(value), 0, 0, 0));
+};
+
+// std's start-up code's assembly (std/start/linux.nox): `clone` that runs
+// `f(arg)` on `stack` in the new thread, then ends it (the new thread's
+// id, or minus the error); and the end of a thread that unmaps its own
+// memory.
+extern nox_linux_clone: proc(f: *proc(ctx: usize) -> c.int, stack: usize, flags: usize, arg: usize, parent_tid: *mut u32, tls: usize, child_tid: *mut u32) -> isize;
+extern nox_linux_unmap_exit: proc(base: usize, size: usize) -> builtin.Never;
+
+// Starts `entry(Own)` on a new thread: the Own's address (null: no thread).
+own_spawn := proc(entry: *proc(ctx: usize) -> c.int, task: usize) -> ?usize {
+    page := linux.page_size();
+    size := process_state.thread_stack_size();
+    above := process_state.ALTERNATE + process_state.tls_room() + Own.size + 16;
+    total := (page + size + above + page - 1) & ~(page - 1);
+    base := linux.mmap(0, total, linux.PROT.READ | linux.PROT.WRITE, linux.MAP.PRIVATE | linux.MAP.ANONYMOUS | linux.MAP.STACK, -1, 0);
+    if linux.error_of(base) != null {
+        return null;
+    }
+    _ = linux.mprotect(base, page, linux.PROT.NONE);   // the guard page
+    top := base + page + size;
+    tls := top + process_state.ALTERNATE;
+    tp := process_state.place_tls(tls);
+    at := (tls + process_state.tls_room() + 15) / 16 * 16;
+    t := (*mut Own).from(at);
+    t* = .{ .base = base, .total = total, .top = top, .size = size, .task = task };
+    if nox_linux_clone(entry, top, CLONE_THREAD_FLAGS, at, t*.tid mut&, tp, t*.tid mut&) < 0 {
+        _ = linux.munmap(base, total);
+        return null;
+    }
+    return at;
+};
+
+// Waits until the kernel is done with the thread (its memory may go then).
+own_wait := proc(t: *mut Own) {
+    while true {
+        id := builtin.atomic_load(t*.tid&, .acquire);
+        if id == 0 {
+            return;
+        }
+        _ = futex(t*.tid mut&, FUTEX_WAIT, id);  // (the kernel's wake is not a private one)
+    }
+};
+
+// Ends the thread running `t`: its memory goes with it when it was
+// detached, else when it is joined.
+own_finish := proc(t: *mut Own) -> builtin.Never {
+    if builtin.atomic_rmw(t*.state mut&, .xchg, FINISHED, .acq_rel) == DETACHED {
+        all: u64 = u64.max;
+        _ = linux.syscall(linux.SYS.rt_sigprocmask, (0, usize.from(all&), 0, 8));    // no handler on the stack going
+        // the kernel clears `tid` as the thread ends: not in memory that
+        // may be another thread's by then
+        _ = linux.syscall(linux.SYS.set_tid_address, (0,));
+        nox_linux_unmap_exit(t*.base, t*.total);
+    }
+    while true {
+        _ = linux.syscall(linux.SYS.exit, (0,));
+    }
+};
+
+// A futex lock: 0 unlocked, 1 locked, 2 locked with threads waiting
+// (Drepper's "Futexes Are Tricky").
+own_lock := proc(word: *mut u32) {
+    found := builtin.atomic_cmpxchg(word, 0, 1, .acquire, .relaxed)? orelse return;
+    if found != 2 {
+        found = builtin.atomic_rmw(word, .xchg, 2, .acquire);
+    }
+    while found != 0 {
+        _ = futex(word, FUTEX_WAIT | FUTEX_PRIVATE, 2);
+        found = builtin.atomic_rmw(word, .xchg, 2, .acquire);
+    }
+};
+
+own_unlock := proc(word: *mut u32) {
+    if builtin.atomic_rmw(word, .xchg, 0, .release) == 2 {
+        _ = futex(word, FUTEX_WAKE | FUTEX_PRIVATE, 1);
+    }
+};
+
+// ------------------------------------------------------------ Win32
+
+WinEntry := *proc.callconv(.winapi)(ctx: ?[*mut]u8) -> u32;
+extern "kernel32" CreateThread: proc.callconv(.winapi)(attributes: ?[*mut]u8, stack: usize, start: WinEntry, ctx: ?[*mut]u8, flags: u32, id: ?*mut u32) -> ?[*mut]u8;
+extern "kernel32" WaitForSingleObject: proc.callconv(.winapi)(handle: [*mut]u8, ms: u32) -> u32;
+extern "kernel32" CloseHandle: proc.callconv(.winapi)(handle: [*mut]u8) -> i32;
+extern "kernel32" GetActiveProcessorCount: proc.callconv(.winapi)(group: u16) -> u32;
+extern "kernel32" AcquireSRWLockExclusive: proc.callconv(.winapi)(lock: *mut usize);
+extern "kernel32" TryAcquireSRWLockExclusive: proc.callconv(.winapi)(lock: *mut usize) -> u8;
+extern "kernel32" ReleaseSRWLockExclusive: proc.callconv(.winapi)(lock: *mut usize);
+extern "kernel32" SleepConditionVariableSRW: proc.callconv(.winapi)(cv: *mut usize, lock: *mut usize, ms: u32, flags: u32) -> i32;
+extern "kernel32" WakeConditionVariable: proc.callconv(.winapi)(cv: *mut usize);
+extern "kernel32" WakeAllConditionVariable: proc.callconv(.winapi)(cv: *mut usize);

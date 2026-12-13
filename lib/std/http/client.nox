@@ -1,0 +1,576 @@
+// An HTTP/1.1 client, over TCP or TLS 1.3, through a proxy when the
+// environment names one.
+//
+//   client := http.Client.new(s);
+//   defer client mut&.drop(a);
+//   page := try client mut&.fetch(a, "https://example.com/"&, .{ });
+//   defer page mut&.drop(a);
+//   println(f"{page.status}: {page.body.len} bytes");
+//
+// Or a piece at a time, for big bodies:
+//
+//   ex := try client mut&.open(a, .get, url, .{ });
+//   defer ex.close(a);
+//   head := try ex.response();
+//   while true { n := try ex.body().read(buffer mut&[..]); if n == 0 { break } ... }
+//
+// HTTPS checks the server against the system's root certificates (loaded
+// on the first https request), or `client.roots` if you set it. A proxy
+// comes from HTTPS_PROXY / HTTP_PROXY (or lowercase), except for the
+// hosts NO_PROXY lists; https goes through it with CONNECT.
+// Each request uses its own connection (`Connection: close`).
+
+export { Client, Exchange, Fetched, RequestOptions, FetchOptions, HttpError }
+
+std := import("../../std.nox");
+mem := import("../mem.nox");
+io := import("../io/reader_writer.nox");
+os := import("../os.nox");
+net := import("../net.nox");
+ascii := import("../ascii.nox");
+stream := import("../stream.nox");
+tls := import("../tls.nox");
+crypto := import("../crypto.nox");
+base64 := import("../base64.nox");
+uri := import("uri.nox");
+request := import("request.nox");
+response := import("response.nox");
+body := import("body.nox");
+
+Result := std.Result;
+Allocator := mem.Allocator;
+Stream := stream.Stream;
+Header := request.Header;
+Method := request.Method;
+Response := response.Response;
+Uri := uri.Uri;
+
+HttpError := union {
+    bad_url: uri.UriError,
+    unsupported_scheme:,          // not http or https
+    bad_response: response.ParseResponseError,
+    head_too_large:,              // a response head over 16 KiB
+    closed_early:,                // the connection ended before a full response
+    malformed_body:,              // a chunked body that doesn't parse
+    body_too_large:,              // over `max_body`
+    too_many_redirects:,
+    proxy_refused: u16,           // the proxy answered CONNECT with this status
+};
+
+HttpError.describe := proc(self: Self) -> *str {
+    switch self {
+        .bad_url => e: do { return e.describe() }
+        .unsupported_scheme do { return "unsupported URL scheme"& }
+        .bad_response => e: do { return e.describe() }
+        .head_too_large do { return "HTTP response head too large"& }
+        .closed_early do { return "connection closed before the full response"& }
+        .malformed_body do { return "malformed HTTP body"& }
+        .body_too_large do { return "HTTP body too large"& }
+        .too_many_redirects do { return "too many HTTP redirects"& }
+        .proxy_refused do { return "the proxy refused the connection"& }
+    }
+};
+
+no_headers: [0]Header = [];
+
+RequestOptions := struct {
+    headers: *[]Header = no_headers&,   // more headers (Host, User-Agent and the body's framing are added)
+    body: ?*[]u8 = null,                // sent with a Content-Length
+};
+
+FetchOptions := struct {
+    method: Method = .get,
+    headers: *[]Header = no_headers&,
+    body: ?*[]u8 = null,
+    max_body: usize = 64 << 20,         // a bigger body fails with `body_too_large`
+    redirects: u8 = 5,                  // followed for GET and HEAD (301, 302, 303, 307, 308)
+};
+
+Client := struct {
+    stream: Stream,
+    roots: ?*[]crypto.x509.Certificate = null,   // trusted roots; default: the system's
+    system_roots: ?crypto.Bundle = null,
+    user_agent: *str = "nox"&,
+    use_proxy: bool = true,                       // follow HTTPS_PROXY and the like
+};
+
+Client.new := proc(s: Stream) -> Self {
+    return .{ .stream = s };
+};
+
+Client.drop := proc(this: *mut Self, a: Allocator) {
+    if this*.system_roots != null {
+        b := this*.system_roots?;
+        b mut&.drop(a);
+        this*.system_roots = null;
+    }
+};
+
+Client.trusted_roots := proc(this: *mut Self, a: Allocator) -> Result(std.Error, *[]crypto.x509.Certificate) {
+    if this*.roots? => r: {
+        return r;
+    }
+    if this*.system_roots == null {
+        this*.system_roots = try crypto.Bundle.system(this*.stream, a);
+    }
+    return this*.system_roots?&.roots();
+};
+
+HEAD_BUFFER := 16 * 1024;
+NET_BUFFER := 17 * 1024 + 512;
+PLAIN_BUFFER := 16 * 1024;
+
+// One request and its response, on a connection of its own. Its address
+// doesn't change (the readers point into it): `open` allocates it,
+// `close` frees it.
+Exchange := struct {
+    stream: Stream,
+    connection: net.Connection = undefined,
+    connected: bool = false,
+    net_in: net.Connection.Reader = undefined,
+    net_out: net.Connection.Writer = undefined,
+    secure: bool = false,
+    tls_client: tls.Connection = undefined,
+    tls_in: tls.Connection.Reader = undefined,
+    tls_out: tls.Connection.Writer = undefined,
+    input: *mut io.Reader = undefined,
+    output: *mut io.Writer = undefined,
+    method: Method = .get,
+    head: Response = .{ },
+    head_bytes: [HEAD_BUFFER]u8 = undefined,
+    have_head: bool = false,
+    body_reader: body.BodyReader = undefined,
+    net_in_buffer: [NET_BUFFER]u8 = undefined,
+    net_out_buffer: [NET_BUFFER]u8 = undefined,
+    plain_in_buffer: [PLAIN_BUFFER]u8 = undefined,
+    plain_out_buffer: [PLAIN_BUFFER]u8 = undefined,
+    body_buffer: [4096]u8 = undefined,
+};
+
+// Ends the exchange: closes the connection (after a close_notify on
+// TLS) and frees it.
+Exchange.close := proc(this: *mut Self, a: Allocator) {
+    if this*.secure {
+        _ = this*.tls_client mut&.close();
+        this*.tls_client mut&.drop(a);
+    }
+    if this*.connected {
+        this*.connection.close(this*.stream);
+    }
+    a.destroy(this);
+};
+
+// Why reading or writing failed, when the transport says only
+// `input_output`: a TLS error, if there was one.
+Exchange.tls_error := proc(self: *Self) -> ?tls.TlsError {
+    if !self*.secure {
+        return null;
+    }
+    return self*.tls_client.err;
+};
+
+// Whether `host` is one NO_PROXY lists (suffixes, or "*").
+bypass_proxy := proc(host: *str) -> bool {
+    found := os.getenv("NO_PROXY"&);
+    if found == null {
+        found = os.getenv("no_proxy"&);
+    }
+    list := found? orelse return false;
+    with it := list.split(","&) while it mut&.next()? => item: {
+        entry := item.trim(" "&);
+        if entry.len > 0 and entry[0]* == '.' {
+            entry = entry[1..];
+        }
+        if entry.eq("*"&) {
+            return true;
+        }
+        if entry.len == 0 or entry.len > host.len {
+            continue;
+        }
+        tail := host[host.len - entry.len..];
+        if ascii.eq_ignore_case(tail, entry) and (host.len == entry.len or host[host.len - entry.len - 1]* == '.') {
+            return true;
+        }
+    }
+    return false;
+};
+
+proxy_for := proc(secure: bool, host: *str) -> ?*str {
+    p: ?*str = null;
+    if secure {
+        p = os.getenv("HTTPS_PROXY"&);
+        if p == null {
+            p = os.getenv("https_proxy"&);
+        }
+    } else {
+        p = os.getenv("HTTP_PROXY"&);
+        if p == null {
+            p = os.getenv("http_proxy"&);
+        }
+    }
+    if p? => text: {
+        if text.len == 0 or bypass_proxy(host) {
+            return null;
+        }
+    }
+    return p;
+};
+
+// Writes "host" or "host:port" (with brackets around an IPv6 address).
+write_authority := proc(w: *mut io.Writer, u: Uri, always_port: bool) -> Result(io.WriteError) {
+    if u.host.index_of_scalar(':') != null {
+        try w.print(f"[{u.host}]");
+    } else {
+        try w.write_all(u.host);
+    }
+    port := u.effective_port();
+    if always_port or (u.port != null and port != (443 if u.is_secure() else 80)) {
+        try w.print(f":{port}");
+    }
+    return .ok;
+};
+
+// Reads a response head into `this.head_bytes`, skipping 1xx answers
+// (except 101).
+Exchange.read_head := proc(this: *mut Self) -> Result(std.Error) {
+    input := this*.input;
+    while true {
+        buffered := input.buffered();
+        parsed := response.parse(this*.head mut&, buffered);
+        if parsed.err => e: {
+            return .{ .http = .{ .bad_response = e } };
+        }
+        if parsed.ok? => n: {
+            mem.copy(this*.head_bytes mut&[0..n], buffered[0..n]);
+            try input.discard(n);
+            _ = response.parse(this*.head mut&, this*.head_bytes&[0..n]);
+            if this*.head.status >= 100 and this*.head.status < 200 and this*.head.status != 101 {
+                continue;
+            }
+            return .ok;
+        }
+        if buffered.len >= HEAD_BUFFER {
+            return .{ .http = .head_too_large };
+        }
+        if !(try input.fill_more()) {
+            return .{ .http = .closed_early };
+        }
+    }
+};
+
+// Connects (through a proxy if one applies), sends the request and its
+// body. Read the answer with `response` and `body`.
+Client.open := proc(this: *mut Self, a: Allocator, method: Method, url: *str, options: RequestOptions) -> Result(std.Error, *mut Exchange) {
+    u := uri.Uri.parse(url);
+    if u.err => e: {
+        return .{ .http = .{ .bad_url = e } };
+    }
+    target := u.ok;
+    secure := target.is_secure();
+    if !secure and !ascii.eq_ignore_case(target.scheme, "http"&) {
+        return .{ .http = .unsupported_scheme };
+    }
+    s := this*.stream;
+    ex := try a.create(Exchange);
+    ex* = .{ .stream = s, .method = method };
+    r := this.start(a, ex, target, method, url, options);
+    if r.err => e: {
+        ex.close(a);
+        return e;
+    }
+    return ex;
+};
+
+method_name := proc(m: Method) -> *str {
+    switch m {
+        .get do { return "GET"& }
+        .head do { return "HEAD"& }
+        .post do { return "POST"& }
+        .put do { return "PUT"& }
+        .delete do { return "DELETE"& }
+        .options do { return "OPTIONS"& }
+        .patch do { return "PATCH"& }
+        .connect do { return "CONNECT"& }
+        .trace do { return "TRACE"& }
+        .other do { return "GET"& }
+    }
+};
+
+Client.start := proc(this: *mut Self, a: Allocator, ex: *mut Exchange, target: Uri, method: Method, url: *str, options: RequestOptions) -> Result(std.Error) {
+    s := this*.stream;
+    secure := target.is_secure();
+    proxy: ?Uri = null;
+    if this*.use_proxy {
+        if proxy_for(secure, target.host)? => p: {
+            pu := uri.Uri.parse(p);
+            if pu.ok => v: {
+                proxy = v;
+            }
+        }
+    }
+    host := target.host;
+    port := target.effective_port();
+    if proxy? => p: {
+        host = p.host;
+        port = p.effective_port();
+    }
+    ex*.connection = try net.connect_host(s, a, host, port);
+    ex*.connected = true;
+    ex*.net_in = ex*.connection.reader(s, ex*.net_in_buffer mut&[..]);
+    ex*.net_out = ex*.connection.writer(s, ex*.net_out_buffer mut&[..]);
+    ex*.input = ex*.net_in.reader mut&;
+    ex*.output = ex*.net_out.writer mut&;
+    if proxy? => p: {
+        if secure {
+            // a tunnel: CONNECT host:port
+            w := ex*.output;
+            try w.write_all("CONNECT "&);
+            try write_authority(w, target, true);
+            try w.write_all(" HTTP/1.1\r\nHost: "&);
+            try write_authority(w, target, true);
+            try w.write_all("\r\n"&);
+            try proxy_authorization(w, p);
+            try w.write_all("\r\n"&);
+            try w.flush();
+            try ex.read_head();
+            if ex*.head.status < 200 or ex*.head.status > 299 {
+                return .{ .http = .{ .proxy_refused = ex*.head.status } };
+            }
+        }
+    }
+    if secure {
+        roots := try this.trusted_roots(a);
+        protocols := ["http/1.1"&];
+        ex*.tls_client = try tls.Connection.connect(a, ex*.input, ex*.output, .{ .host = target.host, .roots = roots, .alpn = protocols&[..] });
+        ex*.secure = true;
+        ex*.tls_in = ex*.tls_client mut&.reader(ex*.plain_in_buffer mut&[..]);
+        ex*.tls_out = ex*.tls_client mut&.writer(ex*.plain_out_buffer mut&[..]);
+        ex*.input = ex*.tls_in.reader mut&;
+        ex*.output = ex*.tls_out.writer mut&;
+    }
+    // the request head
+    w := ex*.output;
+    try w.write_all(method_name(method));
+    try w.write_all(" "&);
+    if proxy != null and !secure {
+        try w.write_all(url);                 // absolute form, for a proxy
+    } else {
+        try w.write_all(target.path);
+        if target.query? => q: {
+            try w.write_all("?"&);
+            try w.write_all(q);
+        }
+    }
+    try w.write_all(" HTTP/1.1\r\nHost: "&);
+    try write_authority(w, target, false);
+    try w.print(f"\r\nUser-Agent: {this*.user_agent}\r\nConnection: close\r\n");
+    has_accept := false;
+    for h: in options.headers {
+        if ascii.eq_ignore_case(h*.name, "accept"&) {
+            has_accept = true;
+        }
+        try w.write_all(h*.name);
+        try w.write_all(": "&);
+        try w.write_all(h*.value);
+        try w.write_all("\r\n"&);
+    }
+    if !has_accept {
+        try w.write_all("Accept: */*\r\n"&);
+    }
+    if proxy? => p: {
+        if !secure {
+            try proxy_authorization(w, p);
+        }
+    }
+    if options.body? => b: {
+        try w.print(f"Content-Length: {b.len}\r\n\r\n");
+        try w.write_all(b);
+    } else {
+        if method == .post or method == .put or method == .patch {
+            try w.write_all("Content-Length: 0\r\n"&);
+        }
+        try w.write_all("\r\n"&);
+    }
+    try w.flush();
+    return .ok;
+};
+
+// Proxy-Authorization from the proxy URL's user and password.
+proxy_authorization := proc(w: *mut io.Writer, p: Uri) -> Result(io.WriteError) {
+    user := p.user? orelse return .ok;
+    plain: [512]u8 = undefined;
+    password := p.password? orelse ""&;
+    if user.len + 1 + password.len > plain.len {
+        return .ok;
+    }
+    mem.copy(plain mut&[0..user.len], user);
+    plain[user.len] = ':';
+    mem.copy(plain mut&[user.len + 1..user.len + 1 + password.len], password);
+    coded: [700]u8 = undefined;
+    text := base64.standard.encode(coded mut&[..], plain&[0..user.len + 1 + password.len]);
+    try w.write_all("Proxy-Authorization: Basic "&);
+    try w.write_all(text);
+    try w.write_all("\r\n"&);
+    return .ok;
+};
+
+// The response's status and headers (read the first time this is called).
+Exchange.response := proc(this: *mut Self) -> Result(std.Error, *Response) {
+    if !this*.have_head {
+        try this.read_head();
+        this*.have_head = true;
+        framing: body.Framing = .until_close;
+        if !response.has_body(this*.method, this*.head.status) {
+            framing = .none;
+        } else if this*.head.chunked {
+            framing = .chunked;
+        } else if this*.head.content_length? => n: {
+            framing = .{ .length = n };
+        }
+        this*.body_reader = body.BodyReader.new(this*.input, framing, this*.body_buffer mut&[..]);
+    }
+    return this*.head&;
+};
+
+// The body, to read after `response`.
+Exchange.body := proc(this: *mut Self) -> *mut io.Reader {
+    return this*.body_reader.reader mut&;
+};
+
+// ------------------------------------------------------------ fetch
+
+// A whole response: status, headers and body, in memory of its own.
+Fetched := struct {
+    status: u16,
+    head: Response,
+    head_bytes: *mut []u8,           // what `head` points into
+    body: *mut []u8,
+};
+
+Fetched.drop := proc(this: *mut Self, a: Allocator) {
+    a.free(this*.head_bytes);
+    a.free(this*.body);
+};
+
+// The value of the first header named `name`, if there is one.
+Fetched.header := proc(this: *Self, name: *str) -> ?*[]u8 {
+    return this*.head&.header(name);
+};
+
+// Sends a request and reads the whole response, following redirects.
+Client.fetch := proc(this: *mut Self, a: Allocator, url: *str, options: FetchOptions) -> Result(std.Error, Fetched) {
+    current := try a.dupe(url);
+    defer a.free(current);
+    hops: u8 = 0;
+    method := options.method;
+    send_body := options.body;
+    while true {
+        ex := try this.open(a, method, current, .{ .headers = options.headers, .body = send_body });
+        defer ex.close(a);
+        head := try ex.response();
+        status := head*.status;
+        redirect := status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
+        if redirect and options.redirects > 0 {
+            if head.header("location"&)? => location: {
+                hops += 1;
+                if hops > options.redirects {
+                    return .{ .http = .too_many_redirects };
+                }
+                next := try resolve(a, current, location);
+                a.free(current);
+                current = next;
+                if status == 303 or ((status == 301 or status == 302) and method == .post) {
+                    method = .get;
+                    send_body = null;
+                }
+                continue;
+            }
+        }
+        // the body, within the limit
+        data: std.List(u8) = .{ };
+        chunk: [16384]u8 = undefined;
+        while true {
+            n := ex.body().read(chunk mut&[..]);
+            if n.err => e: {
+                data mut&.drop(a);
+                if ex*.body_reader.malformed {
+                    return .{ .http = .malformed_body };
+                }
+                if e == .end_of_stream {
+                    return .{ .http = .closed_early };
+                }
+                if ex.tls_error()? => te: {
+                    if te != .truncated or ex*.body_reader.framing != .until_close {
+                        return .{ .tls = te };
+                    }
+                    break;            // the end of an until-close body without close_notify
+                }
+                return .{ .read = e };
+            }
+            if n.ok == 0 {
+                break;
+            }
+            if data.elems.len + n.ok > options.max_body {
+                data mut&.drop(a);
+                return .{ .http = .body_too_large };
+            }
+            if data mut&.extend(a, chunk&[0..n.ok]).err => e: {
+                data mut&.drop(a);
+                return .{ .alloc = e };
+            }
+        }
+        out_body := data mut&.to_owned_slice(a);
+        if out_body.err => e: {
+            data mut&.drop(a);
+            return .{ .alloc = e };
+        }
+        // the head, copied (it lived in the exchange)
+        len := head_length(ex);
+        head_copy := a.dupe(ex*.head_bytes&[0..len]);
+        if head_copy.err => e: {
+            a.free(out_body.ok);
+            return .{ .alloc = e };
+        }
+        out := Fetched{ .status = status, .head = .{ }, .head_bytes = head_copy.ok, .body = out_body.ok };
+        _ = response.parse(out.head mut&, out.head_bytes);
+        return out;
+    }
+};
+
+// The length of the head in `head_bytes`.
+head_length := proc(ex: *Exchange) -> usize {
+    return ex*.head_bytes&[..].index_of("\r\n\r\n"&)? + 4;
+};
+
+// The URL a Location header points to, from the URL that answered.
+resolve := proc(a: Allocator, base: *[]u8, location: *[]u8) -> Result(mem.AllocError, *mut []u8) {
+    if uri.Uri.parse(location).ok => _ {
+        return a.dupe(location);                  // absolute already
+    }
+    b := uri.Uri.parse(base).ok orelse return a.dupe(location);
+    // scheme://authority, then an absolute path or one relative to the base's directory
+    path_start := base.index_of("://"&)? orelse 0;
+    after := base[path_start + 3..];
+    cut := after.len;
+    if after.index_of_scalar('?')? => q: {
+        cut = q;
+    }
+    if after.index_of_scalar('/')? => slash: {
+        if slash < cut {
+            cut = slash;
+        }
+    }
+    authority_end := path_start + 3 + cut;
+    prefix := base[0..authority_end];
+    if location.starts_with("//"&) {
+        parts := [b.scheme, ":"&, location];
+        return (parts&[..]).concat(a);
+    }
+    if location.len > 0 and location[0]* == '/' {
+        parts := [prefix, location];
+        return (parts&[..]).concat(a);
+    }
+    dir := b.path[0..(b.path.last_index_of_scalar('/')? orelse 0) + 1];
+    parts := [prefix, dir, location];
+    return (parts&[..]).concat(a);
+};

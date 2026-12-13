@@ -1,0 +1,1656 @@
+/*
+ * prelude.c -- the C runtime of Nox.
+ *
+ * the compiler pastes this file at the top of every generated program. It provides
+ * the slice type for strings, panics and safety checks, and the formatting
+ * engine behind f-strings (printing itself is written in Nox, in lib/std.nox). Everything is `static` so the
+ * generated program is a single self-contained translation unit.
+ *
+ * A failed check panics through std's `panic` when std is in the program
+ * (NOX_STD_PANIC), so the program's handler (std.Options) gets it.
+ *
+ * NOX_FREESTANDING (an `ARCH-freestanding` target: no OS, no C library):
+ * only the C headers every C compiler has; a panic without std calls the
+ * program's `nox_rt_panic` (else traps); `main` is called by `nox_start`, which the
+ * start-up code calls (the Cortex-M one is below); the C compiler's own
+ * calls to memcpy, memmove, memset and memcmp are defined here.
+ *
+ * NOX_NO_LIBC (a Linux program that doesn't use C, built without the C
+ * library): only the C compiler's own headers too; std's start-up code
+ * (lib/std/start/linux.nox) calls `main`; the few C library functions
+ * this file and the generated C call are defined here, on system calls
+ * (memcpy and its kin, strlen, a small printf, `exit` through std's).
+ */
+#ifndef __USE_MINGW_ANSI_STDIO
+#define __USE_MINGW_ANSI_STDIO 1
+#endif
+#ifndef NOX_PANIC_EXIT
+#define NOX_PANIC_EXIT 134   /* overridden by the compiler (grammar/backend.json) */
+#endif
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#if defined(NOX_NO_LIBC)
+#include <stdarg.h>
+#define NOX_THREAD_LOCAL _Thread_local    /* std's start-up code makes each thread's */
+void *memcpy(void *, const void *, size_t);
+void *memmove(void *, const void *, size_t);
+void *memset(void *, int, size_t);
+int memcmp(const void *, const void *, size_t);
+size_t strlen(const char *);
+#elif !defined(NOX_FREESTANDING)
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#define NOX_THREAD_LOCAL _Thread_local
+#else
+#define NOX_THREAD_LOCAL              /* one thread: `static.thread` is a plain static */
+void *memcpy(void *, const void *, size_t);
+void *memmove(void *, const void *, size_t);
+void *memset(void *, int, size_t);
+int memcmp(const void *, const void *, size_t);
+#endif
+
+typedef struct { uint8_t *ptr; size_t len; } nox_str;
+
+/* A string literal's bytes have no 0 after them unless it is a `c.str`:
+   `nonstring` tells GCC (15 warns otherwise) that this is meant. */
+#if defined(__has_attribute)
+#if __has_attribute(nonstring)
+#define NOX_NONSTRING __attribute__((nonstring))
+#endif
+#endif
+#ifndef NOX_NONSTRING
+#define NOX_NONSTRING
+#endif
+
+/* A runtime f-string (`Format`): its formatting procedure, which writes
+   into a `Buffer` of lib/builtin/format.nox, and the values it formats
+   (`env`, on the stack of the code that built it). */
+typedef struct { void (*run)(const void *env, void *b); const void *env; } nox_format;
+
+/* extern declarations bind to the plain C symbol name, whatever the
+   platform's label prefix is (e.g. '_' on some targets). */
+#define NOX_XSTR(x) NOX_STR(x)
+#define NOX_STR(x) #x
+#ifdef __USER_LABEL_PREFIX__
+#define NOX_SYM(n) NOX_XSTR(__USER_LABEL_PREFIX__) n
+#else
+#define NOX_SYM(n) n
+#endif
+
+/* `u128` and `i128`: C's `__int128` where the C compiler has it (64-bit
+   targets), else C23's `_BitInt(128)` (Clang on 32-bit targets: Cortex-M,
+   RISC-V 32), else two 64-bit halves (GCC on 32-bit targets; NOX_SOFT_128
+   picks them anywhere, for tests). Aligned to 16 bytes everywhere, as the
+   compiler lays them out. The generated C uses only the operations below
+   on them: C's operators where C has the type, procedures over the halves
+   where it hasn't. Add, subtract, multiply and shift left wrap; division,
+   shifts and conversions from floats expect operands the generated code
+   has checked (a divisor that isn't 0, an amount below 128, a float in
+   range). */
+#if !defined(NOX_SOFT_128) && defined(__SIZEOF_INT128__)
+typedef unsigned __int128 nox_u128;
+typedef __int128 nox_i128;
+#define NOX_HAS_128 1
+#elif !defined(NOX_SOFT_128) && defined(__BITINT_MAXWIDTH__) && __BITINT_MAXWIDTH__ >= 128
+#pragma GCC diagnostic ignored "-Wc23-extensions"
+typedef unsigned _BitInt(128) __attribute__((aligned(16))) nox_u128;
+typedef _BitInt(128) __attribute__((aligned(16))) nox_i128;
+#define NOX_HAS_128 1
+#endif
+
+#if defined(NOX_HAS_128)
+#define nox_u128_c(h_, l_) ((nox_u128)(((nox_u128)(h_) << 64) | (l_)))
+#define nox_i128_c(h_, l_) ((nox_i128)nox_u128_c(h_, l_))
+#define nox_u128_from_u64(x) ((nox_u128)(x))
+#define nox_u128_from_i64(x) ((nox_u128)(x))
+#define nox_i128_from_u64(x) ((nox_i128)(x))
+#define nox_i128_from_i64(x) ((nox_i128)(x))
+#define nox_u128_from_i128(x) ((nox_u128)(x))
+#define nox_i128_from_u128(x) ((nox_i128)(x))
+#define nox_u128_lo(x) ((uint64_t)(x))
+#define nox_i128_lo(x) ((uint64_t)(x))
+#define nox_u128_add(a, b) ((nox_u128)((a) + (b)))
+#define nox_u128_sub(a, b) ((nox_u128)((a) - (b)))
+#define nox_u128_mul(a, b) ((nox_u128)((a) * (b)))
+#define nox_u128_div(a, b) ((nox_u128)((a) / (b)))
+#define nox_u128_rem(a, b) ((nox_u128)((a) % (b)))
+#define nox_u128_and(a, b) ((nox_u128)((a) & (b)))
+#define nox_u128_or(a, b) ((nox_u128)((a) | (b)))
+#define nox_u128_xor(a, b) ((nox_u128)((a) ^ (b)))
+#define nox_u128_not(a) ((nox_u128)~(a))
+#define nox_u128_shl(a, s) ((nox_u128)((a) << (s)))
+#define nox_u128_shr(a, s) ((nox_u128)((a) >> (s)))
+#define nox_i128_add(a, b) ((nox_i128)((nox_u128)(a) + (nox_u128)(b)))
+#define nox_i128_sub(a, b) ((nox_i128)((nox_u128)(a) - (nox_u128)(b)))
+#define nox_i128_mul(a, b) ((nox_i128)((nox_u128)(a) * (nox_u128)(b)))
+#define nox_i128_div(a, b) ((nox_i128)((a) / (b)))
+#define nox_i128_rem(a, b) ((nox_i128)((a) % (b)))
+#define nox_i128_and(a, b) ((nox_i128)((a) & (b)))
+#define nox_i128_or(a, b) ((nox_i128)((a) | (b)))
+#define nox_i128_xor(a, b) ((nox_i128)((a) ^ (b)))
+#define nox_i128_not(a) ((nox_i128)~(a))
+#define nox_i128_shl(a, s) ((nox_i128)((nox_u128)(a) << (s)))
+#define nox_i128_shr(a, s) ((nox_i128)((a) >> (s)))
+#define nox_u128_eq(a, b) ((a) == (b))
+#define nox_u128_ne(a, b) ((a) != (b))
+#define nox_u128_lt(a, b) ((a) < (b))
+#define nox_u128_le(a, b) ((a) <= (b))
+#define nox_u128_gt(a, b) ((a) > (b))
+#define nox_u128_ge(a, b) ((a) >= (b))
+#define nox_i128_eq(a, b) ((a) == (b))
+#define nox_i128_ne(a, b) ((a) != (b))
+#define nox_i128_lt(a, b) ((a) < (b))
+#define nox_i128_le(a, b) ((a) <= (b))
+#define nox_i128_gt(a, b) ((a) > (b))
+#define nox_i128_ge(a, b) ((a) >= (b))
+#define nox_u128_add_overflow(a, b, r) __builtin_add_overflow(a, b, r)
+#define nox_u128_sub_overflow(a, b, r) __builtin_sub_overflow(a, b, r)
+#define nox_u128_mul_overflow(a, b, r) __builtin_mul_overflow(a, b, r)
+#define nox_i128_add_overflow(a, b, r) __builtin_add_overflow(a, b, r)
+#define nox_i128_sub_overflow(a, b, r) __builtin_sub_overflow(a, b, r)
+#define nox_i128_mul_overflow(a, b, r) __builtin_mul_overflow(a, b, r)
+#define nox_u128_to_f32(x) ((float)(x))
+#define nox_u128_to_f64(x) ((double)(x))
+#define nox_u128_to_ld(x) ((long double)(x))
+#define nox_i128_to_f32(x) ((float)(x))
+#define nox_i128_to_f64(x) ((double)(x))
+#define nox_i128_to_ld(x) ((long double)(x))
+#define nox_u128_from_f32(x) ((nox_u128)(x))
+#define nox_u128_from_f64(x) ((nox_u128)(x))
+#define nox_u128_from_ld(x) ((nox_u128)(x))
+#define nox_i128_from_f32(x) ((nox_i128)(x))
+#define nox_i128_from_f64(x) ((nox_i128)(x))
+#define nox_i128_from_ld(x) ((nox_i128)(x))
+#if defined(__SIZEOF_FLOAT128__)
+#define nox_u128_to_f128(x) ((__float128)(x))
+#define nox_i128_to_f128(x) ((__float128)(x))
+#define nox_u128_from_f128(x) ((nox_u128)(x))
+#define nox_i128_from_f128(x) ((nox_i128)(x))
+#endif
+#else
+/* the two halves, in the order the target's own 128-bit integers would
+   have them in memory */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define NOX_HALVES uint64_t hi, lo
+#else
+#define NOX_HALVES uint64_t lo, hi
+#endif
+typedef struct nox_u128 { NOX_HALVES; } __attribute__((aligned(16))) nox_u128;
+typedef struct nox_i128 { NOX_HALVES; } __attribute__((aligned(16))) nox_i128;
+#undef NOX_HALVES
+#define nox_u128_c(h_, l_) ((nox_u128){ .lo = (l_), .hi = (h_) })
+#define nox_i128_c(h_, l_) ((nox_i128){ .lo = (l_), .hi = (h_) })
+#define nox_u128_lo(x) ((x).lo)
+#define nox_i128_lo(x) ((x).lo)
+static inline nox_u128 nox_u128_from_u64(uint64_t x) { return nox_u128_c(0, x); }
+static inline nox_u128 nox_u128_from_i64(int64_t x) { return nox_u128_c(x < 0 ? ~(uint64_t)0 : 0, (uint64_t)x); }
+static inline nox_i128 nox_i128_from_u64(uint64_t x) { return nox_i128_c(0, x); }
+static inline nox_i128 nox_i128_from_i64(int64_t x) { return nox_i128_c(x < 0 ? ~(uint64_t)0 : 0, (uint64_t)x); }
+static inline nox_u128 nox_u128_from_i128(nox_i128 x) { return nox_u128_c(x.hi, x.lo); }
+static inline nox_i128 nox_i128_from_u128(nox_u128 x) { return nox_i128_c(x.hi, x.lo); }
+
+static inline nox_u128 nox_u128_add(nox_u128 a, nox_u128 b) {
+    uint64_t lo = a.lo + b.lo;
+    return nox_u128_c(a.hi + b.hi + (lo < a.lo), lo);
+}
+static inline nox_u128 nox_u128_sub(nox_u128 a, nox_u128 b) {
+    return nox_u128_c(a.hi - b.hi - (a.lo < b.lo), a.lo - b.lo);
+}
+/* a * b of 64-bit numbers as 128 bits, from 32-bit halves */
+static inline nox_u128 nox_u128_mul64(uint64_t a, uint64_t b) {
+    uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32;
+    uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
+    uint64_t mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl;
+    return nox_u128_c(hh + (lh >> 32) + (hl >> 32) + (mid >> 32), (mid << 32) | (uint32_t)ll);
+}
+static inline nox_u128 nox_u128_mul(nox_u128 a, nox_u128 b) {
+    nox_u128 r = nox_u128_mul64(a.lo, b.lo);
+    r.hi += a.lo * b.hi + a.hi * b.lo;
+    return r;
+}
+static inline nox_u128 nox_u128_and(nox_u128 a, nox_u128 b) { return nox_u128_c(a.hi & b.hi, a.lo & b.lo); }
+static inline nox_u128 nox_u128_or(nox_u128 a, nox_u128 b) { return nox_u128_c(a.hi | b.hi, a.lo | b.lo); }
+static inline nox_u128 nox_u128_xor(nox_u128 a, nox_u128 b) { return nox_u128_c(a.hi ^ b.hi, a.lo ^ b.lo); }
+static inline nox_u128 nox_u128_not(nox_u128 a) { return nox_u128_c(~a.hi, ~a.lo); }
+static inline nox_u128 nox_u128_shl(nox_u128 a, unsigned s) {
+    if (s == 0) return a;
+    if (s >= 128) return nox_u128_c(0, 0);
+    if (s >= 64) return nox_u128_c(a.lo << (s - 64), 0);
+    return nox_u128_c((a.hi << s) | (a.lo >> (64 - s)), a.lo << s);
+}
+static inline nox_u128 nox_u128_shr(nox_u128 a, unsigned s) {
+    if (s == 0) return a;
+    if (s >= 128) return nox_u128_c(0, 0);
+    if (s >= 64) return nox_u128_c(0, a.hi >> (s - 64));
+    return nox_u128_c(a.hi >> s, (a.lo >> s) | (a.hi << (64 - s)));
+}
+static inline bool nox_u128_eq(nox_u128 a, nox_u128 b) { return a.hi == b.hi && a.lo == b.lo; }
+static inline bool nox_u128_ne(nox_u128 a, nox_u128 b) { return !nox_u128_eq(a, b); }
+static inline bool nox_u128_lt(nox_u128 a, nox_u128 b) { return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo); }
+static inline bool nox_u128_le(nox_u128 a, nox_u128 b) { return !nox_u128_lt(b, a); }
+static inline bool nox_u128_gt(nox_u128 a, nox_u128 b) { return nox_u128_lt(b, a); }
+static inline bool nox_u128_ge(nox_u128 a, nox_u128 b) { return !nox_u128_lt(a, b); }
+static inline unsigned nox_u128_clz(nox_u128 a) {
+    if (a.hi) return (unsigned)__builtin_clzll(a.hi);
+    if (a.lo) return 64 + (unsigned)__builtin_clzll(a.lo);
+    return 128;
+}
+/* a / b and a % b, b not 0: shift and subtract, from the highest bit of
+   the quotient there can be */
+static inline nox_u128 nox_u128_divrem(nox_u128 a, nox_u128 b, nox_u128 *rem) {
+    if (b.hi == 0 && a.hi == 0) {
+        *rem = nox_u128_c(0, a.lo % b.lo);
+        return nox_u128_c(0, a.lo / b.lo);
+    }
+    nox_u128 q = nox_u128_c(0, 0);
+    if (nox_u128_lt(a, b)) {
+        *rem = a;
+        return q;
+    }
+    unsigned shift = nox_u128_clz(b) - nox_u128_clz(a);
+    b = nox_u128_shl(b, shift);
+    for (unsigned i = 0; i <= shift; i++) {
+        q = nox_u128_shl(q, 1);
+        if (!nox_u128_lt(a, b)) {
+            a = nox_u128_sub(a, b);
+            q.lo |= 1;
+        }
+        b = nox_u128_shr(b, 1);
+    }
+    *rem = a;
+    return q;
+}
+static inline nox_u128 nox_u128_div(nox_u128 a, nox_u128 b) { nox_u128 r; return nox_u128_divrem(a, b, &r); }
+static inline nox_u128 nox_u128_rem(nox_u128 a, nox_u128 b) { nox_u128 r; nox_u128_divrem(a, b, &r); return r; }
+static inline bool nox_u128_add_overflow(nox_u128 a, nox_u128 b, nox_u128 *r) {
+    *r = nox_u128_add(a, b);
+    return nox_u128_lt(*r, a);
+}
+static inline bool nox_u128_sub_overflow(nox_u128 a, nox_u128 b, nox_u128 *r) {
+    *r = nox_u128_sub(a, b);
+    return nox_u128_lt(a, b);
+}
+static inline bool nox_u128_mul_overflow(nox_u128 a, nox_u128 b, nox_u128 *r) {
+    *r = nox_u128_mul(a, b);
+    if (a.hi != 0 && b.hi != 0) return true;
+    nox_u128 low = nox_u128_mul64(a.lo, b.lo);
+    nox_u128 cross = nox_u128_mul64(a.hi ? a.hi : b.hi, a.hi ? b.lo : a.lo);
+    return cross.hi != 0 || low.hi + cross.lo < low.hi;
+}
+
+/* i128: the same bits; the sign is the top bit of `hi` */
+static inline bool nox_i128_neg_(nox_i128 a) { return (int64_t)a.hi < 0; }
+#define NOX_I128_OP2(name, how) \
+    static inline nox_i128 nox_i128_##name(nox_i128 a, nox_i128 b) { \
+        return nox_i128_from_u128(how(nox_u128_from_i128(a), nox_u128_from_i128(b))); }
+NOX_I128_OP2(add, nox_u128_add)
+NOX_I128_OP2(sub, nox_u128_sub)
+NOX_I128_OP2(mul, nox_u128_mul)
+NOX_I128_OP2(and, nox_u128_and)
+NOX_I128_OP2(or, nox_u128_or)
+NOX_I128_OP2(xor, nox_u128_xor)
+#undef NOX_I128_OP2
+static inline nox_i128 nox_i128_not(nox_i128 a) { return nox_i128_c(~a.hi, ~a.lo); }
+static inline nox_i128 nox_i128_shl(nox_i128 a, unsigned s) { return nox_i128_from_u128(nox_u128_shl(nox_u128_from_i128(a), s)); }
+static inline nox_i128 nox_i128_shr(nox_i128 a, unsigned s) {
+    if (!nox_i128_neg_(a)) return nox_i128_from_u128(nox_u128_shr(nox_u128_from_i128(a), s));
+    return nox_i128_not(nox_i128_from_u128(nox_u128_shr(nox_u128_from_i128(nox_i128_not(a)), s)));
+}
+static inline bool nox_i128_eq(nox_i128 a, nox_i128 b) { return a.hi == b.hi && a.lo == b.lo; }
+static inline bool nox_i128_ne(nox_i128 a, nox_i128 b) { return !nox_i128_eq(a, b); }
+static inline bool nox_i128_lt(nox_i128 a, nox_i128 b) {
+    return (int64_t)a.hi < (int64_t)b.hi || (a.hi == b.hi && a.lo < b.lo);
+}
+static inline bool nox_i128_le(nox_i128 a, nox_i128 b) { return !nox_i128_lt(b, a); }
+static inline bool nox_i128_gt(nox_i128 a, nox_i128 b) { return nox_i128_lt(b, a); }
+static inline bool nox_i128_ge(nox_i128 a, nox_i128 b) { return !nox_i128_lt(a, b); }
+/* the magnitude, as u128 (that of i128's minimum fits) */
+static inline nox_u128 nox_i128_abs_(nox_i128 a) {
+    nox_u128 u = nox_u128_from_i128(a);
+    return nox_i128_neg_(a) ? nox_u128_sub(nox_u128_c(0, 0), u) : u;
+}
+/* C's division: the quotient rounded toward 0, the remainder with the
+   dividend's sign (min / -1 is the caller's to rule out) */
+static inline nox_i128 nox_i128_div(nox_i128 a, nox_i128 b) {
+    nox_u128 r, q = nox_u128_divrem(nox_i128_abs_(a), nox_i128_abs_(b), &r);
+    if (nox_i128_neg_(a) != nox_i128_neg_(b)) q = nox_u128_sub(nox_u128_c(0, 0), q);
+    return nox_i128_from_u128(q);
+}
+static inline nox_i128 nox_i128_rem(nox_i128 a, nox_i128 b) {
+    nox_u128 r;
+    nox_u128_divrem(nox_i128_abs_(a), nox_i128_abs_(b), &r);
+    if (nox_i128_neg_(a)) r = nox_u128_sub(nox_u128_c(0, 0), r);
+    return nox_i128_from_u128(r);
+}
+static inline bool nox_i128_add_overflow(nox_i128 a, nox_i128 b, nox_i128 *r) {
+    *r = nox_i128_add(a, b);
+    return nox_i128_neg_(a) == nox_i128_neg_(b) && nox_i128_neg_(*r) != nox_i128_neg_(a);
+}
+static inline bool nox_i128_sub_overflow(nox_i128 a, nox_i128 b, nox_i128 *r) {
+    *r = nox_i128_sub(a, b);
+    return nox_i128_neg_(a) != nox_i128_neg_(b) && nox_i128_neg_(*r) != nox_i128_neg_(a);
+}
+static inline bool nox_i128_mul_overflow(nox_i128 a, nox_i128 b, nox_i128 *r) {
+    nox_u128 m;
+    bool over = nox_u128_mul_overflow(nox_i128_abs_(a), nox_i128_abs_(b), &m);
+    bool neg = nox_i128_neg_(a) != nox_i128_neg_(b);
+    *r = nox_i128_from_u128(neg ? nox_u128_sub(nox_u128_c(0, 0), m) : m);
+    /* the magnitude must stay below 2^127 (2^127 itself when negative) */
+    if (m.hi >> 63) over = over || !neg || m.hi != (uint64_t)1 << 63 || m.lo != 0;
+    return over;
+}
+
+/* to floats, rounded once: float and double from the top 64 bits with a
+   bit set below them when any lower bit is (so the rounding sees it);
+   wider floats add the two halves, each of which they hold exactly */
+static inline uint64_t nox_u128_top_(nox_u128 x, int *scale) {
+    if (x.hi == 0) {
+        *scale = 0;
+        return x.lo;
+    }
+    unsigned s = 64 - (unsigned)__builtin_clzll(x.hi);
+    *scale = (int)s;
+    return nox_u128_shr(x, s).lo | ((x.lo << (64 - s)) != 0);
+}
+static inline double nox_u128_to_f64(nox_u128 x) {
+    int scale;
+    double d = (double)nox_u128_top_(x, &scale);
+    return scale ? d * (double)((uint64_t)1 << (scale - 1)) * 2.0 : d;
+}
+static inline float nox_u128_to_f32(nox_u128 x) {
+    int scale;
+    float f = (float)nox_u128_top_(x, &scale);
+    return scale ? f * (float)((uint64_t)1 << (scale - 1)) * 2.0f : f;
+}
+static inline long double nox_u128_to_ld(nox_u128 x) {
+#if defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ >= 64
+    return (long double)x.hi * 18446744073709551616.0L + (long double)x.lo;
+#else
+    return nox_u128_to_f64(x);
+#endif
+}
+static inline double nox_i128_to_f64(nox_i128 x) {
+    double d = nox_u128_to_f64(nox_i128_abs_(x));
+    return nox_i128_neg_(x) ? -d : d;
+}
+static inline float nox_i128_to_f32(nox_i128 x) {
+    float f = nox_u128_to_f32(nox_i128_abs_(x));
+    return nox_i128_neg_(x) ? -f : f;
+}
+static inline long double nox_i128_to_ld(nox_i128 x) {
+    long double d = nox_u128_to_ld(nox_i128_abs_(x));
+    return nox_i128_neg_(x) ? -d : d;
+}
+#if defined(__SIZEOF_FLOAT128__)
+static inline __float128 nox_u128_to_f128(nox_u128 x) {
+    return (__float128)x.hi * (__float128)18446744073709551616.0 + (__float128)x.lo;
+}
+static inline __float128 nox_i128_to_f128(nox_i128 x) {
+    __float128 d = nox_u128_to_f128(nox_i128_abs_(x));
+    return nox_i128_neg_(x) ? -d : d;
+}
+#endif
+/* from a float in range, toward 0: the high half is exact after dividing
+   by 2^64, and what's left below it is exact too */
+#define NOX_FROM_FLOAT(name, T) \
+    static inline nox_u128 nox_u128_from_##name(T f) { \
+        uint64_t h = f >= (T)18446744073709551616.0 ? (uint64_t)(f / (T)18446744073709551616.0) : 0; \
+        return nox_u128_c(h, (uint64_t)(f - (T)h * (T)18446744073709551616.0)); \
+    } \
+    static inline nox_i128 nox_i128_from_##name(T f) { \
+        nox_u128 m = nox_u128_from_##name(f < 0 ? -f : f); \
+        return nox_i128_from_u128(f < 0 ? nox_u128_sub(nox_u128_c(0, 0), m) : m); \
+    }
+NOX_FROM_FLOAT(f32, float)
+NOX_FROM_FLOAT(f64, double)
+NOX_FROM_FLOAT(ld, long double)
+#if defined(__SIZEOF_FLOAT128__)
+NOX_FROM_FLOAT(f128, __float128)
+#endif
+#undef NOX_FROM_FLOAT
+#endif
+
+/* the widest integers C has here: 128 bits where it has them, else 64 */
+#if defined(NOX_HAS_128)
+typedef nox_u128 nox_umax;
+typedef nox_i128 nox_imax;
+#else
+typedef unsigned long long nox_umax;
+typedef long long nox_imax;
+#endif
+
+/* `%` of f128: exact (C's fmodl would round both to long double first),
+   the same as compiler_rt_64.nox's fmod_f128 for native code. Of two
+   NaNs, the larger payload, the positive one when they are equal (what
+   x87's fprem picks for fmodl). */
+#if defined(__SIZEOF_FLOAT128__) && defined(NOX_HAS_128)
+static inline __float128 nox_fmod_f128(__float128 x, __float128 y) {
+    nox_u128 one = 1, sign = one << 127, inf = (nox_u128)0x7FFF << 112, top = one << 112, a, b, r;
+    __builtin_memcpy(&a, &x, 16);
+    __builtin_memcpy(&b, &y, 16);
+    nox_u128 ma = a & ~sign, mb = b & ~sign;
+    if (ma > inf || mb > inf) {
+        r = mb > inf && (ma <= inf || mb > ma || (mb == ma && (a & sign) && !(b & sign))) ? b : a;
+        r |= one << 111;
+    } else if (ma == inf || mb == 0) {
+        r = sign | inf | (one << 111);
+    } else if (mb == inf || ma < mb) {
+        return x;
+    } else {
+        /* the significands as integers of 113 bits (a subnormal one
+           shifted up, its exponent below 1), then the long division's
+           remainder, a bit at a time down to y's exponent */
+        int ea = (int)(ma >> 112), eb = (int)(mb >> 112);
+        nox_u128 m = ma & (top - 1), n = mb & (top - 1);
+        if (ea != 0) m |= top; else for (ea = 1; m < top; ea--) m <<= 1;
+        if (eb != 0) n |= top; else for (eb = 1; n < top; eb--) n <<= 1;
+        for (; ea > eb; ea--) {
+            if (m >= n) m -= n;
+            m <<= 1;
+        }
+        if (m >= n) m -= n;
+        while (m != 0 && m < top && ea > 1) {
+            m <<= 1;
+            ea--;
+        }
+        if (ea < 1) {
+            m >>= 1 - ea;    /* subnormal, exactly: the bits shifted out are 0 */
+            ea = 1;
+        }
+        r = (a & sign) | (m >= top ? ((nox_u128)ea << 112) | (m - top) : m);
+    }
+    __builtin_memcpy(&x, &r, 16);
+    return x;
+}
+#elif defined(__SIZEOF_FLOAT128__)
+#define nox_fmod_f128(x, y) ((__float128)fmodl((x), (y)))
+#endif
+
+/* `%` of floats up to f64 (f16 and f32 exactly through double): C's fmodl
+   where there is a C library; without one (NOX_FREESTANDING: Wasm, a
+   microcontroller; NOX_NO_LIBC), done here with integers, NaNs as
+   nox_fmod_f128 but both made quiet first, as fmodl's widening does. */
+#if !defined(NOX_FREESTANDING) && !defined(NOX_NO_LIBC)
+#define nox_fmod(x, y) fmodl((x), (y))
+#else
+static double nox_fmod(double x, double y) {
+    uint64_t sign = (uint64_t)1 << 63, inf = (uint64_t)0x7FF << 52, top = (uint64_t)1 << 52, a, b, r;
+    __builtin_memcpy(&a, &x, 8);
+    __builtin_memcpy(&b, &y, 8);
+    uint64_t ma = a & ~sign, mb = b & ~sign;
+    if (ma > inf || mb > inf) {
+        uint64_t qa = ma | ((uint64_t)1 << 51), qb = mb | ((uint64_t)1 << 51);
+        r = mb > inf && (ma <= inf || qb > qa || (qb == qa && (a & sign) && !(b & sign))) ? b : a;
+        r |= (uint64_t)1 << 51;
+    } else if (ma == inf || mb == 0) {
+        r = sign | inf | ((uint64_t)1 << 51);
+    } else if (mb == inf || ma < mb) {
+        return x;
+    } else {
+        int ea = (int)(ma >> 52), eb = (int)(mb >> 52);
+        uint64_t m = ma & (top - 1), n = mb & (top - 1);
+        if (ea != 0) m |= top; else for (ea = 1; m < top; ea--) m <<= 1;
+        if (eb != 0) n |= top; else for (eb = 1; n < top; eb--) n <<= 1;
+        for (; ea > eb; ea--) {
+            if (m >= n) m -= n;
+            m <<= 1;
+        }
+        if (m >= n) m -= n;
+        while (m != 0 && m < top && ea > 1) {
+            m <<= 1;
+            ea--;
+        }
+        if (ea < 1) {
+            m >>= 1 - ea;
+            ea = 1;
+        }
+        r = (a & sign) | (m >= top ? ((uint64_t)ea << 52) | (m - top) : m);
+    }
+    __builtin_memcpy(&x, &r, 8);
+    return x;
+}
+#endif
+
+/* `%` of an x87 long double: C's fmodl, or without the C library the
+   x87's partial remainder until it is complete (musl's fmodl). */
+#if defined(NOX_NO_LIBC) && (defined(__x86_64__) || defined(__i386__))
+static long double nox_fmodl(long double x, long double y) {
+    unsigned short status;
+    do {
+        __asm__("fprem; fnstsw %%ax" : "+t"(x), "=a"(status) : "u"(y));
+    } while (status & 0x400);
+    return x;
+}
+#else
+#define nox_fmodl(x, y) fmodl((x), (y))
+#endif
+
+/* procedures exported with `extern f := proc ...` */
+#if defined(_WIN32)
+#define NOX_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__)
+#define NOX_EXPORT __attribute__((visibility("default")))
+#else
+#define NOX_EXPORT
+#endif
+
+/* `--backend native`: what the native code generator's object reaches
+   in the C file, the program's own (not exported from a library) */
+#if defined(__GNUC__) && !defined(_WIN32)
+#define NOX_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define NOX_HIDDEN
+#endif
+
+/* builtin.branch_hint: a label marked hot or cold (GCC; Clang has no
+   such labels and ignores the hint) */
+#if defined(__GNUC__) && !defined(__clang__)
+#define NOX_HINT(label, kind) label: __attribute__((kind, unused));
+#else
+#define NOX_HINT(label, kind)
+#endif
+
+#if defined(__GNUC__)
+#define NOX_NORETURN __attribute__((noreturn))
+#define NOX_UNUSED __attribute__((unused))
+#define NOX_COLD __attribute__((cold, noinline))
+#else
+#define NOX_NORETURN
+#define NOX_UNUSED
+#define NOX_COLD
+#endif
+
+
+#if defined(__GNUC__) && !defined(_WIN32)
+#define NOX_WEAK __attribute__((weak))
+#else
+#define NOX_WEAK
+#endif
+
+/* builtin.sqrt: the processor's instruction where it has one, so no C
+   library is needed (and no errno); else the C compiler's sqrt */
+#if defined(__GNUC__) && (defined(__x86_64__) || (defined(__i386__) && defined(__SSE2_MATH__)))
+static inline NOX_UNUSED double nox_sqrt(double x) { __asm__("sqrtsd %1, %0" : "=x"(x) : "x"(x)); return x; }
+static inline NOX_UNUSED float nox_sqrtf(float x) { __asm__("sqrtss %1, %0" : "=x"(x) : "x"(x)); return x; }
+#elif defined(__GNUC__) && defined(__aarch64__)
+static inline NOX_UNUSED double nox_sqrt(double x) { __asm__("fsqrt %d0, %d1" : "=w"(x) : "w"(x)); return x; }
+static inline NOX_UNUSED float nox_sqrtf(float x) { __asm__("fsqrt %s0, %s1" : "=w"(x) : "w"(x)); return x; }
+#elif defined(__GNUC__) && defined(__riscv) && defined(__riscv_flen) && __riscv_flen >= 64
+static inline NOX_UNUSED double nox_sqrt(double x) { __asm__("fsqrt.d %0, %1" : "=f"(x) : "f"(x)); return x; }
+static inline NOX_UNUSED float nox_sqrtf(float x) { __asm__("fsqrt.s %0, %1" : "=f"(x) : "f"(x)); return x; }
+#elif defined(__GNUC__) && defined(__arm__) && defined(__ARM_FP) && (__ARM_FP & 8)
+static inline NOX_UNUSED double nox_sqrt(double x) { __asm__("vsqrt.f64 %P0, %P1" : "=w"(x) : "w"(x)); return x; }
+static inline NOX_UNUSED float nox_sqrtf(float x) { __asm__("vsqrt.f32 %0, %1" : "=t"(x) : "t"(x)); return x; }
+#else
+#define nox_sqrt(x) __builtin_sqrt(x)
+#define nox_sqrtf(x) __builtin_sqrtf(x)
+#endif
+
+/* The prelude's own Linux system calls, for a program without the C
+   library (the unwinder's memory, `abort`, `_Exit`, writing out; a
+   program makes its own with std.os.linux.syscall): the number and six
+   arguments in the registers the kernel reads (0 for those not given),
+   and what the kernel returns (-4095 to -1: an error) */
+#if defined(__linux__) && defined(__GNUC__) && (defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64) || defined(__i386__) || defined(__arm__))
+static inline NOX_UNUSED uintptr_t nox_syscall(uintptr_t n, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t f) {
+#if defined(__x86_64__)
+    register uintptr_t r10 __asm__("r10") = d;
+    register uintptr_t r8 __asm__("r8") = e;
+    register uintptr_t r9 __asm__("r9") = f;
+    __asm__ __volatile__("syscall" : "+a"(n) : "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    return n;
+#elif defined(__aarch64__)
+    register uintptr_t x8 __asm__("x8") = n;
+    register uintptr_t x0 __asm__("x0") = a;
+    register uintptr_t x1 __asm__("x1") = b;
+    register uintptr_t x2 __asm__("x2") = c;
+    register uintptr_t x3 __asm__("x3") = d;
+    register uintptr_t x4 __asm__("x4") = e;
+    register uintptr_t x5 __asm__("x5") = f;
+    __asm__ __volatile__("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+    return x0;
+#elif defined(__riscv) && __riscv_xlen == 64
+    register uintptr_t a7 __asm__("a7") = n;
+    register uintptr_t a0 __asm__("a0") = a;
+    register uintptr_t a1 __asm__("a1") = b;
+    register uintptr_t a2 __asm__("a2") = c;
+    register uintptr_t a3 __asm__("a3") = d;
+    register uintptr_t a4 __asm__("a4") = e;
+    register uintptr_t a5 __asm__("a5") = f;
+    __asm__ __volatile__("ecall" : "+r"(a0) : "r"(a7), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5) : "memory");
+    return a0;
+#elif defined(__i386__)
+    /* ebx and ebp can be the C compiler's (PIC base, frame pointer): they
+       are saved around the call, the number and their values read from
+       memory through eax */
+    uintptr_t first[3] = { n, a, f };
+    uintptr_t r = (uintptr_t)first;
+    __asm__ __volatile__("pushl %%ebp\n\tpushl %%ebx\n\tmovl 8(%%eax), %%ebp\n\tmovl 4(%%eax), %%ebx\n\tmovl (%%eax), %%eax\n\tint $0x80\n\tpopl %%ebx\n\tpopl %%ebp"
+                         : "+a"(r) : "c"(b), "d"(c), "S"(d), "D"(e) : "memory");
+    return r;
+#elif defined(__arm__)
+    register uintptr_t r0 __asm__("r0") = a;
+    register uintptr_t r1 __asm__("r1") = b;
+    register uintptr_t r2 __asm__("r2") = c;
+    register uintptr_t r3 __asm__("r3") = d;
+    register uintptr_t r4 __asm__("r4") = e;
+    register uintptr_t r5 __asm__("r5") = f;
+#if defined(__thumb__)
+    /* r7, which holds the number, is Thumb's frame pointer: set for the
+       call only */
+    uintptr_t keep;
+    __asm__ __volatile__("mov %[keep], r7\n\tmov r7, %[n]\n\tsvc 0\n\tmov r7, %[keep]"
+                         : "+r"(r0), [keep] "=&r"(keep) : [n] "r"(n), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5) : "memory");
+#else
+    register uintptr_t r7 __asm__("r7") = n;
+    __asm__ __volatile__("svc 0" : "+r"(r0) : "r"(r7), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5) : "memory");
+#endif
+    return r0;
+#endif
+}
+#endif
+
+/* `f16`: C's `_Float16` where the C compiler has it, else (Clang 18 on
+   wasm32, GCC before 12) its 16 bits. Either way the generated code
+   computes in `float` and rounds each result back (`float` holds every
+   f16 sum, difference, product and quotient exactly enough that this
+   gives the correctly rounded one): nox_f16_to_float (exact), and
+   nox_f16_from (a double, so any number but a wider float) or
+   nox_f16_from_long (a long double), rounded to nearest, ties to even. */
+#if defined(__FLT16_MAX__)
+typedef _Float16 nox_f16;
+#define nox_f16_to_float(h) ((float)(h))
+#define nox_f16_from(x) ((nox_f16)(x))
+#define nox_f16_from_long(x) ((nox_f16)(x))
+#define NOX_F16_LIT(value, bits) ((nox_f16)(value))
+#else
+typedef uint16_t nox_f16;
+#define NOX_F16_LIT(value, bits) ((nox_f16)(bits))
+static inline float nox_f16_to_float(nox_f16 h) {
+    uint32_t sign = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff, bits;
+    if (e == 0x1f) {
+        bits = sign | 0x7f800000 | (m << 13);                  /* inf, nan */
+    } else if (e != 0) {
+        bits = sign | ((e + 112) << 23) | (m << 13);           /* bias 15 to 127 */
+    } else if (m == 0) {
+        bits = sign;
+    } else {
+        for (e = 113; !(m & 0x400); e--) m <<= 1;              /* subnormal: normalized */
+        bits = sign | (e << 23) | ((m & 0x3ff) << 13);
+    }
+    float f;
+    __builtin_memcpy(&f, &bits, sizeof f);
+    return f;
+}
+static inline nox_f16 nox_f16_from(double x) {
+    uint64_t u;
+    __builtin_memcpy(&u, &x, sizeof u);
+    uint16_t sign = (uint16_t)(u >> 48) & 0x8000;
+    uint64_t abs = u & 0x7fffffffffffffffULL;
+    int e = (int)(abs >> 52) - 1023;
+    if (e == 1024) return (nox_f16)(sign | ((abs << 12) ? 0x7e00 : 0x7c00));  /* nan, inf */
+    if (e > 15) return (nox_f16)(sign | 0x7c00);               /* too big: inf */
+    if (e < -25) return (nox_f16)sign;                         /* under half the smallest: 0 */
+    uint64_t m = (abs & 0xfffffffffffffULL) | (1ULL << 52);
+    int shift = e >= -14 ? 42 : 28 - e;                        /* 11 bits kept, fewer below 2^-14 */
+    uint64_t k = m >> shift, rest = m & ((1ULL << shift) - 1), half = 1ULL << (shift - 1);
+    if (rest > half || (rest == half && (k & 1))) k++;         /* a carry goes into the exponent */
+    return (nox_f16)(sign | (e >= -14 ? ((uint32_t)(e + 14) << 10) + k : k));
+}
+static inline nox_f16 nox_f16_from_long(long double x) {
+    /* to a double rounded to odd (cut toward zero, its last bit set when
+       anything was cut), which rounds to the same f16 as x itself */
+    double d = (double)x;
+    if (d == d && d - d == 0 && (long double)d != x) {
+        uint64_t u;
+        __builtin_memcpy(&u, &d, sizeof u);
+        if ((d < 0 ? -(long double)d : (long double)d) > (x < 0 ? -x : x)) u--;
+        u |= 1;
+        __builtin_memcpy(&d, &u, sizeof d);
+    }
+    return nox_f16_from(d);
+}
+#endif
+
+#if defined(NOX_NO_LIBC)
+/* ---- the C library's functions, without it (Linux, system calls) ---- */
+#if defined(__x86_64__)
+#define NOX_SYS_WRITE 1
+#define NOX_SYS_MMAP 9
+#define NOX_SYS_MUNMAP 11
+#define NOX_SYS_GETPID 39
+#define NOX_SYS_KILL 62
+#define NOX_SYS_EXIT_GROUP 231
+#elif defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64)
+#define NOX_SYS_WRITE 64
+#define NOX_SYS_MMAP 222
+#define NOX_SYS_MUNMAP 215
+#define NOX_SYS_GETPID 172
+#define NOX_SYS_KILL 129
+#define NOX_SYS_EXIT_GROUP 94
+#elif defined(__i386__)
+#define NOX_SYS_WRITE 4
+#define NOX_SYS_MMAP 192                /* mmap2 */
+#define NOX_SYS_MUNMAP 91
+#define NOX_SYS_GETPID 20
+#define NOX_SYS_KILL 37
+#define NOX_SYS_EXIT_GROUP 252
+#elif defined(__arm__)
+#define NOX_SYS_WRITE 4
+#define NOX_SYS_MMAP 192                /* mmap2 */
+#define NOX_SYS_MUNMAP 91
+#define NOX_SYS_GETPID 20
+#define NOX_SYS_KILL 37
+#define NOX_SYS_EXIT_GROUP 248
+#endif
+#if defined(__GNUC__) && !defined(__clang__)
+#define NOX_NO_LOOP_CALLS __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#else
+#define NOX_NO_LOOP_CALLS
+#endif
+/* the C compiler calls these on its own (copies, zeroing, lengths) */
+NOX_WEAK NOX_NO_LOOP_CALLS void *memcpy(void *dst, const void *src, size_t n) {
+#if defined(__x86_64__)
+    void *d = dst;
+    __asm__ __volatile__("rep movsb" : "+D"(d), "+S"(src), "+c"(n) : : "memory");
+#else
+    uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
+    while (n--) *d++ = *s++;
+#endif
+    return dst;
+}
+NOX_WEAK NOX_NO_LOOP_CALLS void *memmove(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
+    if ((uintptr_t)d - (uintptr_t)s >= n) return memcpy(dst, src, n);   /* no overlap from below */
+    d += n; s += n;
+    while (n--) *--d = *--s;
+    return dst;
+}
+NOX_WEAK NOX_NO_LOOP_CALLS void *memset(void *dst, int c, size_t n) {
+#if defined(__x86_64__)
+    void *d = dst;
+    __asm__ __volatile__("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory");
+#else
+    uint8_t *d = (uint8_t *)dst;
+    while (n--) *d++ = (uint8_t)c;
+#endif
+    return dst;
+}
+NOX_WEAK int memcmp(const void *a, const void *b, size_t n) {
+    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+    for (; n; n--, x++, y++) if (*x != *y) return *x < *y ? -1 : 1;
+    return 0;
+}
+NOX_WEAK NOX_NO_LOOP_CALLS size_t strlen(const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+#if defined(NOX_CALL_STACK)
+/* builtin.call_stack walks the stack with the C compiler's unwinder
+   (libgcc's _Unwind_Backtrace), which asks the C library where the
+   program's unwinding tables are (.eh_frame_hdr: the driver links with
+   --eh-frame-hdr) and calls a few of its functions. The program is one
+   file, found from its ELF header (`__ehdr_start`, which the linker
+   defines). */
+#if UINTPTR_MAX > 0xffffffffu
+typedef struct { uint32_t type, flags; uint64_t offset, vaddr, paddr, filesz, memsz, align; } nox_elf_phdr;
+#define NOX_ELF_PHOFF(h) (*(const uint64_t *)((h) + 32))
+#define NOX_ELF_PHNUM(h) (*(const uint16_t *)((h) + 56))
+#else
+typedef struct { uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align; } nox_elf_phdr;
+#define NOX_ELF_PHOFF(h) (*(const uint32_t *)((h) + 28))
+#define NOX_ELF_PHNUM(h) (*(const uint16_t *)((h) + 44))
+#endif
+extern const char __ehdr_start[] __attribute__((visibility("hidden")));
+/* the program headers, how many, and where the program is against where
+   it was linked */
+static const nox_elf_phdr *nox_elf_headers(size_t *count, uintptr_t *bias) {
+    const nox_elf_phdr *ph = (const nox_elf_phdr *)(__ehdr_start + NOX_ELF_PHOFF(__ehdr_start));
+    *count = NOX_ELF_PHNUM(__ehdr_start);
+    *bias = 0;
+    for (size_t i = 0; i < *count; i++) {
+        if (ph[i].type == 1 && ph[i].offset == 0) {     /* PT_LOAD with the ELF header */
+            *bias = (uintptr_t)__ehdr_start - (uintptr_t)ph[i].vaddr;
+            break;
+        }
+    }
+    return ph;
+}
+/* glibc's (2.35 on; the unwinder of a GCC built against it asks this) */
+struct dl_find_object {
+    unsigned long long dlfo_flags;
+    void *dlfo_map_start, *dlfo_map_end;
+    void *dlfo_link_map;
+    void *dlfo_eh_frame;
+    unsigned long long dlfo_reserved[7];
+};
+NOX_WEAK int _dl_find_object(void *pc, struct dl_find_object *out) {
+    size_t n; uintptr_t bias;
+    const nox_elf_phdr *ph = nox_elf_headers(&n, &bias);
+    uintptr_t low = UINTPTR_MAX, high = 0, eh = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (ph[i].type == 1) {                              /* PT_LOAD */
+            uintptr_t start = bias + (uintptr_t)ph[i].vaddr;
+            if (start < low) low = start;
+            if (start + (uintptr_t)ph[i].memsz > high) high = start + (uintptr_t)ph[i].memsz;
+        } else if (ph[i].type == 0x6474e550) {              /* PT_GNU_EH_FRAME */
+            eh = bias + (uintptr_t)ph[i].vaddr;
+        }
+    }
+    if ((uintptr_t)pc < low || (uintptr_t)pc >= high) return -1;
+    __builtin_memset(out, 0, sizeof *out);
+    out->dlfo_map_start = (void *)low;
+    out->dlfo_map_end = (void *)high;
+    out->dlfo_eh_frame = (void *)eh;
+    return 0;
+}
+/* the C library's (what an older GCC's unwinder asks) */
+struct dl_phdr_info {
+    uintptr_t dlpi_addr;
+    const char *dlpi_name;
+    const nox_elf_phdr *dlpi_phdr;
+    uint16_t dlpi_phnum;
+};
+NOX_WEAK int dl_iterate_phdr(int (*f)(struct dl_phdr_info *, size_t, void *), void *data) {
+    size_t n; uintptr_t bias;
+    struct dl_phdr_info info;
+    info.dlpi_phdr = nox_elf_headers(&n, &bias);
+    info.dlpi_addr = bias;
+    info.dlpi_name = "";
+    info.dlpi_phnum = (uint16_t)n;
+    return f(&info, sizeof info, data);
+}
+/* the unwinder's memory, if it is ever asked to keep tables (no one
+   registers any here): its own pages, the size before them */
+NOX_WEAK void *malloc(size_t n) {
+    uintptr_t p = nox_syscall(NOX_SYS_MMAP, 0, n + 16, 3, 0x22, (uintptr_t)-1, 0);   /* read, write; private, anonymous */
+    if (p > (uintptr_t)-4096) return NULL;
+    *(size_t *)p = n + 16;
+    return (void *)(p + 16);
+}
+NOX_WEAK void free(void *q) {
+    if (q) nox_syscall(NOX_SYS_MUNMAP, (uintptr_t)q - 16, *(size_t *)((uintptr_t)q - 16), 0, 0, 0, 0);
+}
+/* what the unwinder calls on tables it can't read: SIGABRT, as the C
+   library's */
+NOX_WEAK NOX_NORETURN void abort(void) {
+    nox_syscall(NOX_SYS_KILL, nox_syscall(NOX_SYS_GETPID, 0, 0, 0, 0, 0, 0), 6, 0, 0, 0, 0);
+    for (;;) nox_syscall(NOX_SYS_EXIT_GROUP, 127, 0, 0, 0, 0, 0);
+}
+#endif
+
+/* std's `exit` (lib/std/os/linux_process.nox): runs what std asked to run at
+   the end (io's flush), then ends the program */
+NOX_NORETURN void nox_linux_exit(int code);
+static NOX_NORETURN NOX_UNUSED void nox_c_exit(int code) { nox_linux_exit(code); }
+static NOX_NORETURN NOX_UNUSED void nox_c__Exit(int code) {
+    for (;;) nox_syscall(NOX_SYS_EXIT_GROUP, (uintptr_t)(code & 255), 0, 0, 0, 0, 0);
+}
+#define exit nox_c_exit
+#define _Exit nox_c__Exit
+
+/* stdout and stderr are their file descriptors, written at once (std
+   buffers `print` itself) */
+typedef struct nox_c_file FILE;
+#define stdout ((FILE *)1)
+#define stderr ((FILE *)2)
+typedef struct { int fd; char *buf; size_t cap, len; } nox_c_sink;
+static void nox_c_put(nox_c_sink *k, const char *p, size_t n) {
+    if (k->fd >= 0) {
+        while (n) {
+            uintptr_t w = nox_syscall(NOX_SYS_WRITE, (uintptr_t)k->fd, (uintptr_t)p, n, 0, 0, 0);
+            if (w > (uintptr_t)-4096) break;
+            p += w; n -= w; k->len += w;
+        }
+        return;
+    }
+    for (size_t i = 0; i < n; i++, k->len++) if (k->len + 1 < k->cap) k->buf[k->len] = p[i];
+}
+static void nox_c_number(nox_c_sink *k, unsigned long long v, bool negative, unsigned base) {
+    char digits[24];
+    size_t n = 0;
+    do { digits[sizeof digits - 1 - n++] = "0123456789abcdef"[v % base]; v /= base; } while (v);
+    if (negative) digits[sizeof digits - 1 - n++] = '-';
+    nox_c_put(k, digits + sizeof digits - n, n);
+}
+/* printf's conversions this file and the generated C use: %s, %.*s, %c,
+   %d, %u, %x and %p, with the l, ll and z sizes, and %% */
+static int nox_c_format(nox_c_sink *k, const char *f, va_list ap) {
+    while (*f) {
+        if (*f != '%') {
+            const char *run = f;
+            while (*f && *f != '%') f++;
+            nox_c_put(k, run, (size_t)(f - run));
+            continue;
+        }
+        f++;
+        int precision = -1;
+        if (f[0] == '.' && f[1] == '*') { precision = va_arg(ap, int); f += 2; }
+        int size = 0;                     /* 1: long, 2: long long, 3: size_t */
+        while (*f == 'l' || *f == 'z') { size = *f == 'z' ? 3 : size + 1; f++; }
+        char conversion = *f ? *f++ : 0;
+        if (conversion == 's') {
+            const char *str = va_arg(ap, const char *);
+            if (!str) str = "(null)";
+            size_t n = 0;
+            while ((precision < 0 || n < (size_t)precision) && str[n]) n++;
+            nox_c_put(k, str, n);
+        } else if (conversion == 'c') {
+            char ch = (char)va_arg(ap, int);
+            nox_c_put(k, &ch, 1);
+        } else if (conversion == 'd' || conversion == 'i') {
+            long long v = size == 3 ? (long long)va_arg(ap, ptrdiff_t) : size == 2 ? va_arg(ap, long long) : size == 1 ? (long long)va_arg(ap, long) : (long long)va_arg(ap, int);
+            nox_c_number(k, v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v, v < 0, 10);
+        } else if (conversion == 'u' || conversion == 'x' || conversion == 'p') {
+            unsigned long long v = conversion == 'p' ? (unsigned long long)(uintptr_t)va_arg(ap, void *) : size == 3 ? (unsigned long long)va_arg(ap, size_t) : size == 2 ? va_arg(ap, unsigned long long) : size == 1 ? (unsigned long long)va_arg(ap, unsigned long) : (unsigned long long)va_arg(ap, unsigned);
+            if (conversion == 'p') nox_c_put(k, "0x", 2);
+            nox_c_number(k, v, false, conversion == 'u' ? 10 : 16);
+        } else if (conversion == '%') {
+            nox_c_put(k, "%", 1);
+        }
+    }
+    return (int)k->len;
+}
+static NOX_UNUSED int nox_c_fprintf(FILE *file, const char *f, ...) {
+    nox_c_sink k = { (int)(uintptr_t)file, 0, 0, 0 };
+    va_list ap;
+    va_start(ap, f);
+    int n = nox_c_format(&k, f, ap);
+    va_end(ap);
+    return n;
+}
+static NOX_UNUSED int nox_c_printf(const char *f, ...) {
+    nox_c_sink k = { 1, 0, 0, 0 };
+    va_list ap;
+    va_start(ap, f);
+    int n = nox_c_format(&k, f, ap);
+    va_end(ap);
+    return n;
+}
+static NOX_UNUSED int nox_c_snprintf(char *buf, size_t cap, const char *f, ...) {
+    nox_c_sink k = { -1, buf, cap, 0 };
+    va_list ap;
+    va_start(ap, f);
+    int n = nox_c_format(&k, f, ap);
+    va_end(ap);
+    if (cap) buf[k.len < cap ? k.len : cap - 1] = 0;
+    return n;
+}
+static NOX_UNUSED int nox_c_fputs(const char *s, FILE *file) {
+    nox_c_sink k = { (int)(uintptr_t)file, 0, 0, 0 };
+    nox_c_put(&k, s, strlen(s));
+    return 0;
+}
+static NOX_UNUSED size_t nox_c_fwrite(const void *p, size_t size, size_t count, FILE *file) {
+    nox_c_sink k = { (int)(uintptr_t)file, 0, 0, 0 };
+    nox_c_put(&k, (const char *)p, size * count);
+    return size ? k.len / size : 0;
+}
+static NOX_UNUSED int nox_c_fflush(FILE *file) { (void)file; return 0; }
+#define fprintf nox_c_fprintf
+#define printf nox_c_printf
+#define snprintf nox_c_snprintf
+#define fputs nox_c_fputs
+#define fwrite nox_c_fwrite
+#define fflush nox_c_fflush
+#endif
+
+#ifdef NOX_STD_PANIC
+/* std is in the program (noxc defines NOX_STD_PANIC): a failed check
+   panics through std's `panic`, so the program's handler (std.Options)
+   gets it */
+NOX_EXPORT NOX_NORETURN void nox_std_panic(uint8_t *message, size_t length, uint8_t *location, size_t location_length);
+#define NOX_TO_STD_PANIC(msg, loc) \
+    nox_std_panic((msg).ptr, (msg).len, (uint8_t *)((loc) ? (loc) : ""), (loc) ? strlen(loc) : 0)
+#endif
+
+#ifndef NOX_FREESTANDING
+static NOX_NORETURN void nox_panic_str(nox_str msg, const char *loc) {
+#ifdef NOX_STD_PANIC
+    NOX_TO_STD_PANIC(msg, loc);
+#else
+    fflush(stdout);
+    fprintf(stderr, "panic: %.*s\n", (int)msg.len, (const char *)msg.ptr);
+    if (loc) fprintf(stderr, "    at %s\n", loc);
+    exit(NOX_PANIC_EXIT);
+#endif
+}
+#else
+/* The C library's four, as the C compiler expects them (it calls them on
+   its own for copies and zeroing). Byte loops: small, and a program that
+   needs speed links its own. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define NOX_NO_LOOP_CALLS __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#else
+#define NOX_NO_LOOP_CALLS
+#endif
+NOX_WEAK NOX_NO_LOOP_CALLS void *memcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
+    while (n--) *d++ = *s++;
+    return dst;
+}
+NOX_WEAK NOX_NO_LOOP_CALLS void *memmove(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
+    if (d < s) { while (n--) *d++ = *s++; }
+    else { d += n; s += n; while (n--) *--d = *--s; }
+    return dst;
+}
+NOX_WEAK NOX_NO_LOOP_CALLS void *memset(void *dst, int c, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    while (n--) *d++ = (uint8_t)c;
+    return dst;
+}
+NOX_WEAK int memcmp(const void *a, const void *b, size_t n) {
+    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+    for (; n; n--, x++, y++) if (*x != *y) return *x < *y ? -1 : 1;
+    return 0;
+}
+#if defined(__ARM_EABI__)
+/* ARM's names for the same (what Clang calls for struct copies and
+   zeroing on ARM): the arguments of memset are in another order */
+#define NOX_AEABI_COPY(name) NOX_WEAK void name(void *dst, const void *src, size_t n) { memmove(dst, src, n); }
+#define NOX_AEABI_FILL(name) NOX_WEAK void name(void *dst, size_t n, int c) { memset(dst, c, n); }
+#define NOX_AEABI_CLEAR(name) NOX_WEAK void name(void *dst, size_t n) { memset(dst, 0, n); }
+NOX_AEABI_COPY(__aeabi_memcpy) NOX_AEABI_COPY(__aeabi_memcpy4) NOX_AEABI_COPY(__aeabi_memcpy8)
+NOX_AEABI_COPY(__aeabi_memmove) NOX_AEABI_COPY(__aeabi_memmove4) NOX_AEABI_COPY(__aeabi_memmove8)
+NOX_AEABI_FILL(__aeabi_memset) NOX_AEABI_FILL(__aeabi_memset4) NOX_AEABI_FILL(__aeabi_memset8)
+NOX_AEABI_CLEAR(__aeabi_memclr) NOX_AEABI_CLEAR(__aeabi_memclr4) NOX_AEABI_CLEAR(__aeabi_memclr8)
+#endif
+static size_t nox_strlen(const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+#define strlen nox_strlen
+
+/* A panic in a program without std (with std, its `Options.panic`): a
+   C handler linked with the program, or a trap (the debugger stops
+   there). */
+NOX_WEAK NOX_NORETURN void nox_rt_panic(const uint8_t *msg, size_t len, const char *loc) {
+    (void)msg; (void)len; (void)loc;
+    __builtin_trap();
+}
+/* `main` returned (with its exit code): the program's handler, or wait
+   forever; on Wasm, back to the host with the code (`nox_wasm_main`) */
+#ifdef __wasm__
+static int nox_wasm_exit_code;
+NOX_WEAK void nox_rt_exit(int code) {
+    nox_wasm_exit_code = code;
+}
+#else
+NOX_WEAK void nox_rt_exit(int code) {
+    (void)code;
+    for (;;) { }
+}
+#endif
+static NOX_NORETURN void nox_panic_str(nox_str msg, const char *loc) {
+#ifdef NOX_STD_PANIC
+    NOX_TO_STD_PANIC(msg, loc);
+#else
+    nox_rt_panic(msg.ptr, msg.len, loc);
+#endif
+}
+#endif
+
+static NOX_NORETURN void nox_panic(const char *msg, const char *loc) {
+    nox_str s = {(uint8_t *)msg, strlen(msg)};
+    nox_panic_str(s, loc);
+}
+
+/* Crashes in debug and safe builds (noxc defines NOX_CRASH_HANDLER there,
+   in programs and tests, not libraries): a stack overflow or a bad memory
+   access panics like a failed check, with a message and NOX_PANIC_EXIT,
+   after flushing what was printed, instead of a silent kill by the OS.
+   Left out under the sanitizers, which have their own handlers. */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define NOX_NO_CRASH_HANDLER 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define NOX_NO_CRASH_HANDLER 1
+#endif
+#if defined(NOX_NO_LIBC)
+#define NOX_NO_CRASH_HANDLER 1          /* std/start/linux.nox has it */
+#endif
+#if defined(NOX_CRASH_HANDLER) && !defined(NOX_NO_CRASH_HANDLER) && (defined(__unix__) || defined(__APPLE__))
+#include <signal.h>
+#include <unistd.h>
+#include <sys/resource.h>
+static _Thread_local uintptr_t nox_stack_top;   /* an address near the top of this thread's stack */
+static size_t nox_stack_size;             /* the main thread's, and the default of the others */
+static _Thread_local uintptr_t nox_guard_at, nox_guard_size;   /* the running fiber's guard page (std.stream.Evented) */
+static void nox_crash_write(const char *s) {
+    size_t n = strlen(s);
+    while (n) { ssize_t w = write(2, s, n); if (w <= 0) break; s += w; n -= (size_t)w; }
+}
+static void nox_on_crash(int sig, siginfo_t *info, void *uctx) {
+    (void)uctx;
+    static volatile sig_atomic_t crashing;
+    if (crashing) _Exit(NOX_PANIC_EXIT);  /* crashed again while reporting */
+    crashing = 1;
+    uintptr_t at = (uintptr_t)info->si_addr;
+    /* a fault just below the stack (in its guard page) is an overflow */
+    bool overflow = nox_stack_size && at < nox_stack_top && nox_stack_top - at <= nox_stack_size + 65536;
+    if (at >= nox_guard_at && at - nox_guard_at < nox_guard_size) overflow = true;   /* a fiber's */
+    if (overflow) {
+        nox_crash_write("panic: stack overflow\n");
+    } else {
+        char msg[80];
+        snprintf(msg, sizeof msg, "panic: %s at address 0x%llx\n",
+                 sig == SIGBUS ? "bus error" : "segmentation fault", (unsigned long long)at);
+        nox_crash_write(msg);
+    }
+    exit(NOX_PANIC_EXIT);                 /* as a panic: runs atexit, which flushes print's buffer */
+}
+/* the handler runs on a stack of its own, one per thread, so that it
+   works after an overflow (std.thread sets it up for the threads it starts,
+   through nox_rt_thread_start) */
+static NOX_UNUSED void nox_crash_thread_init(void *stack_top) {
+    static _Thread_local char alt[65536];
+    nox_stack_top = (uintptr_t)stack_top;
+    stack_t ss = {0};
+    ss.ss_sp = alt;
+    ss.ss_size = sizeof alt;
+    sigaltstack(&ss, NULL);
+}
+static void nox_crash_init(void *stack_top) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) nox_stack_size = (size_t)rl.rlim_cur;
+    nox_crash_thread_init(stack_top);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = nox_on_crash;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+}
+#elif defined(NOX_CRASH_HANDLER) && !defined(NOX_NO_CRASH_HANDLER) && defined(_WIN32)
+/* the few Win32 declarations needed, without <windows.h> and its macros
+   (`small`, `near`, `min`...), which would clash with generated names */
+typedef struct nox_w32_record {
+    uint32_t code, flags;
+    struct nox_w32_record *next;
+    void *address;
+    uint32_t count;
+    uintptr_t info[15];
+} nox_w32_record;
+typedef struct { nox_w32_record *record; void *context; } nox_w32_pointers;
+typedef long (__attribute__((stdcall)) *nox_w32_filter)(nox_w32_pointers *);
+extern nox_w32_filter __attribute__((stdcall)) nox_w32_set_filter(nox_w32_filter) __asm__(NOX_SYM("SetUnhandledExceptionFilter"));
+extern int __attribute__((stdcall)) nox_w32_stack_guarantee(unsigned long *) __asm__(NOX_SYM("SetThreadStackGuarantee"));
+#define NOX_W32_STACK_OVERFLOW 0xC00000FDu
+#define NOX_W32_ACCESS_VIOLATION 0xC0000005u
+static long __attribute__((stdcall)) nox_on_crash(nox_w32_pointers *e) {
+    static volatile long crashing;
+    uint32_t code = e->record->code;
+    if (code != NOX_W32_STACK_OVERFLOW && code != NOX_W32_ACCESS_VIOLATION) return 0;  /* EXCEPTION_CONTINUE_SEARCH */
+    if (__atomic_exchange_n(&crashing, 1, __ATOMIC_SEQ_CST)) _Exit(NOX_PANIC_EXIT);
+    if (code == NOX_W32_STACK_OVERFLOW) {
+        fputs("panic: stack overflow\n", stderr);
+    } else {
+        fprintf(stderr, "panic: segmentation fault at address 0x%llx\n", (unsigned long long)e->record->info[1]);
+    }
+    fflush(stderr);
+    exit(NOX_PANIC_EXIT);                 /* as a panic: runs atexit, which flushes print's buffer */
+}
+static NOX_UNUSED void nox_crash_thread_init(void *stack_top) {
+    (void)stack_top;
+    unsigned long reserve = 65536;        /* room for the handler after an overflow */
+    nox_w32_stack_guarantee(&reserve);
+}
+static void nox_crash_init(void *stack_top) {
+    nox_crash_thread_init(stack_top);
+    nox_w32_set_filter(nox_on_crash);
+}
+#else
+static NOX_UNUSED void nox_crash_thread_init(void *stack_top) { (void)stack_top; }
+static NOX_UNUSED void nox_crash_init(void *stack_top) { (void)stack_top; }
+#endif
+/* std.stream.Evented, switching fibers: the guard page below the stack
+   that runs next (none: 0), for the crash handler */
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((weak))
+#endif
+void nox_rt_fiber_guard(void *at, size_t size) {
+#if defined(NOX_CRASH_HANDLER) && !defined(NOX_NO_CRASH_HANDLER) && (defined(__unix__) || defined(__APPLE__))
+    nox_guard_at = (uintptr_t)at;
+    nox_guard_size = size;
+#else
+    (void)at; (void)size;
+#endif
+}
+
+/* called first by every thread std.thread starts (an `extern` there):
+   the crash handler's stack for that thread */
+/* std.panic while it prints a panic (the printing failed): stops at once,
+   without flushing or atexit procedures, which may be what failed */
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((weak))
+#endif
+NOX_NORETURN void nox_rt_panic_again(void) {
+#ifndef NOX_FREESTANDING
+    fputs("panic: another panic while printing one\n", stderr);
+    _Exit(NOX_PANIC_EXIT);
+#else
+    __builtin_trap();
+#endif
+}
+
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((weak))
+#endif
+void nox_rt_thread_start(void) {
+    char here;
+    nox_crash_thread_init(&here);
+}
+
+/* std.heap.DebugAllocator: memory the program may not touch (freed, held
+   back), may write but not read yet (just allocated: undefined), or may
+   use again (defined). Told to AddressSanitizer when it watches the
+   program, and to Valgrind's memcheck in debug and safe builds when its
+   header is installed; nothing otherwise. */
+#if defined(__SANITIZE_ADDRESS__)
+#define NOX_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define NOX_ASAN 1
+#endif
+#endif
+#if defined(NOX_ASAN)
+void __asan_poison_memory_region(void const volatile *addr, size_t size);
+void __asan_unpoison_memory_region(void const volatile *addr, size_t size);
+#elif defined(NOX_CHECKED) && !defined(NOX_FREESTANDING) && defined(__has_include)
+#if __has_include(<valgrind/memcheck.h>)
+#include <valgrind/memcheck.h>
+#define NOX_VALGRIND 1
+#endif
+#endif
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((weak))
+#endif
+void nox_rt_mark_freed(void *p, size_t n) {
+#if defined(NOX_ASAN)
+    __asan_poison_memory_region(p, n);
+#elif defined(NOX_VALGRIND)
+    (void)VALGRIND_MAKE_MEM_NOACCESS(p, n);
+#else
+    (void)p; (void)n;
+#endif
+}
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((weak))
+#endif
+void nox_rt_mark_undefined(void *p, size_t n) {
+#if defined(NOX_ASAN)
+    __asan_unpoison_memory_region(p, n);
+#elif defined(NOX_VALGRIND)
+    (void)VALGRIND_MAKE_MEM_UNDEFINED(p, n);
+#else
+    (void)p; (void)n;
+#endif
+}
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((weak))
+#endif
+void nox_rt_mark_defined(void *p, size_t n) {
+#if defined(NOX_ASAN)
+    __asan_unpoison_memory_region(p, n);
+#elif defined(NOX_VALGRIND)
+    (void)VALGRIND_MAKE_MEM_DEFINED(p, n);
+#else
+    (void)p; (void)n;
+#endif
+}
+
+/* whether [a, a+an) and [b, b+bn) share a byte (noalias checks) */
+static NOX_UNUSED bool nox_overlaps(const void *a, size_t an, const void *b, size_t bn) {
+    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    return an && bn && x < y + bn && y < x + an;
+}
+
+/* Check messages, put together without the C library (no snprintf, so
+   they read the same without an OS): text, then decimal numbers. The
+   failing path is a function of its own, out of the way, so that each
+   check in the program is a compare and a call. */
+typedef struct { char *at; size_t len, cap; } nox_msg;
+
+static NOX_UNUSED void nox_msg_text(nox_msg *m, const char *s) {
+    while (*s && m->len + 1 < m->cap) m->at[m->len++] = *s++;
+    m->at[m->len] = 0;
+}
+
+static NOX_UNUSED void nox_msg_size(nox_msg *m, size_t v) {
+    char digits[24];
+    int n = 0;
+    do { digits[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (n > 0 && m->len + 1 < m->cap) m->at[m->len++] = digits[--n];
+    m->at[m->len] = 0;
+}
+
+#ifdef NOX_TRAP_CHECKS
+/* `options.checks = .trap`: a failed check stops at once, with no text */
+#define nox_fail_index(i, len, loc) __builtin_trap()
+#define nox_fail_slice(lo, hi, len, loc) __builtin_trap()
+#define nox_fail_vec_len(len, want, loc) __builtin_trap()
+#else
+static NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_index(size_t i, size_t len, const char *loc) {
+    char text[96];
+    nox_msg m = { text, 0, sizeof text };
+    nox_msg_text(&m, "index out of bounds: index ");
+    nox_msg_size(&m, i);
+    nox_msg_text(&m, ", length ");
+    nox_msg_size(&m, len);
+    nox_panic(text, loc);
+}
+
+#endif
+
+static NOX_UNUSED size_t nox_check_index(size_t i, size_t len, const char *loc) {
+    if (i >= len) nox_fail_index(i, len, loc);
+    return i;
+}
+
+
+#ifndef NOX_TRAP_CHECKS
+static NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_slice(size_t lo, size_t hi, size_t len, const char *loc) {
+    char text[128];
+    nox_msg m = { text, 0, sizeof text };
+    nox_msg_text(&m, "slice bounds out of range: [");
+    nox_msg_size(&m, lo);
+    nox_msg_text(&m, "..");
+    nox_msg_size(&m, hi);
+    nox_msg_text(&m, "] with length ");
+    nox_msg_size(&m, len);
+    nox_panic(text, loc);
+}
+
+#endif
+
+static NOX_UNUSED void nox_check_slice(size_t lo, size_t hi, size_t len, const char *loc) {
+    if (lo > hi || hi > len) nox_fail_slice(lo, hi, len, loc);
+}
+
+
+#ifdef NOX_NATIVE
+/* The native code generator's machine code passes an f16 as the x86-64
+   ABI passes `_Float16` (in an SSE register), as the C compiler must too
+   for calls between it and the C file. Its arithmetic helpers are Nox's
+   (lib/std/start/compiler_rt_64.nox). */
+#if !defined(__FLT16_MAX__)
+#error "the native code generator needs a C compiler with _Float16 (GCC 12, Clang 15 or later)"
+#endif
+#endif
+
+#ifndef NOX_TRAP_CHECKS
+static NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_vec_len(size_t len, size_t want, const char *loc) {
+    char text[96];
+    nox_msg m = { text, 0, sizeof text };
+    nox_msg_text(&m, "slice of length ");
+    nox_msg_size(&m, len);
+    nox_msg_text(&m, " for a vector of ");
+    nox_msg_size(&m, want);
+    nox_msg_text(&m, " items");
+    nox_panic(text, loc);
+}
+
+#endif
+
+static NOX_UNUSED void nox_check_vec_len(size_t len, size_t want, const char *loc) {
+    if (len != want) nox_fail_vec_len(len, want, loc);
+}
+
+
+/* A pointer to a zero-sized type (`*struct { }`, `*()`): no bits, like
+   what it points to (Zig's rule). Reading through one reads nothing; the
+   compiler uses nox_zst as the address where C needs one. */
+typedef struct { } nox_zptr;
+static NOX_UNUSED _Alignas(16) char nox_zst[1];
+
+/* Error return trace (debug and safe builds): where an error was returned,
+   then each `try` that passed it on. An error handled without `try` drops
+   what its call recorded. (`--backend native`: lib/std/start/runtime.nox's
+   instead, which macros after the globals name, Gen.trace_macros.) */
+#define NOX_TRACE_MAX 32
+static NOX_THREAD_LOCAL const char *nox_trace[NOX_TRACE_MAX];   /* each thread's own */
+static NOX_THREAD_LOCAL size_t nox_trace_len;
+
+static NOX_UNUSED void nox_trace_push(const char *loc) {
+    if (nox_trace_len < NOX_TRACE_MAX) nox_trace[nox_trace_len] = loc;
+    nox_trace_len++;
+}
+
+static NOX_UNUSED void nox_trace_print(void) {
+#ifndef NOX_FREESTANDING
+    if (nox_trace_len == 0) return;
+    fprintf(stderr, "error return trace:\n");
+    size_t n = nox_trace_len < NOX_TRACE_MAX ? nox_trace_len : NOX_TRACE_MAX;
+    for (size_t i = 0; i < n; i++) fprintf(stderr, "    at %s\n", nox_trace[i] ? nox_trace[i] : "?");
+    if (nox_trace_len > n) fprintf(stderr, "    ... and %zu more\n", nox_trace_len - n);
+#endif
+}
+
+#if defined(NOX_NO_LIBC)
+static NOX_UNUSED void *nox_xalloc(size_t n) {
+    uintptr_t p = nox_syscall(NOX_SYS_MMAP, 0, n ? n : 1, 3, 0x22, (uintptr_t)-1, 0);   /* read, write; private, anonymous */
+    if (p > (uintptr_t)-4096) nox_panic("out of memory", NULL);
+    return (void *)p;
+}
+#elif !defined(NOX_FREESTANDING)
+static NOX_UNUSED void *nox_xalloc(size_t n) {
+    void *p = malloc(n ? n : 1);
+    if (!p) nox_panic("out of memory", NULL);
+    return p;
+}
+#endif
+
+static NOX_UNUSED bool nox_str_eq(nox_str a, nox_str b) {
+    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
+}
+
+#if defined(NOX_FREESTANDING) && defined(NOX_PROGRAM) && defined(__wasm__)
+/* WebAssembly without WASI (a page, or any other host; lib/js/nox.js loads
+   it): the host calls the export `main`, which runs the program and
+   returns main's exit code. */
+void nox_start(void);
+__attribute__((export_name("main"))) int nox_wasm_main(void) {
+    nox_start();
+    return nox_wasm_exit_code;
+}
+#endif
+#ifdef __wasm__
+/* More of WebAssembly's memory, in pages of 64 KiB: the number of the
+   first new page, or SIZE_MAX (std.heap.wasm_allocator) */
+size_t nox_wasm_memory_grow(size_t pages) {
+    return __builtin_wasm_memory_grow(0, pages);
+}
+#endif
+
+#if defined(NOX_FREESTANDING) && defined(NOX_PROGRAM) && defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M'
+/* Cortex-M start-up. std builds the table of handlers while compiling
+   (lib/std/start/cortex_m.nox: `options.interrupts`, in `.vector_table`)
+   and points it here. The linker script places `.vector_table` at the
+   start of flash and defines the usual symbols: `_estack` (the top of the
+   stack), `_sidata` (where `.data` is stored in flash), `_sdata`/`_edata`
+   and `_sbss`/`_ebss` (in RAM). Every handler is weak: C code can define
+   its own (`SysTick_Handler`...) to replace the default, which waits
+   forever. */
+extern uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss;
+void nox_start(void);
+NOX_WEAK void nox_default_handler(void) {
+    for (;;) { }
+}
+#define NOX_HANDLER(name) void name(void) __attribute__((weak, alias("nox_default_handler")));
+NOX_HANDLER(NMI_Handler)
+NOX_HANDLER(HardFault_Handler)
+NOX_HANDLER(MemManage_Handler)
+NOX_HANDLER(BusFault_Handler)
+NOX_HANDLER(UsageFault_Handler)
+NOX_HANDLER(SVC_Handler)
+NOX_HANDLER(DebugMon_Handler)
+NOX_HANDLER(PendSV_Handler)
+NOX_HANDLER(SysTick_Handler)
+NOX_WEAK NOX_NORETURN void Reset_Handler(void) {
+    uint32_t *from = &_sidata, *to = &_sdata;
+    while (to < &_edata) *to++ = *from++;
+    for (to = &_sbss; to < &_ebss; ) *to++ = 0;
+#if defined(__ARM_FP)
+    *(volatile uint32_t *)0xE000ED88u |= 0xFu << 20;   /* CPACR: the FPU on */
+    __asm__ volatile ("dsb\n\tisb" ::: "memory");
+#endif
+    nox_start();
+    for (;;) { }
+}
+#endif
+
+#if defined(NOX_FUZZ) && !defined(NOX_FREESTANDING)
+/* `nox test --fuzz`: the C compiler instruments the program
+   (-fsanitize-coverage=trace-pc and trace-cmp) and these functions record
+   what a run reached, for std.testing.fuzz (lib/std/testing/fuzz.nox):
+   pairs of blocks run one after the other (AFL's edges, hashed into a
+   map), and the values compared, which the fuzzer tries in its inputs.
+   They aren't instrumented themselves (gcc 12+ and Clang). */
+#if defined(__clang__)
+#define NOX_NO_COVERAGE __attribute__((no_sanitize("coverage"), unused))
+#else
+#define NOX_NO_COVERAGE __attribute__((no_sanitize_coverage, unused))
+#endif
+#define NOX_FUZZ_MAP 65536
+#define NOX_FUZZ_CMPS 256
+static uint8_t nox_fuzz_map[NOX_FUZZ_MAP];
+static _Thread_local uintptr_t nox_fuzz_prev;
+static volatile int nox_fuzz_on;
+static uint64_t nox_fuzz_cmp[NOX_FUZZ_CMPS * 2];
+static uint8_t nox_fuzz_cmp_size[NOX_FUZZ_CMPS];
+static size_t nox_fuzz_cmp_n;
+static const uint8_t *nox_fuzz_input;
+static size_t nox_fuzz_input_len;
+static int nox_fuzz_armed;
+static char nox_fuzz_dir[4096];
+
+NOX_NO_COVERAGE void __sanitizer_cov_trace_pc(void) {
+    if (!nox_fuzz_on) return;
+    uintptr_t pc = (uintptr_t)__builtin_return_address(0);
+    uint64_t h = (uint64_t)pc * 0x9E3779B97F4A7C15ull;
+    uintptr_t cur = (uintptr_t)(h >> 48);
+    uint8_t *cell = &nox_fuzz_map[(cur ^ nox_fuzz_prev) & (NOX_FUZZ_MAP - 1)];
+    uint8_t v = (uint8_t)(*cell + 1);
+    *cell = v ? v : 255;                 /* (saturates, never back to 0) */
+    nox_fuzz_prev = cur >> 1;
+}
+
+static NOX_NO_COVERAGE void nox_fuzz_note(uint64_t a, uint64_t b, uint8_t size) {
+    if (!nox_fuzz_on || a == b) return;
+    size_t k = nox_fuzz_cmp_n++ % NOX_FUZZ_CMPS;
+    nox_fuzz_cmp[2 * k] = a;
+    nox_fuzz_cmp[2 * k + 1] = b;
+    nox_fuzz_cmp_size[k] = size;
+}
+NOX_NO_COVERAGE void __sanitizer_cov_trace_cmp1(uint8_t a, uint8_t b) { nox_fuzz_note(a, b, 1); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_cmp2(uint16_t a, uint16_t b) { nox_fuzz_note(a, b, 2); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_cmp4(uint32_t a, uint32_t b) { nox_fuzz_note(a, b, 4); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_cmp8(uint64_t a, uint64_t b) { nox_fuzz_note(a, b, 8); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_const_cmp1(uint8_t a, uint8_t b) { nox_fuzz_note(a, b, 1); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_const_cmp2(uint16_t a, uint16_t b) { nox_fuzz_note(a, b, 2); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_const_cmp4(uint32_t a, uint32_t b) { nox_fuzz_note(a, b, 4); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_const_cmp8(uint64_t a, uint64_t b) { nox_fuzz_note(a, b, 8); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_cmpf(float a, float b) { (void)a; (void)b; }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_cmpd(double a, double b) { (void)a; (void)b; }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_switch(uint64_t value, uint64_t *cases) {
+    /* cases[0]: how many, cases[1]: the width in bits, then the values */
+    uint8_t size = (uint8_t)(cases[1] / 8);
+    for (uint64_t i = 0; i < cases[0] && i < 8; i++) nox_fuzz_note(value, cases[2 + i], size);
+}
+NOX_NO_COVERAGE void __sanitizer_cov_trace_div4(uint32_t v) { (void)v; }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_div8(uint64_t v) { (void)v; }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_gep(uintptr_t i) { (void)i; }
+
+/* A run that ends the program (a panic, a crash: both exit through exit(),
+   which runs this) leaves its input in the corpus folder, named by its
+   hash, where `nox test` finds it from then on. */
+static NOX_NO_COVERAGE void nox_fuzz_at_exit(void) {
+    if (!nox_fuzz_armed) return;
+    nox_fuzz_armed = 0;
+    nox_fuzz_on = 0;
+    uint64_t h = 0xcbf29ce484222325ull;  /* FNV-1a */
+    for (size_t i = 0; i < nox_fuzz_input_len; i++) h = (h ^ nox_fuzz_input[i]) * 0x100000001b3ull;
+    char path[4200];
+    snprintf(path, sizeof path, "%s/crash-%016llx", nox_fuzz_dir, (unsigned long long)h);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fwrite(nox_fuzz_input, 1, nox_fuzz_input_len, f);
+        fclose(f);
+        fprintf(stderr, "fuzz: the input that failed is %s (%zu bytes); `nox test` runs it from now on\n", path, nox_fuzz_input_len);
+    } else {
+        fprintf(stderr, "fuzz: couldn't write the input that failed to %s\n", path);
+    }
+}
+
+/* The folder failing inputs go to (made by the caller). */
+NOX_NO_COVERAGE void nox_fuzz_start(const uint8_t *dir, size_t len) {
+    static int registered;
+    if (len >= sizeof nox_fuzz_dir) len = sizeof nox_fuzz_dir - 1;
+    memcpy(nox_fuzz_dir, dir, len);
+    nox_fuzz_dir[len] = 0;
+    if (!registered) { registered = 1; atexit(nox_fuzz_at_exit); }
+}
+
+/* Before a run of `input`: an empty map. */
+NOX_NO_COVERAGE void nox_fuzz_begin(const uint8_t *input, size_t len) {
+    memset(nox_fuzz_map, 0, sizeof nox_fuzz_map);
+    nox_fuzz_prev = 0;
+    nox_fuzz_cmp_n = 0;
+    nox_fuzz_input = input;
+    nox_fuzz_input_len = len;
+    nox_fuzz_armed = 1;
+    nox_fuzz_on = 1;
+}
+
+/* After a run that returned (also when it failed by returning an error). */
+NOX_NO_COVERAGE void nox_fuzz_end(void) {
+    nox_fuzz_on = 0;
+    nox_fuzz_armed = 0;
+}
+
+/* Merges what the last run reached into `seen` (one bit per hit-count
+   class of each map cell, as AFL counts them: 1, 2, 3, 4-7, 8-15, 16-31,
+   32-127, 128+); how many bits are new. `seen` has NOX_FUZZ_MAP bytes. */
+NOX_NO_COVERAGE size_t nox_fuzz_merge(uint8_t *seen) {
+    size_t fresh = 0;
+    const uint64_t *words = (const uint64_t *)(const void *)nox_fuzz_map;
+    for (size_t w = 0; w < NOX_FUZZ_MAP / 8; w++) {
+        if (!words[w]) continue;
+        for (size_t i = w * 8; i < w * 8 + 8; i++) {
+            uint8_t n = nox_fuzz_map[i];
+            if (!n) continue;
+            uint8_t bit = n == 1 ? 1 : n == 2 ? 2 : n == 3 ? 4 : n < 8 ? 8 : n < 16 ? 16 : n < 32 ? 32 : n < 128 ? 64 : 128;
+            if (!(seen[i] & bit)) { seen[i] |= bit; fresh++; }
+        }
+    }
+    return fresh;
+}
+
+/* How many cells of the map the last run reached. */
+NOX_NO_COVERAGE size_t nox_fuzz_reached(void) {
+    size_t n = 0;
+    for (size_t i = 0; i < NOX_FUZZ_MAP; i++) n += nox_fuzz_map[i] != 0;
+    return n;
+}
+
+/* The values the last run compared (up to NOX_FUZZ_CMPS pairs): writes
+   pair k's two values to out[0], out[1] and returns its size in bytes, or
+   0 past the last. */
+NOX_NO_COVERAGE size_t nox_fuzz_compared(size_t k, uint64_t *out) {
+    size_t n = nox_fuzz_cmp_n < NOX_FUZZ_CMPS ? nox_fuzz_cmp_n : NOX_FUZZ_CMPS;
+    if (k >= n) return 0;
+    out[0] = nox_fuzz_cmp[2 * k];
+    out[1] = nox_fuzz_cmp[2 * k + 1];
+    return nox_fuzz_cmp_size[k];
+}
+#endif

@@ -1,0 +1,741 @@
+// The lint for "purple" calls. Code that takes a `Stream` (std/stream.nox)
+// waits through it, so that it is right with any Stream: with `Evented`,
+// every task of a loop runs on one thread, and a call that blocks the
+// thread makes all of them wait. In the program's own procedures and
+// closures that take a Stream, it warns about:
+//
+// - a call that blocks the thread: a C function of `BLOCKING`, a procedure
+//   of `BLOCKING_STD`, or a procedure that calls one (followed through
+//   direct calls, into the library too). Calls through pointers aren't
+//   followed, and neither are procedures that take a Stream: they are
+//   checked on their own (the library's are trusted);
+// - a lock still held where the procedure waits through its Stream:
+//   another task taking it then blocks the thread for good. Locks aren't
+//   blocking calls themselves: one held between two waits is fine;
+// - `Stream.blocking()`, whose waits are the thread's.
+std := import("std.nox");
+using std.prelude;
+check := import("check.nox");
+modules := import("modules.nox");
+decls := import("decls.nox");
+T := import("typed.nox");
+types := import("types.nox");
+A := import("ast.nox");
+
+export { lint, calls_of }
+
+Checker := check.Checker;
+ProcDef := decls.ProcDef;
+Expr := T.Expr;
+Stmt := T.Stmt;
+Type := types.Type;
+Pos := A.Pos;
+
+// The C functions that wait for something outside the program: sleeping,
+// reading (a pipe, a socket, a terminal), connecting, other threads and
+// processes. Writing isn't on the list (printing would be everywhere).
+BLOCKING := [
+    // POSIX
+    "sleep"&,
+    "usleep"&,
+    "nanosleep"&,
+    "clock_nanosleep"&,
+    "pause"&,
+    "read"&,
+    "readv"&,
+    "pread"&,
+    "recv"&,
+    "recvfrom"&,
+    "recvmsg"&,
+    "accept"&,
+    "accept4"&,
+    "connect"&,
+    "poll"&,
+    "ppoll"&,
+    "select"&,
+    "pselect"&,
+    "epoll_wait"&,
+    "epoll_pwait"&,
+    "kevent"&,
+    "wait"&,
+    "waitpid"&,
+    "waitid"&,
+    "wait4"&,
+    "system"&,
+    "pthread_join"&,
+    "pthread_cond_wait"&,
+    "pthread_cond_timedwait"&,
+    "sem_wait"&,
+    "sem_timedwait"&,
+    "flock"&,
+    "lockf"&,
+    "fgets"&,
+    "fgetc"&,
+    "getc"&,
+    "getchar"&,
+    "fread"&,
+    "scanf"&,
+    "fscanf"&,
+    "getline"&,
+    "getdelim"&,
+    "getaddrinfo"&,
+    "gethostbyname"&,
+    // Windows
+    "Sleep"&,
+    "SleepEx"&,
+    "WaitForSingleObject"&,
+    "WaitForSingleObjectEx"&,
+    "WaitForMultipleObjects"&,
+    "SleepConditionVariableSRW"&,
+    "SleepConditionVariableCS"&,
+    "ReadFile"&,
+    "ConnectNamedPipe"&,
+    "WSAPoll"&,
+];
+
+// The library's procedures that wait where no call shows it: the standard
+// input is read through a `Stream.blocking()` of its own.
+BLOCKING_STD := [
+    ("std/io.nox"&, "read_line"&),
+    ("std/io.nox"&, "prompt"&),
+];
+
+// Taking a lock and giving it back: the library's, and C's.
+LOCKS := [("std/thread.nox"&, "Mutex"&), ("std/atomic.nox"&, "SpinLock"&)];
+LOCK_C := ["pthread_mutex_lock"&, "pthread_spin_lock"&, "AcquireSRWLockExclusive"&, "AcquireSRWLockShared"&, "EnterCriticalSection"&];
+UNLOCK_C := ["pthread_mutex_unlock"&, "pthread_spin_unlock"&, "ReleaseSRWLockExclusive"&, "ReleaseSRWLockShared"&, "LeaveCriticalSection"&];
+
+// The operations of a Stream's vtable that don't wait.
+NOT_WAITING := ["now"&, "canceled"&, "done"&, "alloc"&, "free"&];
+
+// What is known about a procedure: why it blocks (or waits), if it does.
+Answer := union { visiting:, no:, yes: *str };
+
+Lock := union { none:, lock:, unlock: };
+
+Lint := struct {
+    a: Allocator,
+    c: *mut Checker,
+    stream: Type,
+    vtable: ?Type,
+    bodies: std.HashMap(*ProcDef, T.Body) = .{ },
+    blocking: std.HashMap(*ProcDef, Answer) = .{ },
+    waiting: std.HashMap(*ProcDef, Answer) = .{ },
+    scanned: std.HashSet(*ProcDef) = .{ },
+};
+
+// Adds the warnings of the program's own procedures (those of `home`'s
+// files, not the library's) to `c*.warnings`.
+lint := proc(a: Allocator, c: *mut Checker, home: *mut modules.Module) -> Result(AllocError) {
+    stream := (try find_type(c, "Stream"&))? orelse return .ok;
+    l := Lint{ .a = a, .c = c, .stream = stream, .vtable = try find_type(c, "VTable"&) };
+    for kept: in c*.bodies.elems {
+        try l.bodies mut&.put(a, kept*.def, kept*.body);
+    }
+    for kept: in c*.bodies.elems {
+        try l mut&.scan(kept*.def, kept*.body, home);
+    }
+    with it := c*.closures&.iterator() while it mut&.next()? => e: {
+        try l mut&.scan(e.key*, e.value*, home);
+    }
+    return .ok;
+};
+
+// A type std/stream.nox declares, if the program loads it.
+find_type := proc(c: *mut Checker, name: *str) -> Result(AllocError, ?Type) {
+    for m: in c*.d*.program*.modules.elems {
+        if modules.in_lib(m**.path) == null or !modules.path_ends_with(m**.path, "std/stream.nox"&) {
+            continue;
+        }
+        sym := m**.scope*.syms&.get(name)? orelse return null;
+        switch c*.d.resolve(sym) {
+            .ok => v: do {
+                if v.type_value => t: {
+                    return t;
+                }
+                return null;
+            }
+            .err => e: do {
+                if e.alloc => failure: {
+                    return failure;
+                }
+                return null;
+            }
+        }
+    }
+    return null;
+};
+
+// One procedure of the program: if it takes a Stream, its warnings.
+Lint.scan := proc(this: *mut Self, def: *ProcDef, body: T.Body, home: *mut modules.Module) -> Result(AllocError) {
+    m := decls.scope_module(def*.scope)? orelse return .ok;
+    if m != home and modules.in_lib(m*.path) != null {
+        return .ok;
+    }
+    given: ?*str = null;
+    for p: in body.params {
+        if given == null and try this.is_stream(p**.type_of) {
+            given = p**.name;
+        }
+    }
+    s := given? orelse return .ok;
+    if !(try this*.scanned mut&.insert(this*.a, def)) {
+        return .ok;
+    }
+    a := this*.a;
+    name := try this.quoted(def);
+    calls: List(*Expr) = .{ };
+    w := Walk{ .l = this, .calls = calls mut&, .locks = true, .def = def, .file = m*.path, .given = s };
+    try w mut&.stmts(body.stmts);
+    for e: in calls.elems {
+        c := e**.kind.call orelse continue;
+        if c*.callee.@"proc" => callee: and this.from_lib(callee, "std/stream.nox"&) and last_part(callee*.name).eq("blocking"&) {
+            try this.warn(m*.path, e**.pos, f"'Stream.blocking()' in {name}, which takes the Stream '{s}': what waits through it blocks the thread", f"pass '{s}' on instead");
+        } else if (try this.blocks_call(c))? => why: {
+            first := why;
+            if why.index_of(" -> "&)? => at: {
+                first = why[..at];
+            }
+            chain := ""&;
+            if first.len < why.len {
+                chain = try f" ({why})".allocate(a);
+            }
+            try this.warn(m*.path, e**.pos, f"'{first}' blocks the thread in {name}, which takes a Stream{chain}", f"with `Evented`, every task of the loop waits meanwhile: wait through '{s}' instead (`{s}.sleep(ns)`, `std.fs`, `std.net`, `std.process`, futures), or from a thread of its own");
+        }
+    }
+    return .ok;
+};
+
+Lint.warn := proc(this: *mut Self, file: *str, pos: Pos, text: Format, note: Format) -> Result(AllocError) {
+    for w: in this*.c*.warnings.elems {
+        if w*.pos == pos and w*.file != null and w*.file?.eq(file) {
+            return .ok;
+        }
+    }
+    notes := try this*.a.alloc(*str, 1);
+    notes[0]* = try note.allocate(this*.a);
+    return this*.c*.warnings mut&.append(this*.a, .{ .problem = .{ .text = try text.allocate(this*.a) }, .pos = pos, .notes = notes, .file = file });
+};
+
+// A procedure's name in quotes for a message, or "a closure".
+Lint.quoted := proc(this: *mut Self, def: *ProcDef) -> Result(AllocError, *str) {
+    if def*.name.eq("_"&) or def*.name.eq("proc"&) {
+        return "a closure"&;
+    }
+    return f"'{try this.display(def)}'".allocate(this*.a);
+};
+
+// A procedure's name as the program writes it (`Mutex.lock`).
+Lint.display := proc(this: *mut Self, def: *ProcDef) -> Result(AllocError, *str) {
+    if def*.scope.get_self_type()? => owner: {
+        return f"{owner.name()}.{def*.name}".allocate(this*.a);
+    }
+    return def*.name;
+};
+
+last_part := proc(name: *str) -> *str {
+    k := name.len;
+    while k > 0 and name[k - 1]* != '.' {
+        k -= 1;
+    }
+    return name[k..];
+};
+
+listed := proc(names: *[]*str, name: *str) -> bool {
+    for n: in names {
+        if n*.eq(name) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Whether `def` is declared in the library file ending with `file`.
+Lint.from_lib := proc(this: *mut Self, def: *ProcDef, file: *str) -> bool {
+    m := decls.scope_module(def*.scope)? orelse return false;
+    return modules.in_lib(m*.path) != null and modules.path_ends_with(m*.path, file);
+};
+
+Lint.is_stream := proc(this: *mut Self, t: Type) -> Result(AllocError, bool) {
+    s := try this*.c.deep_settle(t, true);
+    if s*.kind.ptr => p: {
+        s = try this*.c.deep_settle(p.elem, true);
+    }
+    return s == this*.stream;
+};
+
+Lint.takes_stream := proc(this: *mut Self, def: *mut ProcDef) -> Result(AllocError, bool) {
+    switch this*.c.signature(def) {
+        .ok => sig: do {
+            for t: in sig.params {
+                if try this.is_stream(t*) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .err => e: do {
+            if e.alloc => failure: {
+                return failure;
+            }
+            return false;
+        }
+    }
+};
+
+// A procedure's checked body, if it has one the checker can give.
+Lint.body_of := proc(this: *mut Self, def: *mut ProcDef) -> Result(AllocError, ?T.Body) {
+    if this*.bodies&.get(def)? => known: {
+        return known;
+    }
+    switch this*.c.quiet_body(def) {
+        .ok => body: do {
+            try this*.bodies mut&.put(this*.a, def, body);
+            return body;
+        }
+        .err => e: do {
+            if e.alloc => failure: {
+                return failure;
+            }
+            return null;
+        }
+    }
+};
+
+// The calls a body makes, in the order they run (for orders.nox too).
+calls_of := proc(a: Allocator, c: *mut Checker, body: T.Body) -> Result(AllocError, *[]*Expr) {
+    l := Lint{ .a = a, .c = c, .stream = c.types()*.void_type, .vtable = null };
+    return l mut&.calls_in(body);
+};
+
+// The calls a body makes, in the order they run.
+Lint.calls_in := proc(this: *mut Self, body: T.Body) -> Result(AllocError, *[]*Expr) {
+    calls: List(*Expr) = .{ };
+    w := Walk{ .l = this, .calls = calls mut&, .file = ""&, .given = ""& };
+    try w mut&.stmts(body.stmts);
+    return calls.elems;
+};
+
+// Why a call blocks the thread, if it does: the calls down to the C
+// function that waits (`helper -> Thread.join -> pthread_join`).
+Lint.blocks_call := proc(this: *mut Self, c: *T.Call) -> Result(AllocError, ?*str) {
+    switch c*.callee {
+        .extern_proc => sym: do {
+            if listed(BLOCKING&[..], sym*.name) and !polls_without_waiting(sym*.name, c) {
+                return sym*.name;
+            }
+        }
+        .@"proc" => def: do { return this.blocks(def) }
+        else { }
+    }
+    return null;
+};
+
+// `poll(fds, n, 0)`: a look that doesn't wait (a timeout known to be 0).
+polls_without_waiting := proc(name: *str, c: *T.Call) -> bool {
+    if !(name.eq("poll"&) or name.eq("WSAPoll"&)) or c*.args.len != 3 {
+        return false;
+    }
+    e := c*.args[2]*;
+    while e*.kind.convert => cv: {
+        e = cv.value;
+    }
+    v := e*.value? orelse return false;
+    if v.int => n: {
+        return n.is_zero();
+    }
+    if v.typed_int => n: {
+        return n.value.is_zero();
+    }
+    return false;
+};
+
+Lint.blocks := proc(this: *mut Self, def: *mut ProcDef) -> Result(AllocError, ?*str) {
+    if this*.blocking&.get(def)? => known: {
+        if known.yes => why: {
+            return why;
+        }
+        return null;
+    }
+    name := try this.display(def);
+    answer: Answer = .no;
+    for root: in BLOCKING_STD {
+        if this.from_lib(def, root.0) and name.eq(root.1) {
+            answer = .{ .yes = name };
+        }
+    }
+    if answer == .no and !(try this.takes_stream(def)) {
+        try this*.blocking mut&.put(this*.a, def, .visiting);
+        if (try this.body_of(def))? => body: {
+            for e: in try this.calls_in(body) {
+                c := e**.kind.call orelse continue;
+                if (try this.blocks_call(c))? => why: {
+                    answer = .{ .yes = try f"{name} -> {why}".allocate(this*.a) };
+                    break;
+                }
+            }
+        }
+    }
+    try this*.blocking mut&.put(this*.a, def, answer);
+    if answer.yes => why: {
+        return why;
+    }
+    return null;
+};
+
+// Whether a call waits through a Stream: through its vtable (sleeping, a
+// read, starting or awaiting a task), not to read a clock or to ask whether
+// it was canceled.
+Lint.waits_call := proc(this: *mut Self, c: *T.Call) -> Result(AllocError, bool) {
+    switch c*.callee {
+        .pointer => p: do { return this.vtable_wait(p) }
+        .@"proc" => def: do { return this.waits(def) }
+        else { return false }
+    }
+};
+
+Lint.vtable_wait := proc(this: *mut Self, p: *Expr) -> Result(AllocError, bool) {
+    vt := this*.vtable? orelse return false;
+    x := p;
+    if x*.kind.deref => inner: {
+        x = inner;
+    }
+    m := x*.kind.member orelse return false;
+    t := try this*.c.deep_settle(m.value*.type_of, true);
+    if t*.kind.ptr => ptr: {
+        t = try this*.c.deep_settle(ptr.elem, true);
+    }
+    return t == vt and !listed(NOT_WAITING&[..], m.name);
+};
+
+Lint.waits := proc(this: *mut Self, def: *mut ProcDef) -> Result(AllocError, bool) {
+    if this*.waiting&.get(def)? => known: {
+        return known.yes => _;
+    }
+    try this*.waiting mut&.put(this*.a, def, .visiting);
+    answer: Answer = .no;
+    if (try this.body_of(def))? => body: {
+        for e: in try this.calls_in(body) {
+            c := e**.kind.call orelse continue;
+            if try this.waits_call(c) {
+                answer = .{ .yes = def*.name };
+                break;
+            }
+        }
+    }
+    try this*.waiting mut&.put(this*.a, def, answer);
+    return answer.yes => _;
+};
+
+// What a call does to the locks held.
+Lint.lock_kind := proc(this: *mut Self, c: *T.Call) -> Lock {
+    switch c*.callee {
+        .extern_proc => sym: do {
+            if listed(LOCK_C&[..], sym*.name) {
+                return .lock;
+            }
+            if listed(UNLOCK_C&[..], sym*.name) {
+                return .unlock;
+            }
+        }
+        .@"proc" => def: do {
+            for pair: in LOCKS {
+                if !this.from_lib(def, pair.0) {
+                    continue;
+                }
+                owner := def*.scope.get_self_type()? orelse continue;
+                st := owner*.kind.@"struct" orelse continue;
+                if !st*.name.eq(pair.1) {
+                    continue;
+                }
+                last := last_part(def*.name);
+                if last.eq("lock"&) {
+                    return .lock;
+                }
+                if last.eq("unlock"&) {
+                    return .unlock;
+                }
+            }
+        }
+        else { }
+    }
+    return .none;
+};
+
+// The name of the lock a call takes (its first argument), for messages.
+lock_name := proc(c: *T.Call) -> *str {
+    if c*.args.len == 0 {
+        return "a lock"&;
+    }
+    x := c*.args[0]*;
+    while true {
+        switch x*.kind {
+            .address, .deref => inner: do { x = inner }
+            .local => l: do { return l*.name }
+            .global => g: do { return g*.name }
+            .member => m: do { return m.name }
+            else { return "a lock"& }
+        }
+    }
+    return "a lock"&;
+};
+
+// ------------------------------------------------------------ the walk
+
+// Every call of a body, in the order they run (arguments first). In a
+// procedure taking a Stream (`locks`), it also follows the locks held:
+// taken, given back (at the end of the block for a `defer`), and the most
+// held after an `if`'s or a `switch`'s branches.
+Walk := struct {
+    l: *mut Lint,
+    calls: *mut List(*Expr),
+    locks: bool = false,
+    def: ?*ProcDef = null,
+    file: *str,
+    given: *str,                    // the Stream's name
+    held: u32 = 0,
+    locked: ?*T.Call = null,        // the last lock taken
+    locked_line: u32 = 0,
+    deferred: u32 = 0,              // locks given back when the block ends
+    in_defer: bool = false,
+};
+
+Walk.call := proc(this: *mut Self, e: *Expr) -> Result(AllocError) {
+    try this*.calls.append(this*.l*.a, e);
+    if !this*.locks {
+        return .ok;
+    }
+    c := e*.kind.call orelse return .ok;
+    l := this*.l;
+    switch l.lock_kind(c) {
+        .lock do {
+            if !this*.in_defer {
+                this*.held += 1;
+                this*.locked = c;
+                this*.locked_line = e*.pos.line;
+            }
+        }
+        .unlock do {
+            if this*.in_defer {
+                this*.deferred += 1;
+            } else if this*.held > 0 {
+                this*.held -= 1;
+            }
+        }
+        .none do {
+            if this*.held > 0 and !this*.in_defer and try l.waits_call(c) {
+                name := lock_name(this*.locked?);
+                def := this*.def?;
+                who := try l.quoted(def);
+                try l.warn(this*.file, e*.pos, f"'{name}' is still locked when {who} waits through its Stream '{this*.given}'", f"with `Evented`, another task taking '{name}' (locked on line {this*.locked_line}) then blocks the thread for good: give it back before waiting");
+                this*.held = 0;             // (once per lock)
+            }
+        }
+    }
+    return .ok;
+};
+
+Walk.stmts := proc(this: *mut Self, list: *[]Stmt) -> Result(AllocError) {
+    if this*.in_defer {
+        for s: in list {
+            try this.stmt(s*);
+        }
+        return .ok;
+    }
+    saved := this*.deferred;
+    this*.deferred = 0;
+    for s: in list {
+        try this.stmt(s*);
+    }
+    this*.held -= this*.deferred if this*.deferred < this*.held else this*.held;
+    this*.deferred = saved;
+    return .ok;
+};
+
+Walk.stmt := proc(this: *mut Self, s: Stmt) -> Result(AllocError) {
+    switch s {
+        .local => l: do {
+            if l.value? => v: {
+                try this.expr(v);
+            }
+        }
+        .assign => asg: do {
+            try this.expr(asg.target);
+            try this.expr(asg.value);
+        }
+        .expr => e: do { try this.expr(e) }
+        .block => b: do { try this.stmts(b) }
+        .labeled => l: do { try this.stmts(l*.body) }
+        .@"if" => i: do {
+            try this.conds(i*.conds);
+            before := this*.held;
+            try this.stmts(i*.then);
+            after_then := this*.held;
+            this*.held = before;
+            try this.stmts(i*.else_);
+            if after_then > this*.held {
+                this*.held = after_then;
+            }
+        }
+        .@"while" => w: do {
+            try this.conds(w*.conds);
+            try this.stmts(w*.body);
+        }
+        .loop => l: do {
+            for item: in l*.items {
+                try this.expr(item*.over);
+                if item*.end? => end: {
+                    try this.expr(end);
+                }
+            }
+            try this.stmts(l*.body);
+        }
+        .unrolled => u: do {
+            for step: in u*.steps {
+                try this.stmts(step*);
+            }
+        }
+        .@"switch" => sw: do {
+            try this.expr(sw*.subject);
+            before := this*.held;
+            most := before;
+            for arm: in sw*.arms, k: usize in 0.. {
+                this*.held = before;
+                for p: in arm*.patterns {
+                    switch p* {
+                        .value => v: do { try this.expr(v) }
+                        .range => r: do {
+                            if r.lo? => lo: {
+                                try this.expr(lo);
+                            }
+                            if r.hi? => hi: {
+                                try this.expr(hi);
+                            }
+                        }
+                        else { }
+                    }
+                }
+                try this.stmts(arm*.body);
+                if k == 0 or this*.held > most {
+                    most = this*.held;
+                }
+            }
+            this*.held = most;
+        }
+        .destructure => d: do {
+            try this.expr(d*.value);
+            for target: in d*.targets {
+                if target*.place => p: {
+                    try this.expr(p);
+                }
+            }
+        }
+        .@"return" => r: do {
+            if r.value? => v: {
+                try this.expr(v);
+            }
+        }
+        .@"defer" => d: do {
+            saved := this*.in_defer;
+            this*.in_defer = true;
+            try this.stmts(d*.body);
+            this*.in_defer = saved;
+        }
+        .again => ag: do { try this.expr(ag*.value) }
+        else { }
+    }
+    return .ok;
+};
+
+Walk.conds := proc(this: *mut Self, conds: *[]T.Cond) -> Result(AllocError) {
+    for c: in conds {
+        switch c* {
+            .expr => e: do { try this.expr(e) }
+            .bind => f: do { try this.fallible(f) }
+        }
+    }
+    return .ok;
+};
+
+Walk.fallible := proc(this: *mut Self, f: *T.Fallible) -> Result(AllocError) {
+    try this.expr(f*.subject);
+    if f*.index? => i: {
+        try this.expr(i);
+    }
+    if f*.assign? => asg: {
+        try this.expr(asg*.target);
+    }
+    return .ok;
+};
+
+Walk.expr := proc(this: *mut Self, e: *Expr) -> Result(AllocError) {
+    switch e*.kind {
+        .unary => u: do { try this.expr(u.operand) }
+        .binary => b: do {
+            try this.expr(b.left);
+            try this.expr(b.right);
+        }
+        .convert => cv: do {
+            try this.expr(cv.value);
+            if cv.how.items => items: {
+                for item: in items {
+                    try this.expr(item*);
+                }
+            }
+        }
+        .call => c: do {
+            if c*.callee.pointer => p: {
+                try this.expr(p);
+            }
+            for arg: in c*.args {
+                try this.expr(arg*);
+            }
+            try this.call(e);
+        }
+        .member, .payload, .is_variant => m: do { try this.expr(m.value) }
+        .len, .tag, .ptr_of, .deref, .address, .unwrap, .@"try" => x: do { try this.expr(x) }
+        .index => ix: do {
+            try this.expr(ix.target);
+            try this.expr(ix.index);
+        }
+        .slice => sl: do {
+            try this.expr(sl*.target);
+            if sl*.lo? => lo: {
+                try this.expr(lo);
+            }
+            if sl*.hi? => hi: {
+                try this.expr(hi);
+            }
+        }
+        .literal, .anon => items: do {
+            for item: in items {
+                try this.expr(item*.value);
+            }
+        }
+        .array_anon, .tuple_anon => elems: do {
+            for x: in elems {
+                try this.expr(x*);
+            }
+        }
+        .format => parts: do {
+            for part: in parts {
+                if part*.value => fv: {
+                    try this.expr(fv.value);
+                }
+            }
+        }
+        .or_else => o: do {
+            try this.fallible(o*.value);
+            try this.expr(o*.default);
+        }
+        .if_expr => i: do {
+            try this.expr(i*.cond);
+            try this.expr(i*.then);
+            try this.expr(i*.else_);
+        }
+        .matches => f: do { try this.fallible(f) }
+        .exit => s: do { try this.stmt(s*) }
+        else { }
+    }
+    return .ok;
+};

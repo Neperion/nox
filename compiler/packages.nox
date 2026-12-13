@@ -1,0 +1,627 @@
+// Packages: what a project's build.nox declares in its `deps` constant,
+// where each one lives (the fetch cache, or a folder), and fetching them.
+//
+//   // build.nox, next to the program or in a folder above it
+//   deps := .{
+//       .gpu = .{ .url = "https://.../nox-gpu-0.1.tar.gz", .hash = "sha256-...", .strip = 1, .root = "gpu.nox" },
+//       .ui = .{ .path = "../nox-ui", .root = "ui.nox" },
+//       .wgpu = .{
+//           .url = "https://.../wgpu-linux-x86_64-release.zip", .hash = "sha256-...",
+//           .include = "include", .lib = "lib", .link = "wgpu_native",
+//       },
+//   };
+//
+// `deps` is data, read without running anything: a literal of literals
+// (strings, numbers, and lists of strings in `[...]`). `import("gpu")`
+// loads the package's `.root` file. `.include`, `.lib` and `.link` make a
+// native library: `-I`, `-L` (and the run-time path) and `-l` for the C
+// compiler. `.hash` is "sha256-" and the SHA-256 of the archive's bytes,
+// which also names its folder in the cache (`p/HEX` under the compiler's
+// cache folder); `nox fetch` downloads what is missing, and
+// `nox fetch --save NAME URL` adds a dependency with its hash.
+std := import("std.nox");
+using std.prelude;
+A := import("ast.nox");
+parser := import("parser.nox");
+cache := import("cache.nox");
+hash := std.hash;
+archive := std.archive;
+
+export { Dep, Download, Manifest, Problem, MANIFEST, find_manifest, read_manifest, package_dir, fetch, fetch_all, digest_text, save_dep, lib_dirs_of, prepare, main }
+
+Allocator := std.mem.Allocator;
+Stream := std.Stream;
+MANIFEST := "build.nox"&;
+
+// What went wrong, in a sentence.
+Problem := struct { message: *str };
+
+Dep := struct {
+    name: *str,
+    url: ?*str = null,
+    hash: ?*str = null,
+    path: ?*str = null,              // a folder instead (relative to build.nox)
+    strip: usize = 0,
+    root: ?*str = null,              // the file `import("name")` loads
+    include: List(*str) = .{ },
+    lib: List(*str) = .{ },
+    link: List(*str) = .{ },
+    no_download: ?*str = null,       // the target `.targets` has no download for
+    by_target: bool = false,         // with `.targets`
+};
+
+// One download of `.targets` (a native library built for each system).
+Download := struct { target: *str, url: *str, hash: *str, strip: usize };
+
+Manifest := struct {
+    path: *str,                      // build.nox
+    dir: *str,                       // its folder
+    deps: List(Dep) = .{ },
+};
+
+fail := proc(a: Allocator, text: Format) -> Problem {
+    return .{ .message = (text.allocate(a)).ok orelse "out of memory"& };
+};
+
+// build.nox in the folder of `file` or the nearest folder above it.
+find_manifest := proc(a: Allocator, file: *str) -> Result(AllocError, ?*str) {
+    s := Stream.blocking();
+    dir: *str = std.path.parent(file)? orelse "."&;
+    for _ in 0..64 {
+        candidate := try std.path.join(a, [dir, MANIFEST]&[..]);
+        if std.fs.exists(s, candidate) {
+            return candidate;
+        }
+        up := std.path.parent(dir)? orelse return null;
+        if up.eq(dir) or up.len == 0 {
+            return null;
+        }
+        dir = up;
+    }
+    return null;
+};
+
+// The `deps` of a build.nox.
+// `target` (`x86_64-linux`) picks the download of a dependency with
+// `.targets`.
+read_manifest := proc(a: Allocator, path: *str, target: *str) -> Result(Problem, Manifest) {
+    s := Stream.blocking();
+    text := (std.fs.read_file(s, a, path)).ok orelse return fail(a, f"cannot read {path}");
+    tree := (parser.parse(a, text)).ok orelse return fail(a, f"{path} doesn't parse: run `nox check {path}`");
+    m := Manifest{ .path = path, .dir = std.path.parent(path)? orelse "."& };
+    for st: in tree {
+        decl := st*.kind.decl orelse continue;
+        n := decl*.target.kind.name orelse continue;
+        if !n.name.eq("deps"&) {
+            continue;
+        }
+        value := decl*.value? orelse return fail(a, f"{path}: `deps` has no value");
+        lit := value.kind.anon_lit orelse return fail(a, f"{path}:{value.pos.line}: `deps` is a literal: `deps := .\{ .name = .\{ .url = ..., .hash = ... \} \};`");
+        for item: in lit*.items {
+            name := item*.name? orelse return fail(a, f"{path}:{item*.value.pos.line}: each dependency is named: `.name = .\{ ... \}`");
+            dep := try read_dep(a, path, name, item*.value, target);
+            (m.deps mut&.append(a, dep)).ok orelse return fail(a, f"out of memory");
+        }
+    }
+    return m;
+};
+
+read_dep := proc(a: Allocator, path: *str, name: *str, value: A.Node, target: *str) -> Result(Problem, Dep) {
+    lit := value.kind.anon_lit orelse return fail(a, f"{path}:{value.pos.line}: '{name}' is a literal `.\{ .url = ..., .hash = ... \}`");
+    d := Dep{ .name = name };
+    downloads: List(Download) = .{ };
+    for item: in lit*.items {
+        key := item*.name? orelse return fail(a, f"{path}:{item*.value.pos.line}: '{name}': each setting is named (`.url = ...`)");
+        v := item*.value;
+        line := v.pos.line;
+        if key.eq("url"&) {
+            d.url = try text_of(a, path, name, key, v);
+        } else if key.eq("hash"&) {
+            d.hash = try hash_of(a, path, name, v);
+        } else if key.eq("targets"&) {
+            try targets_of(a, path, name, v, downloads mut&);
+        } else if key.eq("path"&) {
+            d.path = try text_of(a, path, name, key, v);
+        } else if key.eq("root"&) {
+            d.root = try text_of(a, path, name, key, v);
+        } else if key.eq("strip"&) {
+            d.strip = try strip_of(a, path, name, v);
+        } else if key.eq("include"&) {
+            try texts_of(a, path, name, key, v, d.include mut&);
+        } else if key.eq("lib"&) {
+            try texts_of(a, path, name, key, v, d.lib mut&);
+        } else if key.eq("link"&) {
+            try texts_of(a, path, name, key, v, d.link mut&);
+        } else {
+            return fail(a, f"{path}:{line}: '{name}': no setting `.{key}` (url, hash, targets, path, strip, root, include, lib, link)");
+        }
+    }
+    if downloads.elems.len > 0 {
+        if d.url != null or d.path != null {
+            return fail(a, f"{path}:{value.pos.line}: '{name}' has `.targets`, so its `.url` and `.hash` go in each target's entry");
+        }
+        d.no_download = target;
+        d.by_target = true;
+        for got: in downloads.elems {
+            if got*.target.eq(target) {
+                d.url = got*.url;
+                d.hash = got*.hash;
+                d.strip = got*.strip;
+                d.no_download = null;
+            }
+        }
+        return d;
+    }
+    if d.path == null and d.url == null {
+        return fail(a, f"{path}:{value.pos.line}: '{name}' needs `.url` and `.hash`, or a `.path`");
+    }
+    if d.url != null and d.hash == null {
+        return fail(a, f"{path}:{value.pos.line}: '{name}' has a `.url` without its `.hash`: `nox fetch --save {name} URL` writes both");
+    }
+    return d;
+};
+
+hash_of := proc(a: Allocator, path: *str, name: *str, v: A.Node) -> Result(Problem, *str) {
+    h := try text_of(a, path, name, "hash"&, v);
+    if !h.starts_with("sha256-"&) or h.len != 7 + 64 {
+        return fail(a, f"{path}:{v.pos.line}: '{name}': a hash is \"sha256-\" and 64 hex digits (`nox fetch --save` writes it)");
+    }
+    return h;
+};
+
+strip_of := proc(a: Allocator, path: *str, name: *str, v: A.Node) -> Result(Problem, usize) {
+    n := v.kind.int_lit orelse return fail(a, f"{path}:{v.pos.line}: '{name}': `.strip` is a number of folders");
+    return (usize.parse(n.text)).ok orelse return fail(a, f"{path}:{v.pos.line}: '{name}': `.strip` is a number of folders");
+};
+
+// `.targets = .{ .@"x86_64-linux" = .{ .url = ..., .hash = ... }, ... }`
+targets_of := proc(a: Allocator, path: *str, name: *str, v: A.Node, out: *mut List(Download)) -> Result(Problem) {
+    lit := v.kind.anon_lit orelse return fail(a, f"{path}:{v.pos.line}: '{name}': `.targets` is `.\{ .@\"x86_64-linux\" = .\{ .url = ..., .hash = ... \}, ... \}`");
+    for item: in lit*.items {
+        target := item*.name? orelse return fail(a, f"{path}:{item*.value.pos.line}: '{name}': each download is named by its target (`.@\"x86_64-linux\" = ...`)");
+        entry := item*.value.kind.anon_lit orelse return fail(a, f"{path}:{item*.value.pos.line}: '{name}': a download is `.\{ .url = ..., .hash = ... \}`");
+        got := Download{ .target = target, .url = ""&, .hash = ""&, .strip = 0 };
+        for setting: in entry*.items {
+            key := setting*.name? orelse ""&;
+            if key.eq("url"&) {
+                got.url = try text_of(a, path, name, key, setting*.value);
+            } else if key.eq("hash"&) {
+                got.hash = try hash_of(a, path, name, setting*.value);
+            } else if key.eq("strip"&) {
+                got.strip = try strip_of(a, path, name, setting*.value);
+            } else {
+                return fail(a, f"{path}:{setting*.value.pos.line}: '{name}' for {target}: a download has `.url`, `.hash` and `.strip`");
+            }
+        }
+        if got.url.len == 0 or got.hash.len == 0 {
+            return fail(a, f"{path}:{item*.value.pos.line}: '{name}' for {target} needs `.url` and `.hash`: `nox fetch --save {name} URL --target {target}` writes both");
+        }
+        (out.append(a, got)).ok orelse return fail(a, f"out of memory");
+    }
+    return .ok;
+};
+
+text_of := proc(a: Allocator, path: *str, name: *str, key: *str, v: A.Node) -> Result(Problem, *str) {
+    s := v.kind.str_lit orelse return fail(a, f"{path}:{v.pos.line}: '{name}': `.{key}` is a string literal");
+    return s.value;
+};
+
+texts_of := proc(a: Allocator, path: *str, name: *str, key: *str, v: A.Node, out: *mut List(*str)) -> Result(Problem) {
+    if v.kind.str_lit => s: {
+        (out.append(a, s.value)).ok orelse return fail(a, f"out of memory");
+        return .ok;
+    }
+    list := v.kind.array_lit orelse return fail(a, f"{path}:{v.pos.line}: '{name}': `.{key}` is a string or a list of strings");
+    for e: in list*.elems {
+        (out.append(a, try text_of(a, path, name, key, e*))).ok orelse return fail(a, f"out of memory");
+    }
+    return .ok;
+};
+
+// The folder of the packages fetched: `p` in the compiler's cache folder.
+packages_root := proc(a: Allocator) -> Result(AllocError, ?*str) {
+    root := (try cache.where(a))? orelse return null;
+    return try std.path.join(a, [root, "p"&]&[..]);
+};
+
+// Where `d` is: its folder (`.path`), or its folder in the cache (null:
+// no cache folder).
+package_dir := proc(a: Allocator, m: *Manifest, d: *Dep) -> Result(AllocError, ?*str) {
+    if d*.path? => p: {
+        if std.path.is_absolute(p) {
+            return p;
+        }
+        return try std.path.normalize(a, try std.path.join(a, [m*.dir, p]&[..]));
+    }
+    h := d*.hash? orelse return null;
+    root := (try packages_root(a))? orelse return null;
+    return try std.path.join(a, [root, h[7..]]&[..]);
+};
+
+// "sha256-" and the hex digest of `bytes`.
+digest_text := proc(a: Allocator, bytes: *[]u8) -> Result(AllocError, *str) {
+    digest := hash.sha256(bytes);
+    hex := hash.hex(digest);
+    return try f"sha256-{hex&[..]}".allocate(a);
+};
+
+// Downloads `url`: its bytes.
+download := proc(s: Stream, a: Allocator, url: *str) -> Result(Problem, *mut []u8) {
+    client := std.http.Client.new(s);
+    defer client mut&.drop(a);
+    switch client mut&.fetch(a, url, .{ .max_body = 1 << 30 }) {
+        .ok => got: do {
+            if got.status != 200 {
+                status := got.status;
+                got mut&.drop(a);
+                return fail(a, f"{url}: the server answered {status}");
+            }
+            a.free(got.head_bytes);
+            return got.body;
+        }
+        .err => e: do { return fail(a, f"{url}: {e.describe()}") }
+    }
+};
+
+// Fetches `d` into the cache unless it is there: downloaded, checked
+// against its hash, unpacked (through a folder beside it, renamed when
+// complete). The folder.
+fetch := proc(s: Stream, a: Allocator, m: *Manifest, d: *Dep, log: bool) -> Result(Problem, *str) {
+    if d*.no_download? => target: {
+        return fail(a, f"'{d*.name}' has no download for {target} in its `.targets` ({m*.path})");
+    }
+    dir := (package_dir(a, m, d)).ok orelse return fail(a, f"out of memory");
+    where := dir? orelse return fail(a, f"'{d*.name}': no cache folder (set NOX_CACHE_DIR)");
+    if d*.path != null or std.fs.exists(s, where) {
+        return where;
+    }
+    url := d*.url?;
+    if log {
+        eprintln(f"fetching {d*.name}: {url}");
+    }
+    bytes := try download(s, a, url);
+    defer a.free(bytes);
+    got := (digest_text(a, bytes)).ok orelse return fail(a, f"out of memory");
+    if !got.eq(d*.hash?) {
+        return fail(a, f"'{d*.name}': {url} gave other bytes than build.nox's hash says:\n  build.nox: {d*.hash?}\n  fetched:   {got}");
+    }
+    try unpack_into(s, a, d*.name, bytes, where, d*.strip);
+    return where;
+};
+
+unpack_into := proc(s: Stream, a: Allocator, name: *str, bytes: *[]u8, where: *str, strip: usize) -> Result(Problem) {
+    part := (f"{where}.part".allocate(a)).ok orelse return fail(a, f"out of memory");
+    if std.fs.exists(s, part) {
+        _ = std.fs.delete_tree(s, a, part);
+    }
+    if archive.unpack(s, a, bytes, part, .{ .strip = strip }).err => e: {
+        _ = std.fs.delete_tree(s, a, part);
+        return fail(a, f"'{name}': {e.describe()}");
+    }
+    if std.fs.rename(s, part, where).err => e: {
+        return fail(a, f"'{name}': cannot move {part} to {where}: {e.describe()}");
+    }
+    return .ok;
+};
+
+// Fetches every dependency of the build.nox at `path` and of the packages
+// it brings (their own build.nox), once each. The manifests read.
+fetch_all := proc(s: Stream, a: Allocator, path: *str, target: *str, log: bool) -> Result(Problem, List(Manifest)) {
+    out: List(Manifest) = .{ };
+    seen: std.HashMap(*str, bool) = .{ };
+    queue: List(*str) = .{ };
+    (queue mut&.append(a, path)).ok orelse return fail(a, f"out of memory");
+    while queue.elems.len > 0 {
+        next := queue.elems[queue.elems.len - 1]*;
+        queue.elems = queue.elems[0..queue.elems.len - 1];
+        if seen&.contains(next) {
+            continue;
+        }
+        (seen mut&.put(a, next, true)).ok orelse return fail(a, f"out of memory");
+        m := try read_manifest(a, next, target);
+        for d: in m.deps.elems {
+            if d*.no_download != null {
+                continue;            // (not for this target: an error where it's imported)
+            }
+            dir := try fetch(s, a, m&, d, log);
+            inner := (std.path.join(a, [dir, MANIFEST]&[..])).ok orelse return fail(a, f"out of memory");
+            if std.fs.exists(s, inner) {
+                (queue mut&.append(a, inner)).ok orelse return fail(a, f"out of memory");
+            }
+        }
+        (out mut&.append(a, m)).ok orelse return fail(a, f"out of memory");
+    }
+    return out;
+};
+
+// The C compiler's flags for the native libraries of `m`: -I, -L, the
+// run-time path and -l.
+lib_dirs_of := proc(a: Allocator, m: *Manifest, target: *str, cflags: *mut List(*str), links: *mut List(*str)) -> Result(Problem) {
+    for d: in m*.deps.elems {
+        if d*.no_download != null {
+            continue;
+        }
+        if d*.include.elems.len == 0 and d*.lib.elems.len == 0 and d*.link.elems.len == 0 {
+            continue;
+        }
+        dir := ((package_dir(a, m, d)).ok orelse return fail(a, f"out of memory"))? orelse return fail(a, f"'{d*.name}': no cache folder");
+        if !std.fs.exists(Stream.blocking(), dir) {
+            return fail(a, f"'{d*.name}' isn't fetched: run `nox fetch`");
+        }
+        for inc: in d*.include.elems {
+            (cflags.append(a, (f"-I{std.path.join(a, [dir, inc*]&[..]).ok orelse dir}".allocate(a)).ok orelse ""&)).ok orelse return fail(a, f"out of memory");
+        }
+        for l: in d*.lib.elems {
+            ld := (std.path.join(a, [dir, l*]&[..])).ok orelse dir;
+            (cflags.append(a, (f"-L{ld}".allocate(a)).ok orelse ""&)).ok orelse return fail(a, f"out of memory");
+            if target.index_of("windows"&) == null and target.index_of("wasm"&) == null {
+                (cflags.append(a, (f"-Wl,-rpath,{ld}".allocate(a)).ok orelse ""&)).ok orelse return fail(a, f"out of memory");
+            }
+        }
+        for name: in d*.link.elems {
+            (links.append(a, name*)).ok orelse return fail(a, f"out of memory");
+        }
+    }
+    return .ok;
+};
+
+// `nox fetch --save NAME URL [--target T]`: downloads URL, and writes
+// NAME with its URL and hash into build.nox's `deps` (added, or its url
+// and hash replaced); with a target, as that target's download in the
+// entry's `.targets`. The hash.
+save_dep := proc(s: Stream, a: Allocator, path: *str, name: *str, url: *str, target: ?*str, host: *str) -> Result(Problem, *str) {
+    m := try read_manifest(a, path, target? orelse host);
+    old: ?*Dep = null;
+    for d: in m.deps.elems {
+        if d*.name.eq(name) {
+            old = d;
+        }
+    }
+    if old? => d: {
+        if target == null and d*.by_target {
+            return fail(a, f"'{name}' has a download per target (`.targets`): give the target, `nox fetch --save {name} URL --target {host}`");
+        }
+        if target != null and !d*.by_target {
+            return fail(a, f"'{name}' has one download for every target: to give it one per target, take out its `.url` and `.hash` first");
+        }
+        if d*.path != null {
+            return fail(a, f"'{name}' is a folder (`.path`), not a download");
+        }
+    }
+    bytes := try download(s, a, url);
+    defer a.free(bytes);
+    digest := (digest_text(a, bytes)).ok orelse return fail(a, f"out of memory");
+    // a release's one top folder: stripped
+    strip: usize = 0;
+    if one_top_folder(a, bytes) {
+        strip = 1;
+    }
+    // kept in the cache now, so that the build doesn't download it again
+    kept := Dep{ .name = name, .url = url, .hash = digest, .strip = strip };
+    place: ?*str = null;
+    if (package_dir(a, m&, kept&)).ok => p: {
+        place = p;
+    }
+    if place? => where: {
+        if !std.fs.exists(s, where) {
+            try unpack_into(s, a, name, bytes, where, strip);
+        }
+    }
+    text := (std.fs.read_file(s, a, path)).ok orelse return fail(a, f"cannot read {path}");
+    strip_text := ", .strip = 1"& if strip == 1 else ""&;
+    download_text := (f".url = \"{url}\", .hash = \"{digest}\"{strip_text}".allocate(a)).ok orelse return fail(a, f"out of memory");
+    if old? => d: {
+        if d*.url? => old_url: {
+            // the old url and hash replaced, where they are written
+            changed := replace_once(a, text, old_url, url);
+            changed = replace_once(a, changed, d*.hash?, digest);
+            return finish_save(s, a, path, changed, digest);
+        }
+        // a new target in the entry's `.targets`
+        entry_at := text.index_of((f".{name} = .\{".allocate(a)).ok orelse ""&)? orelse return fail(a, f"{path}: cannot find `.{name} = .\{` to add the download to");
+        targets_at := text[entry_at..].index_of(".targets = .{"&)? orelse return fail(a, f"{path}: cannot find the `.targets = .\{` of '{name}'");
+        at := entry_at + targets_at + ".targets = .{"&.len;
+        line := (f"\n        .@\"{target?}\" = .\{ {download_text} \},".allocate(a)).ok orelse return fail(a, f"out of memory");
+        changed := (f"{text[0..at]}{line}{text[at..]}".allocate(a)).ok orelse return fail(a, f"out of memory");
+        return finish_save(s, a, path, changed, digest);
+    }
+    entry: *str = ""&;
+    if target? => t: {
+        entry = (f"    .{name} = .\{ .targets = .\{\n        .@\"{t}\" = .\{ {download_text} \},\n    \} \},\n".allocate(a)).ok orelse return fail(a, f"out of memory");
+    } else {
+        entry = (f"    .{name} = .\{ {download_text} \},\n".allocate(a)).ok orelse return fail(a, f"out of memory");
+    }
+    out: List(u8) = .{ };
+    if deps_end(text)? => at: {
+        (out mut&.extend(a, text[0..at])).ok orelse return fail(a, f"out of memory");
+        (out mut&.extend(a, entry)).ok orelse return fail(a, f"out of memory");
+        (out mut&.extend(a, text[at..])).ok orelse return fail(a, f"out of memory");
+    } else {
+        // no `deps` yet: one at the end
+        (out mut&.extend(a, text)).ok orelse return fail(a, f"out of memory");
+        (out mut&.extend(a, (f"\ndeps := .\{\n{entry}\};\n".allocate(a)).ok orelse ""&)).ok orelse return fail(a, f"out of memory");
+    }
+    return finish_save(s, a, path, out.elems, digest);
+};
+
+finish_save := proc(s: Stream, a: Allocator, path: *str, text: *[]u8, digest: *str) -> Result(Problem, *str) {
+    if std.fs.write_file(s, path, text).err => e: {
+        return fail(a, f"cannot write {path}: {e.describe()}");
+    }
+    return digest;
+};
+
+replace_once := proc(a: Allocator, text: *str, old: *str, new: *str) -> *str {
+    at := text.index_of(old)? orelse return text;
+    return (f"{text[0..at]}{new}{text[at + old.len..]}".allocate(a)).ok orelse text;
+};
+
+// Where to add an entry to `deps := .{ ... };`: the start of the line of
+// its closing `};` (null: no `deps`).
+deps_end := proc(text: *str) -> ?usize {
+    start := text.index_of("deps := .{"&)? orelse return null;
+    depth: usize = 0;
+    i := start + "deps := ."&.len;
+    in_string := false;
+    while i < text.len {
+        c := text[i]*;
+        if in_string {
+            if c == '\\' {
+                i += 1;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == '{' {
+            depth += 1;
+        } else if c == '}' {
+            depth -= 1;
+            if depth == 0 {
+                // back to the start of its line
+                j := i;
+                while j > 0 and text[j - 1]* != '\n' {
+                    j -= 1;
+                }
+                if text[j..i].trim(" \t"&).len == 0 {
+                    return j;
+                }
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return null;
+};
+
+// Whether every member of the archive is in one folder (a release's
+// `name-1.2/`).
+one_top_folder := proc(a: Allocator, bytes: *[]u8) -> bool {
+    top: ?*str = null;
+    plain := bytes;
+    switch archive.format_of(bytes) {
+        .tar_gz do {
+            plain = (std.compress.gzip.decompress(a, bytes)).ok orelse return false;
+        }
+        .zip do {
+            z := (archive.zip.open(bytes)).ok orelse return false;
+            it := z&.iterator();
+            while (it mut&.next()).ok? => e: {
+                if !same_top(top mut&, e.name) {
+                    return false;
+                }
+            }
+            return top != null;
+        }
+        .tar do { }
+        .unknown do { return false }
+    }
+    it := archive.tar.iterate(plain);
+    while (it mut&.next()).ok? => e: {
+        if !same_top(top mut&, e.name) {
+            return false;
+        }
+    }
+    return top != null;
+};
+
+same_top := proc(top: *mut ?*str, name: *str) -> bool {
+    slash := name.index_of_scalar('/')? orelse return false;
+    first := name[0..slash];
+    if top*? => t: {
+        return t.eq(first);
+    }
+    top* = first;
+    return true;
+};
+
+// `path` from the current folder.
+absolute := proc(a: Allocator, path: *str) -> Result(AllocError, *str) {
+    if std.path.is_absolute(path) {
+        return path;
+    }
+    buffer: [std.os.path_max + 1]u8;
+    cwd := std.os.current_dir(buffer mut&).ok orelse return path;
+    return try std.path.normalize(a, try std.path.join(a, [cwd, path]&[..]));
+};
+
+// Before a build of `file`: the packages of the nearest build.nox above
+// it fetched (those missing), and the C flags and libraries of their
+// native libraries added.
+prepare := proc(s: Stream, a: Allocator, file: *str, target: *str, cflags: *mut List(*str), links: *mut List(*str)) -> Result(Problem) {
+    full := (absolute(a, file)).ok orelse return fail(a, f"out of memory");
+    found := (find_manifest(a, full)).ok orelse return fail(a, f"out of memory");
+    if found == null {
+        return .ok;
+    }
+    all := try fetch_all(s, a, found?, target, true);
+    for m: in all.elems {
+        try lib_dirs_of(a, m, target, cflags, links);
+    }
+    return .ok;
+};
+
+// `nox fetch [FILE] [--target T]`: the packages of the nearest build.nox
+// fetched, for this system or target T. `nox fetch --save NAME URL
+// [--target T]`: one added to it (or its URL changed).
+main := proc(a: Allocator, args: *[]*str, host: *str) -> Result(AllocError, u8) {
+    s := Stream.blocking();
+    target: ?*str = null;
+    words: List(*str) = .{ };
+    k: usize = 0;
+    while k < args.len {
+        if args[k]*.eq("--target"&) and k + 1 < args.len {
+            target = args[k + 1]*;
+            k += 2;
+            continue;
+        }
+        try words mut&.append(a, args[k]*);
+        k += 1;
+    }
+    rest := words.elems;
+    if rest.len == 3 and rest[0]*.eq("--save"&) {
+        name := rest[1]*;
+        url := rest[2]*;
+        here := try absolute(a, "here.nox"&);
+        path := (try find_manifest(a, here))? orelse try absolute(a, MANIFEST);
+        if !std.fs.exists(s, path) {
+            if std.fs.write_file(s, path, "// The build of this folder: `deps` are the packages it imports.\n"&).err => e: {
+                eprintln(f"error: cannot write {path}: {e.describe()}");
+                return 1;
+            }
+        }
+        switch save_dep(s, a, path, name, url, target, host) {
+            .ok => digest: do { println(f"{path}: .{name} = {url} ({digest})") }
+            .err => e: do {
+                eprintln(f"error: {e.message}");
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if rest.len > 1 or rest.len == 1 and rest[0]*.starts_with("-"&) {
+        eprintln("usage: nox fetch [FILE] [--target T] | nox fetch --save NAME URL [--target T]");
+        return 2;
+    }
+    from := try absolute(a, rest[0]* if rest.len == 1 else "here.nox"&);
+    found := try find_manifest(a, from);
+    if found == null {
+        eprintln("error: no build.nox here or in a folder above");
+        return 1;
+    }
+    path := found?;
+    switch fetch_all(s, a, path, target? orelse host, true) {
+        .ok => all: do {
+            count: usize = 0;
+            for m: in all.elems {
+                count += m*.deps.elems.len;
+            }
+            println(f"{path}: {count} package{"s"& if count != 1 else ""&} ready");
+        }
+        .err => e: do {
+            eprintln(f"error: {e.message}");
+            return 1;
+        }
+    }
+    return 0;
+};

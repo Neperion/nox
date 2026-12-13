@@ -1,0 +1,334 @@
+// Requests: parsing an HTTP/1.1 request head in place. Nothing is copied:
+// a `Request` points into the connection's buffer and is valid until the
+// next request is read.
+
+export {
+    Request,
+    Header,
+    Method,
+    Version,
+    ParseError,
+    parse,
+    chunked_size,
+    decode_chunked,
+    is_token,
+    max_headers,
+}
+
+std := import("../../std.nox");
+ascii := import("../ascii.nox");
+mem := import("../mem.nox");
+Result := std.Result;
+
+// At most this many header lines in a request (431 past it).
+max_headers := 64;
+
+Header := struct { name: *[]u8, value: *[]u8 };
+
+Method := union { get:, head:, post:, put:, delete:, options:, patch:, connect:, trace:, other: };
+
+Version := union { http10:, http11: };
+
+Request := struct {
+    method: Method = .get,
+    method_text: *[]u8 = ""&,       // as sent ("GET", or an extension method)
+    target: *[]u8 = ""&,            // as sent: "/a/b?x=1"
+    path: *[]u8 = ""&,              // "/a/b"
+    query: *[]u8 = ""&,             // "x=1" (empty without a '?')
+    version: Version = .http11,
+    headers: [max_headers]Header = undefined,
+    header_count: usize = 0,
+    content_length: ?u64 = null,
+    chunked: bool = false,
+    keep_alive: bool = true,
+    expect_continue: bool = false,
+    body: *[]u8 = ""&,              // the whole body, once read
+};
+
+// Why a request head was refused; `status()` is the answer it gets.
+ParseError := union {
+    bad_request_line:,
+    bad_header:,
+    too_many_headers:,
+    bad_content_length:,
+    bad_chunk:,
+    unsupported_transfer_encoding:,
+    unsupported_version:,
+};
+
+ParseError.status := proc(self: Self) -> u16 {
+    switch self {
+        .too_many_headers do { return 431 }
+        .unsupported_transfer_encoding do { return 501 }
+        .unsupported_version do { return 505 }
+        else { return 400 }
+    }
+};
+
+ParseError.describe := proc(self: Self) -> *str {
+    switch self {
+        .bad_request_line do { return "malformed request line"& }
+        .bad_header do { return "malformed header line"& }
+        .too_many_headers do { return "too many header lines"& }
+        .bad_content_length do { return "bad Content-Length"& }
+        .bad_chunk do { return "malformed chunked body"& }
+        .unsupported_transfer_encoding do { return "unsupported Transfer-Encoding"& }
+        .unsupported_version do { return "unsupported HTTP version"& }
+    }
+};
+
+// The headers that came with the request.
+Request.all_headers := proc(this: *Self) -> *[]Header {
+    return this*.headers&[0..this*.header_count];
+};
+
+// The value of the first header named `name` (any case), if there is one.
+Request.header := proc(this: *Self, name: *str) -> ?*[]u8 {
+    for h: in this*.headers&[0..this*.header_count] {
+        if ascii.eq_ignore_case(h*.name, name) {
+            return h*.value;
+        }
+    }
+    return null;
+};
+
+// The value of query parameter `name` as sent (not percent-decoded).
+Request.query_param := proc(this: *Self, name: *str) -> ?*[]u8 {
+    with it := this*.query.split("&"&) while it mut&.next()? => pair: {
+        eq := pair.index_of_scalar('=')? orelse pair.len;
+        if pair[0..eq].eq(name) {
+            return pair[eq + 1..] if eq < pair.len else pair[eq..];
+        }
+    }
+    return null;
+};
+
+// tchar of RFC 9110, the bytes of a token (method, header name), as a
+// bit set: letters, digits and !#$%&'*+-.^_`|~ (a literal, so the
+// bootstrap compiler knows it while compiling).
+token_bits: [4]u64 = [0x3ff6cfa00000000, 0x57ffffffc7fffffe, 0, 0];
+
+is_tchar := proc(b: u8) -> bool {
+    return (token_bits[b >> 6] >> u64.from(b & 63)) & 1 == 1;
+};
+
+is_token := proc(text: *[]u8) -> bool {
+    if text.len == 0 {
+        return false;
+    }
+    for b: in text {
+        if !is_tchar(b*) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Where the head ends (just after its empty line), if it has arrived.
+head_end := proc(bytes: *[]u8) -> ?usize {
+    at := bytes.index_of("\r\n\r\n"&)? orelse return null;
+    return at + 4;
+};
+
+// Parses the request head at the start of `bytes` into `req`: its length,
+// or null while it hasn't all arrived. The body is not looked at.
+parse := proc(req: *mut Request, bytes: *[]u8) -> Result(ParseError, ?usize) {
+    // empty lines before a request line are skipped (RFC 9112 2.2)
+    skip: usize = 0;
+    while skip + 1 < bytes.len and bytes[skip]* == '\r' and bytes[skip + 1]* == '\n' {
+        skip += 2;
+    }
+    end := head_end(bytes[skip..])? orelse return null;
+    head := bytes[skip..skip + end - 2];      // ends with the last line's CRLF
+    // field by field: a whole `.{ }` would copy the undefined headers too
+    req*.method = .get;
+    req*.method_text = ""&;
+    req*.target = ""&;
+    req*.path = ""&;
+    req*.query = ""&;
+    req*.version = .http11;
+    req*.header_count = 0;
+    req*.content_length = null;
+    req*.chunked = false;
+    req*.keep_alive = true;
+    req*.expect_continue = false;
+    req*.body = ""&;
+    // request line
+    eol := head.index_of("\r\n"&)?;
+    line := head[0..eol];
+    sp1 := line.index_of_scalar(' ')? orelse return .bad_request_line;
+    rest := line[sp1 + 1..];
+    sp2 := rest.index_of_scalar(' ')? orelse return .bad_request_line;
+    req*.method_text = line[0..sp1];
+    if !is_token(req*.method_text) {
+        return .bad_request_line;
+    }
+    req*.method = method_of(req*.method_text);
+    req*.target = rest[0..sp2];
+    if req*.target.len == 0 {
+        return .bad_request_line;
+    }
+    for b: in req*.target {
+        if b* <= ' ' or b* == 0x7f {
+            return .bad_request_line;
+        }
+    }
+    if req*.target.index_of_scalar('?')? => q: {
+        req*.path = req*.target[0..q];
+        req*.query = req*.target[q + 1..];
+    } else {
+        req*.path = req*.target;
+    }
+    version := rest[sp2 + 1..];
+    if version.eq("HTTP/1.1"&) {
+        req*.version = .http11;
+    } else if version.eq("HTTP/1.0"&) {
+        req*.version = .http10;
+        req*.keep_alive = false;
+    } else if version.len == 8 and version.starts_with("HTTP/"&) {
+        return .unsupported_version;
+    } else {
+        return .bad_request_line;
+    }
+    // header lines
+    at := eol + 2;
+    connection_close := false;
+    connection_keep := false;
+    while at < head.len {
+        nl := head[at..].index_of("\r\n"&)?;
+        h := head[at..at + nl];
+        at += nl + 2;
+        colon := h.index_of_scalar(':')? orelse return .bad_header;
+        name := h[0..colon];
+        if !is_token(name) {
+            return .bad_header;             // also obsolete line folding and spaces before ':'
+        }
+        value := h[colon + 1..].trim(" \t"&);
+        for b: in value {
+            if (b* < ' ' and b* != '\t') or b* == 0x7f {
+                return .bad_header;
+            }
+        }
+        if req*.header_count == max_headers {
+            return .too_many_headers;
+        }
+        req*.headers[req*.header_count] = .{ .name = name, .value = value };
+        req*.header_count += 1;
+        // the headers that change how the request is read
+        if name.len == 14 and ascii.eq_ignore_case(name, "content-length"&) {
+            n := u64.parse(value).ok orelse return .bad_content_length;
+            if value.len == 0 or value[0]* == '+' {
+                return .bad_content_length;
+            }
+            if req*.content_length? => before: {
+                if before != n {
+                    return .bad_content_length;
+                }
+            }
+            req*.content_length = n;
+        } else if name.len == 17 and ascii.eq_ignore_case(name, "transfer-encoding"&) {
+            if !ascii.eq_ignore_case(value, "chunked"&) {
+                return .unsupported_transfer_encoding;
+            }
+            if req*.chunked {
+                return .bad_header;
+            }
+            req*.chunked = true;
+        } else if name.len == 10 and ascii.eq_ignore_case(name, "connection"&) {
+            with it := value.split(","&) while it mut&.next()? => option: {
+                o := option.trim(" \t"&);
+                if ascii.eq_ignore_case(o, "close"&) {
+                    connection_close = true;
+                } else if ascii.eq_ignore_case(o, "keep-alive"&) {
+                    connection_keep = true;
+                }
+            }
+        } else if name.len == 6 and ascii.eq_ignore_case(name, "expect"&) {
+            req*.expect_continue = ascii.eq_ignore_case(value, "100-continue"&);
+        }
+    }
+    // both framings: refused, the classic request smuggling (RFC 9112 6.3)
+    if req*.chunked and req*.content_length != null {
+        return .bad_content_length;
+    }
+    if req*.chunked and req*.version == .http10 {
+        return .unsupported_transfer_encoding;
+    }
+    if connection_close {
+        req*.keep_alive = false;
+    } else if connection_keep {
+        req*.keep_alive = true;
+    }
+    return skip + end;
+};
+
+method_of := proc(text: *[]u8) -> Method {
+    switch text {
+        "GET"& do { return .get }
+        "HEAD"& do { return .head }
+        "POST"& do { return .post }
+        "PUT"& do { return .put }
+        "DELETE"& do { return .delete }
+        "OPTIONS"& do { return .options }
+        "PATCH"& do { return .patch }
+        "CONNECT"& do { return .connect }
+        "TRACE"& do { return .trace }
+        else { return .other }
+    }
+};
+
+// A chunked body at the start of `bytes`, if it has all arrived:
+// (bytes it takes, length of its data). Trailer lines are skipped.
+chunked_size := proc(bytes: *[]u8) -> Result(ParseError, ?(usize, usize)) {
+    at: usize = 0;
+    data: usize = 0;
+    while true {
+        nl := bytes[at..].index_of("\r\n"&)? orelse return null;
+        line := bytes[at..at + nl];
+        // chunk extensions (";name=value") are ignored
+        digits := line[0..line.index_of_scalar(';')? orelse line.len].trim(" \t"&);
+        if digits.len == 0 or digits.len > 15 {
+            return .bad_chunk;
+        }
+        size := usize.parse(digits, 16).ok orelse return .bad_chunk;
+        at += nl + 2;
+        if size == 0 {
+            // trailer lines, then an empty line
+            while true {
+                tl := bytes[at..].index_of("\r\n"&)? orelse return null;
+                at += tl + 2;
+                if tl == 0 {
+                    return (at, data);
+                }
+            }
+        }
+        if bytes.len - at < size + 2 {
+            return null;
+        }
+        if !bytes[at + size..at + size + 2].eq("\r\n"&) {
+            return .bad_chunk;
+        }
+        at += size + 2;
+        data += size;
+    }
+};
+
+// Moves the data of a complete chunked body (as `chunked_size` found it)
+// to the start of `bytes`; its length.
+decode_chunked := proc(bytes: *mut []u8) -> usize {
+    at: usize = 0;
+    out: usize = 0;
+    while true {
+        nl := bytes[at..].index_of("\r\n"&)?;
+        line := bytes[at..at + nl];
+        digits := line[0..line.index_of_scalar(';')? orelse line.len].trim(" \t"&);
+        size := usize.parse(digits, 16).ok;
+        at += nl + 2;
+        if size == 0 {
+            return out;
+        }
+        mem.copy(bytes[out..out + size], bytes[at..at + size]);
+        out += size;
+        at += size + 2;
+    }
+};

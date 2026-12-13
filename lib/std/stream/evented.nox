@@ -1,0 +1,1367 @@
+// `Evented`: a `Stream` that runs every task in one thread, each on a
+// stack of its own (a fiber), and switches between them whenever one
+// waits: for a read, a receive or a connection, for a timer, or for
+// another task. While nothing can run it sleeps until the OS says which
+// of the waits are over. It is how a server serves thousands of
+// connections without thousands of threads.
+//
+//   loop := stream.Evented.new(a);
+//   defer loop mut&.drop();
+//   s := loop mut&.stream();
+//   f := s.async(fetch, (s, "a"&));       // a fiber, started at once
+//   result := f mut&.await(s);            // the other fibers run meanwhile
+//
+// Code doesn't change: the same procedures run on `Stream.blocking()`,
+// `Threaded` and `Evented`. A task's code still runs alone between two
+// waits, so a loop that never waits (computing) keeps the others waiting.
+//
+// How it waits (`loop.backend()`):
+//   .io_uring  Linux 5.11 and later: reads, receives, sends and accepts go
+//              to the kernel's completion queue, regular files' reads too.
+//   .iocp      Windows: sockets through an I/O completion port; pipes are
+//              looked at every few milliseconds; files are read in place.
+//   .kqueue    macOS and FreeBSD: kqueue says when a socket or a pipe has
+//              something to read, or room to send (asked once per wait); regular files are
+//              read in place, kqueue never calling one ready at its end.
+//   .poll      elsewhere, or with `.{ .completions = false }`: `poll`
+//              (WSAPoll on Windows) says when a socket or a pipe has
+//              something to read, or a socket room to send (Windows: sends
+//              block); regular files are read in place (the OS
+//              calls them always ready). Windows pipes as with `.iocp`.
+// A socket that an `.iocp` loop used stays tied to that loop's port.
+// Contexts: `ucontext` (POSIX), Win32 fibers (Windows), or, on Linux
+// without the C library, std's own switch (std/start/linux.nox).
+
+export { Evented }
+
+std := import("../../std.nox");
+builtin := import("builtin");
+mem := import("../mem.nox");
+os := import("../os.nox");
+stream := import("../stream.nox");
+atomic := import("../atomic.nox");
+uring := import("uring.nox");
+sys := import("../os/linux.nox");
+c := import("c");
+
+Allocator := mem.Allocator;
+Stream := stream.Stream;
+Task := stream.Task;
+Result := std.Result;
+
+windows := builtin.target.os == .windows;
+linux := builtin.target.os == .linux;
+bsd := builtin.target.os == .macos or builtin.target.os == .freebsd;    // kqueue
+// WASI (preview 1) can't switch stacks yet (Wasm stack switching is a
+// proposal), so there `Evented` is a compile error.
+has_fibers := builtin.target.os != .wasi and builtin.target.os != .freestanding;
+own_fibers := linux and !builtin.target.libc;
+process_state := import("../os/linux_process.nox");
+posix_uc := import("ucontext.h");
+posix_poll := import("poll.h");
+posix_mman := import("sys/mman.h");
+posix_unistd := import("unistd.h");
+posix_event := import("sys/event.h");
+posix_stat := import("sys/stat.h");
+posix_socket := import("sys/socket.h");
+ws := import("../os/winsock.nox");
+
+// Each fiber's stack, below which a guard page (no access) catches an
+// overflow: a crash, reported as "stack overflow" in checked builds. On
+// POSIX the stack is mapped, not allocated, so only the pages a task
+// touches take memory; Windows makes its fibers' stacks the same way.
+// Its size: what the task's procedure can use at most, as `nox stack`
+// counts it (`builtin.stack_need`, from gcc's call graph of the program),
+// plus `c_room` for the C library's own frames, which that doesn't count;
+// `stack_size` where the most isn't known (recursion, another C compiler).
+stack_size: usize = 256 * 1024;
+c_room: usize = 64 * 1024;
+
+stack_for := proc(task: *Task) -> usize {
+    need := builtin.stack_need(task*.start);
+    if need == 0 {
+        return stack_size;
+    }
+    page := page_size();
+    return (need + c_room + page - 1) / page * page;
+};
+
+// A task's own execution context.
+Fiber := struct {
+    ctx: Context,
+    stack: *mut []u8,                    // POSIX: the mapping, guard page first
+    task: ?*mut Task,
+    next: ?*mut Fiber = null,            // in the ready queue
+    // what it waits for
+    wake_at: i64 = -1,                   // a timer (monotonic ns), or -1
+    fd: ?usize = null,                   // `.poll`, `.kqueue`: a socket or pipe to become readable ...
+    io_deadline: bool = false,           // ... or the `wake_at` timer to pass first (`file_wait_readable`)
+    writing: bool = false,               // ... or writable (a send)
+    queued: bool = false,                // `.kqueue`: ... asked for
+    pipe: ?os.Handle = null,             // Windows: a pipe to have data
+    task_waited: ?*mut Task = null,      // another task to finish
+    word: ?*atomic.Value(u32) = null,    // a word to change (`wait_while`) ...
+    expected: u32 = 0,                   // ... from this
+    busy: bool = false,                  // an operation in the completion queue
+    cancel_sent: bool = false,           // ... that it asked to cancel
+    result: i64 = 0,                     // io_uring: the operation's result, or -errno
+    io: Io,                              // IOCP: the operation's OVERLAPPED
+    ready: bool = false,
+    finished: bool = false,
+};
+
+Context := usize if windows or !has_fibers or own_fibers else posix_uc.ucontext_t;  // Windows: the fiber's handle; std's own: its stack pointer
+
+// IOCP: an operation's OVERLAPPED (first: the OS hands back its address),
+// the fiber it wakes, and the socket it is on (to cancel it).
+Io := struct.ordered { ov: ws.Overlapped, fiber: ?*mut Fiber, socket: usize };
+
+PollFd := ws.PollFd if windows else sys.Pollfd if linux else posix_poll.struct_pollfd;
+KEvent := posix_event.struct_kevent if bsd else u8;
+
+Evented := struct {
+    a: Allocator,
+    main: Fiber,                         // the code that created the loop
+    current: *mut Fiber,
+    head: ?*mut Fiber = null,            // ready to run
+    tail: ?*mut Fiber = null,
+    waiting: std.List(*mut Fiber) = .{ },
+    dead: std.List(*mut Fiber) = .{ },   // finished: their stacks are freed by the next fiber to run
+    kind: Evented.Backend,
+    ring: uring.Ring,                    // `.io_uring`
+    port: ?[*mut]u8,                     // `.iocp`
+    queue: c.int = -1,                   // `.kqueue`
+    events: std.List(KEvent) = .{ },     // ... one wait's changes
+    polled: std.List(PollFd) = .{ },     // `.poll`: one wait's descriptors
+    owners: std.List(*mut Fiber) = .{ }, // ... and who waits for each
+};
+
+// What a loop waits with.
+Evented.Backend := union { poll:, io_uring:, iocp:, kqueue: };
+
+Evented.Options := struct {
+    // The OS's completion queue where there is one (io_uring, IOCP), or
+    // its event queue (kqueue on macOS and FreeBSD), else `poll`; false:
+    // `poll` everywhere.
+    completions: bool = true,
+};
+
+evented_vtable := stream.VTable{
+    .alloc = ev_alloc&,
+    .free = ev_free&,
+    .start = ev_start&,
+    .await = ev_await&,
+    .canceled = ev_canceled&,
+    .sleep = ev_sleep&,
+    .wait_while = ev_wait_while&,
+    .wake = ev_wake&,
+    .file_read = ev_file_read&,
+    .file_wait_readable = ev_file_wait_readable&,
+    .net_receive = ev_receive&,
+    .net_send = ev_send&,
+    .net_accept = ev_accept&,
+    .net_receive_from = ev_receive_from&,
+};
+
+// A loop for the calling thread; make it where it will stay.
+Evented.new := proc(a: Allocator, options: Self.Options = .{ }) -> Self {
+    e: Self;
+    if !has_fibers {
+        builtin.compile_error(f"Stream.Evented: the target's OS ({builtin.target.os}) can't switch stacks");
+    }
+    e.a = a;
+    clear(e.main mut&, null);
+    if windows {
+        e.main.ctx = 0;                   // the thread becomes a fiber in `stream`
+    }
+    e.head = null;
+    e.tail = null;
+    e.waiting = .{ };
+    e.dead = .{ };
+    e.polled = .{ };
+    e.owners = .{ };
+    e.kind = .poll;
+    e.port = null;
+    e.queue = -1;
+    e.events = .{ };
+    if options.completions {
+        if windows {
+            e.port = CreateIoCompletionPort(([*mut]u8).from(usize.max), null, 0, 1);
+            if e.port != null {
+                e.kind = .iocp;
+            }
+        } else if linux {
+            if uring.Ring.open(256)? => r: {
+                e.ring = r;
+                e.kind = .io_uring;
+            }
+        } else if bsd {
+            q := posix_event.kqueue();
+            if q >= 0 {
+                e.queue = q;
+                e.kind = .kqueue;
+            }
+        }
+    }
+    return e;
+};
+
+// Frees what the loop holds; every task must have been awaited.
+Evented.drop := proc(this: *mut Self) {
+    reap(this);
+    this*.waiting mut&.drop(this*.a);
+    this*.dead mut&.drop(this*.a);
+    this*.polled mut&.drop(this*.a);
+    this*.owners mut&.drop(this*.a);
+    this*.events mut&.drop(this*.a);
+    if windows {
+        if this*.main.ctx != 0 {
+            _ = ConvertFiberToThread();       // so that another loop can make it a fiber again
+        }
+        if this*.port? => p: {
+            _ = CloseHandle(p);
+        }
+    } else if linux {
+        if this*.kind == .io_uring {
+            this*.ring mut&.close();
+        }
+    } else if bsd {
+        if this*.queue >= 0 {
+            _ = posix_unistd.close(this*.queue);
+        }
+    }
+    this* = undefined;
+};
+
+// What the loop waits with: `.io_uring`, `.iocp`, `.kqueue` or `.poll`.
+Evented.backend := proc(this: *Self) -> Self.Backend {
+    return this*.kind;
+};
+
+Evented.stream := proc(this: *mut Self) -> Stream {
+    this*.current = this*.main mut&;
+    if windows {
+        if this*.main.ctx == 0 {
+            h := ConvertThreadToFiber(null);
+            if h == null {
+                std.panic("stream.Evented: this thread is already a fiber");
+            }
+            this*.main.ctx = usize.from(h?);
+        }
+    }
+    return .{ .ctx = usize.from(this), .vtable = evented_vtable& };
+};
+
+// Every field but the context: a fiber that waits for nothing.
+clear := proc(f: *mut Fiber, task: ?*mut Task) {
+    f*.stack = mem.empty(u8);
+    f*.task = task;
+    f*.next = null;
+    f*.wake_at = -1;
+    f*.fd = null;
+    f*.io_deadline = false;
+    f*.writing = false;
+    f*.queued = false;
+    f*.pipe = null;
+    f*.task_waited = null;
+    f*.word = null;
+    f*.expected = 0;
+    f*.busy = false;
+    f*.cancel_sent = false;
+    f*.result = 0;
+    f*.io = Io{ .ov = mem.zeroes(ws.Overlapped), .fiber = f, .socket = 0 };
+    f*.ready = false;
+    f*.finished = false;
+};
+
+loop_of := proc(ctx: usize) -> *mut Evented {
+    return (*mut Evented).from(ctx);
+};
+
+ev_alloc := proc(ctx: usize, size: usize, alignment: usize) -> ?[*mut]u8 {
+    e := loop_of(ctx);
+    return e*.a.vtable*.alloc*(e*.a.ctx, size, alignment);
+};
+
+ev_free := proc(ctx: usize, memory: *mut []u8, alignment: usize) {
+    e := loop_of(ctx);
+    e*.a.vtable*.free*(e*.a.ctx, memory, alignment);
+};
+
+// ------------------------------------------------------------ switching
+
+// The fiber being started, read by `entry` on its new stack.
+static.thread starting: ?*mut Fiber = null;
+static.thread starting_loop: ?*mut Evented = null;
+
+entry := proc() {
+    f := starting?;
+    e := starting_loop?;
+    task := f*.task?;
+    task*.start*(task);
+    task*.done mut&.store(true, .release);
+    f*.finished = true;
+    for w: in e*.waiting.elems { // whoever awaits this task can go on
+        if w**.task_waited == task {
+            w**.task_waited = null;
+        }
+    }
+    _ = e*.dead mut&.append(e*.a, f);
+    run_next(e);                          // never comes back
+};
+
+entry_win := proc.callconv(.winapi)(param: ?[*mut]u8) {
+    nox_rt_thread_start();               // room for the crash handler after an overflow (per fiber)
+    entry();
+};
+
+switch_to := proc(e: *mut Evented, to: *mut Fiber) {
+    from := e*.current;
+    if from == to {
+        return;
+    }
+    e*.current = to;
+    if own_fibers {
+        // the crash handler's view of the guard page below this stack
+        process_state.fiber_guard(usize.from(to*.stack.ptr) if to*.stack.len > 0 else 0, page_size() if to*.stack.len > 0 else 0);
+        nox_linux_switch(from*.ctx mut&, to*.ctx);
+    } else if windows {
+        SwitchToFiber(([*mut]u8).from(to*.ctx));
+    } else {
+        nox_rt_fiber_guard(to*.stack.ptr if to*.stack.len > 0 else null, page_size() if to*.stack.len > 0 else 0);
+        _ = posix_uc.swapcontext(from*.ctx mut&, to*.ctx&);
+    }
+    reap(e);
+};
+
+// A fiber's stack (POSIX): `size` bytes above a guard page, mapped so
+// that untouched pages cost nothing; null if the system refuses.
+map_stack := proc(size: usize) -> ?*mut []u8 {
+    if windows {
+        return null;                     // CreateFiber makes its own
+    } else if linux {
+        page := page_size();
+        total := size + page;
+        flags := sys.MAP.PRIVATE | sys.MAP.ANONYMOUS;
+        at := sys.mmap(0, total, sys.PROT.READ | sys.PROT.WRITE, flags, -1, 0);
+        if sys.error_of(at) != null {
+            return null;
+        }
+        if sys.error_of(sys.mprotect(at, page, sys.PROT.NONE)) != null {
+            _ = sys.munmap(at, total);
+            return null;
+        }
+        return ([*mut]u8).from(at)[0..total];
+    } else {
+        // (in `else`, so Windows and Linux never need these headers)
+        page := page_size();
+        total := size + page;
+        flags := posix_mman.MAP_PRIVATE | posix_mman.MAP_ANONYMOUS;
+        at := posix_mman.mmap(null, posix_mman.size_t.from(total), posix_mman.PROT_READ | posix_mman.PROT_WRITE, flags, -1, 0);
+        if at == null or usize.from(at?) == usize.max { // MAP_FAILED
+            return null;
+        }
+        base := ([*mut]u8).from(at?);
+        if posix_mman.mprotect(base, posix_mman.size_t.from(page), posix_mman.PROT_NONE) != 0 {
+            _ = posix_mman.munmap(base, posix_mman.size_t.from(total));
+            return null;
+        }
+        return base[0..total];
+    }
+};
+
+static.thread page_bytes: usize = 0;
+
+page_size := proc() -> usize {
+    if windows {
+        return 4096;
+    } else if linux {
+        return sys.page_size();
+    } else {
+        if page_bytes == 0 {
+            n := posix_unistd.sysconf(posix_unistd._SC_PAGESIZE);
+            page_bytes = usize.from(n) if n > 0 else 4096;
+        }
+        return page_bytes;
+    }
+};
+
+// prelude.c: where the running fiber's guard page is (null: none), so the
+// crash handler calls a fault there a stack overflow.
+extern nox_rt_fiber_guard: proc(at: ?[*mut]u8, size: usize);
+
+// std's own switch (Linux without the C library: std/start/linux.nox).
+extern nox_linux_switch: proc(save: *mut usize, to: usize);
+
+// The stack pointer of a fiber that starts at `entry`, its stack's top
+// at `top`: what nox_linux_switch pops, as if `entry` had been called
+// (its return address 0) and had switched away.
+first_frame := proc(top: usize) -> usize {
+    sp := top - 72;
+    words := ([*mut]usize).from(sp);
+    words[0]* = 0x037F_0000_1F80;        // the default MXCSR, then x87 control word
+    for k: usize in 1..7 {
+        words[k]* = 0;                   // r15, r14, r13, r12, rbx, rbp
+    }
+    words[7]* = usize.from(entry&);      // where `ret` goes
+    words[8]* = 0;                       // (entry's return address: none)
+    return sp;
+};
+
+// prelude.c: on Windows, the stack the crash handler keeps for itself on
+// an overflow, for the fiber that calls it (SetThreadStackGuarantee).
+extern nox_rt_thread_start: proc();
+
+// Frees the stacks of finished fibers (never the one running).
+reap := proc(e: *mut Evented) {
+    i: usize = 0;
+    while i < e*.dead.elems.len {
+        f := e*.dead.elems[i]*;
+        if f == e*.current {
+            i += 1;
+            continue;
+        }
+        if windows {
+            DeleteFiber(([*mut]u8).from(f*.ctx));
+        } else if linux {
+            _ = sys.munmap(usize.from(f*.stack.ptr), f*.stack.len);
+        } else {
+            _ = posix_mman.munmap(f*.stack.ptr, posix_mman.size_t.from(f*.stack.len));
+        }
+        e*.a.destroy(f);
+        _ = e*.dead mut&.swap_remove(i);
+    }
+};
+
+make_ready := proc(e: *mut Evented, f: *mut Fiber) {
+    if f*.ready {
+        return;
+    }
+    f*.ready = true;
+    f*.next = null;
+    if e*.tail? => t: {
+        t*.next = f;
+    } else {
+        e*.head = f;
+    }
+    e*.tail = f;
+};
+
+// Runs the next fiber that can run, waiting for the OS until one can.
+run_next := proc(e: *mut Evented) {
+    while true {
+        if e*.head? => f: {
+            e*.head = f*.next;
+            if e*.head == null {
+                e*.tail = null;
+            }
+            f*.ready = false;
+            switch_to(e, f);
+            return;
+        }
+        poll_waits(e);
+    }
+};
+
+// Parks the current fiber until what it set up to wait for is over.
+park := proc(e: *mut Evented) {
+    me := e*.current;
+    _ = e*.waiting mut&.append(e*.a, me);
+    run_next(e);
+};
+
+// Lets the other ready fibers run first.
+yield_now := proc(e: *mut Evented) {
+    make_ready(e, e*.current);
+    run_next(e);
+};
+
+// Whether a waiting fiber can go on: its operation (if any) is back, and
+// it was canceled, or waits for nothing more, or its timer is due.
+over := proc(f: *mut Fiber, now: i64) -> bool {
+    if f*.busy {
+        return false;
+    }
+    if canceled_now(f) {
+        return true;
+    }
+    if f*.word? => w: {
+        if w.load(.acquire) != f*.expected {
+            return true;
+        }
+    }
+    if f*.io_deadline and f*.fd == null and f*.pipe == null {
+        return true;                     // ready before its deadline
+    }
+    if f*.wake_at >= 0 {
+        return f*.wake_at <= now;
+    }
+    return f*.task_waited == null and f*.fd == null and f*.pipe == null and f*.word == null;
+};
+
+// The waits that are over now become ready; when none is, sleeps until
+// the first may be.
+poll_waits := proc(e: *mut Evented) {
+    if e*.waiting.elems.len == 0 {
+        std.panic("stream.Evented: every task waits and nothing can wake one (a deadlock)");
+    }
+    now := stream.Stream.blocking().now(.monotonic);
+    timeout: i64 = -1;                   // ms
+    woke := false;
+    pipes := false;
+    words := false;                      // a fiber waits for a word another thread may change
+    e*.polled mut&.clear();
+    e*.owners mut&.clear();
+    for w: in e*.waiting.elems {
+        f := w*;
+        if f*.busy {
+            late := f*.wake_at >= 0 and f*.wake_at <= now;           // `file_wait_readable`'s deadline
+            if (canceled_now(f) or late) and !f*.cancel_sent {
+                cancel_operation(e, f);  // it completes soon all the same
+            }
+            if f*.wake_at >= 0 and !late {
+                left := (f*.wake_at - now + 999_999) / 1_000_000;
+                if timeout < 0 or left < timeout {
+                    timeout = left;
+                }
+            }
+            continue;
+        }
+        if over(f, now) {
+            woke = true;
+            continue;
+        }
+        if f*.wake_at >= 0 {
+            left := (f*.wake_at - now + 999_999) / 1_000_000;
+            if timeout < 0 or left < timeout {
+                timeout = left;
+            }
+        }
+        if f*.word != null {
+            words = true;
+        }
+        if f*.pipe? => h: {
+            if os.pipe_ready(h, 0) {
+                f*.pipe = null;
+                woke = true;
+                continue;
+            }
+            pipes = true;
+        }
+        if f*.fd? => fd: {
+            if e*.polled mut&.append(e*.a, poll_fd(fd, f*.writing)) == .ok {
+                if e*.owners mut&.append(e*.a, f) == .err {
+                    _ = e*.polled mut&.pop();
+                }
+            }
+        }
+    }
+    ms: i64 = 0;
+    if !woke {
+        ms = 1000;                       // at most
+        if timeout >= 0 and timeout < ms {
+            ms = timeout;
+        }
+        if pipes and ms > 5 {
+            ms = 5;                      // pipes are looked at again soon
+        }
+        if words and ms > 1 {
+            ms = 1;                      // words too (another thread's change wakes nobody here)
+        }
+    }
+    if e*.kind == .poll {
+        if ms > 0 or e*.polled.elems.len > 0 {
+            poll_wait(e, c.int.from(ms));
+        }
+    } else if windows {
+        iocp_wait(e, ms);
+    } else if linux {
+        uring_wait(e, ms);
+    } else if bsd {
+        kqueue_wait(e, ms);
+    }
+    now = stream.Stream.blocking().now(.monotonic);
+    i: usize = 0;
+    while i < e*.waiting.elems.len {
+        f := e*.waiting.elems[i]*;
+        if over(f, now) {
+            f*.wake_at = -1;
+            _ = e*.waiting mut&.swap_remove(i);
+            make_ready(e, f);
+        } else {
+            i += 1;
+        }
+    }
+};
+
+// `.poll`: an entry asking whether `fd` has something to read.
+poll_fd := proc(fd: usize, writing: bool) -> PollFd {
+    if windows {
+        return .{ .fd = fd, .events = 0x0010 if writing else 0x0100, .revents = 0 };   // POLLWRNORM, POLLRDNORM
+    } else {
+        out := std.mem.zeroes(PollFd);
+        out.fd = c.int.truncate(fd);
+        out.events = 4 if writing else 1;                       // POLLOUT, POLLIN
+        return out;
+    }
+};
+
+// `.poll`: waits at most `ms` for the descriptors to become readable (or writable).
+poll_wait := proc(e: *mut Evented, ms: c.int) {
+    n := e*.polled.elems.len;
+    if windows {
+        if n == 0 {
+            _ = stream.Stream.blocking().sleep(u64.from(ms) * 1_000_000);
+            return;
+        }
+        _ = ws.WSAPoll(e*.polled.elems.ptr, u32.truncate(n), ms);
+    } else if linux {
+        wait := sys.Timespec{ .seconds = i64.from(ms / 1000), .nanoseconds = i64.from(ms % 1000) * 1_000_000 };
+        _ = sys.ppoll(e*.polled.elems.ptr, n, wait& if ms >= 0 else null);
+    } else {
+        _ = posix_poll.poll(e*.polled.elems.ptr, c.ulong.from(n), ms);
+    }
+    for k: in 0..n {
+        if e*.polled.elems[k]*.revents != 0 {
+            e*.owners.elems[k]**.fd = null;
+        }
+    }
+};
+
+// `.kqueue`: waits at most `ms` for the descriptors to become readable.
+// Each is asked for once (`EV_ONESHOT`), when a fiber starts waiting for
+// it, by its number, never by a pointer to the fiber; `unqueue` takes it
+// back when the fiber stops waiting otherwise (canceled, timed out).
+kqueue_wait := proc(e: *mut Evented, ms: i64) {
+    if !bsd {
+        return;
+    } else {
+        e*.events mut&.clear();
+        for f: in e*.owners.elems {
+            if f**.queued {
+                continue;
+            }
+            fd := f**.fd?;
+            asked := false;
+            for g: in e*.owners.elems {
+                asked = asked or g**.queued and g**.fd == fd and g**.writing == f**.writing;   // several fibers on one listener
+            }
+            f**.queued = true;
+            if asked {
+                continue;
+            }
+            ev := std.mem.zeroes(KEvent);
+            ev.ident = c.ulong.from(fd);       // uintptr_t
+            ev.filter = posix_event.EVFILT_WRITE if f**.writing else posix_event.EVFILT_READ;
+            ev.flags = posix_event.EV_ADD | posix_event.EV_ONESHOT;
+            if e*.events mut&.append(e*.a, ev) == .err {
+                break;                   // (its fiber is woken by the timeout and asks again)
+            }
+        }
+        out: [64]KEvent = undefined;
+        wait := std.mem.zeroes(posix_event.struct_timespec);
+        wait.tv_sec = c.long.truncate(ms / 1000);
+        wait.tv_nsec = c.long.truncate((ms % 1000) * 1_000_000);
+        n := posix_event.kevent(e*.queue, e*.events.elems.ptr, c.int.truncate(e*.events.elems.len), out mut&[..].ptr, 64, wait&);
+        for k: in 0..usize.from(std.math.max(n, 0)) {
+            // readable (bytes, or connections waiting) or writable (room),
+            // at the end, or an error the call will report; anything else
+            // is no news
+            if out[k].data <= 0 and out[k].flags & (posix_event.EV_EOF | posix_event.EV_ERROR) == 0 {
+                continue;
+            }
+            fd := usize.from(out[k].ident);
+            writable := out[k].filter == posix_event.EVFILT_WRITE;
+            for f: in e*.owners.elems {
+                if f**.fd == fd and f**.writing == writable {
+                    f**.fd = null;
+                    f**.queued = false;
+                }
+            }
+        }
+    }
+};
+
+// `.kqueue`: `me` no longer waits for its descriptor, which the queue
+// still watches unless it said it was ready: taken back, unless another
+// fiber waits for it too.
+unqueue := proc(e: *mut Evented, me: *mut Fiber) {
+    if !bsd {
+        return;
+    } else {
+        me*.queued = false;
+        for f: in e*.waiting.elems {
+            if f* != me and f**.queued and f**.fd == me*.fd and f**.writing == me*.writing {
+                return;
+            }
+        }
+        ev := std.mem.zeroes(KEvent);
+        ev.ident = c.ulong.from(me*.fd?);
+        ev.filter = posix_event.EVFILT_WRITE if me*.writing else posix_event.EVFILT_READ;
+        ev.flags = posix_event.EV_DELETE;
+        _ = posix_event.kevent(e*.queue, ev&, 1, null, 0, null);
+    }
+};
+
+canceled_now := proc(f: *mut Fiber) -> bool {
+    t := f*.task? orelse return false;
+    return t*.cancel&.load(.acquire);
+};
+
+// Asks the OS to stop a fiber's operation, which completes all the same
+// (canceled, or done after all).
+cancel_operation := proc(e: *mut Evented, f: *mut Fiber) {
+    if windows {
+        f*.cancel_sent = true;
+        _ = CancelIoEx(([*mut]u8).from(f*.io.socket), f*.io.ov mut&);
+    } else if linux {
+        if e*.ring mut&.next()? => sqe: {
+            sqe*.opcode = uring.op_async_cancel;
+            sqe*.fd = -1;
+            sqe*.addr = u64.from(usize.from(f));
+            sqe*.user_data = 0;
+            f*.cancel_sent = true;
+        }                                // else: the next round asks again
+    }
+};
+
+// ------------------------------------------------------------ io_uring
+
+// Submits what is queued and waits at most `ms` for a completion; the
+// fibers whose operations completed are no longer busy.
+uring_wait := proc(e: *mut Evented, ms: i64) {
+    if linux {
+        if !e*.ring mut&.enter(ms * 1_000_000) {
+            std.panic("stream.Evented: io_uring_enter failed");
+        }
+        uring_take(e);
+    }
+};
+
+uring_take := proc(e: *mut Evented) {
+    while e*.ring mut&.take()? => cqe: {
+        if cqe.user_data != 0 { // 0: a cancel's own completion
+            f := (*mut Fiber).from(usize.truncate(cqe.user_data));
+            f*.result = i64.from(cqe.res);
+            f*.busy = false;
+        }
+    }
+};
+
+// An entry for the current fiber's operation; while the queue is full,
+// it is submitted and the other fibers run.
+uring_entry := proc(e: *mut Evented) -> *mut uring.Sqe {
+    while true {
+        if e*.ring mut&.next()? => sqe: {
+            sqe*.user_data = u64.from(usize.from(e*.current));
+            return sqe;
+        }
+        if linux {
+            _ = e*.ring mut&.enter(0);
+            uring_take(e);
+        }
+        yield_now(e);
+    }
+};
+
+// Parks the current fiber until its operation completes: the result
+// (>= 0), or the error; `.canceled` if canceled before it took effect.
+uring_run := proc(e: *mut Evented) -> Result(os.Error, usize) {
+    me := e*.current;
+    me*.busy = true;
+    me*.cancel_sent = false;
+    park(e);
+    r := me*.result;
+    if r >= 0 {
+        return usize.from(r);
+    }
+    code := i32.truncate(-r);
+    if code == 125 or (code == 4 and canceled_now(me)) { // ECANCELED, EINTR
+        return .canceled;
+    }
+    return os.Error.from_errno(code);
+};
+
+// Whether an operation ended by a signal and should start again.
+interrupted := proc(r: *Result(os.Error, usize)) -> bool {
+    if r*.err => err: {
+        return err == .unexpected and err.unexpected == 4;    // EINTR
+    }
+    return false;
+};
+
+// How much of `buffer` one read asks for: at most 1 GiB, as `os.receive`.
+chunk := proc(buffer: *mut []u8) -> u32 {
+    if buffer.len > 0x4000_0000 {
+        return 0x4000_0000;
+    }
+    return u32.truncate(buffer.len);
+};
+
+// Reads (`op_read`, at the file's position) or receives (`op_recv`).
+uring_read := proc(e: *mut Evented, op: u8, fd: usize, buffer: *mut []u8) -> Result(os.Error, usize) {
+    while true {
+        if canceled_now(e*.current) {
+            return .canceled;
+        }
+        sqe := uring_entry(e);
+        sqe*.opcode = op;
+        sqe*.fd = i32.truncate(fd);
+        sqe*.addr = u64.from(usize.from(buffer.ptr));
+        sqe*.len = chunk(buffer);
+        if op == uring.op_read {
+            sqe*.off = u64.max;          // at the file's position
+        }
+        got := uring_run(e);
+        if !interrupted(got&) {
+            return got;
+        }
+    }
+};
+
+// Sends some of `bytes` (MSG_NOSIGNAL: a closed peer is an error).
+uring_send := proc(e: *mut Evented, socket: os.Socket, bytes: *[]u8) -> Result(os.Error, usize) {
+    while true {
+        if canceled_now(e*.current) {
+            return .canceled;
+        }
+        sqe := uring_entry(e);
+        sqe*.opcode = uring.op_send;
+        sqe*.fd = i32.truncate(socket);
+        sqe*.addr = u64.from(usize.from(bytes.ptr));
+        sqe*.len = u32.truncate(bytes.len) if bytes.len <= 0x4000_0000 else 0x4000_0000;
+        sqe*.op_flags = 0x4000;          // MSG_NOSIGNAL
+        got := uring_run(e);
+        if !interrupted(got&) {
+            return got;
+        }
+    }
+};
+
+uring_accept := proc(e: *mut Evented, listener: os.Socket) -> Result(os.Error, os.Accepted) {
+    while true {
+        if canceled_now(e*.current) {
+            return .canceled;
+        }
+        raw: [128]u8 = [0].repeat(128);
+        len: u32 = 128;
+        sqe := uring_entry(e);
+        sqe*.opcode = uring.op_accept;
+        sqe*.fd = i32.truncate(listener);
+        sqe*.addr = u64.from(usize.from(raw mut&));
+        sqe*.off = u64.from(usize.from(len mut&));
+        sqe*.op_flags = 0x80000;         // SOCK_CLOEXEC
+        got := uring_run(e);
+        if !interrupted(got&) {
+            s := try got;
+            return os.Accepted{ .socket = s, .peer = os.Address.from_sockaddr(raw&[..].ptr) };
+        }
+    }
+};
+
+uring_receive_from := proc(e: *mut Evented, socket: os.Socket, buffer: *mut []u8) -> Result(os.Error, os.Received) {
+    while true {
+        if canceled_now(e*.current) {
+            return .canceled;
+        }
+        raw: [128]u8 = [0].repeat(128);
+        iov := uring.IoVec{ .base = buffer.ptr, .len = buffer.len };
+        msg := uring.MsgHdr{ .name = raw mut&[..].ptr, .name_len = 128, .iov = iov mut&, .iov_len = 1 };
+        sqe := uring_entry(e);
+        sqe*.opcode = uring.op_recvmsg;
+        sqe*.fd = i32.truncate(socket);
+        sqe*.addr = u64.from(usize.from(msg mut&));
+        sqe*.len = 1;
+        got := uring_run(e);
+        if !interrupted(got&) {
+            n := try got;
+            return os.Received{ .len = n, .from = os.Address.from_sockaddr(raw&[..].ptr) };
+        }
+    }
+};
+
+// ------------------------------------------------------------ IOCP
+
+// Waits at most `ms` for completions; the fibers whose operations
+// completed are no longer busy.
+iocp_wait := proc(e: *mut Evented, ms: i64) {
+    entries: [64]OverlappedEntry = undefined;
+    got: u32 = 0;
+    wait := u32.truncate(ms);
+    while true {
+        if GetQueuedCompletionStatusEx(e*.port?, entries mut&[..].ptr, 64, got mut&, wait, 0) == 0 {
+            return;                      // the time is up
+        }
+        for k: in 0..usize.from(got) {
+            if entries[k].overlapped? => ov: {
+                io := (*mut Io).from(ov);
+                f := io*.fiber?;
+                f*.busy = false;
+            }
+        }
+        if got < 64 {
+            return;
+        }
+        wait = 0;                        // a full batch: take what else is there
+    }
+};
+
+// The current fiber's `io`, ready for an operation on `socket`, which is
+// tied to the loop's port first (it then completes there; tying it again
+// fails, harmlessly).
+iocp_io := proc(e: *mut Evented, socket: os.Socket) -> *mut ws.Overlapped {
+    _ = CreateIoCompletionPort(([*mut]u8).from(socket), e*.port, 0, 0);
+    me := e*.current;
+    me*.io = Io{ .ov = mem.zeroes(ws.Overlapped), .fiber = me, .socket = socket };
+    return me*.io.ov mut&;
+};
+
+// After starting an operation on the current fiber's `io`: `started` is
+// 0, or an error that says it is pending (997), else the operation
+// failed. Parks until it completes: the bytes, or its error.
+iocp_finish := proc(e: *mut Evented, started: c.int) -> Result(os.Error, usize) {
+    me := e*.current;
+    if started != 0 {
+        code := ws.WSAGetLastError();
+        if code != 997 { // WSA_IO_PENDING
+            return os.Error.from_windows(u32.bitcast(code));
+        }
+    }
+    me*.busy = true;
+    me*.cancel_sent = false;
+    park(e);
+    bytes: u32 = 0;
+    flags: u32 = 0;
+    if ws.WSAGetOverlappedResult(me*.io.socket, me*.io.ov mut&, bytes mut&, 0, flags mut&) == 0 {
+        return os.Error.from_windows(u32.bitcast(ws.WSAGetLastError()));    // 995: canceled
+    }
+    return usize.from(bytes);
+};
+
+iocp_receive := proc(e: *mut Evented, socket: os.Socket, buffer: *mut []u8) -> Result(os.Error, usize) {
+    if canceled_now(e*.current) {
+        return .canceled;
+    }
+    buf := ws.WsaBuf{ .len = chunk(buffer), .ptr = buffer.ptr };
+    flags: u32 = 0;
+    ov := iocp_io(e, socket);
+    return iocp_finish(e, ws.WSARecv(socket, buf mut&, 1, null, flags mut&, ov, null));
+};
+
+iocp_send := proc(e: *mut Evented, socket: os.Socket, bytes: *[]u8) -> Result(os.Error, usize) {
+    if canceled_now(e*.current) {
+        return .canceled;
+    }
+    n := u32.truncate(bytes.len) if bytes.len <= 0x4000_0000 else 0x4000_0000;
+    buf := ws.WsaSendBuf{ .len = n, .ptr = bytes.ptr };
+    ov := iocp_io(e, socket);
+    return iocp_finish(e, ws.WSASend(socket, buf mut&, 1, null, 0, ov, null));
+};
+
+iocp_receive_from := proc(e: *mut Evented, socket: os.Socket, buffer: *mut []u8) -> Result(os.Error, os.Received) {
+    if canceled_now(e*.current) {
+        return .canceled;
+    }
+    raw: [128]u8 = [0].repeat(128);
+    len: c.int = 128;
+    buf := ws.WsaBuf{ .len = chunk(buffer), .ptr = buffer.ptr };
+    flags: u32 = 0;
+    ov := iocp_io(e, socket);
+    n := try iocp_finish(e, ws.WSARecvFrom(socket, buf mut&, 1, null, flags mut&, raw mut&[..].ptr, len mut&, ov, null));
+    return os.Received{ .len = n, .from = os.Address.from_sockaddr(raw&[..].ptr) };
+};
+
+iocp_accept := proc(e: *mut Evented, listener: os.Socket) -> Result(os.Error, os.Accepted) {
+    if !windows {
+        std.panic("stream.Evented: IOCP is Windows only");   // (and its POSIX-named calls need Windows headers)
+    } else {
+        if canceled_now(e*.current) {
+            return .canceled;
+        }
+        local := try os.socket_address(listener);
+        family: c.int = 23 if local.ipv6 else 2;
+        s := ws.socket(family, 1, 6);
+        if s == usize.max {
+            return os.Error.from_windows(u32.bitcast(ws.WSAGetLastError()));
+        }
+        addresses: [88]u8 = [0].repeat(88);  // two of (sockaddr_in6 + 16)
+        got: u32 = 0;
+        ov := iocp_io(e, listener);
+        done := iocp_finish(e, ws.AcceptEx(listener, s, addresses mut&[..].ptr, 0, 44, 44, got mut&, ov));
+        if done.err => err: {
+            _ = ws.closesocket(s);
+            return err;
+        }
+        // the accepted socket takes the listener's settings, then knows its peer
+        l := listener;
+        _ = ws.setsockopt(s, 0xFFFF, 0x700B, ([*]u8).from(l&), 8);     // SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT
+        raw: [128]u8 = [0].repeat(128);
+        len: c.int = 128;
+        _ = ws.getpeername(s, raw mut&[..].ptr, len mut&);
+        return os.Accepted{ .socket = s, .peer = os.Address.from_sockaddr(raw&[..].ptr) };
+    }
+};
+
+// ------------------------------------------------------------ the vtable
+
+ev_start := proc(ctx: usize, task: *mut Task, concurrent: bool) -> Result(stream.ConcurError, bool) {
+    e := loop_of(ctx);
+    f := e*.a.create(Fiber).ok orelse return .system_resources;
+    clear(f, task);
+    size := stack_for(task);
+    if windows {
+        h := CreateFiber(size, entry_win&, null);
+        if h == null {
+            e*.a.destroy(f);
+            return .system_resources;
+        }
+        f*.ctx = usize.from(h?);
+    } else {
+        mapped := map_stack(size);
+        if mapped == null {
+            e*.a.destroy(f);
+            return .system_resources;
+        }
+        stack := mapped?;
+        f*.stack = stack;
+        if own_fibers {
+            f*.ctx = first_frame(usize.from(stack.ptr) + stack.len);
+        } else {
+            _ = posix_uc.getcontext(f*.ctx mut&);
+            f*.ctx.uc_stack.ss_sp = stack[page_size()..].ptr;
+            f*.ctx.uc_stack.ss_size = posix_uc.size_t.from(size);
+            f*.ctx.uc_link = null;
+            posix_uc.makecontext(f*.ctx mut&, entry&, 0);
+        }
+    }
+    // start it now: the caller goes on when it waits (or ends)
+    starting = f;
+    starting_loop = e;
+    make_ready(e, e*.current);
+    switch_to(e, f);
+    return true;
+};
+
+ev_await := proc(ctx: usize, task: *mut Task) {
+    e := loop_of(ctx);
+    while !task*.done&.load(.acquire) {
+        e*.current*.task_waited = task;
+        park(e);
+    }
+};
+
+ev_canceled := proc(ctx: usize) -> bool {
+    return canceled_now(loop_of(ctx)*.current);
+};
+
+ev_sleep := proc(ctx: usize, ns: u64) -> Result(stream.Canceled) {
+    e := loop_of(ctx);
+    me := e*.current;
+    me*.wake_at = stream.Stream.blocking().now(.monotonic) + i64.from(ns);
+    park(e);
+    if canceled_now(me) {
+        return .canceled;
+    }
+    return .ok;
+};
+
+ev_wait_while := proc(ctx: usize, word: *atomic.Value(u32), expected: u32, ns: ?u64) -> Result(stream.Canceled) {
+    e := loop_of(ctx);
+    me := e*.current;
+    if canceled_now(me) {
+        return .canceled;
+    }
+    if word.load(.acquire) != expected {
+        return .ok;
+    }
+    me*.word = word;
+    me*.expected = expected;
+    if ns? => n: {
+        me*.wake_at = stream.Stream.blocking().now(.monotonic) + i64.from(n);
+    }
+    park(e);
+    me*.word = null;
+    me*.wake_at = -1;
+    if canceled_now(me) {
+        return .canceled;
+    }
+    return .ok;
+};
+
+// Wakes the loop's fibers waiting on `word` (a thread's own waits on it
+// are another Stream's).
+ev_wake := proc(ctx: usize, word: *atomic.Value(u32), count: u32) {
+    e := loop_of(ctx);
+    left := count;
+    i: usize = 0;
+    while i < e*.waiting.elems.len and left > 0 {
+        f := e*.waiting.elems[i]*;
+        on_word := false;
+        if f*.word? => w: {
+            on_word = w == word;
+        }
+        if on_word {
+            f*.word = null;
+            f*.wake_at = -1;
+            _ = e*.waiting mut&.swap_remove(i);
+            make_ready(e, f);
+            left -= 1;
+        } else {
+            i += 1;
+        }
+    }
+};
+
+// `.poll`, `.kqueue`: parks until `fd` has something to read; `.canceled`
+// if canceled meanwhile.
+wait_readable := proc(e: *mut Evented, fd: usize) -> Result(os.Error) {
+    return wait_ready(e, fd, false);
+};
+
+// ... or, `writing`, room to send.
+wait_ready := proc(e: *mut Evented, fd: usize, writing: bool) -> Result(os.Error) {
+    me := e*.current;
+    me*.fd = fd;
+    me*.writing = writing;
+    park(e);
+    if me*.queued {
+        unqueue(e, me);
+    }
+    me*.fd = null;
+    me*.writing = false;
+    if canceled_now(me) {
+        return .canceled;
+    }
+    return .ok;
+};
+
+// Parks until `h` has something to read or `ns` pass: io_uring polls it
+// (canceled at the deadline), the other backends watch it as they watch
+// sockets, Windows looks at a pipe or console as it does for reads.
+ev_file_wait_readable := proc(ctx: usize, h: os.Handle, ns: ?u64) -> Result(os.Error, bool) {
+    e := loop_of(ctx);
+    me := e*.current;
+    if canceled_now(me) {
+        return .canceled;
+    }
+    deadline: i64 = -1;
+    if ns? => n: {
+        deadline = stream.Stream.blocking().now(.monotonic) + i64.from(n);
+    }
+    ready := false;
+    if windows {
+        if os.pipe_ready(h, 0) {
+            return true;
+        }
+        me*.pipe = h;
+        me*.wake_at = deadline;
+        me*.io_deadline = deadline >= 0;
+        park(e);
+        ready = me*.pipe == null;
+        me*.pipe = null;
+    } else if linux and e*.kind == .io_uring {
+        sqe := uring_entry(e);
+        sqe*.opcode = uring.op_poll_add;
+        sqe*.fd = i32.truncate(h);
+        sqe*.op_flags = 1;               // POLLIN
+        me*.wake_at = deadline;
+        me*.io_deadline = true;          // back as soon as the poll is
+        got := uring_run(e);
+        me*.wake_at = -1;
+        me*.io_deadline = false;
+        if canceled_now(me) {
+            return .canceled;
+        }
+        if got.err => err: {
+            if err == .canceled {
+                return false;            // the deadline canceled it
+            }
+            return err;
+        }
+        return true;
+    } else {
+        me*.fd = usize.from(h);
+        me*.writing = false;
+        me*.wake_at = deadline;
+        me*.io_deadline = deadline >= 0;
+        park(e);
+        ready = me*.fd == null;
+        if me*.queued {
+            unqueue(e, me);
+        }
+        me*.fd = null;
+    }
+    me*.wake_at = -1;
+    me*.io_deadline = false;
+    if canceled_now(me) {
+        return .canceled;
+    }
+    return ready;
+};
+
+ev_file_read := proc(ctx: usize, h: os.Handle, buffer: *mut []u8) -> Result(os.Error, usize) {
+    e := loop_of(ctx);
+    if windows {
+        // a pipe waits to have data; files and consoles are read in place
+        me := e*.current;
+        if !os.pipe_ready(h, 0) {
+            me*.pipe = h;
+            park(e);
+            me*.pipe = null;
+        }
+        if canceled_now(me) {
+            return .canceled;
+        }
+    } else if linux and e*.kind == .io_uring {
+        return uring_read(e, uring.op_read, usize.from(h), buffer);
+    } else if !(e*.kind == .kqueue and regular_file(h)) {
+        // (kqueue never says a file is readable at its end: files are read in place)
+        try wait_readable(e, usize.from(h));
+    }
+    return os.read(h, buffer);
+};
+
+regular_file := proc(h: os.Handle) -> bool {
+    if !bsd {
+        return false;
+    } else {
+        st := std.mem.zeroes(posix_stat.struct_stat);
+        if posix_stat.fstat(c.int.truncate(h), st mut&) != 0 {
+            return false;
+        }
+        return st.st_mode & posix_stat.S_IFMT == posix_stat.S_IFREG;
+    }
+};
+
+ev_receive := proc(ctx: usize, socket: os.Socket, buffer: *mut []u8) -> Result(os.Error, usize) {
+    e := loop_of(ctx);
+    if windows {
+        if e*.kind == .iocp {
+            return iocp_receive(e, socket, buffer);
+        }
+    } else if linux {
+        if e*.kind == .io_uring {
+            return uring_read(e, uring.op_recv, socket, buffer);
+        }
+    }
+    try wait_readable(e, socket);
+    return os.receive(socket, buffer);
+};
+
+// Sends some of `bytes`: through the completion queue, or once the
+// socket has room (`.poll`, `.kqueue`: then without blocking).
+ev_send := proc(ctx: usize, socket: os.Socket, bytes: *[]u8) -> Result(os.Error, usize) {
+    e := loop_of(ctx);
+    if bytes.len == 0 {
+        return 0;
+    }
+    if windows {
+        if e*.kind == .iocp {
+            return iocp_send(e, socket, bytes);
+        }
+        return os.send(socket, bytes);   // WSAPoll's `.poll`: a blocking send
+    } else {
+        if linux and e*.kind == .io_uring {
+            return uring_send(e, socket, bytes);
+        }
+        while true {
+            got := send_now(socket, bytes);
+            if got.err => err: and err == .would_block {
+                try wait_ready(e, socket, true);
+                continue;
+            }
+            return got;
+        }
+    }
+};
+
+// A send that doesn't wait (MSG_DONTWAIT), EAGAIN when there is no room.
+send_now := proc(socket: os.Socket, bytes: *[]u8) -> Result(os.Error, usize) {
+    if linux {
+        n := bytes.len if bytes.len <= 0x4000_0000 else 0x4000_0000;
+        while true {
+            r := sys.sendto(c.int.truncate(socket), bytes.ptr, n, 0x4000 | 0x40, null, 0);   // MSG_NOSIGNAL | MSG_DONTWAIT
+            if sys.error_of(r)? => code: {
+                if code == 4 { // EINTR
+                    continue;
+                }
+                return os.Error.from_errno(code);
+            }
+            return r;
+        }
+    } else if windows {
+        return os.send(socket, bytes);
+    } else {
+        n := bytes.len if bytes.len <= 0x4000_0000 else 0x4000_0000;
+        while true {
+            r := posix_socket.send(c.int.truncate(socket), bytes.ptr, posix_socket.size_t.from(n), posix_socket.MSG_DONTWAIT);
+            if r >= 0 {
+                return usize.from(r);
+            }
+            err := os.last_error();
+            if !(err == .unexpected and err.unexpected == 4) { // EINTR: again
+                return err;
+            }
+        }
+    }
+};
+
+ev_accept := proc(ctx: usize, listener: os.Socket) -> Result(os.Error, os.Accepted) {
+    e := loop_of(ctx);
+    if windows {
+        if e*.kind == .iocp {
+            return iocp_accept(e, listener);
+        }
+    } else if linux {
+        if e*.kind == .io_uring {
+            return uring_accept(e, listener);
+        }
+        // Loops on several threads may wait on one listener: `poll` tells
+        // each of them, one gets the connection, and the others must not
+        // block in `accept`. So the listener doesn't block (sockets
+        // accepted from it still do, on Linux).
+        flags := sys.fcntl(c.int.truncate(listener), 3, 0);             // F_GETFL
+        if sys.error_of(flags) == null and flags & 0o4000 == 0 {
+            _ = sys.fcntl(c.int.truncate(listener), 4, flags | 0o4000);  // F_SETFL, O_NONBLOCK
+        }
+        while true {
+            try wait_readable(e, listener);
+            got := os.accept(listener);
+            if got.err => err: and err == .would_block {
+                continue;                // another loop took it
+            }
+            return got;
+        }
+    }
+    try wait_readable(e, listener);
+    return os.accept(listener);
+};
+
+ev_receive_from := proc(ctx: usize, socket: os.Socket, buffer: *mut []u8) -> Result(os.Error, os.Received) {
+    e := loop_of(ctx);
+    if windows {
+        if e*.kind == .iocp {
+            return iocp_receive_from(e, socket, buffer);
+        }
+    } else if linux {
+        if e*.kind == .io_uring {
+            return uring_receive_from(e, socket, buffer);
+        }
+    }
+    try wait_readable(e, socket);
+    return os.receive_from(socket, buffer);
+};
+
+extern "kernel32" ConvertThreadToFiber: proc.callconv(.winapi)(param: ?[*mut]u8) -> ?[*mut]u8;
+extern "kernel32" ConvertFiberToThread: proc.callconv(.winapi)() -> c.int;
+extern "kernel32" CreateFiber: proc.callconv(.winapi)(stack: usize, start: *proc.callconv(.winapi)(param: ?[*mut]u8), param: ?[*mut]u8) -> ?[*mut]u8;
+extern "kernel32" SwitchToFiber: proc.callconv(.winapi)(fiber: [*mut]u8);
+extern "kernel32" DeleteFiber: proc.callconv(.winapi)(fiber: [*mut]u8);
+
+// I/O completion ports.
+OverlappedEntry := struct.ordered { key: usize, overlapped: ?*mut ws.Overlapped, internal: usize, transferred: u32 };
+
+extern "kernel32" CreateIoCompletionPort: proc.callconv(.winapi)(h: [*mut]u8, port: ?[*mut]u8, key: usize, threads: u32) -> ?[*mut]u8;
+extern "kernel32" GetQueuedCompletionStatusEx: proc.callconv(.winapi)(port: [*mut]u8, entries: [*mut]OverlappedEntry, count: u32, removed: *mut u32, ms: u32, alertable: c.int) -> c.int;
+extern "kernel32" CancelIoEx: proc.callconv(.winapi)(h: [*mut]u8, overlapped: ?*mut ws.Overlapped) -> c.int;
+extern "kernel32" CloseHandle: proc.callconv(.winapi)(h: [*mut]u8) -> c.int;

@@ -1,0 +1,314 @@
+// needs: fibers sockets
+// std.stream.Evented on each way it waits: the OS's completion queue
+// (io_uring on Linux, IOCP on Windows) or event queue (kqueue on macOS and
+// FreeBSD), and `poll`. Sockets, datagrams,
+// files, pipes, cancels, and more connections than one `poll` used to take.
+std := import("std.nox");
+using std.prelude;
+using std.testing;
+net := std.net;
+fs := std.fs;
+Stream := std.Stream;
+Evented := std.stream.Evented;
+builtin := import("builtin");
+
+windows := builtin.target.os == .windows;
+
+// Each test runs on both: the default, then `.poll`.
+each := proc(run: *proc(s: Stream) -> Result(Error)) -> Result(Error) {
+    for completions: in [true, false] {
+        loop := Evented.new(std.testing.allocator, .{ .completions = completions });
+        defer loop mut&.drop();
+        if !completions {
+            try expect(loop&.backend() == .poll);
+        }
+        try run*(loop mut&.stream());
+    }
+    return .ok;
+};
+
+test_backend := proc() -> Result(Error) {
+    loop := Evented.new(std.testing.allocator);
+    defer loop mut&.drop();
+    b := loop&.backend();
+    if windows {
+        try expect(b == .iocp);
+    } else if builtin.target.os == .linux {
+        try expect(b == .io_uring or b == .poll);    // .poll where io_uring is turned off
+    } else if builtin.target.os == .macos or builtin.target.os == .freebsd {
+        try expect(b == .kqueue);
+    } else {
+        try expect(b == .poll);
+    }
+    return .ok;
+};
+
+// Echoes one connection's bytes until it closes.
+echo_one := proc(s: Stream, server: net.Server) -> Result(Error) {
+    client := try server.accept(s);
+    defer client.close(s);
+    buffer: [64]u8;
+    while true {
+        n := try client.read(s, buffer mut&[..]);
+        if n == 0 {
+            return .ok;
+        }
+        try client.write_all(s, buffer&[0..n]);
+    }
+};
+
+// Sends `id` (4 bytes) and expects it back.
+round_trip := proc(s: Stream, at: net.Address, id: u32) -> Result(Error) {
+    c := try net.connect(s, at);
+    defer c.close(s);
+    out: [4]u8;
+    id.write(out mut&[..], .little);
+    try c.write_all(s, out&[..]);
+    got: [4]u8;
+    n: usize = 0;
+    while n < 4 {
+        k := try c.read(s, got mut&[n..]);
+        try expect(k > 0);
+        n += k;
+    }
+    try expect_equal(u32.read(got&[..], .little), id);
+    return .ok;
+};
+
+// 100 connections open at once, each waited for by its own fiber.
+many_connections := proc(s: Stream) -> Result(Error) {
+    server := try net.listen(s, net.Address.localhost(0), .{ .backlog = 128 });
+    defer server.close(s);
+    n: u32 = 100;
+    servers: [100]?std.stream.Future(Result(Error)) = [null].repeat(100);
+    clients: [100]?std.stream.Future(Result(Error)) = [null].repeat(100);
+    for i: in 0..n {
+        servers[i] = try s.concur(echo_one, (s, server));
+    }
+    for i: in 0..n {
+        clients[i] = try s.concur(round_trip, (s, server.address, i));
+    }
+    for i: in 0..n {
+        try clients[i]? mut&.await(s);
+    }
+    for i: in 0..n {
+        try servers[i]? mut&.await(s);
+    }
+    return .ok;
+};
+
+test_many_connections := proc() -> Result(Error) {
+    return each(many_connections&);
+};
+
+// Sends more than a socket holds to a reader of the same loop: the send
+// waits through the loop (the reader runs meanwhile) instead of blocking
+// the thread, which would never let the reader read.
+send_much := proc(s: Stream, c: net.Connection, n: usize) -> Result(Error) {
+    block: [4096]u8 = [7].repeat(4096);
+    sent: usize = 0;
+    while sent < n {
+        try c.write_all(s, block&[..]);
+        sent += block.len;
+    }
+    c.close(s);
+    return .ok;
+};
+
+large_sends := proc(s: Stream) -> Result(Error) {
+    server := try net.listen(s, net.Address.localhost(0), .{ });
+    defer server.close(s);
+    n: usize = 8 * 1024 * 1024;
+    client := try net.connect(s, server.address);
+    defer client.close(s);
+    other := try server.accept(s);
+    writer := try s.concur(send_much, (s, other, n));
+    got: usize = 0;
+    buffer: [65536]u8;
+    while true {
+        k := try client.read(s, buffer mut&[..]);
+        if k == 0 {
+            break;
+        }
+        got += k;
+    }
+    try writer mut&.await(s);
+    try expect_equal(got, n);
+    return .ok;
+};
+
+test_large_sends := proc() -> Result(Error) {
+    return each(large_sends&);
+};
+
+// Two threads, each with a `.poll` loop, accept from one listener: `poll`
+// tells both of them about a connection, and the one that doesn't get it
+// must not block in `accept`, which would stop its other tasks (here, a
+// clock that ticks every millisecond).
+Shared := struct {
+    server: net.Server,
+    stop: std.atomic.Value(u32) = .{ .raw = 0 },
+    ticks: [2]std.atomic.Value(u32) = [.{ .raw = 0 }, .{ .raw = 0 }],
+};
+
+tick := proc(s: Stream, counter: *mut std.atomic.Value(u32), stop: *std.atomic.Value(u32)) {
+    while stop.load(.acquire) == 0 {
+        _ = s.sleep(1_000_000);
+        _ = counter.fetch_add(1, .acq_rel);
+    }
+};
+
+accept_until_stopped := proc(s: Stream, shared: *mut Shared) {
+    while shared*.stop&.load(.acquire) == 0 {
+        got := shared*.server.accept(s);
+        if got.ok => c: {
+            c.close(s);
+        }
+    }
+};
+
+loop_thread := proc(shared: *mut Shared, k: usize) {
+    loop := Evented.new(std.heap.allocator, .{ .completions = false });
+    defer loop mut&.drop();
+    s := loop mut&.stream();
+    clock := s.concur(tick, (s, shared*.ticks mut&[k], shared*.stop&)).ok orelse return;
+    accept_until_stopped(s, shared);
+    clock mut&.await(s);
+};
+
+test_shared_listener := proc() -> Result(Error) {
+    if builtin.target.os != .linux {
+        return std.testing.skip("Linux only: elsewhere a listener shared by `.poll` loops may still block one"&);
+    }
+    s := Stream.blocking();
+    shared := Shared{ .server = try net.listen(s, net.Address.localhost(0), .{ }) };
+    defer shared.server.close(s);
+    a := try std.thread.Thread.spawn(std.heap.allocator, loop_thread, (shared mut&, usize.from(0)));
+    b := try std.thread.Thread.spawn(std.heap.allocator, loop_thread, (shared mut&, usize.from(1)));
+    _ = s.sleep(20_000_000);
+    for _ in 0..50 {
+        c := try net.connect(s, shared.server.address);
+        c.close(s);
+    }
+    _ = s.sleep(20_000_000);
+    // both clocks still tick: neither loop is stuck in `accept`
+    before := [shared.ticks[0]&.load(.acquire), shared.ticks[1]&.load(.acquire)];
+    _ = s.sleep(50_000_000);
+    ok := shared.ticks[0]&.load(.acquire) > before[0] + 5 and shared.ticks[1]&.load(.acquire) > before[1] + 5;
+    shared.stop mut&.store(1, .release);
+    for _ in 0..2 {
+        d := try net.connect(s, shared.server.address);    // wakes a loop to see `stop`
+        d.close(s);
+    }
+    a.join();
+    b.join();
+    try expect(ok);
+    return .ok;
+};
+
+datagrams := proc(s: Stream) -> Result(Error) {
+    a := try net.udp_bind(s, net.Address.localhost(0));
+    defer a.close(s);
+    b := try net.udp_bind(s, net.Address.localhost(0));
+    defer b.close(s);
+    waiting := try s.concur(receive_one, (s, b));
+    _ = try a.send_to(s, "ping"&, b.address);
+    from := try waiting mut&.await(s);
+    try expect_equal(from, a.address.port);
+    return .ok;
+};
+
+// Waits for one datagram, "ping"; the port it came from.
+receive_one := proc(s: Stream, u: net.UdpSocket) -> Result(Error, u16) {
+    buffer: [16]u8;
+    got := try u.receive_from(s, buffer mut&[..]);
+    try expect_equal_strings("ping"&, buffer&[0..got.len]);
+    return got.from.port;
+};
+
+test_datagrams := proc() -> Result(Error) {
+    return each(datagrams&);
+};
+
+// Reads from a connection that never sends; true when canceled.
+read_forever := proc(s: Stream, c: net.Connection) -> bool {
+    buffer: [16]u8;
+    got := c.read(s, buffer mut&[..]);
+    if got.err => e: {
+        return e == .canceled;
+    }
+    return false;
+};
+
+accept_forever := proc(s: Stream, server: net.Server) -> bool {
+    got := server.accept(s);
+    if got.ok => c: {
+        c.close(s);
+        return false;
+    }
+    return got.err == .canceled;
+};
+
+cancels := proc(s: Stream) -> Result(Error) {
+    server := try net.listen(s, net.Address.localhost(0), .{ });
+    defer server.close(s);
+    accepting := try s.concur(accept_forever, (s, server));
+    _ = s.sleep(2_000_000);
+    try expect(accepting mut&.cancel(s));        // an accept in flight
+    c := try net.connect(s, server.address);
+    defer c.close(s);
+    other := try server.accept(s);
+    defer other.close(s);
+    reading := try s.concur(read_forever, (s, c));
+    _ = s.sleep(2_000_000);
+    try expect(reading mut&.cancel(s));          // a receive in flight
+    // the connection still works afterwards
+    try other.write_all(s, "x"&);
+    got: [1]u8;
+    try expect_equal(try c.read(s, got mut&[..]), 1);
+    return .ok;
+};
+
+test_cancels := proc() -> Result(Error) {
+    return each(cancels&);
+};
+
+// A regular file, read in pieces (through io_uring on Linux).
+files := proc(s: Stream) -> Result(Error) {
+    a := std.testing.allocator;
+    tmp := try fs.TempDir.create(s, a, "evented-"&);
+    defer tmp mut&.drop(s, a);
+    path := try tmp&.join(a, "data.txt"&);
+    defer a.free(path);
+    text := "the quick brown fox jumps over the lazy dog"&;
+    try fs.write_file(s, path, text);
+    back := try fs.read_file(s, a, path);
+    defer a.free(back);
+    try expect_equal_strings(text, back);
+    file := try fs.File.open(s, path, .{ });
+    defer file.close(s);
+    piece: [10]u8;
+    try expect_equal(try file.read(s, piece mut&[..]), 10);
+    try expect_equal_strings("the quick "&, piece&[..]);
+    try expect_equal(try file.read(s, piece mut&[..]), 10);
+    try expect_equal_strings("brown fox "&, piece&[..]);
+    return .ok;
+};
+
+test_files := proc() -> Result(Error) {
+    return each(files&);
+};
+
+// A child's output through a pipe, while another fiber sleeps.
+pipes := proc(s: Stream) -> Result(Error) {
+    a := std.testing.allocator;
+    argv := ["cmd"&, "/c"&, "echo piped"&] if windows else ["sh"&, "-c"&, "sleep 0.05; echo piped"&];
+    r := try std.process.run(s, a, argv&[..], .{ });
+    defer r mut&.drop(a);
+    try expect(r.stdout.starts_with("piped"&));
+    return .ok;
+};
+
+test_pipes := proc() -> Result(Error) {
+    return each(pipes&);
+};

@@ -1,0 +1,647 @@
+// Time zones: the offset from UTC of a place at a moment, from the IANA
+// time zone database's TZif files (RFC 8536): the transitions they list,
+// then the POSIX TZ rule at their end (`CET-1CEST,M3.5.0,M10.5.0/3`) for
+// the years after. Linux, macOS and FreeBSD keep the files in
+// /usr/share/zoneinfo (`TZDIR` says where else); Windows has none, so
+// there `Zone.load` reads them only from `TZDIR`, and `Zone.local` takes
+// the system's current rule.
+std := import("../../std.nox");
+builtin := import("builtin");
+mem := import("../mem.nox");
+os := import("../os.nox");
+fs := import("../fs.nox");
+path := import("../path.nox");
+time := import("../time.nox");
+Stream := import("../stream.nox").Stream;
+
+export { Zone, Offset }
+
+Allocator := mem.Allocator;
+AllocError := mem.AllocError;
+Result := std.Result;
+Error := std.Error;
+DateTime := time.DateTime;
+Date := time.Date;
+
+windows := builtin.target.os == .windows;
+
+// A place's offset at a moment: seconds east of UTC, whether it is
+// summer (daylight saving) time, and its abbreviation (`CET`, `+0530`).
+Offset := struct { seconds: i32, dst: bool, abbreviation: *[]u8 };
+
+// One of a zone's local times: its offset, and where its abbreviation
+// starts in `Zone.names`.
+LocalType := struct { seconds: i32, dst: bool, name: u8 };
+
+// A zone's rule for the years after its last transition (POSIX TZ):
+// standard time, and summer time between two days of each year.
+Rule := struct {
+    standard: Offset,
+    summer: ?Offset = null,
+    start: Day = .{ },               // summer time starts (at `start_at` seconds into the local day, standard time) ...
+    start_at: i32 = 7200,
+    end: Day = .{ },                 // ... and ends (at `end_at`, summer time)
+    end_at: i32 = 7200,
+};
+
+// A day of the year in a POSIX TZ rule: `Mm.w.d` (the `week`th weekday
+// `weekday`, 0 = Sunday, of month `month`; week 5 = the last), `Jn`
+// (1 to 365, February 29 never counted), or `n` (0 to 365, counted).
+Day := struct { kind: u8 = 'M', month: u8 = 3, week: u8 = 2, weekday: u8 = 0, number: u16 = 0 };
+
+Zone := struct {
+    name: *mut []u8,
+    transitions: *mut []i64,         // seconds since 1970 UTC, in order
+    after: *mut []u8,                // the local type from each transition on
+    types: *mut []LocalType,
+    names: *mut []u8,                // the abbreviations, each ending in 0
+    rule: ?Rule = null,              // after the last transition
+    footer: *mut []u8,               // the rule's text (its abbreviations point into it)
+};
+
+// UTC itself: offset 0 at every moment.
+Zone.utc := proc() -> Self {
+    return .{
+        .name = mem.empty(u8),
+        .transitions = mem.empty(i64),
+        .after = mem.empty(u8),
+        .types = mem.empty(LocalType),
+        .names = mem.empty(u8),
+        .rule = Rule{ .standard = .{ .seconds = 0, .dst = false, .abbreviation = "UTC"& } },
+        .footer = mem.empty(u8),
+    };
+};
+
+// (A zone never allocates zero bytes: its empty slices are `mem.empty`,
+// with nothing to free.)
+Zone.drop := proc(this: *mut Self, a: Allocator) {
+    if this*.name.len > 0 {
+        a.free(this*.name);
+    }
+    if this*.transitions.len > 0 {
+        a.free(this*.transitions);
+    }
+    if this*.after.len > 0 {
+        a.free(this*.after);
+    }
+    if this*.types.len > 0 {
+        a.free(this*.types);
+    }
+    if this*.names.len > 0 {
+        a.free(this*.names);
+    }
+    if this*.footer.len > 0 {
+        a.free(this*.footer);
+    }
+    this* = Self.utc();
+};
+
+// A copy of `data` (none of zero bytes).
+copy := proc(a: Allocator, data: *[]u8) -> Result(AllocError, *mut []u8) {
+    if data.len == 0 {
+        return mem.empty(u8);
+    }
+    return try a.dupe(data);
+};
+
+// Whether an error says the zone (or a file of it) doesn't exist.
+missing := proc(e: Error) -> bool {
+    return e == .os and e.os == .not_found;
+};
+
+// Where systems keep the time zone database.
+ZONE_DIRS := ["/usr/share/zoneinfo"&, "/usr/lib/zoneinfo"&, "/usr/share/lib/zoneinfo"&, "/etc/zoneinfo"&];
+
+// The zone of the IANA name `name` (`Europe/Berlin`, `America/Sao_Paulo`,
+// `UTC`), from the system's copy of the database. `.os = .not_found` if
+// there is no such zone (or no database: Windows without `TZDIR`).
+Zone.load := proc(s: Stream, a: Allocator, name: *str) -> Result(Error, Self) {
+    if name.len == 0 or name[0]* == '/' or name.contains(".."&) or name.contains("\\"&) {
+        return .{ .os = .not_found };
+    }
+    if os.getenv("TZDIR"&)? => dir: {
+        return load_from(s, a, dir, name);
+    }
+    if windows {
+        return .{ .os = .not_found };
+    }
+    for dir: in ZONE_DIRS {
+        r := load_from(s, a, dir, name);
+        if r.err => e: {
+            if !missing(e) {
+                return e;
+            }
+        } else {
+            return r;
+        }
+    }
+    return .{ .os = .not_found };
+};
+
+load_from := proc(s: Stream, a: Allocator, dir: *str, name: *str) -> Result(Error, Zone) {
+    file := try path.join(a, [dir, name]&);
+    defer a.free(file);
+    data := try fs.read_file(s, a, file);
+    defer a.free(data);
+    z := try Zone.from_tzif(a, data);
+    r := copy(a, name);
+    if r.err => e: {
+        z mut&.drop(a);
+        return .{ .alloc = e };
+    }
+    z.name = r.ok;
+    return z;
+};
+
+// The zone the computer is set to: the `TZ` variable (a name, or a POSIX
+// rule such as `CET-1CEST,M3.5.0,M10.5.0/3`), else /etc/localtime; on
+// Windows, the system's current rule. UTC when nothing says.
+Zone.local := proc(s: Stream, a: Allocator) -> Result(Error, Self) {
+    if os.getenv("TZ"&)? => tz: {
+        name := tz[1..] if tz.len > 0 and tz[0]* == ':' else tz;
+        if name.len > 0 {
+            r := Self.load(s, a, name);
+            if r.err => e: {
+                if !missing(e) {
+                    return e;
+                }
+            } else {
+                return r;
+            }
+            if name.len == tz.len {
+                if Self.from_rule(a, tz).ok => z: {
+                    return z;
+                }
+            }
+        }
+    }
+    if windows {
+        return windows_zone(a);
+    }
+    r := fs.read_file(s, a, "/etc/localtime"&);
+    if r.err => e: {
+        if e == .alloc {
+            return .{ .alloc = e.alloc };
+        }
+        if e.os == .not_found {
+            return Self.utc();
+        }
+        return .{ .os = e.os };
+    }
+    data := r.ok;
+    defer a.free(data);
+    return Self.from_tzif(a, data);
+};
+
+// A zone from a POSIX TZ rule alone (`EST5EDT,M3.2.0,M11.1.0`).
+Zone.from_rule := proc(a: Allocator, text: *str) -> Result(Error, Self) {
+    if parse_rule(text) == null {
+        return .{ .time = .bad_zone_data };
+    }
+    z := Self.utc();
+    z.footer = try copy(a, text);
+    z.rule = parse_rule(z.footer);
+    r := copy(a, text);
+    if r.err => e: {
+        z mut&.drop(a);
+        return .{ .alloc = e };
+    }
+    z.name = r.ok;
+    return z;
+};
+
+// A zone from the bytes of a TZif file.
+Zone.from_tzif := proc(a: Allocator, data: *[]u8) -> Result(Error, Self) {
+    bad: Error = .{ .time = .bad_zone_data };
+    if data.len < 44 or !data[0..4].eq("TZif"&) {
+        return bad;
+    }
+    version := data[4]*;
+    header := counts(data, 0)? orelse return bad;
+    at: usize = 44;
+    wide := false;
+    if version >= '2' {
+        // the 64-bit header and data follow the 32-bit ones
+        at += header&.data_len(4);
+        if at + 44 > data.len or !data[at..at + 4].eq("TZif"&) {
+            return bad;
+        }
+        wide = true;
+    }
+    h := counts(data, at)? orelse return bad;
+    at += 44;
+    size: usize = 8 if wide else 4;
+    if at + h&.data_len(size) > data.len or h.types == 0 or h.types > 256 or h.names == 0 {
+        return bad;
+    }
+    z := Self.utc();
+    z.rule = null;
+    if read_tzif(a, data, wide, at, h, z mut&) == .err {
+        z mut&.drop(a);
+        return bad;
+    }
+    return z;
+};
+
+// The data of a TZif file after its header `h` (at `at`) into `z`.
+read_tzif := proc(a: Allocator, data: *[]u8, wide: bool, start: usize, h: Counts, z: *mut Zone) -> Result(Error) {
+    bad: Error = .{ .time = .bad_zone_data };
+    at := start;
+    size: usize = 8 if wide else 4;
+    if h.times > 0 {
+        z*.transitions = try a.alloc(i64, h.times);
+    }
+    for t: in z*.transitions, i: in 0.. {
+        if wide {
+            t* = i64.bitcast(big(data, at + i * 8, 8));
+        } else {
+            t* = i64.from(i32.bitcast(u32.truncate(big(data, at + i * 4, 4))));
+        }
+    }
+    at += h.times * size;
+    z*.after = try copy(a, data[at..at + h.times]);
+    at += h.times;
+    z*.types = try a.alloc(LocalType, h.types);
+    for t: in z*.types, i: in 0.. {
+        k := at + i * 6;
+        t* = .{ .seconds = i32.bitcast(u32.truncate(big(data, k, 4))), .dst = data[k + 4]* != 0, .name = data[k + 5]* };
+        if usize.from(t*.name) >= h.names {
+            return bad;
+        }
+    }
+    at += h.types * 6;
+    z*.names = try a.dupe(data[at..at + h.names]);
+    at += h.names + h.leaps * (size + 4) + h.std_flags + h.ut_flags;
+    for i: in z*.after {
+        if usize.from(i*) >= h.types {
+            return bad;
+        }
+    }
+    // the footer: "\n" rule "\n"
+    if wide and at < data.len and data[at]* == '\n' {
+        rest := data[at + 1..];
+        if rest.index_of_scalar('\n')? => end: {
+            if end > 0 {
+                z*.footer = try a.dupe(rest[0..end]);
+                z*.rule = parse_rule(z*.footer);
+            }
+        }
+    }
+    return .ok;
+};
+
+Counts := struct { ut_flags: usize, std_flags: usize, leaps: usize, times: usize, types: usize, names: usize };
+
+// The counts of the header at `at` (null if it is cut short).
+counts := proc(data: *[]u8, at: usize) -> ?Counts {
+    if at + 44 > data.len {
+        return null;
+    }
+    n: [6]usize = undefined;
+    for i: in 0..6 {
+        n[i] = usize.truncate(big(data, at + 20 + i * 4, 4));
+    }
+    return Counts{ .ut_flags = n[0], .std_flags = n[1], .leaps = n[2], .times = n[3], .types = n[4], .names = n[5] };
+};
+
+// How many bytes the data block of a header takes, with `size`-byte times.
+Counts.data_len := proc(this: *Self, size: usize) -> usize {
+    return this*.times * (size + 1) + this*.types * 6 + this*.names + this*.leaps * (size + 4) + this*.std_flags + this*.ut_flags;
+};
+
+// A big-endian number of `n` bytes at `at`.
+big := proc(data: *[]u8, at: usize, n: usize) -> u64 {
+    v: u64 = 0;
+    for b: in data[at..at + n] {
+        v = (v << 8) | u64.from(b*);
+    }
+    return v;
+};
+
+// The zone's offset at `unix` seconds since 1970 UTC.
+Zone.offset_at := proc(this: *Self, unix: i64) -> Offset {
+    ts := this*.transitions;
+    if ts.len == 0 or unix >= ts[ts.len - 1]* {
+        if this*.rule? => r: {
+            return rule_offset(r&, unix);
+        }
+        if this*.types.len == 0 {
+            return .{ .seconds = 0, .dst = false, .abbreviation = "UTC"& };
+        }
+        if ts.len == 0 {
+            return this.offset_of(0);
+        }
+        return this.offset_of(this*.after[ts.len - 1]*);
+    }
+    if unix < ts[0]* {
+        return this.offset_of(0);    // before the first transition: the first type (RFC 8536)
+    }
+    lo: usize = 0;                   // the last transition at or before `unix`
+    hi := ts.len;
+    while hi - lo > 1 {
+        mid := (lo + hi) / 2;
+        if ts[mid]* <= unix {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return this.offset_of(this*.after[lo]*);
+};
+
+Zone.offset_of := proc(this: *Self, index: u8) -> Offset {
+    t := this*.types[usize.from(index)]*;
+    start := usize.from(t.name);
+    end := start;
+    while end < this*.names.len and this*.names[end]* != 0 {
+        end += 1;
+    }
+    return .{ .seconds = t.seconds, .dst = t.dst, .abbreviation = this*.names[start..end] };
+};
+
+// Seconds, rounded down, of nanoseconds.
+seconds_of := proc(ns: i64) -> i64 {
+    s := ns / 1_000_000_000;
+    return s - 1 if ns % 1_000_000_000 < 0 else s;
+};
+
+// The moment `ns` nanoseconds after 1970-01-01 UTC, in this zone.
+Zone.date_time := proc(this: *Self, ns: i64) -> DateTime {
+    return DateTime.from_unix(ns, this.offset_at(seconds_of(ns)).seconds);
+};
+
+// `local` (its date and time of day; its offset is ignored) in this zone,
+// with the offset it has there. A time that happens twice (the hour
+// repeated when summer time ends) is the first; one that never happens
+// (the hour skipped when it starts) is read with the offset before the
+// change, so it lands after it: 02:30 on the day Berlin skips to 03:00 is
+// 03:30.
+Zone.at := proc(this: *Self, local: DateTime) -> DateTime {
+    t := local;
+    t.offset = 0;
+    wall := t&.unix_seconds();
+    before := this.offset_at(wall - 86_400).seconds;
+    after := this.offset_at(wall + 86_400).seconds;
+    found := false;
+    best: i32 = 0;
+    for o: in [before, after] {
+        if this.offset_at(wall - i64.from(o)).seconds == o and (!found or o > best) {
+            found = true;            // (the earlier moment has the larger offset)
+            best = o;
+        }
+    }
+    t.offset = best if found else before;
+    if !found {
+        // skipped: the same instant, written with the offset it has
+        moment := wall - i64.from(before);
+        r := DateTime.from_unix_seconds(moment, this.offset_at(moment).seconds);
+        r.nanosecond = t.nanosecond;
+        return r;
+    }
+    return t;
+};
+
+// ------------------------------------------------------------ POSIX TZ rules
+
+// The offset a rule gives at `unix` seconds.
+rule_offset := proc(r: *Rule, unix: i64) -> Offset {
+    summer := r*.summer? orelse return r*.standard;
+    year := DateTime.from_unix(unix * 1_000_000_000, r*.standard.seconds).date.year;
+    starts := day_of(r*.start, year) * 86_400 + i64.from(r*.start_at) - i64.from(r*.standard.seconds);
+    ends := day_of(r*.end, year) * 86_400 + i64.from(r*.end_at) - i64.from(summer.seconds);
+    in_summer := false;
+    if starts < ends {
+        in_summer = starts <= unix and unix < ends;
+    } else {
+        in_summer = !(ends <= unix and unix < starts);
+    }
+    return summer if in_summer else r*.standard;
+};
+
+// The rule's day in `year`, in days since 1970-01-01.
+day_of := proc(d: Day, year: i32) -> i64 {
+    jan1 := Date{ .year = year, .month = 1, .day = 1 }&.days();
+    if d.kind == 'J' { // 1 to 365, February 29 skipped
+        n := i64.from(d.number);
+        return jan1 + n - 1 + (1 if time.is_leap_year(year) and n >= 60 else 0);
+    }
+    if d.kind == 'n' { // 0 to 365
+        return jan1 + i64.from(d.number);
+    }
+    first := Date{ .year = year, .month = d.month, .day = 1 }&.days();
+    wd := (first + 4) % 7;           // 1970-01-01 was a Thursday; 0 = Sunday
+    if wd < 0 {
+        wd += 7;
+    }
+    day := first + (i64.from(d.weekday) - wd + 7) % 7 + 7 * (i64.from(d.week) - 1);
+    last := first + i64.from(time.days_in_month(year, d.month)) - 1;
+    while day > last {
+        day -= 7;
+    }
+    return day;
+};
+
+// Reads a POSIX TZ rule: std offset [dst [offset] [,start[/time],end[/time]]].
+parse_rule := proc(text: *[]u8) -> ?Rule {
+    p: RuleReader = .{ .text = text };
+    std_name := p mut&.name()? orelse return null;
+    std_west := p mut&.offset()? orelse return null;
+    r: Rule = .{ .standard = .{ .seconds = -std_west, .dst = false, .abbreviation = std_name } };
+    if p.i == text.len {
+        return r;
+    }
+    dst_name := p mut&.name()? orelse return null;
+    dst_west := std_west - 3600;
+    if p.i < text.len and p&.peek() != ',' {
+        dst_west = p mut&.offset()? orelse return null;
+    }
+    r.summer = Offset{ .seconds = -dst_west, .dst = true, .abbreviation = dst_name };
+    if p.i == text.len {
+        // no dates: the US rules, which POSIX leaves to the system
+        r.start = .{ .kind = 'M', .month = 3, .week = 2, .weekday = 0 };
+        r.end = .{ .kind = 'M', .month = 11, .week = 1, .weekday = 0 };
+        return r;
+    }
+    if !p mut&.skip(',') {
+        return null;
+    }
+    r.start = p mut&.day()? orelse return null;
+    if p mut&.skip('/') {
+        r.start_at = p mut&.offset()? orelse return null;
+    }
+    if !p mut&.skip(',') {
+        return null;
+    }
+    r.end = p mut&.day()? orelse return null;
+    if p mut&.skip('/') {
+        r.end_at = p mut&.offset()? orelse return null;
+    }
+    if p.i != text.len {
+        return null;
+    }
+    return r;
+};
+
+RuleReader := struct { text: *[]u8, i: usize = 0 };
+
+RuleReader.peek := proc(this: *Self) -> u8 {
+    return this*.text[this*.i]* if this*.i < this*.text.len else 0;
+};
+
+RuleReader.skip := proc(this: *mut Self, b: u8) -> bool {
+    if this.peek() == b {
+        this*.i += 1;
+        return true;
+    }
+    return false;
+};
+
+// An abbreviation: three or more letters, or `<...>` (`<+0530>`).
+RuleReader.name := proc(this: *mut Self) -> ?*[]u8 {
+    start := this*.i;
+    if this.skip('<') {
+        while this*.i < this*.text.len and this.peek() != '>' {
+            this*.i += 1;
+        }
+        if !this.skip('>') {
+            return null;
+        }
+        return this*.text[start + 1..this*.i - 1];
+    }
+    while (this.peek() | 0x20) >= 'a' and (this.peek() | 0x20) <= 'z' {
+        this*.i += 1;
+    }
+    if this*.i - start < 3 {
+        return null;
+    }
+    return this*.text[start..this*.i];
+};
+
+// [+-]hh[:mm[:ss]] in seconds (west of UTC is positive, as POSIX writes
+// offsets; a change's time of day reads the same way, -167 to 167 hours).
+RuleReader.offset := proc(this: *mut Self) -> ?i32 {
+    negative := this.peek() == '-';
+    if negative or this.peek() == '+' {
+        this*.i += 1;
+    }
+    total: i32 = 0;
+    for part: in 0..3 {
+        if part > 0 and !this.skip(':') {
+            break;
+        }
+        n := this.number()? orelse return null;
+        total += n * (3600 if part == 0 else 60 if part == 1 else 1);
+    }
+    return -total if negative else total;
+};
+
+RuleReader.number := proc(this: *mut Self) -> ?i32 {
+    start := this*.i;
+    n: i32 = 0;
+    while this.peek() >= '0' and this.peek() <= '9' and this*.i - start < 3 {
+        n = n * 10 + i32.from(this.peek() - '0');
+        this*.i += 1;
+    }
+    if this*.i == start {
+        return null;
+    }
+    return n;
+};
+
+RuleReader.day := proc(this: *mut Self) -> ?Day {
+    if this.skip('M') {
+        month := this.number()? orelse return null;
+        if !this.skip('.') {
+            return null;
+        }
+        week := this.number()? orelse return null;
+        if !this.skip('.') {
+            return null;
+        }
+        weekday := this.number()? orelse return null;
+        if month < 1 or month > 12 or week < 1 or week > 5 or weekday > 6 {
+            return null;
+        }
+        return Day{ .kind = 'M', .month = u8.truncate(month), .week = u8.truncate(week), .weekday = u8.truncate(weekday) };
+    }
+    kind: u8 = 'J' if this.skip('J') else 'n';
+    n := this.number()? orelse return null;
+    if n > 365 or kind == 'J' and n < 1 {
+        return null;
+    }
+    return Day{ .kind = kind, .number = u16.truncate(n) };
+};
+
+// ------------------------------------------------------------ Windows
+
+// Windows: the zone the system is set to, as a rule (its bias and the
+// days its summer time starts and ends).
+windows_zone := proc(a: Allocator) -> Result(Error, Zone) {
+    if !windows {
+        return Zone.utc();
+    } else {
+        info: TimeZoneInformation = undefined;
+        if GetTimeZoneInformation(info mut&) == 0xffff_ffff {
+            return Zone.utc();
+        }
+        z := Zone.utc();
+        z.footer = try a.alloc(u8, 12);
+        standard := -(info.bias + info.standard_bias);
+        r: Rule = .{ .standard = .{ .seconds = standard * 60, .dst = false, .abbreviation = numeric(z.footer[0..6], standard) } };
+        if info.daylight_date.month != 0 {
+            summer := -(info.bias + info.daylight_bias);
+            r.summer = Offset{ .seconds = summer * 60, .dst = true, .abbreviation = numeric(z.footer[6..12], summer) };
+            r.start = from_system_time(info.daylight_date);
+            r.start_at = clock_of(info.daylight_date);
+            r.end = from_system_time(info.standard_date);
+            r.end_at = clock_of(info.standard_date);
+        }
+        z.rule = r;
+        return z;
+    }
+};
+
+// `+01`, `-0330`: an abbreviation for `minutes` east of UTC.
+numeric := proc(buffer: *mut []u8, minutes: i32) -> *[]u8 {
+    m := minutes if minutes >= 0 else -minutes;
+    buffer[0]* = '+' if minutes >= 0 else '-';
+    buffer[1]* = u8.truncate(m / 600) + '0';
+    buffer[2]* = u8.truncate(m / 60 % 10) + '0';
+    if m % 60 == 0 {
+        return buffer[0..3];
+    }
+    buffer[3]* = u8.truncate(m % 60 / 10) + '0';
+    buffer[4]* = u8.truncate(m % 10) + '0';
+    return buffer[0..5];
+};
+
+from_system_time := proc(t: SystemTime) -> Day {
+    return .{ .kind = 'M', .month = u8.truncate(t.month), .week = u8.truncate(t.day), .weekday = u8.truncate(t.day_of_week) };
+};
+
+clock_of := proc(t: SystemTime) -> i32 {
+    return i32.from(t.hour) * 3600 + i32.from(t.minute) * 60 + i32.from(t.second);
+};
+
+SystemTime := struct.ordered {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+};
+
+TimeZoneInformation := struct.ordered {
+    bias: i32,
+    standard_name: [32]u16,
+    standard_date: SystemTime,
+    standard_bias: i32,
+    daylight_name: [32]u16,
+    daylight_date: SystemTime,
+    daylight_bias: i32,
+};
+
+extern "kernel32" GetTimeZoneInformation: proc.callconv(.winapi)(info: *mut TimeZoneInformation) -> u32;

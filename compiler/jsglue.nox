@@ -1,0 +1,786 @@
+// `nox build --target wasm32-freestanding app.nox --js app.js`: the
+// JavaScript module that loads the program with its imports and exports
+// in JavaScript's own values, written from the declarations
+// (lib/std/js.nox has the Nox side).
+//
+//   extern "dom" query: proc(selector: *str) -> ?js.Object;
+//   extern "net" fetch_text: proc.suspending(url: *str) -> js.Object;
+//   extern frame := proc(dt: f64) -> bool { ... };
+//
+// gives app.js, whose `load(source, impls)` takes the page's functions
+// by module (`{ dom: { query(selector) { return document.querySelector(selector); } } }`)
+// and returns nox.js's program with `exports` and `suspending` that take
+// and give JavaScript values. What crosses, by type:
+//
+//   integers up to 32 bits, floats   numbers (u32: >>> 0; 64 bits: BigInt)
+//   bool                             true or false
+//   pointers, usize                  numbers (addresses in the memory)
+//   js.Object, ?js.Object            the value itself (null for null): the
+//                                    glue keeps it in nox.js's table
+//   *str (= *[]u8)                   a string (decoded from UTF-8)
+//   js.Bytes                         a Uint8Array over the bytes (no copy)
+//   *[]T, *mut []T of numbers        a typed array over the items (no copy)
+//   *[]T of other items              an array of their values (to JavaScript)
+//   structs, optionals of these      objects with the fields, or null; a
+//                                    field that is a null optional is left
+//                                    out of the object (to JavaScript)
+//   unions                           the variant's payload, or its name as a
+//                                    string when it has none (back from
+//                                    JavaScript: unions without payloads)
+//
+// An import returns numbers, bool, js.Object, ?js.Object, or a struct or
+// optional of those; an export takes and returns numbers, bool and
+// js.Object (a JS value given to an export is a new handle the program
+// drops). `proc.suspending` imports return a promise: the glue wraps them
+// in JSPI's `WebAssembly.Suspending`, so they are called from an export
+// run through `program.suspending`.
+//
+// The values cross as clang's wasm32 C ABI passes them: a struct holding
+// one scalar as that scalar, any other struct, union or optional through
+// a pointer to it, and such a result through a pointer given first.
+std := import("std.nox");
+using std.prelude;
+cgen := import("cgen.nox");
+types := import("types.nox");
+decls := import("decls.nox");
+modules := import("modules.nox");
+A := import("ast.nox");
+
+Gen := cgen.Gen;
+Type := types.Type;
+GenError := cgen.GenError;
+Pos := A.Pos;
+
+export { write_glue }
+
+Glue := struct {
+    g: *mut Gen,
+    a: Allocator,
+    object: ?Type = null,        // std.js.Object
+    bytes: ?Type = null,         // std.js.Bytes
+    temps: usize = 0,
+};
+
+Import := struct { module: *str, name: *str, t: Type, te: A.Node, pos: Pos };
+
+// The module, from `nox.js` (`runtime`: how app.js imports it).
+write_glue := proc(g: *mut Gen, program_name: *str, runtime: *str) -> Result(GenError, *[]u8) {
+    a := g*.a;
+    gl := Glue{ .g = g, .a = a };
+    try gl mut&.find_std_types();
+    // the imports used, by module and name
+    found: List(Import) = .{ };
+    with it := g*.extern_names&.iterator() while it mut&.next()? => e: {
+        sym := e.key*;
+        d := sym*.kind.lazy orelse continue;
+        lib := d*.@"extern"? orelse continue;
+        if lib.eq("nox"&) {
+            continue;            // nox.js's own
+        }
+        te := d*.type_expr? orelse continue;
+        t := try g*.d.eval_type(te, sym*.scope);
+        if !(t*.kind.@"proc" => _) {
+            continue;
+        }
+        try found mut&.append(a, .{ .module = lib, .name = sym*.name, .t = t, .te = te, .pos = sym*.pos });
+    }
+    std.sort.sort_by(found.elems, proc(x: Import, y: Import) -> bool {
+        if !x.module.eq(y.module) {
+            return x.module.order(y.module) == .less;
+        }
+        return x.name.order(y.name) == .less;
+    });
+    out: List(u8) = .{ };
+    w := out mut&;
+    try w.extend(a, try f"// {program_name}'s glue, written by `nox build --js` from its `extern` declarations:\n// `load(source, impls, options)` as nox.js's, with `impls` the page's\n// functions by module, and `exports`/`suspending` in JavaScript's values.\n".allocate(a));
+    try w.extend(a, try f"import \{ load as loadProgram, Objects, suspending as suspend \} from \"{runtime}\";\n\n".allocate(a));
+    try w.extend(a, "export async function load(source, impls = {}, options = {}) {\n"&);
+    try w.extend(a, "    const objects = options.objects ?? new Objects();\n"&);
+    try w.extend(a, "    let memory = null;\n"&);
+    try w.extend(a, "    const view = () => new DataView(memory.buffer);\n"&);
+    try w.extend(a, "    const decoder = new TextDecoder();\n"&);
+    try w.extend(a, "    const text = (at, length) => decoder.decode(new Uint8Array(memory.buffer, at, length));\n"&);
+    try w.extend(a, "    const put = (value, what) => {\n        if (value === null || value === undefined) throw new TypeError(`${what} gave ${value} where a js.Object is needed`);\n        return objects.put(value);\n    };\n"&);
+    try w.extend(a, "    const missing = [];\n"&);
+    try w.extend(a, "    const given = (module, name) => {\n        const f = impls[module]?.[name];\n        if (typeof f !== \"function\") missing.push(`${module}.${name}`);\n        return f;\n    };\n"&);
+    // each module's functions
+    names: List(*str) = .{ };
+    for im: in found.elems {
+        f := try gl mut&.fresh("given_"&);
+        try names mut&.append(a, f);
+        try w.extend(a, try f"    const {f} = given({js_string(a, im*.module)}, {js_string(a, im*.name)});\n".allocate(a));
+    }
+    try w.extend(a, "    const imports = { ...impls };\n"&);
+    last := ""&;
+    for im: in found.elems, k: usize in 0.. {
+        if !im*.module.eq(last) {
+            if last.len > 0 {
+                try w.extend(a, "    };\n"&);
+            }
+            try w.extend(a, try f"    imports[{js_string(a, im*.module)}] = \{ ...impls[{js_string(a, im*.module)}],\n".allocate(a));
+            last = im*.module;
+        }
+        try gl mut&.import_fn(w, im, names.elems[k]*);
+    }
+    if last.len > 0 {
+        try w.extend(a, "    };\n"&);
+    }
+    try w.extend(a, "    if (missing.length > 0) throw new Error(`no ${missing.join(\", \")} in the functions given to load()`);\n"&);
+    try w.extend(a, "    const program = await loadProgram(source, imports, { ...options, objects });\n"&);
+    try w.extend(a, "    memory = program.memory;\n"&);
+    // exports
+    try w.extend(a, "    const exports = { ...program.exports };\n    const suspending = { ...program.suspending };\n"&);
+    for ex: in g*.exports.elems {
+        if decls.scope_module(ex*.def*.scope)? => m: and modules.in_lib(m*.path) != null {
+            continue;            // std's own (`nox_std_panic`)
+        }
+        try gl mut&.export_fn(w, ex*.name, ex*.def);
+    }
+    try w.extend(a, "    return { ...program, exports, suspending, objects };\n}\n"&);
+    return out.elems;
+};
+
+Glue.find_std_types := proc(this: *mut Self) -> Result(GenError) {
+    for m: in this*.g*.d*.program*.modules.elems {
+        lib := modules.in_lib(m**.path)? orelse continue;
+        if !lib.eq("std/js.nox"&) {
+            continue;
+        }
+        for name: in ["Object"&, "Bytes"&] {
+            sym := m**.scope*.syms&.get(name)? orelse continue;
+            v := this*.g*.d.resolve(sym).ok orelse continue;
+            t := v.type_value orelse continue;
+            if name.eq("Object"&) {
+                this*.object = t;
+            } else {
+                this*.bytes = t;
+            }
+        }
+    }
+    return .ok;
+};
+
+js_string := proc(a: Allocator, s: *str) -> *str {
+    return (f"\"{s}\"".allocate(a)).ok orelse "\"\""&;
+};
+
+// The parameter names of a `proc(...)` type written in a declaration.
+param_name := proc(a: Allocator, te: A.Node, k: usize) -> Result(AllocError, *str) {
+    if te.kind.proc_lit => lit: and k < lit*.params.len {
+        if lit*.params[k]*.name? => n: and !n.eq("_"&) {
+            if !is_js_reserved(n) {
+                return n;
+            }
+            return try f"{n}_".allocate(a);
+        }
+    }
+    return try f"a{k}".allocate(a);
+};
+
+is_js_reserved := proc(n: *str) -> bool {
+    for r: in ["this"&, "new"&, "delete"&, "function"&, "var"&, "let"&, "const"&, "class"&, "default"&, "typeof"&, "void"&, "with"&, "yield"&, "await"&, "in"&, "instanceof"&, "arguments"&, "eval"&, "case"&, "catch"&, "debugger"&, "do"&, "export"&, "extends"&, "finally"&, "import"&, "super"&, "throw"&, "try"&, "enum"&, "implements"&, "interface"&, "package"&, "private"&, "protected"&, "public"&, "static"&, "view"&, "text"&, "put"&, "objects"&, "memory"&] {
+        if n.eq(r) {
+            return true;
+        }
+    }
+    return false;
+};
+
+Glue.fresh := proc(this: *mut Self, base: *str) -> Result(AllocError, *str) {
+    this*.temps += 1;
+    return try f"{base}{this*.temps}".allocate(this*.a);
+};
+
+// `imports.m.name`: JavaScript's values from the WebAssembly ones, the
+// page's function, its result back.
+Glue.import_fn := proc(this: *mut Self, w: *mut List(u8), im: *Import, f: *str) -> Result(GenError) {
+    a := this*.a;
+    p := im*.t*.kind.@"proc" orelse return .ok;
+    what := try f"{im*.module}.{im*.name}".allocate(a);
+    wasm: List(*str) = .{ };      // the WebAssembly parameters
+    args: List(*str) = .{ };      // the page's function's arguments
+    void := p.ret == this*.g*.ty*.void_type;
+    indirect_ret := !void and !(try this.direct(p.ret));
+    if indirect_ret {
+        if !(try this.writable(p.ret)) {
+            return this.cant(im*.pos, what, p.ret, "returned to Nox"&);
+        }
+        try wasm mut&.append(a, "ret_"&);
+    }
+    for pt: in p.params, k: usize in 0.. {
+        name := try param_name(a, im*.te, k);
+        try wasm mut&.append(a, name);
+        if !(try this.readable(pt*)) {
+            return this.cant(im*.pos, what, pt*, "given to JavaScript"&);
+        }
+        if try this.direct(pt*) {
+            try args mut&.append(a, try this.from_wasm(name, pt*));
+        } else {
+            try args mut&.append(a, try this.read(name, pt*));
+        }
+    }
+    if !void and !indirect_ret and !(try this.returnable(p.ret)) {
+        return this.cant(im*.pos, what, p.ret, "returned to Nox"&);
+    }
+    suspending := false;
+    if p.callconv? => cc: {
+        suspending = cc.eq("suspending"&);
+    }
+    try w.extend(a, try f"        // {what}\n".allocate(a));
+    call := try f"{f}({join(a, args.elems)})".allocate(a);
+    params := join(a, wasm.elems);
+    result := ""&;
+    if void {
+        result = try f"{call};".allocate(a);
+    } else if indirect_ret {
+        result = try f"{try this.write("ret_"&, p.ret, try f"(await {call})".allocate(a) if suspending else call, what)}".allocate(a);
+    } else {
+        value := try f"(await {call})".allocate(a) if suspending else call;
+        result = try f"return {try this.to_wasm(value, p.ret, what)};".allocate(a);
+    }
+    if suspending {
+        try w.extend(a, try f"        {im*.name}: suspend(async ({params}) => \{ {result} \}),\n".allocate(a));
+    } else {
+        try w.extend(a, try f"        {im*.name}({params}) \{ {result} \},\n".allocate(a));
+    }
+    return .ok;
+};
+
+join := proc(a: Allocator, items: *[]*str) -> *str {
+    out: List(u8) = .{ };
+    for s: in items, k: usize in 0.. {
+        if k > 0 {
+            _ = out mut&.extend(a, ", "&);
+        }
+        _ = out mut&.extend(a, s*);
+    }
+    return out.elems;
+};
+
+// `exports.name`: JavaScript's values in, the result out (beside the
+// plain one, as nox.js gives it, in `exports` and `suspending`).
+Glue.export_fn := proc(this: *mut Self, w: *mut List(u8), name: *str, def: *mut decls.ProcDef) -> Result(GenError) {
+    a := this*.a;
+    t := try this*.g*.d.proc_type(def, def*.pos);
+    p := t*.kind.@"proc" orelse return .ok;
+    what := try f"export {name}".allocate(a);
+    params: List(*str) = .{ };
+    args: List(*str) = .{ };
+    for pt: in p.params, k: usize in 0.. {
+        pn: *str = try f"a{k}".allocate(a);
+        if k < def*.lit*.params.len and def*.lit*.params[k]*.name? => n: and !n.eq("_"&) and !is_js_reserved(n) {
+            pn = n;
+        }
+        try params mut&.append(a, pn);
+        if !(try this.direct(pt*)) or !(try this.returnable(pt*)) {
+            return this.cant(def*.pos, what, pt*, "given by JavaScript"&);
+        }
+        try args mut&.append(a, try this.to_wasm(pn, pt*, what));
+    }
+    void := p.ret == this*.g*.ty*.void_type;
+    if !void and (!(try this.direct(p.ret)) or !(try this.returnable(p.ret))) {
+        return this.cant(def*.pos, what, p.ret, "returned to JavaScript"&);
+    }
+    ps := join(a, params.elems);
+    call_args := join(a, args.elems);
+    for table: in ["exports"&, "suspending"&] {
+        raw := try f"program.{table}.{name}({call_args})".allocate(a);
+        if void {
+            try w.extend(a, try f"    {table}.{name} = ({ps}) => {raw};\n".allocate(a));
+        } else if table.eq("exports"&) {
+            try w.extend(a, try f"    {table}.{name} = ({ps}) => {try this.from_wasm(raw, p.ret)};\n".allocate(a));
+        } else {
+            try w.extend(a, try f"    {table}.{name} = async ({ps}) => {try this.from_wasm(try f"(await {raw})".allocate(a), p.ret)};\n".allocate(a));
+        }
+    }
+    return .ok;
+};
+
+Glue.cant := proc(this: *mut Self, pos: Pos, what: *str, t: Type, how: *str) -> GenError {
+    text := (f"{what}: a '{t.name()}' can't be {how} by `nox build --js` (numbers, bool, js.Object, *str, js.Bytes, slices of numbers, and structs or optionals of those)".allocate(this*.a)).ok orelse "a type `nox build --js` can't pass"&;
+    return decls.fail(.{ .text = text }, pos);
+};
+
+// ------------------------------------------------------------ the types
+
+Glue.is_object := proc(this: *Self, t: Type) -> bool {
+    if this*.object? => o: {
+        return o == t;
+    }
+    return false;
+};
+
+Glue.is_bytes := proc(this: *Self, t: Type) -> bool {
+    if this*.bytes? => b: {
+        return b == t;
+    }
+    return false;
+};
+
+// A scalar, as one WebAssembly value.
+Glue.scalar := proc(this: *mut Self, t: Type) -> bool {
+    switch t*.kind {
+        .int => i: do { return i.bits <= 64 }
+        .float => f: do { return f.bits == 32 or f.bits == 64 }
+        .bool do { return true }
+        .many_ptr do { return true }
+        .ended do { return true }
+        .niched => n: do { return this.scalar(n.inner) }
+        .ptr => p: do { return !(p.elem*.kind.unsized => _) }
+        .opt => e: do { return (this*.g*.ty.is_ptr_like(e)).ok orelse false and this.scalar(e) }
+        else { return false }
+    }
+};
+
+// Passed as itself (not through a pointer): a scalar, or a struct of one
+// field that is.
+Glue.direct := proc(this: *mut Self, t: Type) -> Result(GenError, bool) {
+    if this.scalar(t) {
+        return true;
+    }
+    if t*.kind.@"struct" => s: {
+        try this*.g*.d.complete(t);
+        live: List(Type) = .{ };
+        for f: in s*.fields {
+            if f*.type_of != this*.g*.ty*.void_type {
+                try live mut&.append(this*.a, f*.type_of);
+            }
+        }
+        if live.elems.len == 1 and !s*.packed {
+            return this.direct(live.elems[0]*);
+        }
+    }
+    if t*.kind.@"union" => u: {
+        // (an enumeration: a struct of its tag, in C)
+        return this.names_only(u) and (try this.union_repr(t)).tagged => _;
+    }
+    return false;
+};
+
+// The one scalar inside a direct struct.
+Glue.inner_scalar := proc(this: *mut Self, t: Type) -> Type {
+    if t*.kind.@"struct" => s: {
+        for f: in s*.fields {
+            if f*.type_of != this*.g*.ty*.void_type {
+                return this.inner_scalar(f*.type_of);
+            }
+        }
+    }
+    return t;
+};
+
+// Whether JavaScript can be given a value of `t`.
+Glue.readable := proc(this: *mut Self, t: Type) -> Result(GenError, bool) {
+    if this.is_object(t) or this.is_bytes(t) or this.scalar(t) {
+        return true;
+    }
+    switch t*.kind {
+        .ptr => p: do {
+            if p.elem*.kind.unsized => elem: {
+                return elem*.kind.int => _ or elem*.kind.float => _ or try this.readable(elem);
+            }
+            return false;
+        }
+        .opt => e: do { return this.readable(e) }
+        .@"struct" => s: do {
+            if s*.packed {
+                return false;
+            }
+            for f: in s*.fields {
+                if f*.type_of != this*.g*.ty*.void_type and !(try this.readable(f*.type_of)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        .@"union" => u: do {
+            if u*.raw or u*.open {
+                return false;
+            }
+            for v: in u*.variants {
+                if this*.g*.ty.payload(v*)? => pt: {
+                    if !(try this.readable(pt)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        else { return false }
+    }
+};
+
+// Whether JavaScript can write a value of `t` into the memory.
+Glue.writable := proc(this: *mut Self, t: Type) -> Result(GenError, bool) {
+    if this.is_object(t) or this.scalar(t) {
+        return true;
+    }
+    switch t*.kind {
+        .opt => e: do { return this.writable(e) }
+        .@"union" => u: do { return this.names_only(u) }
+        .@"struct" => s: do {
+            if s*.packed or this.is_bytes(t) {
+                return false;
+            }
+            for f: in s*.fields {
+                if f*.type_of != this*.g*.ty*.void_type and !(try this.writable(f*.type_of)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        else { return false }
+    }
+};
+
+// Whether a direct value can come back from JavaScript as a WebAssembly one.
+Glue.returnable := proc(this: *mut Self, t: Type) -> Result(GenError, bool) {
+    return this.is_object(t) or this.scalar(t) or ((t*.kind.@"struct" => _ or t*.kind.@"union" => _) and try this.direct(t));
+};
+
+// The JavaScript value of a WebAssembly value `v` of a direct type.
+Glue.from_wasm := proc(this: *mut Self, v: *str, t: Type) -> Result(GenError, *str) {
+    a := this*.a;
+    if this.is_object(t) {
+        return try f"objects.get({v})".allocate(a);
+    }
+    if t*.kind.@"union" => u: {
+        names: List(u8) = .{ };
+        for variant: in u*.variants {
+            try names mut&.extend(a, try f"{variant*.tag}: {js_string(a, variant*.name)}, ".allocate(a));
+        }
+        return try f"(\{ {names.elems}\})[{v}]".allocate(a);
+    }
+    s := this.inner_scalar(t);
+    switch s*.kind {
+        .bool do { return try f"({v} !== 0)".allocate(a) }
+        .int => i: do {
+            if i.bits == 64 or storage(i.bits) == 64 {
+                if !i.signed {
+                    return try f"BigInt.asUintN(64, {v})".allocate(a);
+                }
+                return v;
+            }
+            if !i.signed and storage(i.bits) == 32 {
+                return try f"({v} >>> 0)".allocate(a);
+            }
+            return v;
+        }
+        .niched => n: do { return this.from_wasm(v, n.inner) }
+        .float do { return v }
+        else { return try f"({v} >>> 0)".allocate(a) }       // an address
+    }
+};
+
+storage := proc(bits: u16) -> u16 {
+    s: u16 = 8;
+    while s < bits {
+        s *= 2;
+    }
+    return s;
+};
+
+// The WebAssembly value of JavaScript's `v` for a direct type.
+Glue.to_wasm := proc(this: *mut Self, v: *str, t: Type, what: *str) -> Result(GenError, *str) {
+    a := this*.a;
+    if this.is_object(t) {
+        return try f"put({v}, \"{what}\")".allocate(a);
+    }
+    if t*.kind.@"union" => u: {
+        tags: List(u8) = .{ };
+        for variant: in u*.variants {
+            try tags mut&.extend(a, try f"{js_string(a, variant*.name)}: {variant*.tag}, ".allocate(a));
+        }
+        x := try this.fresh("x"&);
+        return try f"((x) => \{ const {x} = (\{ {tags.elems}\})[x]; if ({x} === undefined) throw new TypeError(\"{what}: no variant \" + x); return {x}; \})({v})".allocate(a);
+    }
+    s := this.inner_scalar(t);
+    switch s*.kind {
+        .bool do { return try f"({v} ? 1 : 0)".allocate(a) }
+        .int => i: do {
+            if storage(i.bits) == 64 {
+                return try f"BigInt({v})".allocate(a);
+            }
+            return v;
+        }
+        .niched => n: do { return this.to_wasm(v, n.inner, what) }
+        else { return v }
+    }
+};
+
+// The JavaScript value of the `t` at address `at` (a JavaScript expression).
+Glue.read := proc(this: *mut Self, at: *str, t: Type) -> Result(GenError, *str) {
+    a := this*.a;
+    if this.is_object(t) {
+        return try f"objects.get(view().getUint32({at}, true))".allocate(a);
+    }
+    if this.is_bytes(t) {
+        return try f"((p) => new Uint8Array(memory.buffer, view().getUint32(p, true), view().getUint32(p + 4, true)))({at})".allocate(a);
+    }
+    switch t*.kind {
+        .bool do { return try f"(view().getUint8({at}) !== 0)".allocate(a) }
+        .int => i: do {
+            st := storage(i.bits);
+            name := "Int"& if i.signed else "Uint"&;
+            if st == 64 {
+                return try f"view().getBig{name}64({at}, true)".allocate(a);
+            }
+            return try f"view().get{name}{st}({at}, true)".allocate(a);
+        }
+        .float => f: do { return try f"view().getFloat{f.bits}({at}, true)".allocate(a) }
+        .niched => n: do { return this.read(at, n.inner) }
+        .ptr => p: do {
+            if p.elem*.kind.unsized => elem: {
+                pair := "view().getUint32(p, true), view().getUint32(p + 4, true)"&;
+                if elem == this*.g*.ty*.u8_type {
+                    return try f"((p) => text({pair}))({at})".allocate(a);
+                }
+                if elem*.kind.int => _ or elem*.kind.float => _ {
+                    return try f"((p) => new {typed_array(elem)}(memory.buffer, {pair}))({at})".allocate(a);
+                }
+                // any other items: an array of their values
+                size := (try this*.g.layout(elem)).size;
+                q := try this.fresh("q"&);
+                i := try this.fresh("i"&);
+                o := try this.fresh("o"&);
+                item := try this.read(try f"{q} + {i} * {size}".allocate(a), elem);
+                return try f"((p) => \{ const {q} = view().getUint32(p, true), {o} = new Array(view().getUint32(p + 4, true)); for (let {i} = 0; {i} < {o}.length; {i}++) {o}[{i}] = {item}; return {o}; \})({at})".allocate(a);
+            }
+            return try f"view().getUint32({at}, true)".allocate(a);
+        }
+        .many_ptr, .ended do { return try f"view().getUint32({at}, true)".allocate(a) }
+        .opt => e: do {
+            switch try this.opt_repr(t) {
+                .ptr do { return try f"view().getUint32({at}, true)".allocate(a) }
+                .plain do {
+                    l := try this*.g.layout(e);
+                    return try f"((p) => view().getUint8(p + {l.size}) !== 0 ? {try this.read("p"&, e)} : null)({at})".allocate(a);
+                }
+                .niche => n: do {
+                    return try f"((p) => {try this.niche_read("p"&, n)} === {n.start} ? null : {try this.read("p"&, e)})({at})".allocate(a);
+                }
+            }
+        }
+        .@"struct" => s: do {
+            // an optional field that is null is left out (`depthStencil`
+            // absent, not null: JavaScript APIs tell them apart)
+            out: List(u8) = .{ };
+            o := try this.fresh("o"&);
+            try out mut&.extend(a, try f"((p) => \{ const {o} = \{\}; ".allocate(a));
+            for f: in s*.fields, k: usize in 0.. {
+                if f*.type_of == this*.g*.ty*.void_type {
+                    continue;
+                }
+                off := try this.field_offset(s, k);
+                value := try this.read(try f"p + {off}".allocate(a), f*.type_of);
+                if f*.type_of*.kind.opt => _ {
+                    v := try this.fresh("v"&);
+                    try out mut&.extend(a, try f"\{ const {v} = {value}; if ({v} !== null) {o}[{js_string(a, f*.name)}] = {v}; \} ".allocate(a));
+                } else {
+                    try out mut&.extend(a, try f"{o}[{js_string(a, f*.name)}] = {value}; ".allocate(a));
+                }
+            }
+            try out mut&.extend(a, try f"return {o}; \})({at})".allocate(a));
+            return out.elems;
+        }
+        .@"union" => u: do { return this.read_union(at, t, u) }
+        else { }
+    }
+    return try f"view().getUint32({at}, true)".allocate(a);
+};
+
+// A union without payloads (an enumeration), which JavaScript can give
+// back by name.
+Glue.names_only := proc(this: *mut Self, u: *types.Union) -> bool {
+    if u*.raw or u*.open {
+        return false;
+    }
+    for v: in u*.variants {
+        if this*.g*.ty.payload(v*) != null {
+            return false;
+        }
+    }
+    return true;
+};
+
+// A union's value: the active variant's payload, or its name as a string
+// when it has none (`.@"triangle-list"` is "triangle-list").
+Glue.read_union := proc(this: *mut Self, at: *str, t: Type, u: *types.Union) -> Result(GenError, *str) {
+    a := this*.a;
+    out: List(u8) = .{ };
+    switch try this.union_repr(t) {
+        .niche => r: do {
+            try out mut&.extend(a, try f"((p) => \{ switch ({try this.niche_read("p"&, r*.niche)}) \{ ".allocate(a));
+            for k: in r*.others, j: usize in 0.. {
+                v := u*.variants[k*]*;
+                value := try this.variant_value(try f"p + {r*.place[j]*}".allocate(a), v);
+                try out mut&.extend(a, try f"case {r*.niche.start + u64.from(j)}: return {value}; ".allocate(a));
+            }
+            main := u*.variants[r*.main]*;
+            try out mut&.extend(a, try f"\} return {try this.variant_value("p"&, main)}; \})({at})".allocate(a));
+        }
+        else {
+            tag := try this.tag_of(u);
+            at_payload := try this.payload_offset(u);
+            try out mut&.extend(a, try f"((p) => \{ switch ({try this.read("p"&, tag)}) \{ ".allocate(a));
+            for v: in u*.variants {
+                value := try this.variant_value(try f"p + {at_payload}".allocate(a), v*);
+                try out mut&.extend(a, try f"case {v*.tag}: return {value}; ".allocate(a));
+            }
+            try out mut&.extend(a, try f"\} return null; \})({at})".allocate(a));
+        }
+    }
+    return out.elems;
+};
+
+Glue.variant_value := proc(this: *mut Self, at: *str, v: types.Variant) -> Result(GenError, *str) {
+    if this*.g*.ty.payload(v)? => pt: {
+        return this.read(at, pt);
+    }
+    return js_string(this*.a, v.name);
+};
+
+Glue.union_repr := proc(this: *mut Self, t: Type) -> Result(GenError, types.UnionRepr) {
+    switch this*.g*.ty.union_repr(t) {
+        .ok => r: do { return r }
+        .err do { return cgen.unsupported(Pos{ .line = 0, .col = 0 }) }
+    }
+};
+
+Glue.tag_of := proc(this: *mut Self, u: *types.Union) -> Result(GenError, Type) {
+    switch this*.g*.ty.tag_type(u) {
+        .ok => tt: do { return tt }
+        .err do { return cgen.unsupported(Pos{ .line = 0, .col = 0 }) }
+    }
+};
+
+// Where a tagged union's payload starts: after the tag, at the payloads'
+// alignment (types.nox's union layout).
+Glue.payload_offset := proc(this: *mut Self, u: *types.Union) -> Result(GenError, u64) {
+    alignment: u64 = 1;
+    for v: in u*.variants {
+        if this*.g*.ty.payload(v*)? => pt: {
+            l := try this*.g.layout(pt);
+            alignment = alignment if alignment > l.alignment else l.alignment;
+        }
+    }
+    tag := try this*.g.layout(try this.tag_of(u));
+    return (tag.size + alignment - 1) / alignment * alignment;
+};
+
+Glue.niche_read := proc(this: *mut Self, p: *str, n: types.Niche) -> Result(GenError, *str) {
+    a := this*.a;
+    switch n.width {
+        1 do { return try f"view().getUint8({p} + {n.offset})".allocate(a) }
+        2 do { return try f"view().getUint16({p} + {n.offset}, true)".allocate(a) }
+        4 do { return try f"view().getUint32({p} + {n.offset}, true)".allocate(a) }
+        else { return try f"Number(view().getBigUint64({p} + {n.offset}, true))".allocate(a) }
+    }
+};
+
+Glue.niche_write := proc(this: *mut Self, p: *str, n: types.Niche) -> Result(GenError, *str) {
+    a := this*.a;
+    switch n.width {
+        1 do { return try f"view().setUint8({p} + {n.offset}, {n.start})".allocate(a) }
+        2 do { return try f"view().setUint16({p} + {n.offset}, {n.start}, true)".allocate(a) }
+        4 do { return try f"view().setUint32({p} + {n.offset}, {n.start}, true)".allocate(a) }
+        else { return try f"view().setBigUint64({p} + {n.offset}, {n.start}n, true)".allocate(a) }
+    }
+};
+
+Glue.opt_repr := proc(this: *mut Self, t: Type) -> Result(GenError, types.OptRepr) {
+    switch this*.g*.ty.opt_repr(t) {
+        .ok => r: do { return r }
+        .err do { return cgen.unsupported(Pos{ .line = 0, .col = 0 }) }
+    }
+};
+
+Glue.field_offset := proc(this: *mut Self, s: *types.Struct, k: usize) -> Result(GenError, u64) {
+    switch this*.g*.ty.field_bit_offset(s, k) {
+        .ok => bits: do { return bits / 8 }
+        .err do { return cgen.unsupported(Pos{ .line = 0, .col = 0 }) }
+    }
+};
+
+typed_array := proc(t: Type) -> *str {
+    switch t*.kind {
+        .int => i: do {
+            switch storage(i.bits) {
+                8 do { return "Int8Array"& if i.signed else "Uint8Array"& }
+                16 do { return "Int16Array"& if i.signed else "Uint16Array"& }
+                32 do { return "Int32Array"& if i.signed else "Uint32Array"& }
+                else { return "BigInt64Array"& if i.signed else "BigUint64Array"& }
+            }
+        }
+        .float => f: do { return "Float32Array"& if f.bits == 32 else "Float64Array"& }
+        else { return "Uint8Array"& }
+    }
+};
+
+// JavaScript statements writing JavaScript's `v` as a `t` at `at`.
+Glue.write := proc(this: *mut Self, at: *str, t: Type, v: *str, what: *str) -> Result(GenError, *str) {
+    a := this*.a;
+    if this.is_object(t) {
+        return try f"view().setUint32({at}, put({v}, \"{what}\"), true);".allocate(a);
+    }
+    switch t*.kind {
+        .bool do { return try f"view().setUint8({at}, {v} ? 1 : 0);".allocate(a) }
+        .int => i: do {
+            st := storage(i.bits);
+            name := "Int"& if i.signed else "Uint"&;
+            if st == 64 {
+                return try f"view().setBig{name}64({at}, BigInt({v}), true);".allocate(a);
+            }
+            return try f"view().set{name}{st}({at}, {v}, true);".allocate(a);
+        }
+        .float => f: do { return try f"view().setFloat{f.bits}({at}, {v}, true);".allocate(a) }
+        .niched => n: do { return this.write(at, n.inner, v, what) }
+        .opt => e: do {
+            switch try this.opt_repr(t) {
+                .ptr do { return try f"view().setUint32({at}, {v} ?? 0, true);".allocate(a) }
+                .plain do {
+                    l := try this*.g.layout(e);
+                    p := try this.fresh("p"&);
+                    x := try this.fresh("x"&);
+                    return try f"\{ const {p} = {at}, {x} = {v}; if ({x} === null || {x} === undefined) view().setUint8({p} + {l.size}, 0); else \{ {try this.write(p, e, x, what)} view().setUint8({p} + {l.size}, 1); \} \}".allocate(a);
+                }
+                .niche => n: do {
+                    if this.is_object(e) {
+                        return try f"\{ const x = {v}; view().setUint32({at}, x === null || x === undefined ? 0 : objects.put(x), true); \}".allocate(a);
+                    }
+                    p := try this.fresh("p"&);
+                    x := try this.fresh("x"&);
+                    return try f"\{ const {p} = {at}, {x} = {v}; if ({x} === null || {x} === undefined) {try this.niche_write(p, n)}; else \{ {try this.write(p, e, x, what)} \} \}".allocate(a);
+                }
+            }
+        }
+        .@"struct" => s: do {
+            out: List(u8) = .{ };
+            p := try this.fresh("p"&);
+            x := try this.fresh("x"&);
+            try out mut&.extend(a, try f"\{ const {p} = {at}, {x} = {v}; ".allocate(a));
+            for f: in s*.fields, k: usize in 0.. {
+                if f*.type_of == this*.g*.ty*.void_type {
+                    continue;
+                }
+                off := try this.field_offset(s, k);
+                try out mut&.extend(a, try this.write(try f"{p} + {off}".allocate(a), f*.type_of, try f"{x}.{f*.name}".allocate(a), what));
+                try out mut&.extend(a, " "&);
+            }
+            try out mut&.extend(a, "}"&);
+            return out.elems;
+        }
+        .@"union" => u: do {
+            // (only a union without payloads: by its variant's name)
+            cases: List(u8) = .{ };
+            tag := try this.tag_of(u);
+            for variant: in u*.variants {
+                try cases mut&.extend(a, try f"{js_string(a, variant*.name)}: {variant*.tag}, ".allocate(a));
+            }
+            x := try this.fresh("x"&);
+            n := try this.fresh("n"&);
+            return try f"\{ const {x} = {v}, {n} = (\{ {cases.elems}\})[{x}]; if ({n} === undefined) throw new TypeError(\"{what}: no variant \" + {x}); {try this.write(at, tag, n, what)} \}".allocate(a);
+        }
+        else { return try f"view().setUint32({at}, {v}, true);".allocate(a) }
+    }
+};

@@ -1,0 +1,690 @@
+// std's own resolver of host names, for Linux programs that don't link
+// the C library (Go and Zig have theirs too), after musl's: the names in
+// the hosts file, then the DNS servers of /etc/resolv.conf, asked over
+// UDP for the IPv4 and IPv6 addresses at once (and over TCP again when an
+// answer comes cut short). With an IPv6 address among them, the addresses
+// are sorted as RFC 6724 says, in musl's subset of it: those the machine
+// has a route to first, then by matching scope and label, by the policy
+// table's precedence (IPv6 before IPv4), by scope and by the prefix shared
+// with the source address the route would use; IPv4 alone keeps the order
+// it came in (DNS round robin). From resolv.conf it reads `nameserver` (up
+// to 3), `search` or `domain`, and `options ndots:N timeout:N attempts:N`,
+// with the C libraries' defaults (127.0.0.1 when no server is named).
+// "localhost" and the names under it are the loopback addresses when the
+// hosts file doesn't name them (RFC 6761). As in the C libraries, answers
+// aren't checked with DNSSEC.
+
+export { Config, lookup }
+
+std := import("../../std.nox");
+builtin := import("builtin");
+os := import("../os.nox");
+linux := import("linux.nox");
+c := import("c");
+
+Address := os.Address;
+Error := os.Error;
+Allocator := std.mem.Allocator;
+List := std.List;
+Result := std.Result;
+
+// How names are looked up. `Config.system(a)` reads /etc/resolv.conf;
+// `Config.parse(text)` reads text written as that file is.
+Config := struct {
+    nameservers: [3]Address = [Address{ }].repeat(3),
+    nameserver_count: usize = 0,
+    search: [256]u8 = [0].repeat(256),      // the search domains, separated by spaces
+    search_len: usize = 0,
+    ndots: u32 = 1,                         // fewer dots than this: the search domains first
+    timeout_ms: u32 = 5000,                 // for each name asked, retries included
+    attempts: u32 = 2,
+    hosts: *str = "/etc/hosts"&,
+};
+
+// The system's settings: /etc/resolv.conf, or the defaults without it.
+Config.system := proc(a: Allocator) -> Self {
+    text := read_text(a, "/etc/resolv.conf"&)? orelse return Self.parse(""&);
+    defer a.free(text);
+    return Self.parse(text);
+};
+
+Config.parse := proc(text: *str) -> Self {
+    config := Self{ };
+    with lines := text.split("\n"&) while lines mut&.next()? => whole: {
+        line := whole;
+        if line.index_of_scalar('#')? => k: {
+            line = line[0..k];
+        }
+        if line.index_of_scalar(';')? => k: {
+            line = line[0..k];
+        }
+        words := line.tokenize(" \t\r"&);
+        key := words mut&.next()? orelse continue;
+        if key.eq("nameserver"&) {
+            text_address := words mut&.next()? orelse continue;
+            if config.nameserver_count < 3 {
+                if std.net.Address.parse(text_address, 53)? => address: {
+                    config.nameservers[config.nameserver_count] = address;
+                    config.nameserver_count += 1;
+                }
+            }
+        } else if key.eq("search"&) or key.eq("domain"&) {
+            config.search_len = 0;              // the last line wins
+            while words mut&.next()? => domain: {
+                n := config.search_len;
+                if n + 1 + domain.len > config.search.len {
+                    break;
+                }
+                if n > 0 {
+                    config.search[n] = ' ';
+                    n += 1;
+                }
+                std.mem.copy(config.search mut&[n..n + domain.len], domain);
+                config.search_len = n + domain.len;
+            }
+        } else if key.eq("options"&) {
+            while words mut&.next()? => option: {
+                if option_value(option, "ndots:"&)? => n: {
+                    config.ndots = std.math.min(n, 15);
+                } else if option_value(option, "timeout:"&)? => n: {
+                    config.timeout_ms = std.math.max(std.math.min(n, 60), 1) * 1000;
+                } else if option_value(option, "attempts:"&)? => n: {
+                    config.attempts = std.math.max(std.math.min(n, 10), 1);
+                }
+            }
+        }
+    }
+    if config.nameserver_count == 0 {
+        config.nameservers[0] = std.net.Address.ipv4(127, 0, 0, 1, 53);
+        config.nameserver_count = 1;
+    }
+    return config;
+};
+
+// N of `name:N`, if `option` is that.
+option_value := proc(option: *str, name: *str) -> ?u32 {
+    if !option.starts_with(name) {
+        return null;
+    }
+    return u32.parse(option[name.len..]).ok orelse null;
+};
+
+// The addresses of `host` (a name, or an address written as numbers) at
+// `port`, in new memory.
+lookup := proc(a: Allocator, host: *str, port: u16, config: *Config) -> Result(Error, *mut []Address) {
+    if builtin.target.os != .linux {
+        builtin.compile_error("std.os.resolver works on Linux; elsewhere `net.resolve` asks the system");
+    }
+    found: List(Address) = .{ };
+    defer found mut&.drop(a);
+    if std.net.Address.parse(host, port)? => address: {
+        try add(a, found mut&, address);
+        return owned(a, found mut&, port);
+    }
+    name := host[0..host.len - 1] if host.ends_with("."&) else host;
+    if name.len == 0 or name.len > 253 or name.ends_with("."&) {
+        return .unknown_host;
+    }
+    try from_hosts(a, found mut&, name, config*.hosts);
+    if found.elems.len == 0 and (std.ascii.eq_ignore_case(name, "localhost"&) or ends_with_ignore_case(name, ".localhost"&)) {
+        try add(a, found mut&, std.net.Address.ipv4(127, 0, 0, 1, 0));
+        try add(a, found mut&, Address{ .ipv6 = true, .bytes = loopback6 });
+    }
+    if found.elems.len == 0 {
+        try from_dns_search(a, found mut&, host, name, config);
+    }
+    sort(found.elems);
+    return owned(a, found mut&, port);
+};
+
+max_found: usize = 48;
+
+loopback6: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+// At most 48 addresses are kept, as in musl.
+add := proc(a: Allocator, found: *mut List(Address), address: Address) -> Result(Error) {
+    if found*.elems.len == max_found {
+        return .ok;
+    }
+    if found.append(a, address) == .err {
+        return .out_of_memory;
+    }
+    return .ok;
+};
+
+owned := proc(a: Allocator, found: *mut List(Address), port: u16) -> Result(Error, *mut []Address) {
+    if found*.elems.len == 0 {
+        return .unknown_host;
+    }
+    for address: in found*.elems {
+        address*.port = port;
+    }
+    return found.to_owned_slice(a).ok orelse .out_of_memory;
+};
+
+ends_with_ignore_case := proc(text: *str, suffix: *str) -> bool {
+    return text.len >= suffix.len and std.ascii.eq_ignore_case(text[text.len - suffix.len..], suffix);
+};
+
+// The file's bytes, or null when it can't be read.
+read_text := proc(a: Allocator, path: *str) -> ?*mut []u8 {
+    h := os.open(path, .{ }).ok orelse return null;
+    defer os.close(h);
+    text: List(u8) = .{ };
+    chunk: [4096]u8;
+    while true {
+        n := os.read(h, chunk mut&[..]).ok orelse break;
+        if n == 0 {
+            break;
+        }
+        if text mut&.extend(a, chunk&[0..n]) == .err {
+            text mut&.drop(a);
+            return null;
+        }
+    }
+    owned_text := text mut&.to_owned_slice(a);
+    if owned_text.ok => bytes: {
+        return bytes;
+    }
+    text mut&.drop(a);
+    return null;
+};
+
+// ------------------------------------------------------------ /etc/hosts
+
+// The addresses of the lines of the hosts file that name `name`.
+from_hosts := proc(a: Allocator, found: *mut List(Address), name: *str, path: *str) -> Result(Error) {
+    text := read_text(a, path)? orelse return .ok;
+    defer a.free(text);
+    with lines := text.split("\n"&) while lines mut&.next()? => whole: {
+        line := whole;
+        if line.index_of_scalar('#')? => k: {
+            line = line[0..k];
+        }
+        words := line.tokenize(" \t\r"&);
+        first := words mut&.next()? orelse continue;
+        while words mut&.next()? => alias: {
+            if std.ascii.eq_ignore_case(alias, name) {
+                if std.net.Address.parse(first, 0)? => address: {
+                    try add(a, found, address);
+                }
+                break;
+            }
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ DNS
+
+// The name with each search domain, then alone (with fewer dots than
+// `ndots`), or alone (with more, or written with a final dot). A name that
+// doesn't exist moves on to the next; any other outcome ends the search.
+from_dns_search := proc(a: Allocator, found: *mut List(Address), host: *str, name: *str, config: *Config) -> Result(Error) {
+    dots: u32 = 0;
+    for ch: in name {
+        if ch* == '.' {
+            dots += 1;
+        }
+    }
+    if dots < config*.ndots and !host.ends_with("."&) {
+        full: [254]u8;
+        with domains := config*.search&[0..config*.search_len].tokenize(" "&) while domains mut&.next()? => domain: {
+            if name.len + 1 + domain.len > 253 {
+                continue;
+            }
+            std.mem.copy(full mut&[0..name.len], name);
+            full[name.len] = '.';
+            std.mem.copy(full mut&[name.len + 1..name.len + 1 + domain.len], domain);
+            if try from_dns(a, found, full&[0..name.len + 1 + domain.len], config) {
+                return .ok;
+            }
+        }
+    }
+    if !try from_dns(a, found, name, config) {
+        return .unknown_host;
+    }
+    return .ok;
+};
+
+A: u16 = 1;
+AAAA: u16 = 28;
+
+// A question and its answer (up to 4800 bytes over TCP, as musl takes).
+Exchange := struct {
+    query: [288]u8,
+    query_len: usize,
+    answer: [4800]u8,
+    answer_len: usize,
+    answered: bool,
+    server: Address,                        // the server that answered
+};
+
+// Asks the servers for the A and AAAA records of `name`: true when it has
+// addresses, false when no such name exists.
+from_dns := proc(a: Allocator, found: *mut List(Address), name: *str, config: *Config) -> Result(Error, bool) {
+    exchanges: [2]Exchange;
+    id: [2]u8;
+    os.random_bytes(id mut&[..]);
+    for kind: in [A, AAAA], e: in exchanges mut&, k: usize in 0.. {
+        query_id := (u16.from(id[0]) << 8 | u16.from(id[1])) ^ u16.truncate(k);
+        e*.query_len = make_query(name, kind, query_id, e*.query mut&)? orelse return .unknown_host;
+        e*.answer_len = 0;
+        e*.answered = false;
+    }
+    try exchange(exchanges mut&, config);
+    for e: in exchanges mut& {
+        if e*.answer[2] & 0x02 != 0 {
+            over_tcp(e, config*.timeout_ms);    // cut short (TC): ask again
+        }
+        if e*.answer[3] & 15 == 3 {
+            return false;                   // NXDOMAIN: no such name
+        }
+    }
+    // IPv6 first, as musl lists them before sorting
+    try parse_answer(a, found, exchanges&[1], AAAA);
+    try parse_answer(a, found, exchanges&[0], A);
+    if found*.elems.len == 0 {
+        return .unknown_host;               // the name has no address
+    }
+    return true;
+};
+
+// A query for the records of `kind` of `name` (id, recursion desired, one
+// question), in `out`: its length, or null if the name can't be asked.
+make_query := proc(name: *str, kind: u16, id: u16, out: *mut [288]u8) -> ?usize {
+    out* = [0].repeat(288);
+    id.write(out[0..2], .big);
+    out[2]* = 0x01;                         // RD
+    out[5]* = 1;                            // QDCOUNT
+    at: usize = 12;
+    with labels := name.split("."&) while labels mut&.next()? => label: {
+        if label.len == 0 or label.len > 63 or at + 1 + label.len + 5 > out*.len {
+            return null;
+        }
+        out[at]* = u8.truncate(label.len);
+        out[at + 1..at + 1 + label.len] = label;
+        at += 1 + label.len;
+    }
+    out[at]* = 0;
+    kind.write(out[at + 1..at + 3], .big);
+    u16.from(1).write(out[at + 3..at + 5], .big);   // IN
+    return at + 5;
+};
+
+now_ms := proc() -> i64 {
+    t := linux.Timespec{ .seconds = 0, .nanoseconds = 0 };
+    _ = linux.clock_gettime(linux.CLOCK_MONOTONIC, t mut&);
+    return t.seconds * 1000 + t.nanoseconds / 1_000_000;
+};
+
+// Waits until `fds` can be read or written, at most until `deadline`.
+wait_until := proc(fds: *mut []linux.Pollfd, deadline: i64) {
+    wait := std.math.max(deadline - now_ms(), 0);
+    limit := linux.Timespec{ .seconds = wait / 1000, .nanoseconds = (wait % 1000) * 1_000_000 };
+    _ = linux.ppoll(fds.ptr, fds.len, limit&);
+};
+
+fd_of := proc(s: os.Socket) -> c.int {
+    return c.int.truncate(isize.bitcast(s));
+};
+
+// Sends the queries to every server, again every timeout / attempts, and
+// keeps the first answer to each (a success or "no such name"; failures
+// wait for another server), until both are answered or the time is up.
+exchange := proc(exchanges: *mut [2]Exchange, config: *Config) -> Result(Error) {
+    sockets: [2]?os.Socket = [null, null];      // IPv4, IPv6
+    defer for s: in sockets& {
+        if s*? => socket: {
+            os.close_socket(socket);
+        }
+    };
+    for server: in config*.nameservers&[0..config*.nameserver_count] {
+        k: usize = 1 if server*.ipv6 else 0;
+        if sockets[k] == null {
+            bound := os.udp_bind(Address{ .ipv6 = server*.ipv6 });
+            if bound.ok => socket: {
+                sockets[k] = socket;
+            }
+        }
+    }
+    fds: [2]linux.Pollfd;
+    count: usize = 0;
+    for s: in sockets& {
+        if s*? => socket: {
+            fds[count] = linux.Pollfd{ .fd = fd_of(socket), .events = linux.POLLIN, .revents = 0 };
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return .unreachable;                // no socket for any server
+    }
+    start := now_ms();
+    deadline := start + i64.from(config*.timeout_ms);
+    interval := i64.from(config*.timeout_ms / std.math.max(config*.attempts, 1));
+    next_send := start;
+    while true {
+        t := now_ms();
+        if t >= deadline {
+            return .timed_out;
+        }
+        if t >= next_send {
+            for e: in exchanges {
+                if e*.answered {
+                    continue;
+                }
+                for server: in config*.nameservers&[0..config*.nameserver_count] {
+                    if sockets[1 if server*.ipv6 else 0]? => s: {
+                        _ = os.send_to(s, e*.query&[0..e*.query_len], server*);
+                    }
+                }
+            }
+            next_send = t + interval;
+        }
+        for fd: in fds mut&[0..count] {
+            fd*.revents = 0;
+        }
+        wait_until(fds mut&[0..count], std.math.min(next_send, deadline));
+        for fd: in fds&[0..count] {
+            if fd*.revents != 0 {
+                receive(usize.from(fd*.fd), exchanges, config);
+            }
+        }
+        if exchanges[0]*.answered and exchanges[1]*.answered {
+            return .ok;
+        }
+    }
+};
+
+// Takes one datagram from `socket`: the answer to one of the queries if it
+// comes from a server, carries the query's id and question, and says the
+// name has records or doesn't exist.
+receive := proc(socket: os.Socket, exchanges: *mut [2]Exchange, config: *Config) {
+    buffer: [1232]u8;
+    got := os.receive_from(socket, buffer mut&[..]).ok orelse return;
+    from_server := false;
+    for server: in config*.nameservers&[0..config*.nameserver_count] {
+        if server*.ipv6 == got.from.ipv6 and server*.bytes == got.from.bytes and server*.port == got.from.port {
+            from_server = true;
+        }
+    }
+    if !from_server or got.len < 12 or buffer[2] & 0x80 == 0 {
+        return;                             // not a response from a server
+    }
+    rcode := buffer[3] & 15;
+    if rcode != 0 and rcode != 3 {
+        return;                             // a failure: another server may answer
+    }
+    for e: in exchanges {
+        q := e*.query&[0..e*.query_len];
+        // the same id, and the same question (in any case)
+        if !e*.answered and got.len >= q.len and buffer&[0..2].eq(q[0..2]) and buffer&[4..6].eq(q[4..6]) and std.ascii.eq_ignore_case(buffer&[12..q.len], q[12..]) {
+            std.mem.copy(e*.answer mut&[0..got.len], buffer&[0..got.len]);
+            e*.answer_len = got.len;
+            e*.answered = true;
+            e*.server = got.from;
+            return;
+        }
+    }
+};
+
+// Asks `e`'s question again over TCP, of the server whose answer was cut
+// short: the query with its length in front, then the answer with its
+// own. If that fails, the short answer stays.
+over_tcp := proc(e: *mut Exchange, timeout_ms: u32) {
+    r := linux.socket(10 if e*.server.ipv6 else 2, 1 | linux.O.CLOEXEC | linux.O.NONBLOCK, 6);   // SOCK_STREAM, TCP
+    if linux.error_of(r) != null {
+        return;
+    }
+    fd := fd_of(r);
+    defer _ = linux.close(fd);
+    deadline := now_ms() + i64.from(timeout_ms);
+    raw: [28]u8;
+    raw_len := sockaddr(e*.server, raw mut&);
+    // (non-blocking: EINPROGRESS, the connection goes on)
+    if linux.error_of(linux.connect(fd, raw&[..].ptr, raw_len))? => error: {
+        if error != 115 {
+            return;
+        }
+    }
+    message: [290]u8;
+    u16.truncate(e*.query_len).write(message mut&[0..2], .big);
+    std.mem.copy(message mut&[2..2 + e*.query_len], e*.query&[0..e*.query_len]);
+    if !transfer(fd, message mut&[0..2 + e*.query_len], false, deadline) {
+        return;
+    }
+    length: [2]u8;
+    if !transfer(fd, length mut&[..], true, deadline) {
+        return;
+    }
+    n := usize.from(u16.read(length&[..], .big));
+    answer: [4800]u8;
+    if n < 12 or n > answer.len or !transfer(fd, answer mut&[0..n], true, deadline) {
+        return;
+    }
+    std.mem.copy(e*.answer mut&[0..n], answer&[0..n]);
+    e*.answer_len = n;
+};
+
+// Sends (or receives) all of `bytes` on a non-blocking socket, waiting
+// for it as needed until `deadline`: false when that fails.
+transfer := proc(fd: c.int, bytes: *mut []u8, receiving: bool, deadline: i64) -> bool {
+    done: usize = 0;
+    while done < bytes.len {
+        if now_ms() >= deadline {
+            return false;
+        }
+        poll: [1]linux.Pollfd = [.{ .fd = fd, .events = linux.POLLIN if receiving else linux.POLLOUT, .revents = 0 }];
+        wait_until(poll mut&[..], deadline);
+        rest := bytes[done..];
+        // MSG_NOSIGNAL: a closed connection is an error, not SIGPIPE
+        r := linux.recvfrom(fd, rest.ptr, rest.len, 0, null, null) if receiving else linux.sendto(fd, rest.ptr, rest.len, 0x4000, null, 0);
+        if linux.error_of(r)? => error: {
+            if error == 11 or error == 4 {
+                continue;                   // EAGAIN, EINTR
+            }
+            return false;
+        }
+        if r == 0 {
+            return false;                   // closed before the end
+        }
+        done += r;
+    }
+    return true;
+};
+
+// The addresses in the answer section of `e`'s answer, of records of `kind`
+// (a CNAME's target comes with its records in the same answer).
+parse_answer := proc(a: Allocator, found: *mut List(Address), e: *Exchange, kind: u16) -> Result(Error) {
+    packet := e*.answer&[0..e*.answer_len];
+    if packet.len < 12 {
+        return .ok;
+    }
+    questions := u16.read(packet[4..6], .big);
+    answers := u16.read(packet[6..8], .big);
+    at: usize = 12;
+    for _ in 0..questions {
+        at = skip_name(packet, at)? orelse return .ok;
+        at += 4;
+    }
+    for _ in 0..answers {
+        at = skip_name(packet, at)? orelse return .ok;
+        if at + 10 > packet.len {
+            return .ok;
+        }
+        record := u16.read(packet[at..at + 2], .big);
+        length := usize.from(u16.read(packet[at + 8..at + 10], .big));
+        at += 10;
+        if at + length > packet.len {
+            return .ok;
+        }
+        if record == kind and kind == A and length == 4 {
+            address := Address{ };
+            std.mem.copy(address.bytes mut&[0..4], packet[at..at + 4]);
+            try add(a, found, address);
+        } else if record == kind and kind == AAAA and length == 16 {
+            address := Address{ .ipv6 = true };
+            std.mem.copy(address.bytes mut&[..], packet[at..at + 16]);
+            try add(a, found, address);
+        }
+        at += length;
+    }
+    return .ok;
+};
+
+// Where the name at `at` ends (labels, then a 0 or a pointer elsewhere).
+skip_name := proc(packet: *[]u8, start: usize) -> ?usize {
+    at := start;
+    while at < packet.len {
+        n := packet[at]*;
+        if n == 0 {
+            return at + 1;
+        }
+        if n & 0xc0 == 0xc0 {
+            return at + 2 if at + 2 <= packet.len else null;
+        }
+        if n & 0xc0 != 0 {
+            return null;
+        }
+        at += 1 + usize.from(n);
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ the order
+
+// RFC 6724's policy table, as musl has it: a prefix (its first `len` bytes,
+// then the next byte under `mask`), precedence and label.
+Policy := struct { prefix: [16]u8, len: usize, mask: u8, precedence: u64, label: u64 };
+
+policies: [6]Policy = [
+    .{ .prefix = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], .len = 15, .mask = 0xff, .precedence = 50, .label = 0 },        // ::1
+    .{ .prefix = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0], .len = 11, .mask = 0xff, .precedence = 35, .label = 4 },  // IPv4
+    .{ .prefix = [0x20, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], .len = 1, .mask = 0xff, .precedence = 30, .label = 2 },   // 6to4
+    .{ .prefix = [0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], .len = 3, .mask = 0xff, .precedence = 5, .label = 5 },    // Teredo
+    .{ .prefix = [0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], .len = 0, .mask = 0xfe, .precedence = 3, .label = 13 },      // ULA
+    .{ .prefix = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], .len = 0, .mask = 0, .precedence = 40, .label = 1 },            // the rest
+];
+
+policy_of := proc(bytes: *[16]u8) -> *Policy {
+    for p: in policies& {
+        if bytes[0..p*.len].eq(p*.prefix&[0..p*.len]) and bytes*[p*.len] & p*.mask == p*.prefix[p*.len] {
+            return p;
+        }
+    }
+    return policies&[5];
+};
+
+scope_of := proc(bytes: *[16]u8) -> u64 {
+    if bytes*[0] == 0xff {
+        return u64.from(bytes*[1] & 15);    // multicast
+    }
+    if bytes*[0] == 0xfe and bytes*[1] & 0xc0 == 0x80 or bytes* == loopback6 {
+        return 2;                           // link-local, loopback
+    }
+    if bytes*[0] == 0xfe and bytes*[1] & 0xc0 == 0xc0 {
+        return 5;                           // site-local
+    }
+    return 14;
+};
+
+// How many leading bits `x` and `y` share.
+common_prefix := proc(x: *[16]u8, y: *[16]u8) -> u64 {
+    n: u64 = 0;
+    for k: usize in 0..16 {
+        d := x*[k] ^ y*[k];
+        if d != 0 {
+            return n + u64.from(std.math.clz(d));
+        }
+        n += 8;
+    }
+    return n;
+};
+
+// As IPv6 bytes: an IPv4 address mapped (::ffff:a.b.c.d).
+mapped := proc(address: Address) -> [16]u8 {
+    if address.ipv6 {
+        return address.bytes;
+    }
+    out: [16]u8 = [0].repeat(16);
+    out[10] = 0xff;
+    out[11] = 0xff;
+    std.mem.copy(out mut&[12..16], address.bytes&[0..4]);
+    return out;
+};
+
+Keyed := struct { key: u64, address: Address };
+
+// The addresses as RFC 6724 orders them, when one is IPv6 (IPv4 alone
+// keeps the order it came in, which DNS round robin relies on).
+sort := proc(found: *mut []Address) {
+    ipv6 := false;
+    for address: in found {
+        ipv6 = ipv6 or address*.ipv6;
+    }
+    if found.len < 2 or !ipv6 {
+        return;
+    }
+    keyed: [48]Keyed;
+    n := found.len;
+    for k: usize in 0..n {
+        keyed[k] = .{ .key = sort_key(found[k]*, k), .address = found[k]* };
+    }
+    std.sort.sort_by(keyed mut&[0..n], proc(x: Keyed, y: Keyed) -> bool {
+        return x.key > y.key;
+    });
+    for k: usize in 0..n {
+        found[k]* = keyed[k].address;
+    }
+};
+
+// Higher first: a route to it, then its scope and label matching the
+// source address's, its precedence, a smaller scope, the bits shared with
+// the source, and the order it came in.
+sort_key := proc(address: Address, order: usize) -> u64 {
+    destination := mapped(address);
+    policy := policy_of(destination&);
+    scope := scope_of(destination&);
+    key: u64 = policy*.precedence << 20 | (15 - scope) << 16 | u64.from(63 - order);
+    // the source address a datagram to it would get (none is sent)
+    r := linux.socket(10 if address.ipv6 else 2, 2 | linux.O.CLOEXEC, 17);   // SOCK_DGRAM, UDP
+    if linux.error_of(r) != null {
+        return key;
+    }
+    fd := fd_of(r);
+    defer _ = linux.close(fd);
+    raw: [28]u8;
+    to := address;
+    to.port = 65535;
+    raw_len := sockaddr(to, raw mut&);
+    if linux.error_of(linux.connect(fd, raw&[..].ptr, raw_len)) != null {
+        return key;                         // no route
+    }
+    key |= 1 << 40;
+    back: [28]u8 = [0].repeat(28);
+    back_len: u32 = 28;
+    if linux.error_of(linux.getsockname(fd, back mut&[..].ptr, back_len mut&)) == null {
+        source := mapped(Address.from_sockaddr(back&[..].ptr));
+        if scope_of(source&) == scope {
+            key |= 1 << 39;
+        }
+        if policy_of(source&)*.label == policy*.label {
+            key |= 1 << 38;
+        }
+        key |= common_prefix(source&, destination&) << 8;
+    }
+    return key;
+};
+
+// The kernel's `sockaddr_in` / `sockaddr_in6` of an address; its length.
+sockaddr := proc(address: Address, out: *mut [28]u8) -> u32 {
+    out* = [0].repeat(28);
+    u16.from(10 if address.ipv6 else 2).write(out[0..2], builtin.target.endian);
+    address.port.write(out[2..4], .big);
+    if address.ipv6 {
+        out[8..24] = address.bytes&[..];
+        return 28;
+    }
+    out[4..8] = address.bytes&[0..4];
+    return 16;
+};

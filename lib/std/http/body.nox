@@ -1,0 +1,201 @@
+// Message bodies as streams: a reader that stops where the body ends
+// (Content-Length, chunked, or the end of the connection), and a writer
+// that sends what it is given as chunks.
+//
+//   body := BodyReader.new(conn_reader, .{ .chunked = .{ } }, buffer mut&);
+//   data := try body.reader mut&.read_to_end(a);
+//
+//   chunks := ChunkedWriter.new(conn_writer, buffer mut&);
+//   try chunks.writer mut&.write_all(part);
+//   try chunks mut&.finish();          // the last, empty chunk
+
+export { BodyReader, Framing, ChunkedWriter }
+
+std := import("../../std.nox");
+io := import("../io/reader_writer.nox");
+mem := import("../mem.nox");
+
+Result := std.Result;
+
+// How a body ends.
+Framing := union {
+    length: u64,                 // this many bytes
+    chunked:,                    // chunks, then an empty one and trailers
+    until_close:,                // when the connection ends
+    none:,                       // no body (HEAD, 204, 304, 1xx)
+};
+
+// Read through `body.reader mut&` (keep it in place). A malformed chunked
+// body fails with `.failed = .input_output`, and `malformed` is set.
+BodyReader := struct.ordered {
+    reader: io.Reader,           // first: the reader's address is the struct's
+    source: *mut io.Reader,
+    framing: Framing,
+    left: u64 = 0,               // of the current chunk, or of the length
+    started: bool = false,       // a chunked body read its first size line
+    done: bool = false,
+    malformed: bool = false,
+};
+
+BodyReader.new := proc(source: *mut io.Reader, framing: Framing, buffer: *mut []u8) -> Self {
+    out := Self{ .reader = .{ .vtable = body_vtable&, .buffer = buffer }, .source = source, .framing = framing };
+    if framing.length => n: {
+        out.left = n;
+        out.done = n == 0;
+    }
+    if framing == .none {
+        out.done = true;
+    }
+    return out;
+};
+
+// Whether all of the body was read (the connection can carry another
+// message).
+BodyReader.finished := proc(self: *Self) -> bool {
+    return self*.done;
+};
+
+// A size line of a chunked body: the size, or null if malformed.
+chunk_size := proc(source: *mut io.Reader) -> Result(io.ReadError, ?u64) {
+    line := (try source.take_delimiter('\n'))? orelse return .end_of_stream;
+    l := line;
+    if l.len > 0 and l[l.len - 1]* == '\r' {
+        l = l[0..l.len - 1];
+    }
+    if l.index_of_scalar(';')? => semi: {
+        l = l[0..semi];
+    }
+    digits := l.trim(" \t"&);
+    if digits.len == 0 or digits.len > 15 {
+        return null;
+    }
+    return u64.parse(digits, 16).ok;
+};
+
+// Reads the CRLF after a chunk's data.
+chunk_end := proc(source: *mut io.Reader) -> Result(io.ReadError, bool) {
+    two := try source.take(2);
+    return two.eq("\r\n"&);
+};
+
+body_read := proc(r: *mut io.Reader, dest: *mut []u8) -> Result(io.ReadError, usize) {
+    b := (*mut BodyReader).from(r);
+    if b*.done or dest.len == 0 {
+        return 0;
+    }
+    switch b*.framing {
+        .none do { return 0 }
+        .until_close do {
+            n := try b*.source.read(dest);
+            if n == 0 {
+                b*.done = true;
+            }
+            return n;
+        }
+        .length do {
+            want := dest.len;
+            if u64.from(want) > b*.left {
+                want = usize.from(b*.left);
+            }
+            n := try b*.source.read(dest[0..want]);
+            if n == 0 {
+                return .end_of_stream;     // the connection ended early
+            }
+            b*.left -= u64.from(n);
+            if b*.left == 0 {
+                b*.done = true;
+            }
+            return n;
+        }
+        .chunked do {
+            if b*.left == 0 {
+                if b*.started {
+                    if !(try chunk_end(b*.source)) {
+                        b*.malformed = true;
+                        return .{ .failed = .input_output };
+                    }
+                }
+                b*.started = true;
+                got := try chunk_size(b*.source);
+                if got == null {
+                    b*.malformed = true;
+                    return .{ .failed = .input_output };
+                }
+                size := got?;
+                if size == 0 {
+                    // trailer lines up to an empty one
+                    while true {
+                        line := (try b*.source.take_delimiter('\n'))? orelse return .end_of_stream;
+                        if line.len == 0 or (line.len == 1 and line[0]* == '\r') {
+                            break;
+                        }
+                    }
+                    b*.done = true;
+                    return 0;
+                }
+                b*.left = size;
+            }
+            want := dest.len;
+            if u64.from(want) > b*.left {
+                want = usize.from(b*.left);
+            }
+            n := try b*.source.read(dest[0..want]);
+            if n == 0 {
+                return .end_of_stream;
+            }
+            b*.left -= u64.from(n);
+            return n;
+        }
+    }
+};
+
+body_vtable := io.ReaderVTable{ .read = body_read& };
+
+// Writes what it is given as chunks on `sink`; `finish` ends the body.
+ChunkedWriter := struct.ordered {
+    writer: io.Writer,
+    sink: *mut io.Writer,
+};
+
+ChunkedWriter.new := proc(sink: *mut io.Writer, buffer: *mut []u8) -> Self {
+    return .{ .writer = .{ .vtable = chunked_vtable&, .buffer = buffer }, .sink = sink };
+};
+
+write_chunk := proc(sink: *mut io.Writer, data: *[]u8) -> Result(io.WriteError) {
+    if data.len == 0 {
+        return .ok;
+    }
+    digits := "0123456789abcdef"&;
+    size: [18]u8 = undefined;
+    n := data.len;
+    k: usize = 16;
+    while true {
+        k -= 1;
+        size[k] = digits[n & 15]*;
+        n >>= 4;
+        if n == 0 { break }
+    }
+    size[16] = '\r';
+    size[17] = '\n';
+    try sink.write_all(size&[k..18]);
+    try sink.write_all(data);
+    try sink.write_all("\r\n"&);
+    return .ok;
+};
+
+chunked_drain := proc(w: *mut io.Writer, data: *[]u8) -> Result(io.WriteError, usize) {
+    cw := (*mut ChunkedWriter).from(w);
+    try write_chunk(cw*.sink, w*.buffer[0..w*.end]);
+    w*.end = 0;
+    try write_chunk(cw*.sink, data);
+    return data.len;
+};
+
+chunked_vtable := io.WriterVTable{ .drain = chunked_drain& };
+
+// Sends what is buffered, the last (empty) chunk, and flushes the sink.
+ChunkedWriter.finish := proc(this: *mut Self) -> Result(io.WriteError) {
+    try this*.writer mut&.flush();
+    try this*.sink.write_all("0\r\n\r\n"&);
+    return this*.sink.flush();
+};

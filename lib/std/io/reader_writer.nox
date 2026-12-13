@@ -1,0 +1,583 @@
+// Readers and writers of bytes (`std.io.Reader`, `std.io.Writer`), after
+// Zig's IO interfaces: a `Writer` and a `Reader`
+// are plain structs holding a buffer and a table of procedures, so any
+// code taking a `*mut Writer` writes to a file, to memory or anywhere
+// else, and the buffering is the interface's own, not each
+// implementation's.
+//
+//   buffer: [4096]u8;
+//   w := std.io.stdout.writer(buffer mut&);
+//   try w mut&.print(f"{n} items\n");
+//   try w mut&.flush();
+//
+// Implementations here: `Writer.fixed` (into a slice), `Writer.discarding`,
+// `Allocating` (into memory that grows) and `Reader.fixed` (from a slice);
+// `std.fs.File` gives readers and writers for files.
+
+export {
+    Writer,
+    WriterVTable,
+    WriteError,
+    Reader,
+    ReaderVTable,
+    ReadError,
+    ReadAllocError,
+    Error,
+    Allocating,
+}
+
+std := import("../../std.nox");
+builtin := import("builtin");
+mem := import("../mem.nox");
+os := import("../os.nox");
+String := import("../string.nox").String;
+List := import("../list.nox").List;
+
+Result := std.Result;
+Allocator := mem.Allocator;
+AllocError := mem.AllocError;
+
+WriteError := union {
+    no_space:,                   // a fixed buffer is full
+    failed: os.Error,            // the OS refused the write
+};
+
+ReadError := union {
+    end_of_stream:,              // fewer bytes than asked for were left
+    too_long:,                   // what was asked for doesn't fit in the buffer
+    failed: os.Error,
+};
+
+ReadAllocError := union { read: ReadError, alloc: AllocError };
+// Either failure, for procedures that both read and write (`stream_to`).
+Error := union { read: ReadError, write: WriteError };
+
+// What the error means, in a few words: `e.describe()`.
+WriteError.describe := proc(self: Self) -> *str {
+    switch self {
+        .no_space do { return "the buffer is full"& }
+        .failed => e: do { return e.describe() }
+    }
+};
+
+// What the error means, in a few words: `e.describe()`.
+ReadError.describe := proc(self: Self) -> *str {
+    switch self {
+        .end_of_stream do { return "unexpected end of input"& }
+        .too_long do { return "too long for the buffer"& }
+        .failed => e: do { return e.describe() }
+    }
+};
+
+// What the error means, in a few words: `e.describe()`.
+ReadAllocError.describe := proc(self: Self) -> *str {
+    switch self {
+        .read => e: do { return e.describe() }
+        .alloc => e: do { return e.describe() }
+    }
+};
+
+// What the error means, in a few words: `e.describe()`.
+Error.describe := proc(self: Self) -> *str {
+    switch self {
+        .read => e: do { return e.describe() }
+        .write => e: do { return e.describe() }
+    }
+};
+
+// ------------------------------------------------------------------ writing
+
+Writer := struct {
+    vtable: *WriterVTable,
+    ctx: usize = 0,              // the implementation's state (an address, a handle)
+    buffer: *mut []u8,
+    end: usize = 0,              // bytes waiting in `buffer`
+};
+
+WriterVTable := struct {
+    // Sends the buffered bytes (`buffer[0..end]`), then as much of `data`
+    // as it can; returns how many bytes of `data` it took. It must make
+    // progress: afterwards `end` is 0, or some of `data` was taken.
+    drain: *proc(w: *mut Writer, data: *[]u8) -> Result(WriteError, usize),
+};
+
+// Writes some of `data` (into the buffer when it fits); returns how much.
+Writer.write := proc(this: *mut Self, data: *[]u8) -> Result(WriteError, usize) {
+    room := this*.buffer.len - this*.end;
+    if data.len <= room {
+        mem.copy(this*.buffer[this*.end..this*.end + data.len], data);
+        this*.end += data.len;
+        return data.len;
+    }
+    return this*.vtable*.drain*(this, data);
+};
+
+Writer.write_all := proc(this: *mut Self, data: *[]u8) -> Result(WriteError) {
+    done: usize = 0;
+    while done < data.len {
+        done += try this.write(data[done..]);
+    }
+    return .ok;
+};
+
+Writer.write_byte := proc(this: *mut Self, byte: u8) -> Result(WriteError) {
+    if this*.end < this*.buffer.len {
+        this*.buffer[this*.end]* = byte;
+        this*.end += 1;
+        return .ok;
+    }
+    one := [byte];
+    try this.write_all(one&[..]);
+    return .ok;
+};
+
+// Writes `byte` `n` times (padding, indentation).
+Writer.write_byte_n := proc(this: *mut Self, byte: u8, n: usize) -> Result(WriteError) {
+    for _ in 0..n {
+        try this.write_byte(byte);
+    }
+    return .ok;
+};
+
+with T: type {
+    // Writes a value as `{value}` in an f-string, usually an f-string
+    // itself: `w.print(f"{name}: {score#>5}\n")`, formatted straight into
+    // the writer's buffer.
+    Writer.print := proc(this: *mut Self, value: T) -> Result(WriteError) {
+        return this.write_format(f"{value}");
+    };
+}
+
+with T: type {
+    builtin.require(T.is.integer());
+
+    // An integer as `T.size` bytes in the given byte order (`Reader.take_int`
+    // reads it back).
+    Writer.write_int := proc(this: *mut Self, value: T, endian: compl mem.Endian) -> Result(WriteError) {
+        bytes := value.to_bytes(endian);
+        return this.write_all(bytes&[..]);
+    };
+}
+
+// Formats `f` into the writer (what `print` does with an f-string).
+Writer.write_format := proc(this: *mut Self, f: builtin.Format) -> Result(WriteError) {
+    state := FormatState{ .writer = this, .failure = null };
+    if builtin.write_format(f, usize.from(state mut&), format_sink&) {
+        return .ok;
+    }
+    return .{ .err = state.failure? orelse .no_space };
+};
+
+FormatState := struct { writer: *mut Writer, failure: ?WriteError };
+
+format_sink := proc(ctx: usize, bytes: *[]u8) -> bool {
+    state := (*mut FormatState).from(ctx);
+    result := state*.writer.write_all(bytes);
+    if result.err => e: {
+        state*.failure = e;
+        return false;
+    }
+    return true;
+};
+
+// Sends everything buffered.
+Writer.flush := proc(this: *mut Self) -> Result(WriteError) {
+    while this*.end > 0 {
+        before := this*.end;
+        _ = try this*.vtable*.drain*(this, this*.buffer[0..0]);
+        if this*.end >= before {
+            break;                       // a writer that keeps what it holds (`Allocating`)
+        }
+    }
+    return .ok;
+};
+
+// What is in the buffer (for `Writer.fixed`: everything written so far).
+Writer.buffered := proc(this: *Self) -> *mut []u8 {
+    return this*.buffer[0..this*.end];
+};
+
+// ---- into a slice: fails with `no_space` when it is full
+Writer.fixed := proc(buffer: *mut []u8) -> Self {
+    return .{ .vtable = fixed_writer_vtable&, .buffer = buffer };
+};
+
+fixed_drain := proc(w: *mut Writer, data: *[]u8) -> Result(WriteError, usize) {
+    // `write` only drains when `data` doesn't fit: take what does
+    room := w*.buffer.len - w*.end;
+    if room == 0 and data.len > 0 {
+        return .no_space;
+    }
+    n := room if room < data.len else data.len;
+    mem.copy(w*.buffer[w*.end..w*.end + n], data[0..n]);
+    w*.end += n;
+    return n;
+};
+
+fixed_writer_vtable := WriterVTable{ .drain = fixed_drain& };
+
+// ---- nowhere: counts what it is given (in `ctx`)
+Writer.discarding := proc() -> Self {
+    return .{ .vtable = discarding_vtable&, .buffer = mem.empty(u8) };
+};
+
+discarding_drain := proc(w: *mut Writer, data: *[]u8) -> Result(WriteError, usize) {
+    w*.ctx += w*.end + data.len;
+    w*.end = 0;
+    return data.len;
+};
+
+discarding_vtable := WriterVTable{ .drain = discarding_drain& };
+
+// ---- into memory that grows as needed
+//
+//   aw := io.Allocating.new(a);
+//   defer aw mut&.drop();
+//   w := aw.writer mut&;
+//   try w.print(f"{x}, {y}");
+//   text := aw&.written();
+Allocating := struct.ordered {
+    writer: Writer,              // first: the writer's address is the struct's
+    allocator: Allocator,
+};
+
+Allocating.new := proc(a: Allocator) -> Self {
+    return .{
+        .writer = .{ .vtable = allocating_vtable&, .buffer = mem.empty(u8) },
+        .allocator = a,
+    };
+};
+
+Allocating.drop := proc(this: *mut Self) {
+    if this*.writer.buffer.len > 0 {
+        this*.allocator.free(this*.writer.buffer);
+    }
+    this* = undefined;
+};
+
+// Everything written so far.
+Allocating.written := proc(this: *Self) -> *mut []u8 {
+    return this*.writer.buffer[0..this*.writer.end];
+};
+
+// Forgets what was written, keeping the memory.
+Allocating.clear := proc(this: *mut Self) {
+    this*.writer.end = 0;
+};
+
+// What was written, in memory of its own (free it with `a.free(bytes)`);
+// the writer is empty afterwards.
+Allocating.to_owned_slice := proc(this: *mut Self) -> Result(AllocError, *mut []u8) {
+    if this*.writer.buffer.len == 0 {
+        return try this*.allocator.alloc(u8, 0);
+    }
+    result := try this*.allocator.realloc(this*.writer.buffer, this*.writer.end);
+    this*.writer.buffer = mem.empty(u8);
+    this*.writer.end = 0;
+    return result;
+};
+
+// What was written as a String (a panic if it isn't valid UTF-8 in safe builds).
+Allocating.to_string := proc(this: *mut Self) -> Result(AllocError, String) {
+    bytes := try this.to_owned_slice();
+    s: String = .{ };
+    s.bytes.elems = bytes;
+    s.bytes.capacity = bytes.len;
+    return s;
+};
+
+allocating_drain := proc(w: *mut Writer, data: *[]u8) -> Result(WriteError, usize) {
+    aw := (*mut Allocating).from(w);
+    needed := w*.end + data.len;
+    if needed <= w*.buffer.len {
+        mem.copy(w*.buffer[w*.end..needed], data);      // a flush, or room left: nothing to grow
+        w*.end = needed;
+        return data.len;
+    }
+    size := w*.buffer.len * 2 if w*.buffer.len > 0 else 64;
+    while size < needed {
+        size *= 2;
+    }
+    if w*.buffer.len == 0 {
+        w*.buffer = aw*.allocator.alloc(u8, size).ok orelse return .no_space;
+    } else {
+        w*.buffer = aw*.allocator.realloc(w*.buffer, size).ok orelse return .no_space;
+    }
+    mem.copy(w*.buffer[w*.end..needed], data);
+    w*.end = needed;
+    return data.len;
+};
+
+allocating_vtable := WriterVTable{ .drain = allocating_drain& };
+
+// ------------------------------------------------------------------ reading
+
+Reader := struct {
+    vtable: *ReaderVTable,
+    ctx: usize = 0,
+    buffer: *mut []u8,
+    seek: usize = 0,             // the next byte to hand out
+    end: usize = 0,              // the end of what was read into `buffer`
+};
+
+ReaderVTable := struct {
+    // Reads some bytes into `dest`; returns how many, 0 at the end of the stream.
+    read: *proc(r: *mut Reader, dest: *mut []u8) -> Result(ReadError, usize),
+};
+
+// The bytes read but not handed out yet.
+Reader.buffered := proc(this: *Self) -> *mut []u8 {
+    return this*.buffer[this*.seek..this*.end];
+};
+
+// Reads more into the buffer; false at the end of the stream.
+Reader.fill_more := proc(this: *mut Self) -> Result(ReadError, bool) {
+    if this*.vtable == fixed_reader_vtable& {
+        return false;            // a fixed reader has nothing more (and its bytes may be read-only)
+    }
+    if this*.end == this*.buffer.len {
+        if this*.seek == 0 {
+            return .too_long;
+        }
+        // move what is left to the start, to make room
+        left := this*.end - this*.seek;
+        mem.copy(this*.buffer[0..left], this*.buffer[this*.seek..this*.end]);
+        this*.seek = 0;
+        this*.end = left;
+    }
+    n := try this*.vtable*.read*(this, this*.buffer[this*.end..]);
+    this*.end += n;
+    return n > 0;
+};
+
+// Makes sure `n` bytes are buffered.
+Reader.fill := proc(this: *mut Self, n: usize) -> Result(ReadError) {
+    if n > this*.buffer.len {
+        return .too_long;
+    }
+    while this*.end - this*.seek < n {
+        if this*.buffer.len - this*.seek < n {
+            left := this*.end - this*.seek;
+            mem.copy(this*.buffer[0..left], this*.buffer[this*.seek..this*.end]);
+            this*.seek = 0;
+            this*.end = left;
+        }
+        if !(try this.fill_more()) {
+            return .end_of_stream;
+        }
+    }
+    return .ok;
+};
+
+// The next `n` bytes, left in the stream (valid until the next read).
+Reader.peek := proc(this: *mut Self, n: usize) -> Result(ReadError, *[]u8) {
+    try this.fill(n);
+    return this*.buffer[this*.seek..this*.seek + n];
+};
+
+// The next `n` bytes (valid until the next read).
+Reader.take := proc(this: *mut Self, n: usize) -> Result(ReadError, *[]u8) {
+    try this.fill(n);
+    bytes := this*.buffer[this*.seek..this*.seek + n];
+    this*.seek += n;
+    return bytes;
+};
+
+Reader.take_byte := proc(this: *mut Self) -> Result(ReadError, u8) {
+    try this.fill(1);
+    byte := this*.buffer[this*.seek]*;
+    this*.seek += 1;
+    return byte;
+};
+
+Reader.peek_byte := proc(this: *mut Self) -> Result(ReadError, u8) {
+    try this.fill(1);
+    return this*.buffer[this*.seek]*;
+};
+
+// An integer stored in the next `T.size` bytes in the given byte order.
+Reader.take_int := proc(this: *mut Self, T: type, endian: compl mem.Endian) -> Result(ReadError, T) {
+    return T.read(try this.take(T.size), endian);
+};
+
+// Skips `n` bytes.
+Reader.discard := proc(this: *mut Self, n: usize) -> Result(ReadError) {
+    left := n;
+    while left > 0 {
+        if this*.seek == this*.end and !(try this.fill_more()) {
+            return .end_of_stream;
+        }
+        k := this*.end - this*.seek;
+        k = k if k < left else left;
+        this*.seek += k;
+        left -= k;
+    }
+    return .ok;
+};
+
+// Reads some bytes into `dest`; returns how many, 0 at the end of the stream.
+Reader.read := proc(this: *mut Self, dest: *mut []u8) -> Result(ReadError, usize) {
+    if dest.len == 0 {
+        return 0;
+    }
+    if this*.seek == this*.end {
+        if dest.len >= this*.buffer.len and this*.vtable != fixed_reader_vtable& {
+            return this*.vtable*.read*(this, dest);    // big reads skip the buffer
+        }
+        if !(try this.fill_more()) {
+            return 0;
+        }
+    }
+    k := this*.end - this*.seek;
+    k = k if k < dest.len else dest.len;
+    mem.copy(dest[0..k], this*.buffer[this*.seek..this*.seek + k]);
+    this*.seek += k;
+    return k;
+};
+
+// Fills all of `dest`, or fails with `end_of_stream`.
+Reader.read_exact := proc(this: *mut Self, dest: *mut []u8) -> Result(ReadError) {
+    done: usize = 0;
+    while done < dest.len {
+        n := try this.read(dest[done..]);
+        if n == 0 {
+            return .end_of_stream;
+        }
+        done += n;
+    }
+    return .ok;
+};
+
+// The bytes up to the next `delimiter` (without it; valid until the next
+// read), or null at the end of the stream. The last part may end without a
+// delimiter. Fails with `too_long` when the part doesn't fit in the buffer.
+Reader.take_delimiter := proc(this: *mut Self, delimiter: u8) -> Result(ReadError, ?*[]u8) {
+    scanned: usize = 0;
+    while true {
+        rest := this*.buffer[this*.seek + scanned..this*.end];
+        if rest.index_of_scalar(delimiter)? => i: {
+            part := this*.buffer[this*.seek..this*.seek + scanned + i];
+            this*.seek += scanned + i + 1;
+            return part;
+        }
+        scanned = this*.end - this*.seek;
+        if !(try this.fill_more()) {
+            if scanned == 0 {
+                return null;
+            }
+            part := this*.buffer[this*.seek..this*.end];
+            this*.seek = this*.end;
+            return part;
+        }
+    }
+};
+
+// The next line, without its "\n" (or "\r\n"), or null at the end.
+Reader.take_line := proc(this: *mut Self) -> Result(ReadError, ?*[]u8) {
+    line := (try this.take_delimiter('\n'))? orelse return null;
+    if line.len > 0 and line[line.len - 1]* == '\r' {
+        return line[0..line.len - 1];
+    }
+    return line;
+};
+
+// The next line, without its "\n" (or "\r\n"), in new memory (free it
+// with `a.free(line)`), however long it is; null at the end.
+Reader.read_line := proc(this: *mut Self, a: Allocator) -> Result(ReadAllocError, ?*mut []u8) {
+    line: List(u8) = .{ };
+    defer line mut&.drop(a);
+    while true {
+        byte := this.take_byte();
+        if byte.err => e: {
+            if e != .end_of_stream { return .{ .read = e } }
+            if line.elems.len == 0 { return null }
+            break;
+        }
+        if byte.ok == '\n' { break }
+        try line mut&.append(a, byte.ok);
+    }
+    if line.elems.len > 0 and line.elems[line.elems.len - 1]* == '\r' {
+        line.elems = line.elems[0..line.elems.len - 1];
+    }
+    return try line mut&.to_owned_slice(a);
+};
+
+// Everything left in the stream, in new memory (free it with `a.free(bytes)`).
+Reader.read_to_end := proc(this: *mut Self, a: Allocator) -> Result(ReadAllocError, *mut []u8) {
+    aw := Allocating.new(a);
+    while true {
+        chunk := this*.buffer[this*.seek..this*.end];
+        if aw.writer mut&.write_all(chunk) == .err {
+            aw mut&.drop();
+            return .{ .alloc = .out_of_memory };
+        }
+        this*.seek = this*.end;
+        more := this.fill_more();
+        if more == .err {
+            aw mut&.drop();
+            return .{ .read = more.err };
+        }
+        if !more.ok {
+            break;
+        }
+    }
+    return try aw mut&.to_owned_slice();
+};
+
+// Copies everything left in the stream to `w`; returns how many bytes.
+Reader.stream_to := proc(this: *mut Self, w: *mut Writer) -> Result(Error, usize) {
+    total: usize = 0;
+    while true {
+        chunk := this*.buffer[this*.seek..this*.end];
+        try w.write_all(chunk);
+        total += chunk.len;
+        this*.seek = this*.end;
+        if !(try this.fill_more()) {
+            return total;
+        }
+    }
+};
+
+// ---- from a slice
+// The reader never writes its buffer when it is fixed, so `unconst` is safe here.
+Reader.fixed := proc(bytes: *[]u8) -> Self {
+    return .{ .vtable = fixed_reader_vtable&, .buffer = (*mut []u8).unconst(bytes), .end = bytes.len };
+};
+
+fixed_read := proc(r: *mut Reader, dest: *mut []u8) -> Result(ReadError, usize) {
+    return 0;
+};
+
+fixed_reader_vtable := ReaderVTable{ .read = fixed_read& };
+
+// ---- f-strings to text (a `Format` is written where it is passed: these
+// keep the text)
+
+Format := builtin.Format;
+
+// The text of an f-string, in new memory (free it with `a.free(text)`):
+// `name := try f"{first} {last}".allocate(a);`.
+Format.allocate := proc(f: Format, a: mem.Allocator) -> Result(mem.AllocError, *mut []u8) {
+    aw := Allocating.new(a);
+    written := aw.writer mut&.write_format(f);
+    if written.err => _ {
+        aw mut&.drop();
+        return .{ .err = .out_of_memory };
+    }
+    return aw mut&.to_owned_slice();
+};
+
+// The text of an f-string, written at the start of `buf`: the part of `buf` it
+// takes, or `.no_space` when it doesn't fit.
+Format.write_to := proc(f: Format, buf: *mut []u8) -> Result(WriteError, *mut []u8) {
+    w := Writer.fixed(buf);
+    try w mut&.write_format(f);
+    return .{ .ok = buf[0..w.end] };
+};
+
+// The length of the text of an f-string, without keeping it.
+Format.len := proc(f: Format) -> usize {
+    w := Writer.discarding();
+    _ = w mut&.write_format(f);
+    return w.ctx + w.end;                 // the discarding writer counts in `ctx`
+};

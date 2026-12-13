@@ -1,0 +1,508 @@
+// DEFLATE (RFC 1951) decompression: the compressed data inside zlib,
+// gzip, PNG and ZIP. `decompress` takes it all at once; a `Decompressor`
+// reads it from an `io.Reader` and gives the bytes as another one.
+std := import("../../std.nox");
+using std.prelude;
+mem := std.mem;
+io := std.io;
+Allocator := mem.Allocator;
+
+export {
+    Error,
+    Corrupt,
+    Decompressor,
+    decompress,
+    read_all,
+}
+
+Error := union {
+    corrupt: Corrupt,           // the data breaks the format (`Corrupt` says how)
+    truncated:,                 // the data ends before its last block does
+    checksum:,                  // zlib and gzip: the data doesn't match its checksum
+    read: io.ReadError,         // the reader failed
+    alloc: mem.AllocError,
+};
+
+Error.describe := proc(self: Self) -> *str {
+    switch self {
+        .corrupt => why: do { return why.describe() }
+        .truncated do { return "the compressed data ends too soon"& }
+        .checksum do { return "the data doesn't match its checksum"& }
+        .read => e: do { return e.describe() }
+        .alloc do { return "out of memory"& }
+    }
+};
+
+// How compressed data breaks its format (a byte, so that `std.Error`
+// keeps its size).
+Corrupt := union {
+    oversubscribed:,            // a Huffman code with too many codes
+    incomplete:,                // a Huffman code with too few codes
+    unknown_code:,              // a code that isn't in the Huffman table
+    too_many_codes:,            // a block's header counts too many codes
+    repeat_of_nothing:,         // a repeat before any code length
+    lengths_overrun:,           // code lengths past their count
+    no_end_code:,               // a block without an end code
+    stored_length:,             // a stored block's length and its check differ
+    reserved_block:,            // a block of the reserved kind 3
+    length_code:,               // a length code past 285
+    distance_code:,             // a distance code past 29
+    distance_too_far:,          // a distance back before the start
+    zlib_method:,               // not DEFLATE with a window of 32 KiB or less
+    zlib_header:,               // a zlib header whose check fails
+    zlib_dictionary:,           // a zlib stream with a preset dictionary
+    not_gzip:,                  // not gzip data
+    gzip_method:,               // a gzip member that isn't DEFLATE
+};
+
+Corrupt.describe := proc(self: Self) -> *str {
+    switch self {
+        .oversubscribed do { return "a Huffman code with too many codes"& }
+        .incomplete do { return "a Huffman code with too few codes"& }
+        .unknown_code do { return "a code that isn't in the Huffman table"& }
+        .too_many_codes do { return "too many codes in a block's header"& }
+        .repeat_of_nothing do { return "a repeat of no code length"& }
+        .lengths_overrun do { return "code lengths past their count"& }
+        .no_end_code do { return "a block without an end code"& }
+        .stored_length do { return "a stored block's length and its check differ"& }
+        .reserved_block do { return "a block of the reserved kind 3"& }
+        .length_code do { return "a length code past 285"& }
+        .distance_code do { return "a distance code past 29"& }
+        .distance_too_far do { return "a distance back before the start"& }
+        .zlib_method do { return "a zlib stream that isn't DEFLATE with a 32 KiB window or less"& }
+        .zlib_header do { return "a zlib header whose check fails"& }
+        .zlib_dictionary do { return "a zlib stream with a preset dictionary"& }
+        .not_gzip do { return "not gzip data"& }
+        .gzip_method do { return "a gzip member that isn't DEFLATE"& }
+    }
+};
+
+WINDOW := 32768;
+FAST_BITS := 10;
+
+LENGTH_BASE: [29]u16 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+LENGTH_EXTRA: [29]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+DISTANCE_BASE: [30]u16 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+DISTANCE_EXTRA: [30]u8 = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+LENGTHS_ORDER: [19]u8 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+// A canonical Huffman code: a table for the codes of up to FAST_BITS
+// bits, read in one step, and the counts for the longer ones.
+Huffman := struct {
+    fast: [1 << FAST_BITS]u16,  // symbol << 4 | length; 0: longer than FAST_BITS
+    counts: [16]u16,            // how many codes of each length
+    symbols: [288]u16,          // the symbols, by code
+};
+
+// Builds the code from each symbol's code length (0: not used). A code
+// must be complete, but for the cases RFC 1951 allows (as zlib): no code
+// at all (distances, in a block of literals only) and a single code of
+// one bit (`lone`: the literal and distance codes, not the code lengths').
+Huffman.build := proc(this: *mut Self, lengths: *[]u8, lone: bool) -> Result(Error) {
+    mem.set(this*.counts mut&[..], 0);
+    for n: in lengths { this*.counts[usize.from(n*)] += 1 }
+    this*.counts[0] = 0;
+    left: i32 = 1;
+    for len: in 1..16 {
+        left = left * 2 - i32.from(this*.counts[len]);
+        if left < 0 {
+            return .{ .corrupt = .oversubscribed };
+        }
+    }
+    if left > 0 {
+        used: u32 = 0;
+        for len: in 1..16 { used += u32.from(this*.counts[len]) }
+        if used != 0 and !(lone and used == 1 and this*.counts[1] == 1) {
+            return .{ .corrupt = .incomplete };
+        }
+    }
+    offsets: [16]u16 = [0].repeat(16);
+    for len: in 1..15 { offsets[len + 1] = offsets[len] + this*.counts[len] }
+    for n: in lengths, symbol: in 0.. {
+        if n* != 0 {
+            this*.symbols[usize.from(offsets[usize.from(n*)])] = u16.from(symbol);
+            offsets[usize.from(n*)] += 1;
+        }
+    }
+    // the fast table: each short code at its bits reversed (DEFLATE sends
+    // a code's first bit first), repeated for every value of the bits after it
+    mem.set(this*.fast mut&[..], 0);
+    code: u32 = 0;
+    index: usize = 0;
+    for len: in 1..(FAST_BITS + 1) {
+        for _ in 0..usize.from(this*.counts[len]) {
+            symbol := this*.symbols[index];
+            index += 1;
+            reversed: u32 = 0;
+            for b: in 0..len {
+                reversed |= ((code >> u32.from(b)) & 1) << u32.from(len - 1 - b);
+            }
+            entry := symbol << 4 | u16.from(len);
+            at := usize.from(reversed);
+            while at < (1 << FAST_BITS) {
+                this*.fast[at] = entry;
+                at += usize.from(1) << len;
+            }
+            code += 1;
+        }
+        code <<= 1;
+    }
+    return .ok;
+};
+
+State := union {
+    header:,                    // the next block's header comes
+    stored: u32,                // bytes of a stored block left
+    codes:,                     // a block of Huffman codes
+    done:,                      // after the last block
+};
+
+// Reads DEFLATE data from `input` and gives the bytes it stands for. It
+// holds the 32 KiB window: allocate it (`a.create(Decompressor)`) or keep
+// it in a `static`; `init` sets it up.
+Decompressor := struct {
+    input: *mut io.Reader,
+    bits: u64 = 0,
+    count: u32 = 0,             // bits in `bits`
+    ended: bool = false,        // the input has nothing more
+    state: State = .header,
+    last: bool = false,         // the block being read is the last one
+    copy_left: u32 = 0,         // bytes of a back reference still to copy
+    copy_distance: u32 = 0,
+    window: [WINDOW]u8 = undefined,
+    written: u64 = 0,           // bytes given so far
+    literals: Huffman = undefined,
+    distances: Huffman = undefined,
+    err: ?Error = null,         // why the `io.Reader` from `reader` failed
+};
+
+Decompressor.init := proc(this: *mut Self, input: *mut io.Reader) {
+    this* = .{ .input = input };
+};
+
+// Starts on new DEFLATE data that follows in the same input (gzip's next
+// member), keeping the bytes already read ahead.
+Decompressor.restart := proc(this: *mut Self) {
+    this*.state = .header;
+    this*.last = false;
+    this*.copy_left = 0;
+    this*.written = 0;
+    this*.err = null;
+};
+
+// More bits from the input, up to 57 held. At its end, `ended`.
+Decompressor.refill := proc(this: *mut Self) -> Result(Error) {
+    while this*.count <= 56 and !this*.ended {
+        switch this*.input.take_byte() {
+            .ok => b: do {
+                this*.bits |= u64.from(b) << u64.from(this*.count);
+                this*.count += 8;
+            }
+            .err => e: do {
+                switch e {
+                    .end_of_stream do { this*.ended = true }
+                    else { return .{ .read = e } }
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+Decompressor.take := proc(this: *mut Self, n: u32) -> Result(Error, u32) {
+    if n == 0 {
+        return 0;
+    }
+    if this*.count < n {
+        try this.refill();
+        if this*.count < n {
+            return .truncated;
+        }
+    }
+    v := u32.truncate(this*.bits & ((u64.from(1) << u64.from(n)) - 1));
+    this*.bits >>= u64.from(n);
+    this*.count -= n;
+    return v;
+};
+
+Decompressor.decode := proc(this: *mut Self, h: *Huffman) -> Result(Error, u16) {
+    if this*.count < 15 {
+        try this.refill();
+    }
+    entry := h*.fast[usize.truncate(this*.bits & ((1 << FAST_BITS) - 1))];
+    if entry != 0 {
+        len := u32.from(entry & 15);
+        if len > this*.count {
+            return .truncated;
+        }
+        this*.bits >>= u64.from(len);
+        this*.count -= len;
+        return entry >> 4;
+    }
+    // a longer code: a bit at a time (zlib's puff)
+    code: i32 = 0;
+    first: i32 = 0;
+    index: i32 = 0;
+    for len: in 1..16 {
+        code |= i32.from(try this.take(1));
+        count := i32.from(h*.counts[len]);
+        if code - first < count {
+            return h*.symbols[usize.from(index + code - first)];
+        }
+        index += count;
+        first += count;
+        first <<= 1;
+        code <<= 1;
+    }
+    return .{ .corrupt = .unknown_code };
+};
+
+Decompressor.fixed_codes := proc(this: *mut Self) -> Result(Error) {
+    lengths: [320]u8 = undefined;
+    for i: in 0..144 { lengths[i] = 8 }
+    for i: in 144..256 { lengths[i] = 9 }
+    for i: in 256..280 { lengths[i] = 7 }
+    for i: in 280..288 { lengths[i] = 8 }
+    for i: in 288..320 { lengths[i] = 5 }
+    try this*.literals mut&.build(lengths&[0..288], false);
+    try this*.distances mut&.build(lengths&[288..320], false);
+    return .ok;
+};
+
+Decompressor.dynamic_codes := proc(this: *mut Self) -> Result(Error) {
+    literal_count := usize.from(try this.take(5)) + 257;
+    distance_count := usize.from(try this.take(5)) + 1;
+    length_count := usize.from(try this.take(4)) + 4;
+    if literal_count > 286 or distance_count > 30 {
+        return .{ .corrupt = .too_many_codes };
+    }
+    code_lengths: [19]u8 = [0].repeat(19);
+    for i: in 0..length_count {
+        code_lengths[usize.from(LENGTHS_ORDER[i])] = u8.truncate(try this.take(3));
+    }
+    lengths_code: Huffman = undefined;
+    try lengths_code mut&.build(code_lengths&[..], false);
+    lengths: [320]u8 = [0].repeat(320);
+    total := literal_count + distance_count;
+    i: usize = 0;
+    while i < total {
+        symbol := try this.decode(lengths_code&);
+        if symbol < 16 {
+            lengths[i] = u8.truncate(symbol);
+            i += 1;
+            continue;
+        }
+        value: u8 = 0;
+        repeat: usize = 0;
+        if symbol == 16 {
+            if i == 0 {
+                return .{ .corrupt = .repeat_of_nothing };
+            }
+            value = lengths[i - 1];
+            repeat = 3 + usize.from(try this.take(2));
+        } else if symbol == 17 {
+            repeat = 3 + usize.from(try this.take(3));
+        } else {
+            repeat = 11 + usize.from(try this.take(7));
+        }
+        if i + repeat > total {
+            return .{ .corrupt = .lengths_overrun };
+        }
+        for _ in 0..repeat {
+            lengths[i] = value;
+            i += 1;
+        }
+    }
+    if lengths[256] == 0 {
+        return .{ .corrupt = .no_end_code };
+    }
+    try this*.literals mut&.build(lengths&[0..literal_count], true);
+    try this*.distances mut&.build(lengths&[literal_count..total], true);
+    return .ok;
+};
+
+Decompressor.put := proc.inline(this: *mut Self, dest: *mut []u8, n: *mut usize, b: u8) {
+    this*.window[usize.truncate(this*.written) & (WINDOW - 1)] = b;
+    this*.written += 1;
+    dest[n*]* = b;
+    n* += 1;
+};
+
+// Fills `dest` with what comes next; returns how many bytes, 0 at the end.
+Decompressor.read := proc(this: *mut Self, dest: *mut []u8) -> Result(Error, usize) {
+    n: usize = 0;
+    while n < dest.len {
+        if this*.copy_left > 0 {
+            from := this*.written - u64.from(this*.copy_distance);
+            while this*.copy_left > 0 and n < dest.len {
+                this.put(dest, n mut&, this*.window[usize.truncate(from) & (WINDOW - 1)]);
+                from += 1;
+                this*.copy_left -= 1;
+            }
+            continue;
+        }
+        switch this*.state {
+            .done do { return n }
+            .header do {
+                if this*.last {
+                    this*.state = .done;
+                    continue;
+                }
+                this*.last = (try this.take(1)) == 1;
+                kind := try this.take(2);
+                switch kind {
+                    0 do {
+                        // stored: from the next byte, a length and its complement
+                        _ = try this.take(this*.count % 8);
+                        len := try this.take(16);
+                        check := try this.take(16);
+                        if len != ~check & 0xffff {
+                            return .{ .corrupt = .stored_length };
+                        }
+                        this*.state = .{ .stored = len };
+                    }
+                    1 do {
+                        try this.fixed_codes();
+                        this*.state = .codes;
+                    }
+                    2 do {
+                        try this.dynamic_codes();
+                        this*.state = .codes;
+                    }
+                    else { return .{ .corrupt = .reserved_block } }
+                }
+            }
+            .stored => left: do {
+                if left == 0 {
+                    this*.state = .header;
+                    continue;
+                }
+                if this*.count >= 8 {
+                    // the whole bytes read ahead into the bit buffer first
+                    this.put(dest, n mut&, u8.truncate(try this.take(8)));
+                    this*.state = .{ .stored = left - 1 };
+                    continue;
+                }
+                // then straight from the input
+                room := std.math.min(usize.from(left), dest.len - n);
+                got := 0;
+                switch this*.input.read(dest[n..n + room]) {
+                    .ok => k: do { got = k }
+                    .err => e: do { return .{ .read = e } }
+                }
+                if got == 0 {
+                    return .truncated;
+                }
+                for b: in dest[n..n + got] {
+                    this*.window[usize.truncate(this*.written) & (WINDOW - 1)] = b*;
+                    this*.written += 1;
+                }
+                n += got;
+                this*.state = .{ .stored = left - u32.truncate(got) };
+            }
+            .codes do {
+                symbol := try this.decode(this*.literals&);
+                if symbol < 256 {
+                    this.put(dest, n mut&, u8.truncate(symbol));
+                } else if symbol == 256 {
+                    this*.state = .header;
+                } else {
+                    s := usize.from(symbol - 257);
+                    if s >= 29 {
+                        return .{ .corrupt = .length_code };
+                    }
+                    len := u32.from(LENGTH_BASE[s]) + (try this.take(u32.from(LENGTH_EXTRA[s])));
+                    d := usize.from(try this.decode(this*.distances&));
+                    if d >= 30 {
+                        return .{ .corrupt = .distance_code };
+                    }
+                    distance := u32.from(DISTANCE_BASE[d]) + (try this.take(u32.from(DISTANCE_EXTRA[d])));
+                    if u64.from(distance) > this*.written {
+                        return .{ .corrupt = .distance_too_far };
+                    }
+                    this*.copy_left = len;
+                    this*.copy_distance = distance;
+                }
+            }
+        }
+    }
+    return n;
+};
+
+// After the last block: the whole bytes the decompressor read ahead,
+// then the input's, for what follows the data (zlib's and gzip's
+// checksums).
+Decompressor.take_byte_after := proc(this: *mut Self) -> Result(Error, u8) {
+    _ = try this.take(this*.count % 8);
+    return u8.truncate(try this.take(8));
+};
+
+// The decompressor as an `io.Reader` (with `buffer` as its buffer). When
+// its `read` fails with `.failed = .input_output`, `err` says why.
+Decompressor.reader := proc(this: *mut Self, buffer: *mut []u8) -> io.Reader {
+    return .{ .vtable = reader_vtable&, .ctx = usize.from(this), .buffer = buffer };
+};
+
+reader_read := proc(r: *mut io.Reader, dest: *mut []u8) -> Result(io.ReadError, usize) {
+    d := (*mut Decompressor).from(r*.ctx);
+    switch d.read(dest) {
+        .ok => n: do { return n }
+        .err => e: do {
+            d*.err = e;
+            switch e {
+                .read => why: do { return .{ .err = why } }
+                else { return .{ .failed = .input_output } }
+            }
+        }
+    }
+};
+
+reader_vtable := io.ReaderVTable{ .read = reader_read& };
+
+// Reads it all from `bytes`: DEFLATE data, nothing before or after it.
+decompress := proc(a: Allocator, bytes: *[]u8) -> Result(Error, *mut []u8) {
+    input := io.Reader.fixed(bytes);
+    d := try a.create(Decompressor);
+    defer a.destroy(d);
+    d.init(input mut&);
+    return read_all(a, d);
+};
+
+with D: type {
+    // Everything a decompressor (this one, zlib's, gzip's) gives, in
+    // memory allocated with `a`.
+    read_all := proc(a: Allocator, d: *mut D) -> Result(Error, *mut []u8) {
+        out := a.alloc(u8, 4096).ok orelse return .{ .alloc = .out_of_memory };
+        used: usize = 0;
+        while true {
+            if used == out.len {
+                switch a.realloc(out, out.len * 2) {
+                    .ok => bigger: do { out = bigger }
+                    .err do {
+                        a.free(out);
+                        return .{ .alloc = .out_of_memory };
+                    }
+                }
+            }
+            switch d.read(out[used..]) {
+                .ok => n: do {
+                    if n == 0 {
+                        break;
+                    }
+                    used += n;
+                }
+                .err => e: do {
+                    a.free(out);
+                    return .{ .err = e };
+                }
+            }
+        }
+        switch a.realloc(out, used) {
+            .ok => exact: do { return exact }
+            .err do {
+                a.free(out);
+                return .{ .alloc = .out_of_memory };
+            }
+        }
+    };
+}

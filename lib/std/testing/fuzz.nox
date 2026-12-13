@@ -1,0 +1,449 @@
+// Fuzzing, for `std.testing.fuzz`: a procedure run on inputs of bytes,
+// looking for one that makes it fail (an error, an allocation of
+// `testing.allocator` not freed, a panic, a crash).
+//
+// The inputs it has are an empty one, the seeds of its options, and the
+// files of its corpus folder, `testdata/fuzz/NAME/` beside the test's
+// file (NAME: the test's name). `nox test` runs those, so an input that
+// failed once is tried by every `nox test` after. `nox test --fuzz`
+// makes new inputs from them, until one fails or the time of
+// `--fuzz=TIME` is up: the C compiler instruments the program
+// (prelude.c, NOX_FUZZ), each run says which pairs of blocks it went
+// through, and an input that went somewhere new is kept and mutated in
+// turn, as AFL and libFuzzer do; values the program compared are tried
+// in the inputs too. The input that failed is written to the corpus
+// folder, named by its hash.
+
+std := import("../../std.nox");
+using std.prelude;
+builtin := import("builtin");
+mem := import("../mem.nox");
+io := import("../io.nox");
+fs := import("../fs.nox");
+os := import("../os.nox");
+path := import("../path.nox");
+random := import("../random.nox");
+time := import("../time.nox");
+heap := import("../heap.nox");
+
+export { Options, run, calling_test }
+
+Options := struct {
+    seeds: *[]*str = mem.empty(*str),   // inputs to start from, run by every `nox test` too
+    name: *str = ""&,                   // the corpus folder's name; the calling test's by default
+    max_len: usize = 4096,              // the longest input it makes
+};
+
+// prelude.c (with `--fuzz` only)
+extern nox_fuzz_start: proc(dir: [*]u8, len: usize);
+extern nox_fuzz_begin: proc(input: [*]u8, len: usize);
+extern nox_fuzz_end: proc();
+extern nox_fuzz_merge: proc(seen: [*mut]u8) -> usize;
+extern nox_fuzz_compared: proc(k: usize, out: [*mut]u64) -> usize;
+
+MAP_SIZE := 65536;
+WORDS := 64;                             // compared values kept for mutations
+
+// Runs `target` on the inputs it has (`nox test`) or searches for one that
+// fails (`nox test --fuzz`). `location` is the caller's; `live` counts the
+// allocations of `testing.allocator` (a run must free what it allocates).
+run := proc(
+    target: proc(input: *[]u8) -> Result(Error),
+    options: Options,
+    location: *str,
+    live: proc() -> usize,
+) -> Result(Error) {
+    a := heap.allocator;
+    s := std.Stream.blocking();
+    dir := try corpus_dir(a, location, options.name);
+    inputs: List(*[]u8) = .{ };
+    labels: List(*str) = .{ };
+    try inputs mut&.append(a, ""&);
+    try labels mut&.append(a, "the empty input"&);
+    for seed: in options.seeds, k: usize in 0.. {
+        try inputs mut&.append(a, seed*);
+        try labels mut&.append(a, try f"seed {k}".allocate(a));
+    }
+    try read_corpus(s, a, dir, inputs mut&, labels mut&);
+    if !builtin.is_fuzz() {
+        for input: in inputs.elems, k: usize in 0.. {
+            before := live();
+            if failure(target(input*), grew(before, live()))? => why: {
+                io.eprintln(f"fuzz: {labels.elems[k]*} fails: {why}");
+                return .{ .test = .fuzz_input };
+            }
+        }
+        return .ok;
+    } else {
+        return search(s, a, target, options, dir, inputs.elems, labels.elems, live);
+    }
+};
+
+// How many more allocations are live than before the run.
+grew := proc(before: usize, after: usize) -> usize {
+    return after - before if after > before else 0;
+};
+
+// Why a run failed, or null.
+failure := proc(result: Result(Error), leaks: usize) -> ?*str {
+    if result.err => e: {
+        return e.describe();
+    }
+    if leaks > 0 {
+        return "allocations of testing.allocator not freed"&;
+    }
+    return null;
+};
+
+// `testdata/fuzz/NAME` beside the file of `location` ("file:line:col").
+corpus_dir := proc(a: Allocator, location: *str, name: *str) -> Result(Error, *str) {
+    file := location;
+    colons: usize = 0;
+    k := location.len;
+    while k > 0 and colons < 2 {
+        k -= 1;
+        if location[k]* == ':' {
+            colons += 1;
+            file = location[..k];
+        }
+    }
+    base := path.parent(file)? orelse "."&;
+    test := name if name.len > 0 else calling_test();
+    if test.len == 0 {
+        test = path.stem(file);
+    }
+    return try path.join(a, [base, "testdata"&, "fuzz"&, test]&);
+};
+
+// The name of the test on the call stack (`test_parse`), or "".
+calling_test := proc() -> *str {
+    frames: [16]usize = [0].repeat(16);
+    n := builtin.call_stack(frames mut&[..]);
+    for start: in frames&[0..n] {
+        name := builtin.proc_name(start*);
+        if name.starts_with("test"&) {
+            end: usize = 0;
+            while end < name.len and name[end]* != ' ' {
+                end += 1;
+            }
+            return name[..end];
+        }
+    }
+    return ""&;
+};
+
+// The files of the corpus folder (none if it doesn't exist), in name order.
+read_corpus := proc(s: std.Stream, a: Allocator, dir: *str, inputs: *mut List(*[]u8), labels: *mut List(*str)) -> Result(Error) {
+    d := fs.Dir.open(s, dir).ok orelse return .ok;
+    defer d mut&.close(s);
+    names: List(*str) = .{ };
+    while (try d mut&.next(s))? => e: {
+        if e.kind == .file and !e.name.starts_with("."&) {
+            try names mut&.append(a, try a.dupe(e.name));
+        }
+    }
+    try std.sort.stable_sort_by(a, names.elems, proc(x:, y:) -> { return x.order(y) == .less });
+    for name: in names.elems {
+        file := try path.join(a, [dir, name*]&);
+        try inputs.append(a, try fs.read_file(s, a, file));
+        try labels.append(a, file);
+    }
+    return .ok;
+};
+
+// Makes `dir` and the folders above it that are missing.
+make_path := proc(s: std.Stream, dir: *str) -> Result(Error) {
+    if dir.len == 0 or fs.exists(s, dir) {
+        return .ok;
+    }
+    if path.parent(dir)? => up: {
+        try make_path(s, up);
+    }
+    if fs.make_dir(s, dir).err => e: {
+        if !fs.exists(s, dir) {
+            return .{ .os = e };
+        }
+    }
+    return .ok;
+};
+
+// Deletes the corpus folder made for nothing, and `testdata/fuzz` and
+// `testdata` if they are left empty (a folder that isn't stays).
+remove_empty := proc(s: std.Stream, dir: *str) {
+    at := dir;
+    for _ in 0..3 {
+        if fs.delete_dir(s, at) != .ok {
+            return;
+        }
+        at = path.parent(at)? orelse return;
+    }
+};
+
+// `nox test --fuzz`: mutates the inputs that reached new code until one
+// fails or the time is up.
+search := proc(
+    s: std.Stream,
+    a: Allocator,
+    target: proc(input: *[]u8) -> Result(Error),
+    options: Options,
+    dir: *str,
+    start: *[]*[]u8,
+    labels: *[]*str,
+    live: proc() -> usize,
+) -> Result(Error) {
+    seconds: u64 = 0;
+    if os.getenv("NOX_FUZZ_TIME"&)? => text: {
+        seconds = u64.parse(text).ok orelse 0;
+    }
+    try make_path(s, dir);
+    nox_fuzz_start(dir.ptr, dir.len);
+    seen := try a.alloc(u8, MAP_SIZE);
+    for b: in seen {
+        b* = 0;
+    }
+    f := Fuzzer{ .rng = random.Xoshiro256.new(random.seed()), .max_len = options.max_len };
+    timer := time.Timer.start(s);
+    // what the inputs it has reach
+    for input: in start, k: usize in 0.. {
+        before := live();
+        nox_fuzz_begin(input*.ptr, input*.len);
+        result := target(input*);
+        nox_fuzz_end();
+        if failure(result, grew(before, live()))? => why: {
+            io.eprintln(f"fuzz: {labels[k]*} fails: {why}");
+            return .{ .test = .fuzz_input };
+        }
+        if nox_fuzz_merge(seen.ptr) > 0 or f.corpus.elems.len == 0 {
+            try f.corpus mut&.append(a, input*);
+        }
+        f mut&.note_compared();
+    }
+    io.eprintln(f"fuzz: {f.corpus.elems.len} inputs to start from, in {dir}");
+    buffer: List(u8) = .{ };
+    runs: u64 = 0;
+    next_report: u64 = 1_000_000_000;
+    while true {
+        try f mut&.make(a, buffer mut&);
+        input := buffer.elems;
+        before := live();
+        nox_fuzz_begin(input.ptr, input.len);
+        result := target(input);
+        nox_fuzz_end();
+        runs += 1;
+        if failure(result, grew(before, live()))? => why: {
+            file := try save(s, a, dir, input);
+            io.eprintln(f"fuzz: an input fails after {runs} runs: {why}");
+            io.eprintln(f"fuzz: it is in {file} ({input.len} bytes); `nox test` runs it from now on");
+            return .{ .test = .fuzz_input };
+        }
+        if nox_fuzz_merge(seen.ptr) > 0 {
+            try f.corpus mut&.append(a, try a.dupe(input));
+        }
+        f mut&.note_compared();
+        if runs % 1024 == 0 {
+            elapsed := timer&.read(s);
+            if elapsed >= next_report {
+                per_second := runs * 1_000_000_000 / elapsed;
+                io.eprintln(f"fuzz: {runs} runs ({per_second}/s), {f.corpus.elems.len} inputs kept, {f&.coverage(seen)} edges");
+                next_report = elapsed + (1_000_000_000 if elapsed < 10_000_000_000 else 10_000_000_000);
+            }
+            if seconds > 0 and elapsed >= seconds * 1_000_000_000 {
+                io.eprintln(f"fuzz: no failure in {runs} runs; {f.corpus.elems.len} inputs kept");
+                remove_empty(s, dir);
+                return .ok;
+            }
+        }
+    }
+    return .ok;
+};
+
+// Writes a failing input to the corpus folder, named by its hash (FNV-1a,
+// as prelude.c names those of a panic); its path.
+save := proc(s: std.Stream, a: Allocator, dir: *str, input: *[]u8) -> Result(Error, *str) {
+    h: u64 = 0xcbf29ce484222325;
+    for b: in input {
+        h = u64.wrapping.mul(h ^ u64.from(b*), 0x100000001b3);
+    }
+    file := try path.join(a, [dir, try f"fail-{h#016x}".allocate(a)]&);
+    try fs.write_file(s, file, input);
+    return file;
+};
+
+// The state of the search: the inputs kept, the values compared lately,
+// the random numbers.
+Fuzzer := struct {
+    rng: random.Xoshiro256,
+    max_len: usize,
+    corpus: List(*[]u8) = .{ },
+    words: [WORDS]u64 = [0].repeat(WORDS),
+    sizes: [WORDS]u8 = [0].repeat(WORDS),
+    word_count: usize = 0,
+    next_word: usize = 0,
+};
+
+// A number below `n` (> 0).
+Fuzzer.below := proc(this: *mut Self, n: usize) -> usize {
+    return usize.truncate(this*.rng mut&.next() % u64.from(n));
+};
+
+// Keeps a few of the values the last run compared, for `make`.
+Fuzzer.note_compared := proc(this: *mut Self) {
+    pair: [2]u64 = [0, 0];
+    view := pair mut&[..];
+    k: usize = 0;
+    while k < 256 {
+        size := nox_fuzz_compared(k, view.ptr);
+        if size == 0 {
+            break;
+        }
+        k += 1;
+        if this.below(8) != 0 {
+            continue;                    // (a sample: a run compares a lot)
+        }
+        for v: in pair& {
+            this*.words[this*.next_word] = v*;
+            this*.sizes[this*.next_word] = u8.truncate(size);
+            this*.next_word = (this*.next_word + 1) % WORDS;
+            this*.word_count = std.math.min(this*.word_count + 1, WORDS);
+        }
+    }
+};
+
+// How many hit classes of the map have been seen.
+Fuzzer.coverage := proc(this: *Self, seen: *[]u8) -> usize {
+    n: usize = 0;
+    for b: in seen {
+        n += usize.from(std.math.pop_count(b*));
+    }
+    return n;
+};
+
+// The next input to try, in `out`: one of the inputs kept, mutated one to
+// eight times.
+Fuzzer.make := proc(this: *mut Self, a: Allocator, out: *mut List(u8)) -> Result(AllocError) {
+    base := this*.corpus.elems[this.below(this*.corpus.elems.len)]*;
+    out.clear();
+    try out.extend(a, base);
+    times := 1 << this.below(4);
+    for _ in 0..times {
+        try this.mutate(a, out);
+    }
+    if out*.elems.len > this*.max_len {
+        out.truncate(this*.max_len);
+    }
+    return .ok;
+};
+
+INTERESTING: [12]u64 = [0, 1, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff, 0x7fffffffffffffff];
+
+Fuzzer.mutate := proc(this: *mut Self, a: Allocator, out: *mut List(u8)) -> Result(AllocError) {
+    len := out*.elems.len;
+    kind := this.below(11);
+    if len == 0 and kind < 8 {
+        kind = 8;                        // (an empty input can only grow)
+    }
+    switch kind {
+        0 do { // flip a bit
+            at := this.below(len);
+            out*.elems[at]* ^= u8.truncate(1 << this.below(8));
+        }
+        1 do { // a random byte
+            out*.elems[this.below(len)]* = u8.truncate(this*.rng mut&.next());
+        }
+        2 do { // add or take a little from a byte
+            at := this.below(len);
+            delta := u8.truncate(this.below(35) + 1);
+            out*.elems[at]* = u8.wrapping.add(out*.elems[at]*, delta) if this.below(2) == 0 else u8.wrapping.sub(out*.elems[at]*, delta);
+        }
+        3 do { // an interesting value, 1 to 8 bytes
+            v := INTERESTING[this.below(INTERESTING.len)];
+            this.put(out, v, usize.from(1) << this.below(4), false);
+        }
+        4 do { // remove some bytes
+            at := this.below(len);
+            n := this.below(std.math.min(len - at, 16)) + 1;
+            for _ in 0..n {
+                _ = out.remove(at);
+            }
+        }
+        5 do { // copy a piece over another place
+            from := this.below(len);
+            to := this.below(len);
+            n := this.below(std.math.min(len - std.math.max(from, to), 32)) + 1;
+            k: usize = 0;
+            while k < n {
+                out*.elems[to + k]* = out*.elems[from + k]*;
+                k += 1;
+            }
+        }
+        6 do { // a value the program compared
+            if this*.word_count == 0 {
+                out*.elems[this.below(len)]* = u8.truncate(this*.rng mut&.next());
+            } else {
+                k := this.below(this*.word_count);
+                this.put(out, this*.words[k], usize.from(this*.sizes[k]), false);
+            }
+        }
+        7 do { // the start of this input, the end of another
+            other := this*.corpus.elems[this.below(this*.corpus.elems.len)]*;
+            if other.len > 0 {
+                cut := this.below(len);
+                from := this.below(other.len);
+                out.truncate(cut);
+                try out.extend(a, other[from..]);
+            }
+        }
+        8 do { // insert random bytes
+            n := this.below(8) + 1;
+            at := this.below(len + 1);
+            for _ in 0..n {
+                try out.insert(a, at, u8.truncate(this*.rng mut&.next()));
+            }
+        }
+        9 do { // insert a value the program compared
+            if this*.word_count > 0 {
+                k := this.below(this*.word_count);
+                this.put(out, this*.words[k], usize.from(this*.sizes[k]), true);
+            } else {
+                try out.insert(a, this.below(len + 1), u8.truncate(this.below(256)));
+            }
+        }
+        else { // insert a copy of a piece
+            if len > 0 {
+                from := this.below(len);
+                n := this.below(std.math.min(len - from, 16)) + 1;
+                at := this.below(len + 1);
+                piece: [16]u8 = [0].repeat(16);
+                for k: in 0..n {
+                    piece[k] = out*.elems[from + k]*;
+                }
+                for k: in 0..n {
+                    try out.insert(a, at + k, piece[k]);
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// Writes the `size` low bytes of `v` (little or big endian, at random) at a
+// random place, over what is there or inserted (`insert`).
+Fuzzer.put := proc(this: *mut Self, out: *mut List(u8), v: u64, size: usize, insert: bool) {
+    big := this.below(2) == 0;
+    if insert {
+        at := this.below(out*.elems.len + 1);
+        for k: in 0..size {
+            shift := u64.from(8 * (size - 1 - k) if big else 8 * k);
+            out.insert(heap.allocator, at + k, u8.truncate(v >> shift)).ok orelse return;
+        }
+        return;
+    }
+    if out*.elems.len < size {
+        return;
+    }
+    at := this.below(out*.elems.len - size + 1);
+    for k: in 0..size {
+        shift := u64.from(8 * (size - 1 - k) if big else 8 * k);
+        out*.elems[at + k]* = u8.truncate(v >> shift);
+    }
+};
