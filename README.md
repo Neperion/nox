@@ -104,7 +104,7 @@ the tree-sitter grammar is [tree-sitter-nox](https://github.com/Neperion/tree-si
 
 ## Related repositories
 
-- [nox-www](https://github.com/Neperion/nox-www): the website, its blogs
+- [noxlang.dev](https://github.com/Neperion/noxlang.dev): the website, its blogs
   and the playground.
 - [tree-sitter-nox](https://github.com/Neperion/tree-sitter-nox): the
   tree-sitter grammar.

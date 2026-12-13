@@ -749,7 +749,7 @@ is, in a constant `deps` (read by the compiler as written, never run):
 
 ```nox
 deps := .{
-    .gpu = .{ .url = "https://example.org/nox-gpu-0.1.tar.gz", .hash = "sha256-9f2c...", .strip = 1 },
+    .gpu = .{ .url = "https://example.org/gpu-0.1.tar.gz", .hash = "sha256-9f2c...", .strip = 1 },
     .shapes = .{ .path = "../shapes" },
     .sdl = .{
         .include = "include",

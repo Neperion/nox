@@ -511,7 +511,7 @@ def run_wasm(rel: str, path: str, src: str) -> list[str]:
 
 def doc_cases():
     """(name, source, expected output) for every ```nox block of the
-    learning pages. (The blogs are on the website, nox-www, whose build
+    learning pages. (The blogs are on the website, noxlang.dev, whose build
     runs theirs.) A line the website hides (as in Rust's
     books) starts with `# `; the program has it without the mark."""
     paths = sorted(glob.glob(os.path.join(ROOT, 'docs', 'learn', '*.md')) +

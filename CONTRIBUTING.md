@@ -87,8 +87,9 @@ needs the new compiler to compile itself, regenerate the seeds with
 - Say in the description what you changed and why; link the issue.
 - The first compiler, in Python (nox-bootstrap-py), is archived and
   frozen: changes go into `compiler/` only.
-- The website, its blogs and the playground page are in nox-www, the
-  tree-sitter grammar in tree-sitter-nox: send changes to them there.
+- The website, its blogs and the playground page are in the noxlang.dev
+  repository, the tree-sitter grammar in tree-sitter-nox: send changes to
+  them there.
 
 ## Conduct
 
