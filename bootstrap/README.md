@@ -33,16 +33,17 @@ Python compiler instead, when it is there (below).
 
 ## The seeds
 
-`seed/x86_64-linux.c` and `seed/x86_64-windows.c` are `compiler/nox.nox`
-compiled to C for those systems (`nox c compiler/nox.nox -O fast --target
-...`), the way Zig keeps a WebAssembly build of itself: with a seed, a
-checkout needs only a C compiler. The C differs between systems (the size
-of `long`, the Windows API, the C library's structures), hence one file
-each. The third line of a seed is the C compiler command that builds it
-(`SEED` the file, `OUT` the executable), with the libraries the compiler's
-`extern "lib"` declarations need (the Windows seed links `-lkernel32
--lws2_32`; `nox c` writes them on a `/* Link with: ... */` line). That is
-all `build.sh` does:
+`seed/x86_64-linux.c`, `seed/aarch64-linux.c` and `seed/x86_64-windows.c`
+are `compiler/nox.nox` compiled to C for those systems (`nox c
+compiler/nox.nox -O fast --target ...`), the way Zig keeps a WebAssembly
+build of itself: with a seed, a checkout needs only a C compiler. The C
+differs between systems (the size of `long`, the Windows API, the C
+library's structures), hence one file each. The third line of a seed is
+the C compiler command that builds it (`SEED` the file, `OUT` the
+executable), with the libraries the compiler's `extern "lib"`
+declarations need (the Windows seed links `-lkernel32 -lws2_32`; `nox c`
+writes them on a `/* Link with: ... */` line). That is all `build.sh`
+does:
 
 ```
 gcc -std=gnu11 ... -w -O1 bootstrap/seed/x86_64-linux.c -o bin/nox-stage0 -lm
@@ -57,10 +58,10 @@ seeds again (`bin/nox run bootstrap/seeds.nox`, or `-- TARGET...` for
 some) when the compiler starts using something the
 seeded compiler doesn't know (a new feature of the language or the
 library), after `bin/nox` built from the new sources passes the tests.
-Other systems (macOS, AArch64) build from the Python compiler
-(`sh bootstrap/build.sh --from python`, see below) until they get a
-seed; a
-macOS seed has to be written on a Mac, since its C uses the system's
+The Linux seeds come out the same on any Linux machine (`seeds.nox`
+writes the AArch64 one on x86-64 too). macOS builds from the Python
+compiler (`sh bootstrap/build.sh --from python`, see below) until it gets
+a seed, which has to be written on a Mac, since its C uses the system's
 headers.
 
 ## The Python compiler

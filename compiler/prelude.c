@@ -101,6 +101,17 @@ typedef _BitInt(128) __attribute__((aligned(16))) nox_i128;
 #define NOX_HAS_128 1
 #endif
 
+/* f128 in C: __float128 where C has it (x86), else long double where that
+   is IEEE quad already (AArch64 and RISC-V Linux, WebAssembly), which is
+   what the generated code writes for it there (cgen.nox's float_ctype). */
+#if defined(__SIZEOF_FLOAT128__)
+typedef __float128 nox_f128;
+#define NOX_HAS_F128 1
+#elif defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 113
+typedef long double nox_f128;
+#define NOX_HAS_F128 1
+#endif
+
 #if defined(NOX_HAS_128)
 #define nox_u128_c(h_, l_) ((nox_u128)(((nox_u128)(h_) << 64) | (l_)))
 #define nox_i128_c(h_, l_) ((nox_i128)nox_u128_c(h_, l_))
@@ -164,9 +175,9 @@ typedef _BitInt(128) __attribute__((aligned(16))) nox_i128;
 #define nox_i128_from_f32(x) ((nox_i128)(x))
 #define nox_i128_from_f64(x) ((nox_i128)(x))
 #define nox_i128_from_ld(x) ((nox_i128)(x))
-#if defined(__SIZEOF_FLOAT128__)
-#define nox_u128_to_f128(x) ((__float128)(x))
-#define nox_i128_to_f128(x) ((__float128)(x))
+#if defined(NOX_HAS_F128)
+#define nox_u128_to_f128(x) ((nox_f128)(x))
+#define nox_i128_to_f128(x) ((nox_f128)(x))
 #define nox_u128_from_f128(x) ((nox_u128)(x))
 #define nox_i128_from_f128(x) ((nox_i128)(x))
 #endif
@@ -384,12 +395,12 @@ static inline long double nox_i128_to_ld(nox_i128 x) {
     long double d = nox_u128_to_ld(nox_i128_abs_(x));
     return nox_i128_neg_(x) ? -d : d;
 }
-#if defined(__SIZEOF_FLOAT128__)
-static inline __float128 nox_u128_to_f128(nox_u128 x) {
-    return (__float128)x.hi * (__float128)18446744073709551616.0 + (__float128)x.lo;
+#if defined(NOX_HAS_F128)
+static inline nox_f128 nox_u128_to_f128(nox_u128 x) {
+    return (nox_f128)x.hi * (nox_f128)18446744073709551616.0 + (nox_f128)x.lo;
 }
-static inline __float128 nox_i128_to_f128(nox_i128 x) {
-    __float128 d = nox_u128_to_f128(nox_i128_abs_(x));
+static inline nox_f128 nox_i128_to_f128(nox_i128 x) {
+    nox_f128 d = nox_u128_to_f128(nox_i128_abs_(x));
     return nox_i128_neg_(x) ? -d : d;
 }
 #endif
@@ -407,8 +418,8 @@ static inline __float128 nox_i128_to_f128(nox_i128 x) {
 NOX_FROM_FLOAT(f32, float)
 NOX_FROM_FLOAT(f64, double)
 NOX_FROM_FLOAT(ld, long double)
-#if defined(__SIZEOF_FLOAT128__)
-NOX_FROM_FLOAT(f128, __float128)
+#if defined(NOX_HAS_F128)
+NOX_FROM_FLOAT(f128, nox_f128)
 #endif
 #undef NOX_FROM_FLOAT
 #endif
@@ -426,8 +437,8 @@ typedef long long nox_imax;
    the same as compiler_rt_64.nox's fmod_f128 for native code. Of two
    NaNs, the larger payload, the positive one when they are equal (what
    x87's fprem picks for fmodl). */
-#if defined(__SIZEOF_FLOAT128__) && defined(NOX_HAS_128)
-static inline __float128 nox_fmod_f128(__float128 x, __float128 y) {
+#if defined(NOX_HAS_F128) && defined(NOX_HAS_128)
+static inline nox_f128 nox_fmod_f128(nox_f128 x, nox_f128 y) {
     nox_u128 one = 1, sign = one << 127, inf = (nox_u128)0x7FFF << 112, top = one << 112, a, b, r;
     __builtin_memcpy(&a, &x, 16);
     __builtin_memcpy(&b, &y, 16);
@@ -465,8 +476,8 @@ static inline __float128 nox_fmod_f128(__float128 x, __float128 y) {
     __builtin_memcpy(&x, &r, 16);
     return x;
 }
-#elif defined(__SIZEOF_FLOAT128__)
-#define nox_fmod_f128(x, y) ((__float128)fmodl((x), (y)))
+#elif defined(NOX_HAS_F128)
+#define nox_fmod_f128(x, y) ((nox_f128)fmodl((x), (y)))
 #endif
 
 /* `%` of floats up to f64 (f16 and f32 exactly through double): C's fmodl

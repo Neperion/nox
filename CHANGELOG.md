@@ -6,6 +6,32 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- `f128` builds through C on AArch64 and RISC-V 64 Linux and on
+  WebAssembly: it is C's `long double` there (IEEE quad), written as
+  `__float128` before, which only x86 has.
+- `f80`, the x87's format, is an error off x86 (it compiled to another
+  float there: C's `long double`, which isn't the x87's). To update: use
+  `f128` there, or keep the `f80` code to x86
+  (`F := f80 if builtin.target.arch == .x86_64 else f128;`).
+- The warning for calls that block the thread in code taking a `Stream`
+  sees `Thread.join` and std.os.linux's waiting calls (`read`, `wait4`,
+  `clock_nanosleep`...) in programs without the C library too; it saw only
+  the C library's (`pthread_join`).
+- tests/run.nox skips a file whose `// needs:` names another processor
+  (`// needs: x86_64`) on the machine itself, as it did for WebAssembly.
+- On Windows, a `std.stream.Evented` loop that waits with WSAPoll
+  (`.{ .completions = false }`) sends without blocking the thread: a send
+  bigger than the socket could take blocked it, and a reader in the same
+  loop never ran.
+- A C seed for AArch64 Linux, `bootstrap/seed/aarch64-linux.c`:
+  `sh bootstrap/build.sh` builds Nox there with a C compiler alone, as on
+  x86-64, without the Python compiler. `bin/nox run bootstrap/seeds.nox`
+  writes it with the others. Tested in Ubuntu 24.04 for arm64 under QEMU,
+  with no Python installed: the build, and the compiler built there writes
+  the seed's C byte for byte.
+- The C back end builds an f-string whose value is text read through a
+  pointer (`{dir*}`, a `str`) followed by a call (`{e.describe()}`): it
+  failed with "not supported yet" (tests/run.nox had one).
 - The test suite is a Nox program: `bin/nox run tests/run.nox [-- pattern]`
   (it was `python tests/run.py`), with the same cases, tags and options
   (`--compiler`, `--timeout`, `--backend`), and `-j N` to choose how many

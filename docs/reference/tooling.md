@@ -717,9 +717,11 @@ list goes one item per line by ending it with a trailing `,` or `;`.
     (compiler/purple.nox): a call that blocks the thread, i.e. a C
     function that waits (sleeping, reading, connecting, joining a thread,
     waiting on a condition or a process; writing isn't counted), or
-    `std.io.read_line`/`prompt`, or a procedure that calls one, followed
+    `std.io.read_line`/`prompt`/`Thread.join`, or std.os.linux's procedure
+    of a waiting C function's name (`read`, `wait4`: a program without the
+    C library), or a procedure that calls one, followed
     through direct calls into the library and shown as a chain
-    (`helper -> Thread.join -> pthread_join`); a lock (`Mutex`,
+    (`helper -> Thread.join`); a lock (`Mutex`,
     `SpinLock`, C's) still held at a call that waits through a Stream
     (its vtable's operations other than `now`, `canceled`, `done`,
     `alloc`, `free`), given back by a `defer` only when its block ends,
