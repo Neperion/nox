@@ -431,10 +431,13 @@ frees what it holds. There is no `init` or `deinit`.
   (`.{ .text = t }`, for small parsers in place of regular expressions):
   `peek`, `peek_at(n)`, `next`, `at_end`, `eat(c)`, `eat_str(s)`,
   `take_while(pred)`, `take_until(c)`, `skip_spaces`, `rest`.
-- `math`: on `f64`, `sqrt` (`builtin.sqrt`), `cbrt`, `sin`, `cos`, `tan`,
-  `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `exp`, `exp2`,
-  `log`, `log2`, `log10`, `pow`, `fabs`, `floor`, `ceil`, `round`,
-  `hypot`: Nox code ported from musl 1.2.6 (`lib/std/math/`, its licence
+- `math`: on `f32` or `f64`, giving the same type (an untyped literal is
+  an `f64`; an integer is an error), `sqrt` (`builtin.sqrt`), `cbrt`,
+  `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`,
+  `tanh`, `exp`, `exp2`, `log`, `log2`, `log10`, `pow`, `fabs`, `floor`,
+  `ceil`, `round` (halves away from zero), `round_even` (halves to even,
+  C's `rint`), `hypot`: Nox code ported from musl 1.2.6 (an `f32` is
+  computed in `f64` and rounded once) (`lib/std/math/`, its licence
   in `LICENSE-musl` there), which gives musl's results bit for bit on
   every processor, about as fast as glibc's; `pi`, `e`, `tau` (as hex
   float literals, so they are exactly the nearest `f64`), `min`, `max`,

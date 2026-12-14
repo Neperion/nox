@@ -246,8 +246,9 @@ dot := proc(a: *[]f32, b: *[]f32) -> f32 {
 };
 ```
 
-Operators work item by item, and a plain number (`v * 2.0`) or an array
-literal stands for a vector of that type. Integer arithmetic is checked
+Operators work item by item, and a plain number (`v * 2.0`), a value of
+the item type (`dir * fraction` with `fraction: f32`) or an array literal
+stands for a vector of that type. Integer arithmetic is checked
 item by item in debug and safe builds, as for single numbers. Comparisons
 give masks, `Vec(N, bool)`, which take `and`, `or` and `!`, and reduce to
 one `bool` with `.all()` and `.any()`; `.sum()`, `.min()` and `.max()`

@@ -6,11 +6,26 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- `std.math`'s float functions (`sqrt`, `sin`, `cos`, `atan2`, `pow`,
+  `floor`, `round`, `hypot`, ...) take an `f32` or an `f64` and give back
+  the same type, so `f32` code no longer goes through `f32.from(...)`
+  (issue #7). Breaking: an `f32` argument now gives an `f32` (write
+  `f64.from(x)` to keep computing in `f64`), and an integer argument is an
+  error (`sqrt(2)` becomes `sqrt(2.0)`, `sqrt(n)` becomes
+  `sqrt(f64.from(n))`). A generic procedure has no single value, so
+  `math.sqrt` passed as a `proc(x: f64) -> f64` needs a small wrapper.
+- `std.math.round_even`: the nearest integer with halves to the even one
+  (C's `rint`); `round` keeps rounding halves away from zero.
 - Fixed: reading the environment on Windows (`std.os.env_vars`, a child
   process's environment) linked only with toolchains for the Universal C
   Runtime (MSYS2's ucrt64): std called `__p__environ`, which msvcrt lacks
   (Ubuntu's MinGW, MSYS2's mingw64). The C runtime's own header now picks
   the name (issue #9).
+- A vector operator takes a value of exactly the item type as well as a
+  literal: `origin + dir * fraction` with `fraction: f32` and
+  `dir: Vec(3, f32)` (issue #8). Another type is still an error, whose
+  note now says `f32.from(x)`.
+
 - Nothing builds with the Python compiler (noxc) any more: it is
   archived, `sh bootstrap/build.sh --from python` is gone, and macOS
   builds from its committed seed (`bootstrap/seed/aarch64-macos.c`) like

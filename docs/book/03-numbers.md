@@ -217,8 +217,9 @@ test_floats := proc() -> Result(Error) {
 };
 ```
 
-`std.math` has the usual functions on `f64` (`sqrt`, `sin`, `pow`,
-`floor`, ...), written in Nox and giving the same bits on every
+`std.math` has the usual functions on `f32` and `f64` (`sqrt`, `sin`,
+`pow`, `floor`, `round_even`, ...), each giving back the type it was given
+(an untyped literal like `2.0` is an `f64`), written in Nox and giving the same bits on every
 processor, the constants `pi`, `e` and `tau`, and integer helpers
 (`min`, `max`, `clamp`, `abs`, `pop_count`, `clz`, `ctz`, `byte_swap`,
 `is_power_of_two`, `div_floor`, `div_ceil`, `div_exact`, `modulo`).

@@ -1272,7 +1272,7 @@ declared, so the file is the full list. The rest is ordinary Nox:
   WebAssembly's `f64.sqrt`), worked out by the compiler when `x` is
   known. `sqrt(-0.0)` is `-0.0`, below zero it's NaN. On a processor
   without the instruction it is the C toolchain's `sqrt`. `std.math.sqrt`
-  is it for `f64`.
+  is it.
 - `assemble(text: str)` at the top level: global assembly, added to the
   program as written (gcc's syntax: AT&T on x86). Its procedures are
   declared with `extern` and called like C ones:
@@ -1594,8 +1594,10 @@ are padding that nothing reads as items: comparisons, reductions,
 printing, conversions and `store` see N items.
 
 - Arithmetic, bitwise and shift operators work item by item, on two
-  vectors of the same type or a vector and an untyped number or array
-  literal (repeated: `v * 2`, `v + [1, 2, 3, 4]`). Integer `+ - * / % << >>`
+  vectors of the same type or a vector and an untyped number, a value of
+  exactly the item type or an array literal (repeated: `v * 2`,
+  `v * scale` with `scale: f32` for a `Vec(N, f32)`, `v + [1, 2, 3, 4]`;
+  another type is an error, `f32.from(x)` converts it). Integer `+ - * / % << >>`
   and unary `-` are checked per item in debug and safe builds (the panics
   of single numbers); floats take `+ - * /`. `op=` works the same.
 - `== != < <= > >=` give a mask, `Vec(N, bool)`; masks take `and`, `or`,
