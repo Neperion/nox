@@ -197,6 +197,13 @@ chapter shows how to make it talk about your call instead (and how to
 write a `largest` that also takes strings, which have an `order`
 method).
 
+`T` comes only from the arguments' types. A procedure that works on a
+type without taking a value of it, such as counting a union's variants,
+takes the type as a parameter instead, like `Pair` above:
+`count := proc(T: type) -> usize { return T.variants.len }`, called as
+`count(Shape)`. Written inside `with T: type`, with no parameter naming
+`T`, it's an error where it's declared, since no call could decide `T`.
+
 ### Methods for every type a procedure makes
 
 `with` also attaches methods to every type built by a type-returning
