@@ -517,7 +517,8 @@ decides:
 - **Optionals**: `x?` unwraps (panics on null). `x == null` tests.
   `x? orelse d` / `x? orelse return e` supply a default.
 - **Equality**: `==` / `!=` compare numbers, bools, pointers (addresses),
-  optionals, and structs, arrays, tuples and unions member by member. Slices,
+  optionals, and structs, arrays, tuples and unions of one type member by
+  member (`c := [1, 2]` takes the other side's item type). Slices,
   and values containing them, can't be compared: use `a.eq(b)`.
 - **Unions**: `u.name` reads the payload (panics if another variant is
   active); `u.name = v` switches the active variant. `u == .name` tests the
@@ -979,9 +980,13 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   without asking `bool.signed`. The interpreter handles
   declarations, assignments (to variables, array elements and struct
   fields), `if`, `switch`, `while`, `for` over ranges and arrays,
-  `break`/`continue`, `return`, optionals, results and `try`; a panic is
-  a compile error.
+  `break`/`continue`, `return`, optionals, results and `try`, integer and
+  float arithmetic (floats rounded to their type as at run time; a
+  result of -0.0 is left to run time); a panic is a compile error.
 - `switch` and `if` on compile-time values only compile the selected branch.
+  A `switch` on a value that exists only while compiling (a type, an `int`)
+  tests its prongs in order while compiling (ranges too); a capture names
+  the value, and with no prong taken and no `else` it is an error.
 
 ### Guards
 

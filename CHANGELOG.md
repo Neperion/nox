@@ -39,6 +39,46 @@ Every breaking change is listed with how to update.
   `dir: Vec(3, f32)` (issue #8). Another type is still an error, whose
   note now says `f32.from(x)`.
 
+- A warning for `x?` in a procedure that returns an optional: it panics on
+  null, where Rust's and Swift's `?` would return it. `x? orelse return
+  null` gives up; `x? orelse std.unreachable()` says null can't happen
+  (that form now keeps the payload's own type, so `T.from(x? orelse
+  std.unreachable())` works). Not in `test...` procedures, nor after `x`
+  was compared with `null`.
+- Fixed: `std.http.percent_decode` panicked on `%` followed by non-hex
+  digits instead of returning null; `std.crypto.x509.time_from_der`
+  panicked on a non-digit in a date.
+- `List.remove_range(start, end)`, as `String` has.
+- Errors that say what to write: `&v` (the address comes after: `v&`),
+  `v&` where a pointer to write through is expected (`v mut&`, a C
+  out-parameter), `s[a..b]&` on a slice (already a slice), `==` between a
+  slice and an array (`s.eq(arr&[..])`), a slice method without std (was
+  "not supported yet"), `x orelse { ... }` (one expression; test first),
+  and an ambiguous `try` (the note writes the wrapping out).
+
+- A `switch` on a value that exists only while compiling (a type, an
+  `int`, a literal: `switch T { i32 do { } else { } }`) picks its prong
+  while compiling and compiles only that one, as language.md said; a
+  capture names the value.
+- `static.thread` works inside a procedure, as language.md said.
+- `"abc"&` converts to `*[3]u8` (also `?*[3]u8`) where the lengths match;
+  a run-time slice to an array pointer is an error that says why.
+- A static or typed top-level constant may take `orelse`
+  (`static PORT: u16 = port_of(name)? orelse 8080;`), run while compiling.
+- `if` with blocks used as a value (`x := if c { 1 } else { 2 };`) is an
+  error that says `if` is a statement and points to `a if c else b`, and
+  a loop used as a value says a loop is a statement; both said "not
+  supported yet". So did a local declared with an unsized type
+  (`s: []i32 = a[..];`), which now says to keep its address (`*[]i32`).
+- `switch` used as a value, a labeled `if` and an `extern` declaration
+  inside a procedure get final errors (a statement; label a block; at the
+  top level) instead of "not supported yet".
+- `==` and `!=` compare an inferred array (`c := [1, 2]`) with a typed one
+  or another inferred one; comparing structs, arrays, tuples or unions of
+  two different types is an error that names both.
+- Code run while compiling does float arithmetic (`f16` to `f128`,
+  rounded to the type as at run time): `X: f64 = square(1.5);` and
+  `[usize.from(f(3.0))]u8` work; before, the `*` said "not supported yet".
 - Nothing builds with the Python compiler (noxc) any more: it is
   archived, `sh bootstrap/build.sh --from python` is gone, and macOS
   builds from its committed seed (`bootstrap/seed/aarch64-macos.c`) like
