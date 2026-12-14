@@ -267,7 +267,8 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   everywhere.
 - Destructuring: `(a:, b:) = tuple;` declares, `(a, b) = pair;` assigns.
   It works on tuples, arrays and structs (their fields in order, leaving
-  out `()` fields).
+  out `()` fields), and the same targets go after `=>` and in a `for`
+  (`for (a:, b:) in pairs`).
 - **Alignment.** `align(N)` before the type of a local, a `static` or a
   struct field raises its alignment to `N` bytes (a power of two, at least
   the type's own): `buf: align(64) [256]u8;`. A field's alignment counts in
@@ -658,8 +659,11 @@ decides:
   0), so there the high bound is the start and the low one may be left
   out: `..n by -1` counts down from n - 1 without an end, like `0..` counts
   up, and `n.. by -1` is an error. An open range only goes beside a
-  sequence that ends the loop. `for _ in` ignores the item; `(a:, b:)`
-  destructures.
+  sequence that ends the loop. `for _ in` ignores the item.
+  `for (a:, b:) in pairs` takes each item apart as `(a:, b:) = item` would
+  (a slice's pointer items: what they point to, copied), with the same
+  rules as a destructuring declaration; not over `mut&` (the parts are
+  copies), and not over a compile-time list (`T.fields`).
   Without its `:`, a capture assigns an existing variable instead of
   declaring one (`for i in 0..n` sets `i` on each pass), so after the loop
   `i` holds the last value assigned, or is unchanged if there was none.

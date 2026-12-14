@@ -128,6 +128,32 @@ Iterating an array gives copies of its elements. To change them, iterate
 through a pointer (`for x: in values mut&`), which gives a pointer to each
 element; chapter 6 explains why.
 
+When the items are pairs (tuples, small structs, arrays), the loop
+variable can take each one apart, exactly as a destructuring declaration
+(chapter 2) would: `for (n:, name:) in pairs` does `(n:, name:) = item`
+on each pass. `_` skips a part, and the form goes beside other sequences
+like any loop variable:
+
+```nox
+std := import("std.nox");
+using std.prelude;
+using std.testing;
+
+test_pairs := proc() -> Result(Error) {
+    scores := [("ada"&, 3), ("bo"&, 5), ("cy"&, 4)];
+    best: usize = 0;
+    for (_, score:) in scores, i: in 0.. {
+        if score > scores[best].1 { best = i }
+    }
+    try expect(best == 1);                  // "bo"
+    return .ok;
+};
+```
+
+The parts are copies, even when the items are pointers (from a slice), so
+`for (a:, b:) in values mut&` is an error: to change an item in place,
+take it whole (`for p: in values mut&`) and write `p.0 = ...`.
+
 Without its `:`, a loop variable assigns an existing variable instead of
 declaring one, so it keeps its last value after the loop:
 
