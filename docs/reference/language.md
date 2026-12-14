@@ -652,8 +652,13 @@ decides:
   pointers, ranges yield integers (`usize` unless typed: `for i: u8 in 0..10`).
   A typed capture over an array literal types its items (`for n: usize in
   [0, 2, 100]`); over anything else it must be the items' own type.
-  `by step` sets a stride; a negative step walks a range backwards
-  (`for i: in ..n by -1`). `for _ in` ignores the item; `(a:, b:)`
+  A range in a `for` always gives its start: `for i: in ..n` is an error
+  (write `0..n`). `by step` sets a stride; a negative step walks a range
+  backwards from its high bound (`for i: in 0..n by -1` is n - 1 down to
+  0), so there the high bound is the start and the low one may be left
+  out: `..n by -1` counts down from n - 1 without an end, like `0..` counts
+  up, and `n.. by -1` is an error. An open range only goes beside a
+  sequence that ends the loop. `for _ in` ignores the item; `(a:, b:)`
   destructures.
   Without its `:`, a capture assigns an existing variable instead of
   declaring one (`for i in 0..n` sets `i` on each pass), so after the loop
