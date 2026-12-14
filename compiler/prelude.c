@@ -1196,8 +1196,12 @@ static void nox_on_crash(int sig, siginfo_t *info, void *uctx) {
         nox_crash_write("panic: stack overflow\n");
     } else {
         char msg[80];
+        bool bus = sig == SIGBUS;
+#if defined(__APPLE__)
+        bus = bus && info->si_code == BUS_ADRALN;  /* macOS: SIGBUS for a page it may not touch too */
+#endif
         snprintf(msg, sizeof msg, "panic: %s at address 0x%llx\n",
-                 sig == SIGBUS ? "bus error" : "segmentation fault", (unsigned long long)at);
+                 bus ? "bus error" : "segmentation fault", (unsigned long long)at);
         nox_crash_write(msg);
     }
     exit(NOX_PANIC_EXIT);                 /* as a panic: runs atexit, which flushes print's buffer */
