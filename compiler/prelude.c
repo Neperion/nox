@@ -1198,7 +1198,7 @@ static void nox_on_crash(int sig, siginfo_t *info, void *uctx) {
         char msg[80];
         bool bus = sig == SIGBUS;
 #if defined(__APPLE__)
-        bus = bus && info->si_code == BUS_ADRALN;  /* macOS: SIGBUS for a page it may not touch too */
+        bus = false;                       /* macOS: SIGBUS for a page it may not touch (a guard page) */
 #endif
         snprintf(msg, sizeof msg, "panic: %s at address 0x%llx\n",
                  bus ? "bus error" : "segmentation fault", (unsigned long long)at);
