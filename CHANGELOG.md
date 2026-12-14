@@ -16,6 +16,11 @@ Every breaking change is listed with how to update.
   `math.sqrt` passed as a `proc(x: f64) -> f64` needs a small wrapper.
 - `std.math.round_even`: the nearest integer with halves to the even one
   (C's `rint`); `round` keeps rounding halves away from zero.
+- Fixed: reading the environment on Windows (`std.os.env_vars`, a child
+  process's environment) linked only with toolchains for the Universal C
+  Runtime (MSYS2's ucrt64): std called `__p__environ`, which msvcrt lacks
+  (Ubuntu's MinGW, MSYS2's mingw64). The C runtime's own header now picks
+  the name (issue #9).
 - A vector operator takes a value of exactly the item type as well as a
   literal: `origin + dir * fraction` with `fraction: f32` and
   `dir: Vec(3, f32)` (issue #8). Another type is still an error, whose

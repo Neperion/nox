@@ -558,6 +558,16 @@ static long double nox_fmodl(long double x, long double y) {
 #define nox_fmodl(x, y) fmodl((x), (y))
 #endif
 
+/* std.libc.environment on Windows: the C runtime's `_environ`, which
+   <stdlib.h> spells for the runtime the C compiler links with (the
+   Universal C Runtime's `__p__environ()`, msvcrt's `_environ` variable:
+   each lacks the other's name) */
+#if defined(_WIN32)
+uint8_t ***nox_windows_environ(void) {
+    return (uint8_t ***)&_environ;
+}
+#endif
+
 /* procedures exported with `extern f := proc ...` */
 #if defined(_WIN32)
 #define NOX_EXPORT __declspec(dllexport)
