@@ -1,9 +1,10 @@
 // node glue.mjs glue.wasm glue.js: loads glue.nox through the glue its
 // build wrote, with the page's functions in JavaScript's values.
 import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
 
-const { load } = await import(process.argv[3]);
+const { load } = await import(pathToFileURL(process.argv[3]).href);  // (a URL: on Windows a path starts c:)
 const logged = [];
 const page = {
     greet: (name) => ({ hello: name }),

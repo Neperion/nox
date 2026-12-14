@@ -683,7 +683,7 @@ typedef uint16_t nox_f16;
 static inline float nox_f16_to_float(nox_f16 h) {
     uint32_t sign = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff, bits;
     if (e == 0x1f) {
-        bits = sign | 0x7f800000 | (m << 13);                  /* inf, nan */
+        bits = sign | 0x7f800000 | (m << 13) | (m ? 0x400000 : 0);   /* inf, nan (made quiet) */
     } else if (e != 0) {
         bits = sign | ((e + 112) << 23) | (m << 13);           /* bias 15 to 127 */
     } else if (m == 0) {
@@ -702,7 +702,11 @@ static inline nox_f16 nox_f16_from(double x) {
     uint16_t sign = (uint16_t)(u >> 48) & 0x8000;
     uint64_t abs = u & 0x7fffffffffffffffULL;
     int e = (int)(abs >> 52) - 1023;
-    if (e == 1024) return (nox_f16)(sign | ((abs << 12) ? 0x7e00 : 0x7c00));  /* nan, inf */
+    if (e == 1024 && (abs << 12)) {
+        /* a NaN keeps the top of its payload, made quiet, as processors do */
+        return (nox_f16)(sign | 0x7e00 | ((abs >> 42) & 0x3ff));
+    }
+    if (e == 1024) return (nox_f16)(sign | 0x7c00);            /* inf */
     if (e > 15) return (nox_f16)(sign | 0x7c00);               /* too big: inf */
     if (e < -25) return (nox_f16)sign;                         /* under half the smallest: 0 */
     uint64_t m = (abs & 0xfffffffffffffULL) | (1ULL << 52);
@@ -892,6 +896,45 @@ NOX_WEAK void free(void *q) {
 NOX_WEAK NOX_NORETURN void abort(void) {
     nox_syscall(NOX_SYS_KILL, nox_syscall(NOX_SYS_GETPID, 0, 0, 0, 0, 0, 0), 6, 0, 0, 0, 0);
     for (;;) nox_syscall(NOX_SYS_EXIT_GROUP, 127, 0, 0, 0, 0, 0);
+}
+/* the unwinder's locks: a GCC built against glibc 2.34 or later (Debian's
+   GCC 14) calls these always, older ones only in a program with threads.
+   Each lock is the first int of the C library's type: spun on, as nothing
+   holds one for long (the unwinder's first-use set-up, its table list) */
+static void nox_spin_lock(int *lock) {
+    while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(lock, __ATOMIC_RELAXED)) {}
+    }
+}
+NOX_WEAK int pthread_mutex_lock(void *mutex) {
+    nox_spin_lock((int *)mutex);
+    return 0;
+}
+NOX_WEAK int pthread_mutex_unlock(void *mutex) {
+    __atomic_store_n((int *)mutex, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+/* 0 not run, 1 running, 2 done */
+NOX_WEAK int pthread_once(int *once, void (*init)(void)) {
+    int fresh = 0;
+    if (__atomic_compare_exchange_n(once, &fresh, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
+        init();
+        __atomic_store_n(once, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(once, __ATOMIC_ACQUIRE) != 2) {}
+    }
+    return 0;
+}
+/* a wait that wakes at once (callers check their condition again) */
+NOX_WEAK int pthread_cond_wait(void *cond, void *mutex) {
+    (void)cond;
+    pthread_mutex_unlock(mutex);
+    pthread_mutex_lock(mutex);
+    return 0;
+}
+NOX_WEAK int pthread_cond_broadcast(void *cond) {
+    (void)cond;
+    return 0;
 }
 #endif
 
