@@ -1,17 +1,19 @@
 # 10. Text
 
-Text in Nox is bytes, encoded in UTF-8. There's no separate "string"
-object with hidden memory: a fixed string is a slice of bytes (`*str`),
-growable text is a list of bytes that keeps them valid (`String`), and
-formatting writes straight into wherever the text is going, without
-building intermediate strings. This chapter covers all three.
+Text in Nox is UTF-8, and the type says which bytes are text: a `str` is
+bytes that are valid UTF-8, a `[]u8` is any bytes. There's no separate
+"string" object with hidden memory: fixed text is a slice (`*str`),
+growable text is `String`, and formatting writes straight into wherever
+the text is going, without building intermediate strings. This chapter
+covers all three, and how bytes become text.
 
 ## `str` and `*str`
 
-As chapter 6 showed, a string literal is a `str` (`[]u8`), known at
-compile time, and `"text"&` is a `*str`, a slice, which is what code
-passes around. Slices of bytes have the methods text needs, from
-`std.mem`:
+As chapter 6 showed, a string literal is a `str`, known at compile time,
+and `"text"&` is a `*str`, which is what code passes around. A `*str` is
+a `*[]u8` too, so the byte methods of `std.mem` work on it (`eq`,
+`index_of`, `starts_with`, `count`); the methods of `std.text` give text
+back (`trim`, `part`, `split`, `tokenize`):
 
 ```nox
 std := import("std.nox");
@@ -24,8 +26,8 @@ test_slices_of_text := proc() -> Result(Error) {
     try expect(trimmed.eq("key = value"&));
     try expect(trimmed.starts_with("key"&) and trimmed.ends_with("value"&));
     eq := trimmed.index_of_scalar('=')?;
-    key := trimmed[..eq].trim(" "&);
-    value := trimmed[eq + 1..].trim(" "&);
+    key := trimmed.part(0, eq).trim(" "&);       // text; `trimmed[..eq]` is bytes
+    value := trimmed.part(eq + 1, trimmed.len).trim(" "&);
     try expect(key.eq("key"&) and value.eq("value"&));
     try expect("a,b,,c"&.count(","&) == 3 and "banana"&.index_of("na"&)? == 2);
     return .ok;
@@ -45,9 +47,55 @@ test_split := proc() -> Result(Error) {
 };
 ```
 
-None of these allocate: `trim` and indexing give parts of the original
-slice, and `split`/`tokenize` are iterators that hand out parts one at a
+None of these allocate: `trim` and `part` give parts of the original
+text, and `split`/`tokenize` are iterators that hand out parts one at a
 time. The result is only valid while the original text is.
+
+`text.part(a, b)` is the text between two byte positions; both must fall
+between characters (in `debug` and `safe` builds, one that cuts a
+character in two is a panic). `text[a..b]` gives the same bytes as a
+`*[]u8`, and `text[i]` a byte: indexing is about bytes, whatever they
+point into.
+
+## Bytes and text
+
+Bytes from outside (a file, the network, a C library, a file name) are a
+`*[]u8`: nothing says they are UTF-8. They become text through a check:
+
+```nox
+std := import("std.nox");
+using std.prelude;
+using std.testing;
+
+test_bytes := proc() -> Result(Error) {
+    good: [6]u8 = "naïve";
+    text := try (*str).parse(good&[..]);         // text, or the error saying why not
+    try expect(text.eq("naïve"&));
+    bad: [2]u8 = [0xc3, 0x28];
+    try expect((*str).parse(bad&[..]) == .err);
+    sure := (*str).from(good&[..]);              // a panic if they aren't (debug and safe builds)
+    try expect(sure.len == 6);
+    return .ok;
+};
+```
+
+`(*str).parse(bytes)` returns the error (a `Utf8Error`) when the bytes
+aren't UTF-8; `(*str).from(bytes)` is for bytes that must be text, such
+as a copy of some, and in `debug` and `safe` builds it panics, naming the
+first bad byte. `str.from(bytes)` does the check while compiling, for
+bytes known then. `(*str).from_unchecked(bytes)` takes them as text
+without looking, for code that knows; `nox audit` lists each one.
+
+The compiler checks what it can see. A literal that isn't UTF-8
+(`"\xff"`) can be a `[]u8` or a `[N]u8` but not a `str`, and the error
+names the byte; giving bytes where text is wanted is an error that names
+the three ways above. The other way is free: text is bytes.
+
+Changing text goes through its methods. A `*mut str` can't be written
+byte by byte (`s[0] = x` could cut a character in two) and doesn't turn
+into a `*mut []u8`; `to_upper_ascii`, `to_lower_ascii` and `String`'s
+methods keep it UTF-8. `text.bytes_unchecked()` hands out the bytes for
+code that keeps them UTF-8 itself (also listed by `nox audit`).
 
 ## Characters and UTF-8
 
@@ -118,8 +166,10 @@ cluster). Tables come from the Unicode Character Database, version
 
 ## `String`: text that grows
 
-`String` is growable text, always valid UTF-8. It is a `List(u8)` inside
-(`s.bytes`), with methods that keep the encoding intact:
+`String` is growable text, always valid UTF-8. It is shaped like a
+`List(u8)`: where a list has `elems` and `capacity`, a `String` has
+`text`, a `*mut str`, and `capacity`. Reading goes through `s.text`, like
+any other text; the methods that change it keep the encoding intact:
 
 ```nox
 std := import("std.nox");
@@ -132,29 +182,29 @@ test_string := proc() -> Result(Error) {
     defer s mut&.drop(a);
     try s mut&.append(a, ", wörld"&);
     try s mut&.append_char(a, '!');
-    try expect(s&.eql("Hello, wörld!"&));
+    try expect(s.text.eq("Hello, wörld!"&));
     try expect(s&.len() == 14 and s&.count_chars() == 13);
     try s mut&.replace(a, "wörld"&, "Nox"&);
     s mut&.to_upper_ascii();
-    try expect(s&.eql("HELLO, NOX!"&));
-    try expect(s&.find("NOX"&)? == 7 and s mut&.pop()? == '!');
-    view: *str = s&.as_str();                    // a *str of its current bytes
-    try expect(view.len == 10);
+    try expect(s.text.eq("HELLO, NOX!"&));
+    try expect(s.text.index_of("NOX"&)? == 7 and s mut&.pop()? == '!');
+    try expect(s.text.len == 10);
     return .ok;
 };
 ```
 
-Its methods: `from`, `from_utf8` (bytes from outside, checked), `as_str`,
-`len` (bytes), `count_chars`, `append`, `append_char`, `print` (an
-f-string, below), `insert`, `remove_range`, `pop`, `truncate`, `clear`,
-`reserve`, `replace`, `find`, `contains`, `starts_with`, `ends_with`,
-`eql`, `chars` (an iterator over code points), `to_upper_ascii`,
-`to_lower_ascii`, `clone`, `to_owned_str`, `drop`. Like every container,
-it takes the allocator at each call that may allocate.
+Its methods: `from`, `from_utf8` (bytes from outside, checked), `len`
+(bytes), `count_chars`, `append`, `append_char`, `print` (an f-string,
+below), `insert`, `remove_range`, `pop`, `truncate`, `clear`, `reserve`,
+`replace`, `chars` (an iterator over code points), `to_upper_ascii`,
+`to_lower_ascii`, `clone`, `to_owned_str`, `drop`. Searching and
+comparing are the text's own (`s.text.index_of(...)`,
+`s.text.starts_with(...)`). Like every container, it takes the allocator
+at each call that may allocate.
 
-`s&.as_str()` is a view of the bytes the string has *now*: appending may
-move them, so don't keep the view across an `append` (chapter 9's third
-lifetime rule catches the obvious cases).
+`s.text` is the text the string has *now*: appending may move it, so
+don't keep it across an `append` (chapter 9's third lifetime rule catches
+the obvious cases).
 
 ## Format strings
 
@@ -198,6 +248,12 @@ prints the expression's text first, handy for debugging. Structs,
 unions, tuples, arrays, slices and optionals print themselves, by
 reflection over their types (chapter 13).
 
+Text prints as itself: a `*str`, a `String`'s `text`, a C string. Bytes
+(`*[]u8`, `[N]u8`) print as what they are, numbers like any other slice
+(`[104, 105]`); `{bytes#s}` prints them as text, with U+FFFD for each
+byte that isn't UTF-8. So what an f-string makes is always UTF-8, and
+`write_to` and `allocate` give a `*mut str`.
+
 ### A `Format` is not a string
 
 An f-string whose values are all known at compile time is simply a
@@ -233,7 +289,7 @@ test_format := proc() -> Result(Error) {
     s: String = .{ };
     defer s mut&.drop(a);
     try s mut&.print(a, f"{tries} + {tries} = {tries + tries}");   // appended in place
-    try expect(s&.eql("3 + 3 = 6"&));
+    try expect(s.text.eq("3 + 3 = 6"&));
     return .ok;
 };
 ```

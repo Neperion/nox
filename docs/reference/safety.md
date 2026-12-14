@@ -65,6 +65,7 @@ were tried with stage 0 on 2026-12-08 or 09, or with stage 1 on
 | R11 | `Vec(N, T).from(slice)` / `v.store(dst)` with the wrong length | panics |
 | R12 | Reaching the end of a procedure that must return a value | compile error where the compiler sees it, panic otherwise |
 | R13 | Stack overflow, or a read or write of memory the program doesn't have (a bad pointer from U7, a stale one from U2) | `stack overflow`, `segmentation fault at address 0x...`, after flushing what was printed. Programs and tests; overflows on the main thread, on threads `std.thread` started, and on `Evented` tasks' fiber stacks on POSIX (each has a guard page); not under `--sanitize` (its handlers report it) |
+| R14 | Bytes taken as text that aren't UTF-8: `(*str).from(bytes)`, `(*mut str).from`, `text.part(lo, hi)` cutting a character in two (`String`'s own edits check in every build) | `(*str).from: byte 0x.. at index N isn't UTF-8`, `str.part(lo, hi): the range cuts a character in two` (constant bytes: `str.from` and literals are compile errors) |
 
 ## 2. Caught at compile time, but only the certain cases
 
@@ -91,7 +92,7 @@ Everything else compiles and is listed in section 3.
 ## 3. Not caught (UB, or garbage, in every build mode)
 
 The holes. Each says what helps today. `nox audit` lists the sites of
-U1, U5, U6, U7, U10 and U12 in a program ([tooling reference](tooling.md#audit)).
+U1, U5, U6, U7, U10, U12 and U15 in a program ([tooling reference](tooling.md#audit)).
 
 | # | Operation | Today |
 |---|---|---|
@@ -109,6 +110,7 @@ U1, U5, U6, U7, U10 and U12 in a program ([tooling reference](tooling.md#audit))
 | U12 | Everything in section 1 inside `fast`, `small` or `set_runtime_safety(false)` (in a block, a procedure or a whole file) | by design |
 | U13 | Writing one field of a typed register (`chip.UART0*.CTRL.TXEN = true`): it reads the whole register, changes the field and writes it all back. In a register whose type doesn't list its flags that clear when written as 1 (a `struct.packed` without `.ones_clear(mask)`, written by hand or from an SVD file that doesn't say), every such flag read as 1 is cleared too; flags that clear when written as 0 (STM32's `rc_w0`) are written back as read, so one set between the read and the write is cleared; a read with an effect (a data register's FIFO, flags cleared by reading) happens; an interrupt that writes the register between the read and the write loses its change | the type's `ones_clear(mask)` bits are written as 0 (done 2026-12-12; `tools/svd2nox.nox` writes it from `modifiedWriteValues` oneToClear, oneToSet, oneToToggle); for the rest, nothing: write such registers whole (`REG = .{ ... }`, giving each flag the value that leaves it), and mask interrupts around shared ones |
 | U14 | What a `linksection` does is the linker script's: a writable `static` in a section the script puts in flash (`.rodata*` in `cortex_m.ld`) faults or loses its writes; an initialized `static` or a procedure in a section the start-up doesn't copy to RAM (anything but `.data*` and `.ramfunc*` there) reads or runs whatever RAM holds; a value other than 0 in a `.bss*` section is refused by gcc and Clang, but reported as a "nox bug" (*verified* 2026-12-12) | nothing; `nox size` shows where each symbol went |
+| U15 | Text that isn't UTF-8: bytes taken as text without a look (`(*str).from_unchecked(bytes)`), bytes written through `text.bytes_unchecked()` that break it, `(*str).from` in `fast` and `small` builds, a `*str` C hands back | garbage, not a memory error: std's text procedures never step outside the text on bad bytes (they read U+FFFD, split in odd places); `nox audit` lists the two unchecked forms ("UTF-8 on trust") |
 
 ## 4. Aliasing rules
 
@@ -172,12 +174,13 @@ language decisions for the person.
 | U12 checks turned off | `nox audit` lists every `set_runtime_safety(false)`. Done 2026-12-12 (decided by the person after comparing with Zig): `builtin.set_runtime_safety(true);` at a file's top level keeps the checks in every procedure of the file in `fast` and `small` builds; `false` there turns them off for the file, and `nox audit` lists it. No build flag; a per-module build setting may come with the build system | — | — |
 | U13 register field writes | Done 2026-12-12 (the person's choices: mask them, as a modifier on the register type): `struct.packed.ones_clear(mask)` lists the bits a write of 1 changes, a field write writes them as 0 instead of what it read (svd2rust's way), and `tools/svd2nox.nox` writes the mask from the SVD file (oneToClear, oneToSet, oneToToggle). Left: the mirror case, bits a write of 0 changes (zeroToClear...; svd2rust writes them as 1), which would need a second mask; reads with an effect stay documented (svd2rust has them too). Read-only and write-only registers aren't enforced either (open since the registers were added) | Nothing | — |
 | U14 `linksection` | Proposed 2026-12-12: check a name against the script the build writes (`cortex_m.ld`): a writable `static` in `.rodata*`, a value other than 0 in `.bss*`, a section the script doesn't place are errors (a `-T` script of the program's own can't be read); `nox audit` lists every `linksection` | Nothing | `nox size` |
+| U15 text on trust | Done 2026-12-14 (issue #5, the person's design): `str` is its own type, bytes that are UTF-8; bytes become text only through a check (`str.from` while compiling, `(*str).from`, `(*str).parse`), and a literal that isn't UTF-8 can't be a `str`; a `*mut str` has no `s[i] = x` and no implicit `*mut []u8` | R14 | `nox audit` |
 
 **`nox audit`**: a command that lists, per file and line, every place
 that uses a feature from section 3: `[*]T` indexing and arithmetic,
 `unconst`, `T.from` making a pointer from an integer or from bytes,
 `union.raw` reads, `extern` calls, `builtin.assemble`,
-`set_runtime_safety(false)`. It changes nothing in the language: it is
+`set_runtime_safety(false)`, text taken on trust. It changes nothing in the language: it is
 how a Zig-style language gets most of what Rust's `unsafe` keyword gives
 (finding the risky code to review), without marking it in the source.
 Decided 2026-12-09: the audit tool only, no `unsafe { }` blocks or

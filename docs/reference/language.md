@@ -297,7 +297,7 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
 | `i8`..`i128`, `u8`..`u128`, `iN`/`uN` | integers (odd widths are stored in the next C type) |
 | `isize`, `usize` | pointer-sized integers |
 | `int` | compile-time integers only: the type of integer literals and of constants computed from them |
-| `str` | `[]u8`, the type of string literals (compile time only; `*str` is a runtime string) |
+| `str` | text: bytes that are valid UTF-8, the type of string literals (compile time only; `*str` is a runtime string, and also a read-only `*[]u8`; see [Text and bytes](#text-and-bytes)) |
 | `f16`, `f32`, `f64`, `f80`, `f128` | floats; `f16` exists everywhere, each operation rounded to `f16` (C's `_Float16`, or its 16 bits computed in `f32` where the C compiler has none: Clang 18 on wasm32; a `Vec` of them needs `_Float16`); `f80` is the x87's format (C's `long double` on x86) and `f128` IEEE quad (`__float128` on x86, a quad `long double` on AArch64 and RISC-V Linux and on WebAssembly); both exist on every target, and where the C compiler has no such float (`f80` off x86; `f128` on macOS and Windows on Arm, 32-bit Arm and RISC-V) the generated C keeps their bits and calls std/start/compiler_rt_64.nox for their arithmetic, comparisons and conversions, correctly rounded (decided 2026-12-14). `i128`/`u128` exist on every target too (in two 64-bit halves where the C compiler has no 128-bit integer, as GCC on 32-bit processors). Untyped float constants (literals and what is folded from them) are exact while folded and have `f128` precision (like Zig's `comptime_float`); a constant too large for its type is an error, and `f32` arithmetic at compile time is rounded to `f32` like at run time |
 | `bool`, `()` | booleans, the unit type |
 | `union { }` | a union without variants: no values. It is the return type of what never returns (`builtin.Never`, used by `std.panic`, `exit`, and the type of `return`/`break` in expressions) and converts to every type, so `x? orelse std.panic("...")` works |
@@ -309,7 +309,7 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
 | `*align(16) T`, `[*]align(16) T`, `*align(16) []T` | a pointer (or slice) to memory aligned to 16 bytes (more than `T` needs). It converts implicitly to a pointer with less alignment, never to one with more: `(*align(16) T).from(p)` checks it at run time (`incorrect alignment`), as does every `T.from` that makes a pointer needing more alignment than its source guarantees (`(*u32).from(bytes.ptr + 1)`, `(*T).from(address)`); an address known while compiling is checked then (`(*mut u32).from(0x4000_0002)` is an error), so a register block can be a top-level constant. `p + n` keeps the alignment only when `n` items are a multiple of it |
 | `[N]T`, `[.]T` | array (by value; `[.]` takes the length from the initializer) |
 | `[]T` | array whose length isn't part of the type: a value only exists at compile time, at run time it lives behind a pointer |
-| `*[]T`, `*mut []T` | slice: pointer + length. `str` is `[]u8`, so `*str` is a string |
+| `*[]T`, `*mut []T` | slice: pointer + length. `*[]u8` is any bytes, `*str` text |
 | `Vec(N, T)` | SIMD vector of N items (1 to 256) of an integer of 8 to 64 bits, `f32`, `f64` or `bool` (see [SIMD vectors](#simd-vectors)) |
 | `Ended(T, s)` | read-only pointer to items followed by one equal to `s` (C's `const T *` strings and NULL-ended arrays); `c.str` is `Ended(u8, 0)` (see [Sentinels and niche types](#sentinels-and-niche-types)) |
 | `NonZero(T)`, `NonMax(T)`, `NonNan(T)` | a number that is never 0, never `T.max`, never NaN: `?NonZero(u32)` is 4 bytes, the missing value being null (see [Sentinels and niche types](#sentinels-and-niche-types)) |
@@ -327,14 +327,55 @@ constant, and a parameter of such a type takes its argument at compile
 time (as Zig's `comptime` parameters). Their pointers work everywhere.
 
 String literals are values of type `str`. `"hi".len` is known at compile
-time, and a literal converts to a byte array (`s: [.]u8 = "hi"`, a
-`[2]u8`, the same as `['h', 'i']`). Pointers to them are written out:
-`"hi"&` is a `*str` (it also converts to `[*]u8` and `?*str`), and
-`"hi" mut&` points to a writable copy. Compiler-made strings (`T.name`,
-`f.name`, `caller_location()`) are `str` values too: `T.name&` is a
-`*str`. A name given a string value (`x := "abc";`) is a constant like
-the literal, so `x mut&` is a compile error: for bytes to change, declare
-an array (`x: [3]u8 = "abc";`).
+time. Like an integer literal, a string literal takes the type its place
+asks for: `str`, `[]u8`, a byte array (`s: [.]u8 = "hi"`, a `[2]u8`, the
+same as `['h', 'i']`) or a `c.str`; with nothing asking, it is a `str`. A
+literal that isn't UTF-8 (`"\xff"`) can't be a `str`: it needs a place
+that takes bytes (`b: *[]u8 = "\xff"&`), and `x := "\xff"&` is an error
+naming the byte. Pointers to literals are written out: `"hi"&` is a
+`*str` (it also converts to `[*]u8` and `?*str`), and `"hi" mut&` points
+to a writable copy. Compiler-made strings (`T.name`, `f.name`,
+`caller_location()`) are `str` values too: `T.name&` is a `*str`. A name
+given a string value (`x := "abc";`) is a constant like the literal, so
+`x mut&` is a compile error: for bytes to change, declare an array
+(`x: [3]u8 = "abc";`).
+
+### Text and bytes
+
+A `str` is bytes that are valid UTF-8; a `[]u8` is any bytes. The
+pointers are what code passes around:
+
+- **Text is bytes**: `*str` and `*mut str` convert to `*[]u8`
+  implicitly, so text goes wherever bytes are read, and the byte methods
+  of `std.mem` (`eq`, `index_of`, `starts_with`, ...) work on it. Indexing
+  and slicing are about bytes whatever they point into: `text[i]` is a
+  `*u8`, `text[a..b]` a `*[]u8`; `text.part(a, b)` is the same range as
+  text, checked to fall between characters (a panic in `debug` and `safe`
+  builds). `for` over text gives its bytes; `text.chars()` its code
+  points.
+- **Bytes are text only through a check**: `(*str).parse(bytes)` returns
+  the text or a `Utf8Error`; `(*str).from(bytes)` panics in `debug` and
+  `safe` builds when they aren't UTF-8, naming the first bad byte;
+  `str.from(bytes)` checks bytes known while compiling. Converting
+  without one of them is an error whose notes name them. The forms for
+  `*mut str` are the same.
+- **Text changes as text**: a `*mut str` converts to `*str`, never to a
+  `*mut []u8`, and `text[i]* = x` is an error (it could cut a character
+  in two). Its methods keep it UTF-8 (`to_upper_ascii`, `String`'s).
+- **On trust**: `(*str).from_unchecked(bytes)` takes bytes as text
+  without looking, and `text.bytes_unchecked()` hands out a `*mut str`'s
+  bytes to write; the code must keep them UTF-8. Both are on `nox audit`'s
+  list (U15 in the safety reference).
+- **Where bytes come from**: what the program reads (files, sockets,
+  pipes) and what the system names (paths, environment variables, the
+  arguments, directory entries, the current directory) are `*[]u8`, since
+  a system allows any bytes there; the procedures taking those names take
+  `*[]u8` too, so text passes. An array literal mixing text and bytes
+  (`[dir, "lib"&]`) is a `[N]*[]u8`.
+- **Printing**: an f-string prints text as text and bytes as numbers, like
+  any slice (`[104, 105]`); `{bytes#s}` prints bytes as text, with U+FFFD
+  for each that isn't UTF-8. So what an f-string makes is UTF-8 (`allocate`
+  and `write_to` give a `*mut str`).
 
 The other literals work the same way (Zig's rule). A literal known whole
 at compile time (`[1, 2]&`, `Point{ .x = 1 }&`, `.{ .x = 1 }&` where a
@@ -1149,7 +1190,8 @@ f-strings, which are known at compile time when everything in them is:
 
 ## Program entry
 
-`main := proc()`, `proc() -> Result(E)` or `proc(argv: *[]*str)`. When `main`
+`main := proc()`, `proc() -> Result(E)` or `proc(argv: *[]*[]u8)` (the
+arguments as bytes: a program can be given any). When `main`
 returns an `err`, it is printed and the exit code is 1. `nox test` runs
 every top-level procedure whose name starts with `test` (and takes no
 parameters); `--filter TEXT` runs only those whose name contains TEXT. A
@@ -1354,7 +1396,8 @@ declared, so the file is the full list. The rest is ordinary Nox:
   of each CPU).
 - `read_file(path: str) -> str`: the contents of a file, read at compile
   time, relative to the file that calls it. Like a string literal, the
-  result is a `str` (`data&` is a `*str`, and it converts to `[N]u8`), so
+  result is a `str` (`data&` is a `*str`, and it converts to `[N]u8`; a
+  file that isn't UTF-8 gives a `[]u8`), so
   text can live in its own file: `HELP := builtin.read_file("help.txt");`.
 - `Field`, `Variant`: the types of the items of `T.fields` and `T.variants`.
 - `Format`, `write_format(f, ctx, write)`, `format`: format strings at run time (below).
@@ -1371,14 +1414,16 @@ Format specifiers after `#` (f-strings), in Python's order:
 center, right (numbers go right, the rest left); `+` signs positive numbers
 too; `0` pads numbers with zeros; `_` separates digit groups (`1_234_567`,
 by 4 in hex, binary and octal: `7fff_ffff`). The type is one of
-`d x X b o c e f g a A s ? p`: `a`/`A` writes a float in hexadecimal, exactly
+`d x X b o c e f g a A s ? p`: `s` prints bytes (`*[]u8`, `[N]u8`) as text; `a`/`A` writes a float in hexadecimal, exactly
 (`0x1.8p+0`, C's `%a`); `x`/`b`/`o` with a width are zero padded and print
 negative numbers with a sign (`-2a`); `c` prints an integer as a character;
 `?` quotes strings; a trailing `#` adds the `0x` / `0b` / `0o` prefix.
 `f"{n#^+9.2f}"` is Python's `f"{n:^+9.2f}"`.
 What a value prints: a slice prints what it points to (a `*str` its text,
-`[1, 2]` for a `*[]i32`), and `{text*}` prints the same as `{text}`; other
-pointers print their address.
+`[1, 2]` for a `*[]i32`, `[104, 105]` for a `*[]u8`: bytes are numbers
+unless `#s` asks for their text, with U+FFFD for bytes that aren't UTF-8),
+and `{text*}` prints the same as `{text}`; other pointers print their
+address. A `c.str` prints its text.
 
 ### Format strings at run time
 
@@ -1475,6 +1520,7 @@ A value converts to another type implicitly only when no value is lost.
 | `*[N]T` | `*[]T`, `[*]T` | always (a slice of the whole array, a many-item pointer to its first element) |
 | `*T` | `[*]T` | always |
 | `*mut T` | `*T` | always; never the other way, and `volatile` is never lost |
+| `*str`, `*mut str` | `*[]u8` | always (text is bytes); never to `*mut []u8`, and bytes become text only explicitly ([Text and bytes](#text-and-bytes)) |
 | `*align(N) T` | `*align(M) T` | `M <= N`: alignment is lost implicitly, never gained |
 | `*(*mut T)` | `*(*T)` | the outer pointer isn't `mut` (one level only) |
 | `(a, b)` tuple | `[2]T` | each element converts |

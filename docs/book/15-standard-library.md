@@ -132,7 +132,7 @@ main := proc() -> Result(Error) {
 
     text := try fs.read_file(s, a, "book_demo/b.txt"&);
     defer a.free(text);
-    print(f"b.txt holds {text}");
+    print(f"b.txt holds {text#s}");               // bytes, shown as text
 
     count := 0;
     dir := try fs.Dir.open(s, "book_demo"&);
@@ -183,7 +183,7 @@ test_process := proc() -> Result(Error) {
 `process.run` runs a program to its end and collects its output;
 `process.Child.spawn` starts one with pipes you read and write while it
 runs. `std.os` has the environment (`getenv`, `setenv`, `env_vars`),
-`args()` (also given to `main` if it takes `argv: *[]*str`) and `exit`.
+`args()` (as bytes, also given to `main` if it takes `argv: *[]*[]u8`) and `exit`.
 
 ## JSON
 

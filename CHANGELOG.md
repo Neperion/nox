@@ -6,6 +6,35 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **`str` is its own type: bytes that are valid UTF-8** (issue #5). A
+  `*str` is still a read-only `*[]u8` where one is expected, and `s[i]`,
+  `s[a..b]` still give bytes; `s.part(a, b)` is the slice that stays
+  text. Bytes become text only through a check: `str.from(bytes)` while
+  compiling, `(*str).from(bytes)` (a panic in `debug` and `safe` builds),
+  `(*str).parse(bytes)` (a `Result`); `(*str).from_unchecked` and
+  `text.bytes_unchecked()` take it on trust, and `nox audit` lists them
+  (safety.md, U15). A literal is typed as integer literals are: `str`
+  unless it isn't UTF-8 (`"\xff"` is bytes, an error where text is
+  wanted, naming the byte). A `*mut str` has no `s[i] = x` and no
+  implicit `*mut []u8`.
+  - What the OS names is bytes: paths, arguments (`main`'s `argv` is
+    `*[]*[]u8`), environment variables, directory entries, the current
+    directory. `std.path` works on bytes.
+  - f-strings print text as text, and `*[]u8` and `[N]u8` as numbers;
+    `{bytes#s}` prints bytes as text (U+FFFD for what isn't UTF-8).
+  - `String` is `{ text: *mut str, capacity }`, built as `List` is:
+    `s.as_str()` is now `s.text`, and there is no implicit `*String` to
+    `*str`. `find`, `contains`, `starts_with`, `ends_with` and `eql`
+    are gone from `String`: `s.text.index_of(...)` and the slice methods
+    do it.
+  - `Allocator.free` takes a read-only slice (`a.free(text)`), and
+    `a.dupe_str(text)` copies text. `std.cli.parse` takes the program's
+    `*[]*[]u8`, its fields `*str` (checked) or `*[]u8`, positional
+    arguments as bytes; `std.json` parses bytes (its strings checked);
+    `testing.expect_equal_strings` compares bytes; `term`'s `.paste` is
+    a `*str` (U+FFFD for bad bytes); `js.Object.text` gives a `*mut str`.
+  - Text methods (`trim`, `split`, `tokenize`, `join`, ...) give text;
+    the byte methods (`index_of`, `eq`, ...) give bytes.
 - `std.math`'s float functions (`sqrt`, `sin`, `cos`, `atan2`, `pow`,
   `floor`, `round`, `hypot`, ...) take an `f32` or an `f64` and give back
   the same type, so `f32` code no longer goes through `f32.from(...)`

@@ -193,20 +193,23 @@ test_many := proc() -> Result(Error) {
 
 ## Strings
 
-A string literal, `"hello"`, has type `str`, which is `[]u8`: bytes, with
-a length known at compile time. Like `int`, a `str` exists only at
-compile time; a program reaches its string through a pointer, written
-out: `"hello"&` is a `*str`, a slice of bytes. So **a string is a slice of
-UTF-8 bytes**, and everything above applies to it.
+A string literal, `"hello"`, has type `str`: text, bytes that are valid
+UTF-8, with a length known at compile time. Like `int`, a `str` exists
+only at compile time; a program reaches its string through a pointer,
+written out: `"hello"&` is a `*str`. A `*str` is also a `*[]u8`, a
+read-only slice of its bytes, so everything above applies to it:
+indexing and slicing give bytes, and a `*str` goes wherever bytes are
+read. The other way needs a check, since not every run of bytes is text
+(chapter 10).
 
 ```nox
 std := import("std.nox");
 using std.prelude;
 using std.testing;
 
-count_byte := proc(text: *str, b: u8) -> usize {
+count_byte := proc(bytes: *[]u8, b: u8) -> usize {
     n: usize = 0;
-    for c: in text {
+    for c: in bytes {
         if c* == b { n += 1 }
     }
     return n;
@@ -217,13 +220,15 @@ test_strings := proc() -> Result(Error) {
     try expect(greeting.len == 12 and count_byte(greeting, 'o') == 2);
     try expect(greeting[0]* == 'h' and greeting[7..].eq("world"&));
     try expect("é"&.len == 2);                  // bytes, not characters
-    shout := "hello" mut&;                      // a writable copy
-    shout[0]* = 'H';
-    try expect(shout.eq("Hello"&));
+    shout: [5]u8 = "hello";                     // its bytes, in an array to change
+    shout[0] = 'H';
+    try expect(shout&[..].eq("Hello"&));
     return .ok;
 };
 ```
 
+A literal takes the type its place asks for, as an integer literal does:
+`"hello"` fills a `[5]u8` above, and is a `str` when nothing asks.
 `a.eq(b)` compares contents; `==` on two slices isn't allowed, because it
 would be ambiguous (the same address, or the same bytes?). Chapter 10
 covers text properly: `String`, characters, formatting.

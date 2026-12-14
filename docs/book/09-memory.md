@@ -27,7 +27,7 @@ repeat := proc(a: Allocator, text: *str, n: usize) -> Result(AllocError, *mut st
     for i: in 0..n {
         out[i * text.len..(i + 1) * text.len] = text;
     }
-    return out;
+    return (*mut str).from(out);                // text again (checked in debug builds)
 };
 
 test_allocate := proc() -> Result(Error) {
@@ -67,10 +67,8 @@ using std.prelude;
 using std.testing;
 
 shout := proc(a: Allocator, text: *str) -> Result(AllocError, *mut str) {
-    out := try a.dupe(text);
-    for c: in out {
-        if c* >= 'a' and c* <= 'z' { c* -= 32 }
-    }
+    out := try a.dupe_str(text);                // a copy, `*mut str`
+    out.to_upper_ascii();
     return out;
 };
 
@@ -153,9 +151,9 @@ using std.testing;
 Pair := struct { left: *mut str, right: *mut str };
 
 make_pair := proc(a: Allocator, l: *str, r: *str) -> Result(AllocError, Pair) {
-    left := try a.dupe(l);
+    left := try a.dupe_str(l);
     @undo defer a.free(left);                   // only if we don't get to the end
-    right := try a.dupe(r);                     // if this fails, `left` is freed
+    right := try a.dupe_str(r);                 // if this fails, `left` is freed
     break @undo;                                // success: keep `left`
     return .{ .left = left, .right = right };
 };
