@@ -838,7 +838,10 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   procedure (`proc(e: compl Endian)` called with `.big`).
 - `with T: type, N: usize { ... }` declares generic declarations:
   - `name := proc(x: T) -> T { ... }` infers `T` from the arguments
-    (untyped literals default to `i32`/`f64`).
+    (untyped literals default to `i32`/`f64`). A procedure whose
+    parameters and result never name `T` is an error: no call could
+    decide it. To pass a type, take it as a parameter,
+    `count := proc(T: type) -> usize`, called as `count(Shape)`.
   - `List(T).method := proc(self: Self) ...` adds methods to every type
     made by `List`, matching `T` against the receiver's type.
   - The `require(...)` calls inside a generic block are its **guards**,
@@ -897,7 +900,10 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   compile-time index (`T.fields[0]`). A `for` over one is unrolled (like
   Zig's `inline for`): the body is compiled once per item, with the
   capture a compile-time constant, so `f.get(x)` and
-  `if f.value_type == i32` are resolved for each item.
+  `if f.value_type == i32` are resolved for each item. Ranges beside it
+  give an index, a compile-time integer too (`for v: in T.variants, i: in
+  0.. { }`; the shorter one ends the loop, as in any `for`); other
+  run-time lists can't go beside it.
 - `x.type` always means the type of `x`, so a plain `type` can't name
   anything after a dot: struct fields, union variants, field names in
   literals and declarations attached to types (`T.type := ...`) are

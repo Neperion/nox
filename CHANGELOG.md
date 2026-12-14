@@ -21,6 +21,19 @@ Every breaking change is listed with how to update.
   Runtime (MSYS2's ucrt64): std called `__p__environ`, which msvcrt lacks
   (Ubuntu's MinGW, MSYS2's mingw64). The C runtime's own header now picks
   the name (issue #9).
+- A loop over a compile-time list (`T.fields`, `T.variants`, `T.decls`)
+  takes ranges beside it for an index, `for v: in T.variants, i: in 0..`,
+  each `i` a compile-time integer (was "not supported yet"; issue #12).
+- Fixed: on Windows, a UDP socket's receive failed with `connection_reset`
+  after a datagram it sent earlier bounced (nobody at that port); `udp_bind`
+  turns that off (`SIO_UDP_CONNRESET`, `SIO_UDP_NETRESET`), so UDP works as
+  on other systems (issue #14).
+- A `with` block's procedure whose parameters don't name one of the
+  block's parameters (`with U: type { count := proc() -> usize ... }`) is
+  an error where it's declared: no call can decide `U`. The note shows the
+  form that takes a type, `count := proc(U: type) ...` called as
+  `count(T)` (issue #13). A call with more arguments than a generic
+  procedure takes says so (was "not supported yet").
 - A vector operator takes a value of exactly the item type as well as a
   literal: `origin + dir * fraction` with `fraction: f32` and
   `dir: Vec(3, f32)` (issue #8). Another type is still an error, whose
