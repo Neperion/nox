@@ -10,7 +10,7 @@ const page = {
     greet: (name) => ({ hello: name }),
     find: (name) => name === "body" ? { tag: "body", n: 7 } : null,
     sum: (xs) => { assert.ok(xs instanceof Float32Array); return xs.reduce((a, b) => a + b, 0); },
-    bytes_len: (b) => { assert.ok(b instanceof Uint8Array); return b.length; },
+    bytes_len: (b) => { assert.ok(b instanceof Uint8Array, `${Object.prototype.toString.call(b)} ${b?.constructor?.name} ${b?.length}`); return b.length; },
     length_of: (p) => Math.hypot(p.x, p.y),
     info: (o) => ({ count: o.n, ok: true, where: { x: 1, y: 2 } }),
     maybe: (n) => n > 0 ? n + 10 : null,
