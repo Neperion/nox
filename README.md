@@ -109,8 +109,7 @@ the tree-sitter grammar is [tree-sitter-nox](https://github.com/Neperion/tree-si
 - [tree-sitter-nox](https://github.com/Neperion/tree-sitter-nox): the
   tree-sitter grammar.
 - [noxc](https://github.com/Neperion/noxc): the
-  first compiler, in Python, archived; it builds a first compiler on a
-  system without a C seed.
+  first compiler, in Python, archived (its history; nothing builds with it).
 
 ## Contributing
 

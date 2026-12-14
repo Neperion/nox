@@ -68,8 +68,7 @@ needs the new compiler to compile itself, regenerate the seeds with
 - `grammar/`: tokens, operators and types as data; `tools/gen_grammar.nox`
   turns them into `compiler/grammar.nox`.
 - `bootstrap/`: the C seeds, `build.sh`, `build.cmd` and `seeds.nox`
-  (bootstrap/README.md). The frozen Python compiler is archived in
-  noxc; clone it as `bootstrap/noxc` when you need it.
+  (bootstrap/README.md).
 - `editors/`: the VS Code extension and the Kate syntax file;
   `tools/editors.nox` keeps their keyword lists in sync with `grammar/`.
 - `tests/`: `run.nox` and the test programs. Error tests state the expected
@@ -85,8 +84,8 @@ needs the new compiler to compile itself, regenerate the seeds with
 - One topic per pull request, with a test that fails without it.
 - Run `bin/nox fmt` on the files you touched.
 - Say in the description what you changed and why; link the issue.
-- The first compiler, in Python (noxc), is archived and
-  frozen: changes go into `compiler/` only.
+- The first compiler, in Python (noxc), is archived: changes go into
+  `compiler/` only.
 - The website, its blogs and the playground page are in the noxlang
   repository, the tree-sitter grammar in tree-sitter-nox: send changes to
   them there.
