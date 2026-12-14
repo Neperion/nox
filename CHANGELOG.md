@@ -6,6 +6,11 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- Fixed: reading the environment on Windows (`std.os.env_vars`, a child
+  process's environment) linked only with toolchains for the Universal C
+  Runtime (MSYS2's ucrt64): std called `__p__environ`, which msvcrt lacks
+  (Ubuntu's MinGW, MSYS2's mingw64). The C runtime's own header now picks
+  the name (issue #9).
 - Nothing builds with the Python compiler (noxc) any more: it is
   archived, `sh bootstrap/build.sh --from python` is gone, and macOS
   builds from its committed seed (`bootstrap/seed/aarch64-macos.c`) like
