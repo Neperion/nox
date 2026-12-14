@@ -1,6 +1,6 @@
 # Nox for Visual Studio Code
 
-Rich language support for the [Nox programming language](https://noxlang.dev):
+Rich language support for the [Nox programming language](https://neperion.github.io/noxlang/):
 errors as you type, navigation, completion, formatting, and running,
 testing and debugging from the editor. Everything that needs the compiler
 comes from the Nox language server, `nox lsp`, which ships with the
@@ -31,7 +31,7 @@ compiler, so the extension always agrees with the Nox you build with.
 
 ## Quick start
 
-1. [Install Nox](https://noxlang.dev/install.html), so that `nox` is on
+1. [Install Nox](https://neperion.github.io/noxlang/install.html), so that `nox` is on
    your `PATH`.
 2. Install this extension.
 3. Open a `.nox` file. The language server starts by itself, and the
@@ -80,7 +80,7 @@ so that themes color them like string escapes. To pick your own color:
 
 `nox lsp` works with any editor that speaks the Language Server Protocol.
 Setups for Neovim, Helix, Zed and Kate are in
-[the tooling reference](https://noxlang.dev/reference/tooling.html#editors).
+[the tooling reference](https://neperion.github.io/noxlang/reference/tooling.html#editors).
 
 ## Working on the extension
 

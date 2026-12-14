@@ -2,7 +2,7 @@
 
 The choices that set Nox apart, or that it deliberately borrowed, from
 Zig, Odin, Rust and C. Each is a one-line position; [Nox and Zig](zig.md) goes through
-Zig feature by feature, and [the blogs](https://noxlang.dev/blog/index.html) argues some of them at
+Zig feature by feature, and [the blogs](https://neperion.github.io/noxlang/blog/index.html) argues some of them at
 length.
 
 ## The list

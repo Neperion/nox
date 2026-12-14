@@ -5,6 +5,14 @@
   </picture>
 </h1>
 
+<p align="center">
+  <a href="https://neperion.github.io/noxlang/"><b>Website</b></a> ·
+  <a href="https://neperion.github.io/noxlang/learn/tour.html">Tour</a> ·
+  <a href="https://neperion.github.io/noxlang/book/index.html">Book</a> ·
+  <a href="https://neperion.github.io/noxlang/play.html">Playground</a> ·
+  <a href="https://neperion.github.io/noxlang/blog/index.html">Blogs</a>
+</p>
+
 Nox is a low-level programming language for the places C goes: operating
 systems, microcontrollers, games, tools, and libraries other languages call.
 Debug builds on x86-64 Linux go straight to machine code; everything else
@@ -90,7 +98,7 @@ nox c     file.nox -o out.c   show the C it compiles to
   [standard library](docs/reference/stdlib.md),
   [tools](docs/reference/tooling.md),
   [safety catalogue](docs/reference/safety.md).
-- The website, with a playground: https://noxlang.dev
+- The website, with a playground: https://neperion.github.io/noxlang/
 
 Every code block in the book, the tour and the reference is compiled and run
 by the test suite.

@@ -37,7 +37,7 @@ Every `nox` block on these pages is compiled and run by the test suite.
 
 ## Blogs: informal and opinionated
 
-[The blogs](https://noxlang.dev/blog/index.html) live on the website
+[The blogs](https://neperion.github.io/noxlang/blog/index.html) live on the website
 (their sources are in the website's repository, noxlang). *Counterpoint*
 argues Nox's design against posts from neighbouring languages, *Design
 notes* presents what sets Nox apart, each with its weaknesses, and the

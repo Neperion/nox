@@ -1,5 +1,5 @@
 Nox VERSION, the compiler, its standard library and the language server.
-https://noxlang.dev
+https://neperion.github.io/noxlang/
 
 Unpack this folder anywhere, then put its bin folder on your PATH:
 
