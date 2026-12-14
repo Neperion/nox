@@ -166,7 +166,7 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | `while` and `for` with `else`, loops as expressions | none | − |
 | `while (it.next()) \|x\|` | `while it.next()? => x:` | = |
 | `for (a, b, 0..) \|x, y, i\|` (lengths must match) | `for x: in a, y: in b, i: in 0..` (stops at the shortest) | ≈ |
-| | `by step`, also negative: `for i: in ..n by -1` | + |
+| | `by step`, also negative: `for i: in 0..n by -1` | + |
 | `for (items) \|*x\|` | `for p: in items mut&` (iterating a pointer or slice gives pointers) | ≈ |
 | `inline for`, `inline while` | a `for` over a compile-time list is unrolled, no marker; no `inline while` | ≈ |
 | `if (opt) \|x\|`, `if (eu) \|x\| else \|err\|` | `if x? => v:`, `if r.ok => v: ... else` | ≈ |

@@ -6,6 +6,14 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **A range in a `for` gives its start.** `for i: in ..n` no longer
+  means `0..n`: it is an error that says to write `0..n`. Counting down,
+  the start is the high bound: `0..n by -1` is n - 1 down to 0 (what
+  `..n by -1` meant before), and `..n by -1` now counts down from n - 1
+  without an end, like `0..` counts up, so it only goes beside a sequence
+  that ends the loop. To update: write `0..` in front of every
+  `for ... in ..n` and `..n by -k`. Slices (`x[..n]`) and switch prongs
+  (`..0`) are unchanged.
 - **`str` is its own type: bytes that are valid UTF-8** (issue #5). A
   `*str` is still a read-only `*[]u8` where one is expected, and `s[i]`,
   `s[a..b]` still give bytes; `s.part(a, b)` is the slice that stays

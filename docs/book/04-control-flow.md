@@ -95,7 +95,7 @@ test_for := proc() -> Result(Error) {
     try expect(evens == 5);
 
     last: usize = 99;
-    for i: in ..4 by -1 { last = i }         // 3, 2, 1, 0: backwards
+    for i: in 0..4 by -1 { last = i }        // 3, 2, 1, 0: backwards
     try expect(last == 0);
 
     primes := [2, 3, 5, 7];
@@ -116,6 +116,13 @@ A range's integers are `usize` unless you give a type: `for i: u8 in
 0..10`. Several sequences separated by commas advance together and stop
 at the shortest, which is how you get an index: `i: in 0..` is an
 endless range, so the other sequence decides when to stop.
+
+A range in a `for` always says where it starts. Counting up, that is its
+low bound, so `for i: in ..10` is an error: write `0..10`. Counting down
+(`by -1`), it starts at the high bound, so `0..4 by -1` gives 3, 2, 1, 0
+and `..4 by -1` is the endless one, counting down from 3 beside a sequence
+that ends the loop. Slices (`x[..n]`) and switch prongs (`..0`) still
+leave a bound out, because there it means "from the edge".
 
 Iterating an array gives copies of its elements. To change them, iterate
 through a pointer (`for x: in values mut&`), which gives a pointer to each

@@ -624,7 +624,7 @@ test_for := proc() -> Result(Error) {
     try expect(count == 21);
     down: [4]usize;
     n: usize = 0;
-    for i: in ..10 by -3 {
+    for i: in 0..10 by -3 {
         down[n] = i;
         n += 1;
     }
