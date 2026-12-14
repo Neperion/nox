@@ -1,15 +1,16 @@
 // node glue.mjs glue.wasm glue.js: loads glue.nox through the glue its
 // build wrote, with the page's functions in JavaScript's values.
 import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
 
-const { load } = await import(process.argv[3]);
+const { load } = await import(pathToFileURL(process.argv[3]).href);  // (a URL: on Windows a path starts c:)
 const logged = [];
 const page = {
     greet: (name) => ({ hello: name }),
     find: (name) => name === "body" ? { tag: "body", n: 7 } : null,
     sum: (xs) => { assert.ok(xs instanceof Float32Array); return xs.reduce((a, b) => a + b, 0); },
-    bytes_len: (b) => { assert.ok(b instanceof Uint8Array); return b.length; },
+    bytes_len: (b) => { assert.ok(b instanceof Uint8Array, `${Object.prototype.toString.call(b)} ${b?.constructor?.name} ${b?.length}`); return b.length; },
     length_of: (p) => Math.hypot(p.x, p.y),
     info: (o) => ({ count: o.n, ok: true, where: { x: 1, y: 2 } }),
     maybe: (n) => n > 0 ? n + 10 : null,

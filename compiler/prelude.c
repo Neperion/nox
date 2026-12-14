@@ -103,13 +103,32 @@ typedef _BitInt(128) __attribute__((aligned(16))) nox_i128;
 
 /* f128 in C: __float128 where C has it (x86), else long double where that
    is IEEE quad already (AArch64 and RISC-V Linux, WebAssembly), which is
-   what the generated code writes for it there (cgen.nox's float_ctype). */
-#if defined(__SIZEOF_FLOAT128__)
+   what the generated code writes for it there (cgen.nox's float_ctype).
+   Elsewhere (NOX_SOFT_F128: macOS on Arm, 32-bit Arm) its 16 bytes, whose
+   arithmetic, comparisons and conversions the generated code leaves to
+   std/start/compiler_rt_64.nox (Gen.soft_float); the same for f80 off x86
+   (NOX_SOFT_F80: the x87's 64-bit significand and 16 bits of sign and
+   exponent, laid out as on x86). Little-endian targets only. */
+#if defined(NOX_SOFT_F128)
+typedef struct { uint64_t lo, hi; } __attribute__((aligned(16))) nox_f128;
+#define NOX_F128_LIT(h_, l_) ((nox_f128){ .lo = (l_), .hi = (h_) })
+static inline nox_f128 nox_f128_neg(nox_f128 x) { x.hi ^= (uint64_t)1 << 63; return x; }
+#elif defined(__SIZEOF_FLOAT128__)
 typedef __float128 nox_f128;
 #define NOX_HAS_F128 1
 #elif defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 113
 typedef long double nox_f128;
 #define NOX_HAS_F128 1
+#endif
+#if defined(NOX_SOFT_F80) && UINTPTR_MAX > 0xffffffffu
+typedef struct { uint64_t m; uint16_t se; } __attribute__((aligned(16))) nox_f80;
+#define NOX_F80_LIT(se_, m_) ((nox_f80){ .m = (m_), .se = (se_) })
+#elif defined(NOX_SOFT_F80)
+typedef struct { uint32_t m_lo, m_hi; uint16_t se; } __attribute__((aligned(4))) nox_f80;
+#define NOX_F80_LIT(se_, m_) ((nox_f80){ .m_lo = (uint32_t)(m_), .m_hi = (uint32_t)((m_) >> 32), .se = (se_) })
+#endif
+#if defined(NOX_SOFT_F80)
+static inline nox_f80 nox_f80_neg(nox_f80 x) { x.se ^= 0x8000; return x; }
 #endif
 
 #if defined(NOX_HAS_128)
@@ -683,7 +702,7 @@ typedef uint16_t nox_f16;
 static inline float nox_f16_to_float(nox_f16 h) {
     uint32_t sign = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff, bits;
     if (e == 0x1f) {
-        bits = sign | 0x7f800000 | (m << 13);                  /* inf, nan */
+        bits = sign | 0x7f800000 | (m << 13) | (m ? 0x400000 : 0);   /* inf, nan (made quiet) */
     } else if (e != 0) {
         bits = sign | ((e + 112) << 23) | (m << 13);           /* bias 15 to 127 */
     } else if (m == 0) {
@@ -702,7 +721,11 @@ static inline nox_f16 nox_f16_from(double x) {
     uint16_t sign = (uint16_t)(u >> 48) & 0x8000;
     uint64_t abs = u & 0x7fffffffffffffffULL;
     int e = (int)(abs >> 52) - 1023;
-    if (e == 1024) return (nox_f16)(sign | ((abs << 12) ? 0x7e00 : 0x7c00));  /* nan, inf */
+    if (e == 1024 && (abs << 12)) {
+        /* a NaN keeps the top of its payload, made quiet, as processors do */
+        return (nox_f16)(sign | 0x7e00 | ((abs >> 42) & 0x3ff));
+    }
+    if (e == 1024) return (nox_f16)(sign | 0x7c00);            /* inf */
     if (e > 15) return (nox_f16)(sign | 0x7c00);               /* too big: inf */
     if (e < -25) return (nox_f16)sign;                         /* under half the smallest: 0 */
     uint64_t m = (abs & 0xfffffffffffffULL) | (1ULL << 52);
@@ -892,6 +915,45 @@ NOX_WEAK void free(void *q) {
 NOX_WEAK NOX_NORETURN void abort(void) {
     nox_syscall(NOX_SYS_KILL, nox_syscall(NOX_SYS_GETPID, 0, 0, 0, 0, 0, 0), 6, 0, 0, 0, 0);
     for (;;) nox_syscall(NOX_SYS_EXIT_GROUP, 127, 0, 0, 0, 0, 0);
+}
+/* the unwinder's locks: a GCC built against glibc 2.34 or later (Debian's
+   GCC 14) calls these always, older ones only in a program with threads.
+   Each lock is the first int of the C library's type: spun on, as nothing
+   holds one for long (the unwinder's first-use set-up, its table list) */
+static void nox_spin_lock(int *lock) {
+    while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(lock, __ATOMIC_RELAXED)) {}
+    }
+}
+NOX_WEAK int pthread_mutex_lock(void *mutex) {
+    nox_spin_lock((int *)mutex);
+    return 0;
+}
+NOX_WEAK int pthread_mutex_unlock(void *mutex) {
+    __atomic_store_n((int *)mutex, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+/* 0 not run, 1 running, 2 done */
+NOX_WEAK int pthread_once(int *once, void (*init)(void)) {
+    int fresh = 0;
+    if (__atomic_compare_exchange_n(once, &fresh, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
+        init();
+        __atomic_store_n(once, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(once, __ATOMIC_ACQUIRE) != 2) {}
+    }
+    return 0;
+}
+/* a wait that wakes at once (callers check their condition again) */
+NOX_WEAK int pthread_cond_wait(void *cond, void *mutex) {
+    (void)cond;
+    pthread_mutex_unlock(mutex);
+    pthread_mutex_lock(mutex);
+    return 0;
+}
+NOX_WEAK int pthread_cond_broadcast(void *cond) {
+    (void)cond;
+    return 0;
 }
 #endif
 
@@ -1153,8 +1215,12 @@ static void nox_on_crash(int sig, siginfo_t *info, void *uctx) {
         nox_crash_write("panic: stack overflow\n");
     } else {
         char msg[80];
+        bool bus = sig == SIGBUS;
+#if defined(__APPLE__)
+        bus = false;                       /* macOS: SIGBUS for a page it may not touch (a guard page) */
+#endif
         snprintf(msg, sizeof msg, "panic: %s at address 0x%llx\n",
-                 sig == SIGBUS ? "bus error" : "segmentation fault", (unsigned long long)at);
+                 bus ? "bus error" : "segmentation fault", (unsigned long long)at);
         nox_crash_write(msg);
     }
     exit(NOX_PANIC_EXIT);                 /* as a panic: runs atexit, which flushes print's buffer */

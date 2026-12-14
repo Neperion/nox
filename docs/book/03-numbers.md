@@ -193,8 +193,9 @@ does.
 
 ## Floats
 
-`f32` and `f64` are IEEE floats; `f16` exists everywhere, `f80` (the
-x87's format) only on x86, and `f128` where the C compiler supports it. A float literal is a compile-time float, exact
+`f32` and `f64` are IEEE floats; `f16`, `f80` (the x87's format) and
+`f128` exist everywhere too, computed in software where the processor
+or the C compiler has no such float. A float literal is a compile-time float, exact
 while the compiler computes with it, rounded once when it becomes a real
 type. `f64.inf` and `f64.nan` are what you'd think. A float never
 converts to an integer by itself: `i32.from(x)` says how.
