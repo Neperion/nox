@@ -88,16 +88,35 @@ frees what it holds. There is no `init` or `deinit`.
   `append_n`, `insert`, `pop`, `remove` (keeping the order),
   `swap_remove`, `resize`, `truncate`, `clear`, `last`, `reserve(a, n)`
   (room for `n` more), `to_owned_slice`, `clone`, `drop`.
-- `String`: growable text, always valid UTF-8 (`List(u8)` underneath, as
-  `str` is `[]u8`): `from(a, text)`, `from_utf8` (bytes from outside,
-  checked, an error if invalid), `as_str()`, `len()` (bytes),
-  `count_chars()`, `append`, `print(a, f)` (an f-string, formatted in
-  place), `append_char`, `insert`, `remove_range`,
-  `pop`, `truncate` (between code points), `clear`, `reserve`,
-  `replace`, `find`, `contains`, `starts_with`, `ends_with`, `eql`,
+- `String`: growable text, built as `List` is: `text` (a `*mut str`,
+  what it holds) and `capacity`. There is no implicit `*String` to
+  `*str`: read it through `s.text` (`s.text.starts_with("#"&)`,
+  `f"{s.text}"`). `from(a, text)`, `from_utf8(a, bytes)` (bytes from
+  outside, checked: a `FromUtf8Error` if they aren't UTF-8), `len()`
+  (bytes), `count_chars()`, `append`, `print(a, f)` (an f-string,
+  formatted in place), `append_char`, `insert`, `remove_range`, `pop`,
+  `truncate` (between code points), `clear`, `reserve`, `replace`,
   `chars()` (an iterator over code points), `to_upper_ascii`,
-  `to_lower_ascii`, `clone`, `to_owned_str`. Appending a `*str` that
-  isn't valid UTF-8 panics in `debug` and `safe` builds.
+  `to_lower_ascii`, `clone`, `to_owned_str` (a `*mut str` to free with
+  `a.free(text)`), `drop`. Every change keeps the text UTF-8: a position
+  that isn't between code points panics, in every build.
+- Text (`lib/std/str.nox`, methods of `*str` and `*mut str`): `str` is
+  bytes that are valid UTF-8 (language.md, "Text and bytes"). A `*str`
+  is also a read-only `*[]u8`, so the byte methods of `mem` work on it
+  and give bytes (`index_of`, `eq`, `starts_with`, ...); these give
+  text: `(*str).parse(bytes)` (a `Result(Utf8Error, *str)`),
+  `(*str).from(bytes)` (panics on bytes that aren't UTF-8 in `debug`
+  and `safe` builds; `str.from(bytes)` checks constant bytes at compile
+  time), `(*mut str).parse` and `(*mut str).from` the same for text that
+  may change, `part(start, end)` (a slice that panics unless both ends
+  are between code points), `is_boundary(i)`, `trim(chars)`,
+  `trim_start`, `trim_end`, `split(delimiter)` and `tokenize(chars)`
+  (iterators of `*str`), `chars()`, `to_upper_ascii` and
+  `to_lower_ascii` (on a `*mut str`), `parts.concat(a)` and
+  `parts.join(a, separator)` on a `*[]*str`, `a.dupe_str(text)` (a
+  `*mut str` copy). `(*str).from_unchecked(bytes)` takes bytes as text
+  without looking and `text.bytes_unchecked()` gives a `*mut str`'s
+  bytes to write: `nox audit` lists both (safety.md, U15).
 - `HashMap(K, V)`: open addressing; keys are hashed and compared through
   their types (`key.hash()`, `hash.equal`), so strings compare by
   contents and structs field by field: `put`, `get`, `get_ptr`,
@@ -201,7 +220,9 @@ frees what it holds. There is no `init` or `deinit`.
   whose fields all have defaults (the OS's blocking calls), so another
   implementation sets only what it changes. `ConcurError` and `Canceled`
   are in `std.Error`.
-- `fs`: through a Stream. `File` (`open(s, path, options)`,
+- `fs`: through a Stream. Paths are bytes (`*[]u8`: a `*str` passes as
+  one), as the OS keeps them; so are the names and paths it gives back.
+  `File` (`open(s, path, options)`,
   `create(s, path)`, `close(s)`, `read(s, buffer)`, `write_all(s, bytes)`,
   `seek_to`, `seek_by`, `position`, `size`, `is_terminal`,
   `wait_readable(s, ns)` (true once a read won't wait: a terminal, a
@@ -226,7 +247,9 @@ frees what it holds. There is no `init` or `deinit`.
   names for every OS: `not_found`, `access_denied`, ...,
   `unexpected: i32`), `Handle`, `open`, `close`, `read`, `write`, `seek`,
   `args()`, `getenv(name)`, `setenv(name, value)`, `unsetenv(name)`,
-  `env_vars()` (an iterator of `EnvVar{ name, value }`: `while
+  `env_vars()` (an iterator of `EnvVar{ name, value }`; arguments,
+  variables and the current directory are bytes, `*[]u8`: `(*str).parse`
+  gives one as text, or the error; `while
   it mut&.next()? => v: { }`), `is_terminal(handle)`, `file_ready(handle, ms)`
   (whether a read would find something, waiting at most `ms`, -1: no limit), `exit(code)`, `random_bytes(dest)` (secure
   random bytes: `getrandom` on Linux, `getentropy`, `rand_s` on Windows, the host's on
@@ -256,7 +279,8 @@ frees what it holds. There is no `init` or `deinit`.
   gives.
 - `mem`: the allocator interface `Allocator` (a context `ctx: usize` and a
   vtable of `alloc`, `resize`, `free`) with `alloc(T, n)`, `create(T)`,
-  `free`, `destroy`, `realloc`, `dupe`; slices of items that `==`
+  `free` (a read-only slice: `a.free(text)` frees a `*mut str` too),
+  `destroy`, `realloc`, `dupe`, `dupe_str`; slices of items that `==`
   compares have the methods `a.eq(b)` and (with `<`) `a.order(b)`, as
   numbers do, so they are `T.is.equatable()` and `T.is.comparable()`;
   integers have `T.read(bytes, endian)`, `x.write(bytes, endian)` and
@@ -275,8 +299,9 @@ frees what it holds. There is no `init` or `deinit`.
   order: little-endian on every target Nox has). A type holding
   pointers, slices or optionals, or a union whose variants have payloads,
   is a compile error.
-  - Slices have methods (strings are slices of bytes, so they work on
-    them): `items.reverse()` (on a `*mut []T`); and, for items that `==`
+  - Slices have methods (a `*str` is a read-only `*[]u8`, so they work
+    on text and give bytes; `str.nox`'s own give text):
+    `items.reverse()` (on a `*mut []T`); and, for items that `==`
     compares, `index_of(needle)`, `last_index_of`, `index_of_scalar(value)`,
     `last_index_of_scalar`, `contains`, `count` (without overlaps),
     `starts_with`, `ends_with`, `trim(values)`, `trim_start`, `trim_end`,
@@ -518,9 +543,12 @@ frees what it holds. There is no `init` or `deinit`.
 - `js`: JavaScript's values in a program for a page (wasm32-freestanding),
   with the glue `nox build --js` writes (tooling.md, "JavaScript glue"):
   `Object`, a value the page holds for the program (`drop()`,
-  `text(a)`: `String(value)` copied in), and `Bytes` (`.{ .data = b }`),
+  `text(a)`: `String(value)` copied in, a `*mut str`), and `Bytes` (`.{ .data = b }`),
   bytes JavaScript gets as a Uint8Array (every other `*[]u8` is a string).
-- `json`: `parse_value(a, text)` (a tree of `Value`s: `.null`, `.bool`,
+- `json`: the input is bytes (`*[]u8`), and the strings in it must be
+  UTF-8 (a syntax error where they stop being; a `\u` escape of half a
+  surrogate pair gives U+FFFD).
+  `parse_value(a, text)` (a tree of `Value`s: `.null`, `.bool`,
   `.integer` (an `i64`), `.float`, `.string`, `.array`, `.object` (its
   `Member`s in order; `v.get(key)`)), `parse(T, a, text)` (straight into
   your own type, by reflection: struct fields by name, missing ones
@@ -547,13 +575,15 @@ frees what it holds. There is no `init` or `deinit`.
 - `cli`: `parse(T, a, args)` reads command-line options into a struct,
   by reflection: field `dry_run` is `--dry-run`; `--name value` or
   `--name=value`; bools are flags (`--no-name` for false); numbers,
-  `*str`, unions without payloads (by variant name) and optionals of
-  them; a field without a default and not optional must be given. A
-  `Parsed(T)` holds `options` and `positional` (the other arguments, all
-  of them after `--`; `drop(a)`); a `CliError` gives the index of the
+  `*str` (an argument that isn't UTF-8 is an `invalid_value`), `*[]u8`
+  (any bytes, for paths), unions without payloads (by variant name) and
+  optionals of them; a field without a default and not optional must be
+  given. `args` is the program's, `*[]*[]u8`. A `Parsed(T)` holds
+  `options` and `positional` (the other arguments, as bytes, all of
+  them after `--`; `drop(a)`); a `CliError` gives the index of the
   argument at fault. `usage(T)` is a `Format` listing the options, their
   values and defaults.
-- `path`: paths as text, nothing touching the disk: `join(a, parts)`,
+- `path`: paths as bytes (`*[]u8`), nothing touching the disk: `join(a, parts)`,
   `basename`, `parent` (null at the top), `extension` (with its dot),
   `stem`, `is_absolute`, `separator`, `is_separator` (`/`, and `\` too on
   Windows).
@@ -599,7 +629,7 @@ frees what it holds. There is no `init` or `deinit`.
   `.insert`, `.delete`, `.f = n`, and `Mods` `shift`, `alt`, `ctrl`),
   `.mouse` (`Mouse`: `kind` press, release, drag, move, scroll_up,
   scroll_down; `button`, `col`, `row` from 0, `mods`), `.paste` (the
-  text, bracketed paste), `.resize` (a `Size`) and `.focus` (bool); null
+  text, bracketed paste, a `*str`: bytes that aren't UTF-8 become U+FFFD), `.resize` (a `Size`) and `.focus` (bool); null
   when `ns` passes. A lone Escape is told from the start of a sequence by
   waiting `ESCAPE_WAIT_MS` (30) for more. Output gathers in a buffer:
   `t mut&.write(s, bytes)`, `t mut&.print(s, f"...")`, `t mut&.flush(s)`.
@@ -647,7 +677,8 @@ frees what it holds. There is no `init` or `deinit`.
   the [language reference](language.md) (the predicates they use are `T.is` and `T.has`).
 - `testing`: `allocator` (`nox test` fails a test that leaves allocations
   unfreed; it sits on a `DebugAllocator`, so double frees panic), `expect`, `expect_equal`, `expect_equal_slices`,
-  `expect_equal_strings`, `expect_error`, `fail()` (`x := f()? orelse return fail();`),
+  `expect_equal_strings` (bytes; shown quoted when they are UTF-8),
+  `expect_error`, `fail()` (`x := f()? orelse return fail();`),
   `skip(reason)` (`return skip("needs a network"&);` counts the test as
   skipped), `Failure` (the `test` variant of `std.Error`), `is_test`
   (true in programs built by `nox test`), and `fuzz(target, options)`,

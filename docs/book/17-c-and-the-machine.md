@@ -24,7 +24,7 @@ main := proc() {
     std.println(abs(-42));
     std.println(strlen("hello"));
     if strchr("hello", 'l')? => rest: {
-        std.println(rest.items());        // the text before its 0: "llo"
+        std.println(f"{rest}");           // the text before its 0: "llo"
     }
     std.io.flush();                       // println's buffer first: printf has its own
     _ = printf("%d %s\n\x00"&.ptr, c.int.from(7), "from printf\x00"&.ptr);

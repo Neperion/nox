@@ -89,12 +89,15 @@ false true false
 
 ## Strings and characters
 
-A string literal is a `str` (that is, `[]u8`): bytes whose length is
-only known at compile time, so like `int` or `type` a `str` value exists
-only at compile time. At run time a string is reached through a pointer,
-written out: `"hello"&` is a `*str`, and `"hello" mut&` points to a
-writable copy. A literal also converts to a byte array, `[5]u8` or
-`[.]u8`. Character literals are Unicode code points.
+A string literal is a `str`: text, bytes that are valid UTF-8, whose
+length is only known at compile time, so like `int` or `type` a `str`
+value exists only at compile time. At run time a string is reached
+through a pointer, written out: `"hello"&` is a `*str`. A `*str` is also
+a `*[]u8`, its bytes; the other way takes a check, `(*str).parse(bytes)`
+(an error when they aren't UTF-8) or `(*str).from(bytes)` (a panic). Like
+an integer literal, a string literal takes the type its place asks for:
+`str`, `[]u8`, a byte array (`[5]u8`, `[.]u8`) or a C string. Character
+literals are Unicode code points.
 
 From here on, examples start with `using std.prelude;`, which brings the
 names nearly every program uses (`print`, `println`, `panic`, `assert`,
@@ -111,7 +114,7 @@ test_strings := proc() -> Result(Error) {
     try expect(word.len == 5 and word.type == str);
     bytes: [.]u8 = "hello";         // [5]u8: indexing an array gives the byte
     try expect(bytes[1] == 'e' and bytes == ['h', 'e', 'l', 'l', 'o']);
-    text: *str = "hello"&;          // a slice: indexing gives a pointer to the byte
+    text: *str = "hello"&;          // text: indexing gives a pointer to a byte
     try expect(text[1]* == 'e' and text.len == 5);
     try expect('e' == '\x65');
     try expect(u32.from('💯') == 128175);
@@ -935,7 +938,7 @@ main := proc() { };
 ```
 
 The compiler can also read files: `builtin.read_file("table.txt")` gives
-the file's text as a `str`, read at compile time, relative to the file
+the file's text as a `str` (a `[]u8` when it isn't UTF-8), read at compile time, relative to the file
 that calls it. And `builtin.assemble(text)` at the top level adds global
 assembly to the program; its procedures are declared with `extern`:
 
@@ -1127,10 +1130,8 @@ using std.testing;
 
 // A copy of `s` with its letters in upper case.
 upper := proc(a: mem.Allocator, s: *str) -> Result(mem.AllocError, *mut str) {
-    out := try a.dupe(s);
-    for c: in out {
-        if c* >= 'a' and c* <= 'z' { c* -= 32 }
-    }
+    out := try a.dupe_str(s);
+    out.to_upper_ascii();
     return out;
 };
 
@@ -1163,7 +1164,7 @@ The containers follow the same rule: they don't keep an allocator, each
 call that may allocate takes one. `List(T)` is a growable array,
 `HashMap(K, V)` maps keys to values (strings compare by contents, with
 nothing to write), and `String` is growable text that is always valid
-UTF-8 (`s&.as_str()` views it as a `*str`). They are in `std.prelude`.
+UTF-8 (`s.text` is its text, a `*mut str`). They are in `std.prelude`.
 
 `std.Error` holds any error of the library, so `try` works
 on all of them in a procedure returning `Result(Error, T)`.
@@ -1195,7 +1196,7 @@ test_collections := proc() -> Result(Error) {
     greeting := try String.from(a, "Grüße"&);
     defer greeting mut&.drop(a);
     try greeting mut&.print(a, f", {primes.elems[9]*}!");
-    try expect_equal_strings("Grüße, 29!"&, greeting&.as_str());
+    try expect_equal_strings("Grüße, 29!"&, greeting.text);
     try expect_equal(greeting&.count_chars(), 10);       // 11 bytes
     return .ok;
 };
@@ -1237,7 +1238,7 @@ main := proc() -> Result(Error) {
         buffer: [256]u8;
         fr := file.reader(s, buffer mut&);
         while (try fr.reader mut&.take_line())? => line: {
-            println(f"read: {line}");
+            println(f"read: {line#s}");             // bytes from the file, shown as text
         }
     }
     try std.fs.delete_file(s, path);         // Windows won't delete a file that is open

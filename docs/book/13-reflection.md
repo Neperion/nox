@@ -117,8 +117,8 @@ load := proc(T: type, text: *str) -> Result(LoadError, T) {
     out: T = .{ };
     with lines := text.tokenize("\n"&) while lines mut&.next()? => line: {
         eq := line.index_of_scalar('=')? orelse return .missing_equals;
-        key := line[..eq].trim(" "&);
-        value := line[eq + 1..].trim(" "&);
+        key := line.part(0, eq).trim(" "&);
+        value := line.part(eq + 1, line.len).trim(" "&);
         found := false;
         for f: in T.fields {
             if key.eq(f.name&) {

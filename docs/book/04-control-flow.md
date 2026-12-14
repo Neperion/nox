@@ -38,7 +38,9 @@ error, write `if count != 0 { }`. Braces are always required, which ends
 the "which `if` does this `else` belong to" puzzle.
 
 `a if cond else b` is the expression form, Python's order: the usual
-value first. It chains: `a if c1 else b if c2 else d`.
+value first. It chains: `a if c1 else b if c2 else d`. It is the only
+form: `if` with blocks is a statement and never gives a value, so
+`x := if c { 1 } else { 2 };` is an error that points here.
 
 A block's last statement may skip its `;`, which is what makes the short
 form `if x > 5 { x = 5 }` possible. With the `;`, the formatter writes

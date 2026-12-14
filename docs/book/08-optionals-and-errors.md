@@ -39,6 +39,12 @@ test_optionals := proc() -> Result(Error) {
 (`attempt to unwrap null`). Use it when null would be a bug. When null
 is a normal outcome, handle it with one of the two tools below.
 
+Unlike Rust's and Swift's `?`, `x?` never returns from the procedure it
+is in, even one that returns an optional itself: to give up there, write
+`x? orelse return null`. The compiler warns about an `x?` in such a
+procedure unless `x` was compared with `null` before; where null can't
+happen, say so with `x? orelse std.unreachable()`.
+
 An optional pointer `?*T` costs nothing extra: `null` is the null
 address. Any other `?T` stores a flag next to the value.
 
