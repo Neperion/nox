@@ -21,6 +21,7 @@ modules := import("modules.nox");
 check := import("check.nox");
 g := import("grammar.nox");
 lower := import("lower.nox");
+target := import("target.nox");
 fstring := import("fstring.nox");
 
 // the rest of the code generator: methods of `Gen` in files of their own
@@ -61,6 +62,7 @@ export {
     is_mut_pointer,
     is_f16,
     f16_arith,
+    soft_literal,
     StackInfo,
     Asked,
     MachineProc,
@@ -161,6 +163,7 @@ Gen := struct {
     ty: *mut types.Types,
     safe: bool = true,           // run-time checks (debug and safe builds)
     traces: bool = true,         // error return traces (debug and safe builds)
+    soft_rt: ?*mut modules.Module = null,   // std/start/compiler_rt_64.nox where `f80` or `f128` is soft (Gen.soft_float)
     tests: ?*[]prog_part.Entry = null,     // `nox test`'s tests: never inlined into `main`, so that a call stack shows them (std.testing.fuzz)
     failed_in: ?*str = null,     // the file of the procedure a `GenError` came from
     mode: *str = "debug"&,
@@ -812,6 +815,9 @@ Gen.wide_op := proc(this: *mut Self, i: types.Int, op: *str) -> Result(AllocErro
 };
 
 Gen.float_ctype := proc(this: *mut Self, f: types.Float) -> *str {
+    if soft_bits(this*.ty*.target&, f)? => name: {
+        return "nox_f80"& if name.eq("f80"&) else "nox_f128"&;
+    }
     if f.name.eq("f128"&) and this*.ty*.target.long_double == 128 {
         return "long double"&;           // IEEE quad already (AArch64, RISC-V 64), which has no __float128
     }
@@ -888,6 +894,127 @@ Gen.lane_ctype := proc(this: *mut Self, t: Type) -> Result(GenError, *str) {
     return this.ctype(v.elem);
 };
 
+// ------------------------------------------------------------ soft f80 and f128
+
+// "f80" or "f128" when `f` is that float and the target's C compiler has
+// none (target.nox, Target.c_has_f80): its bits in C, computed by
+// std/start/compiler_rt_64.nox (`f128_add`...), else null.
+soft_bits := proc(tgt: *target.Target, f: types.Float) -> ?*str {
+    if f.bits == 80 and !tgt.c_has_f80() {
+        return "f80"&;
+    }
+    if f.bits == 128 and !tgt.c_has_f128() {
+        return "f128"&;
+    }
+    return null;
+};
+
+// soft_bits of a type (null for anything but such a float).
+Gen.soft_float := proc(this: *mut Self, t0: Type) -> Result(GenError, ?*str) {
+    t := try this.settle(t0);
+    f := t*.kind.float orelse return null;
+    return soft_bits(this*.ty*.target&, f);
+};
+
+// A call of compiler_rt_64.nox's `name` (written with the program the
+// first time it's needed).
+Gen.soft_call := proc(this: *mut Self, name: *str, args: *[]*str) -> Result(GenError, *str) {
+    a := this*.a;
+    m := this*.soft_rt? orelse return unsupported(Pos{ .line = 0, .col = 0 });
+    sym := m*.scope*.syms&.get(name)? orelse return unsupported(Pos{ .line = 0, .col = 0 });
+    def := (try this*.d.resolve(sym)).@"proc" orelse return unsupported(sym*.pos);
+    out: List(u8) = .{ };
+    try out mut&.extend(a, try this.proc_name(def));
+    try out mut&.append(a, '(');
+    for x: in args, k: usize in 0.. {
+        if k > 0 {
+            try out mut&.extend(a, ", "&);
+        }
+        try out mut&.extend(a, x*);
+    }
+    try out mut&.append(a, ')');
+    return out.elems;
+};
+
+// `x op y` of two soft floats of kind `soft` ("f80" or "f128"): `+ - * /`
+// (`%` is float_rem's), or a comparison, as a C bool.
+Gen.soft_binary := proc(this: *mut Self, soft: *str, op: *str, x: *str, y: *str) -> Result(GenError, *str) {
+    a := this*.a;
+    xy := [x, y];
+    if op.eq("+"&) or op.eq("-"&) or op.eq("*"&) or op.eq("/"&) {
+        name := "add"& if op.eq("+"&) else "sub"& if op.eq("-"&) else "mul"& if op.eq("*"&) else "div"&;
+        return this.soft_call(try f"{soft}_{name}".allocate(a), xy&);
+    }
+    // `__lttf2`'s ways: le gives 1 for NaN, ge gives -1, so that a
+    // comparison with NaN is false (and `!=` true)
+    le := op.eq("<"&) or op.eq("<="&) or op.eq("=="&) or op.eq("!="&);
+    call := try this.soft_call(try f"{soft}_compare_{"le"& if le else "ge"&}".allocate(a), xy&);
+    test := "< 0"& if op.eq("<"&) else "<= 0"& if op.eq("<="&) else "> 0"& if op.eq(">"&) else ">= 0"& if op.eq(">="&) else "== 0"& if op.eq("=="&) else "!= 0"&;
+    return try f"({call} {test})".allocate(a);
+};
+
+// The C literal of a soft float of kind `soft` from its bits.
+soft_literal := proc(a: Allocator, soft: *str, bits: BigInt) -> Result(AllocError, *str) {
+    hi := try bits.shr(a, 64);
+    lo := try bits.sub(a, try hi.shl(a, 64));
+    if soft.eq("f80"&) {
+        return f"NOX_F80_LIT(0x{try hi.to_string(a, 16)}, 0x{try lo.to_string(a, 16)}ULL)".allocate(a);
+    }
+    return f"NOX_F128_LIT(0x{try hi.to_string(a, 16)}ULL, 0x{try lo.to_string(a, 16)}ULL)".allocate(a);
+};
+
+// `number_to` where `st` or `t` is a soft float: compiler_rt_64.nox's
+// conversions, through 64 bits for narrower integers and through `f32`
+// for `f16`.
+Gen.soft_number_to := proc(this: *mut Self, code: *str, st: Type, t: Type, ss: ?*str, ts: ?*str) -> Result(GenError, *str) {
+    a := this*.a;
+    if st == t {
+        return code;
+    }
+    one := [code];
+    if ts? => to: {
+        if st*.kind.float => f: {
+            if is_f16(st) {
+                arg: [1]*str = [try f"nox_f16_to_float({code})".allocate(a)];
+                return this.soft_call(try f"{to}_from_f32".allocate(a), arg&);
+            }
+            return this.soft_call(try f"{to}_from_{try this.float_kind(f)}".allocate(a), one&);
+        }
+        i := st*.kind.int orelse return unsupported(Pos{ .line = 0, .col = 0 });
+        sign := "i"& if i.signed else "u"&;
+        if is_wide(i) {
+            return this.soft_call(try f"{to}_from_{sign}128".allocate(a), one&);
+        }
+        arg: [1]*str = [try f"(({"int64_t"& if i.signed else "uint64_t"&})({code}))".allocate(a)];
+        return this.soft_call(try f"{to}_from_{sign}64".allocate(a), arg&);
+    }
+    from := ss?;
+    if t*.kind.float => f: {
+        if is_f16(t) {
+            return this.soft_call(try f"f16_from_{from}".allocate(a), one&);
+        }
+        return this.soft_call(try f"{try this.float_kind(f)}_from_{from}".allocate(a), one&);
+    }
+    i := t*.kind.int orelse return unsupported(Pos{ .line = 0, .col = 0 });
+    sign := "i"& if i.signed else "u"&;
+    if is_wide(i) {
+        return this.soft_call(try f"{sign}128_from_{from}".allocate(a), one&);
+    }
+    return try f"(({try this.ctype(t)}){try this.soft_call(try f"{sign}64_from_{from}".allocate(a), one&)})".allocate(a);
+};
+
+// A float type's name in compiler_rt_64.nox: f32, f64, f80 or f128 (by
+// its bits: `c.double` is f64).
+Gen.float_kind := proc(this: *mut Self, f: types.Float) -> Result(GenError, *str) {
+    switch f.bits {
+        32 do { return "f32"& }
+        64 do { return "f64"& }
+        80 do { return "f80"& }
+        128 do { return "f128"& }
+        else { return unsupported(Pos{ .line = 0, .col = 0 }) }
+    }
+};
+
 // `f16` is computed in `float`, each result rounded back to 16 bits
 // (prelude.c: `nox_f16` is C's `_Float16`, or its bits where the C
 // compiler has none).
@@ -912,6 +1039,10 @@ f16_arith := proc(a: Allocator, op: *str, x: *str, y: *str) -> Result(AllocError
 // (fmodl, or without a C library its own), and nox_fmodl for a long double
 // (the x87's own without a C library).
 Gen.float_rem := proc(this: *mut Self, t: Type, x: *str, y: *str) -> Result(GenError, *str) {
+    if (try this.soft_float(t))? => soft: {
+        xy := [x, y];
+        return this.soft_call(try f"fmod_{soft}".allocate(this*.a), xy&);
+    }
     ct := try this.ctype(t);
     if (try this.settle(t))*.kind.float => f: and f.name.eq("f128"&) {
         return try f"nox_fmod_f128({x}, {y})".allocate(this*.a);
@@ -929,6 +1060,11 @@ Gen.number_to := proc(this: *mut Self, code: *str, st0: Type, t0: Type) -> Resul
     a := this*.a;
     st := try this.settle(st0);
     t := try this.settle(t0);
+    ss := try this.soft_float(st);
+    ts := try this.soft_float(t);
+    if ss != null or ts != null {
+        return this.soft_number_to(code, st, t, ss, ts);
+    }
     sw := try this.wide_of(st);
     tw := try this.wide_of(t);
     if sw != null or tw != null {
@@ -1742,6 +1878,9 @@ Gen.eq_code := proc(this: *mut Self, a: *str, b: *str, t0: Type) -> Result(GenEr
             if is_f16(t) {
                 return try f"(nox_f16_to_float({a}) == nox_f16_to_float({b}))".allocate(this*.a);
             }
+            if (try this.soft_float(t))? => soft: {
+                return this.soft_binary(soft, "=="&, a, b);
+            }
             return try f"(({a}) == ({b}))".allocate(this*.a);
         }
         .int, .bool, .many_ptr, .@"proc", .ended, .niched do { return try f"(({a}) == ({b}))".allocate(this*.a) }
@@ -1877,6 +2016,9 @@ Gen.format_by_name := proc(this: *mut Self, name: *str, helper: *str) -> Result(
 // The C zero of a type (`{}` for aggregates).
 Gen.zero := proc(this: *mut Self, t0: Type) -> Result(GenError, *str) {
     t := try this.settle(t0);
+    if (try this.soft_float(t))? => soft: {
+        return "NOX_F80_LIT(0, 0)"& if soft.eq("f80"&) else "NOX_F128_LIT(0, 0)"&;
+    }
     switch t*.kind {
         .int, .float do { return "0"& }
         .bool do { return "false"& }

@@ -9,10 +9,12 @@ Every breaking change is listed with how to update.
 - `f128` builds through C on AArch64 and RISC-V 64 Linux and on
   WebAssembly: it is C's `long double` there (IEEE quad), written as
   `__float128` before, which only x86 has.
-- `f80`, the x87's format, is an error off x86 (it compiled to another
-  float there: C's `long double`, which isn't the x87's). To update: use
-  `f128` there, or keep the `f80` code to x86
-  (`F := f80 if builtin.target.arch == .x86_64 else f128;`).
+- `f80`, the x87's format, and `f128` exist on every target: where the
+  C compiler has no such float (`f80` off x86; `f128` on macOS and
+  Windows on Arm and on 32-bit Arm and RISC-V), the generated C keeps its
+  bits and computes with std/start/compiler_rt_64.nox's procedures, as
+  native code does. `f80` compiled to C's `long double` off x86 before,
+  which isn't the x87's format there.
 - The warning for calls that block the thread in code taking a `Stream`
   sees `Thread.join` and std.os.linux's waiting calls (`read`, `wait4`,
   `clock_nanosleep`...) in programs without the C library too; it saw only

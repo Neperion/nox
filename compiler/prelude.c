@@ -103,13 +103,32 @@ typedef _BitInt(128) __attribute__((aligned(16))) nox_i128;
 
 /* f128 in C: __float128 where C has it (x86), else long double where that
    is IEEE quad already (AArch64 and RISC-V Linux, WebAssembly), which is
-   what the generated code writes for it there (cgen.nox's float_ctype). */
-#if defined(__SIZEOF_FLOAT128__)
+   what the generated code writes for it there (cgen.nox's float_ctype).
+   Elsewhere (NOX_SOFT_F128: macOS on Arm, 32-bit Arm) its 16 bytes, whose
+   arithmetic, comparisons and conversions the generated code leaves to
+   std/start/compiler_rt_64.nox (Gen.soft_float); the same for f80 off x86
+   (NOX_SOFT_F80: the x87's 64-bit significand and 16 bits of sign and
+   exponent, laid out as on x86). Little-endian targets only. */
+#if defined(NOX_SOFT_F128)
+typedef struct { uint64_t lo, hi; } __attribute__((aligned(16))) nox_f128;
+#define NOX_F128_LIT(h_, l_) ((nox_f128){ .lo = (l_), .hi = (h_) })
+static inline nox_f128 nox_f128_neg(nox_f128 x) { x.hi ^= (uint64_t)1 << 63; return x; }
+#elif defined(__SIZEOF_FLOAT128__)
 typedef __float128 nox_f128;
 #define NOX_HAS_F128 1
 #elif defined(__LDBL_MANT_DIG__) && __LDBL_MANT_DIG__ == 113
 typedef long double nox_f128;
 #define NOX_HAS_F128 1
+#endif
+#if defined(NOX_SOFT_F80) && UINTPTR_MAX > 0xffffffffu
+typedef struct { uint64_t m; uint16_t se; } __attribute__((aligned(16))) nox_f80;
+#define NOX_F80_LIT(se_, m_) ((nox_f80){ .m = (m_), .se = (se_) })
+#elif defined(NOX_SOFT_F80)
+typedef struct { uint32_t m_lo, m_hi; uint16_t se; } __attribute__((aligned(4))) nox_f80;
+#define NOX_F80_LIT(se_, m_) ((nox_f80){ .m_lo = (uint32_t)(m_), .m_hi = (uint32_t)((m_) >> 32), .se = (se_) })
+#endif
+#if defined(NOX_SOFT_F80)
+static inline nox_f80 nox_f80_neg(nox_f80 x) { x.se ^= 0x8000; return x; }
 #endif
 
 #if defined(NOX_HAS_128)
