@@ -6,6 +6,12 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **`for` can take its items apart.** `for (n:, name:) in pairs { }`
+  does `(n:, name:) = item` on each pass, with the rules of a
+  destructuring declaration (tuples, structs, arrays; `_`; without `:`,
+  existing variables), beside other sequences too. A slice's items are
+  taken apart through their pointer; over `mut&` it is an error, since the
+  parts are copies. It used to stop at "not supported yet".
 - **A range in a `for` gives its start.** `for i: in ..n` no longer
   means `0..n`: it is an error that says to write `0..n`. Counting down,
   the start is the high bound: `0..n by -1` is n - 1 down to 0 (what
