@@ -235,7 +235,7 @@ Rust's traits do more: a type opts in explicitly, the compiler checks a
 generic body against the trait alone, and trait objects give dynamic
 dispatch. Nox's guards are checks on what the type already has, written
 in ordinary code, and evaluated per use. The trade-off, argued at length
-in [a blog post on sorting](https://noxlang.dev/blog/counterpoint/sorting.html):
+in [a blog post on sorting](https://neperion.github.io/noxlang/blog/counterpoint/sorting.html):
 
 - **For:** nothing to learn beyond `bool` expressions; any question about
   a type is a possible requirement (its size, its alignment, a field's

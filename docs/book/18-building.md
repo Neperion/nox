@@ -164,7 +164,7 @@ You've seen all of Nox now. Some places to continue:
   exercises.
 - [The language reference](../reference/language.md) is the precise description: when this book and the
   reference disagree, the reference wins.
-- [The blogs](https://noxlang.dev/blog/index.html) argues the design: why `?` is `unwrap`, why there are no
+- [The blogs](https://neperion.github.io/noxlang/blog/index.html) argues the design: why `?` is `unwrap`, why there are no
   destructors, why the byte order is a type. Its "Nox on its own" series
   shows the features that set Nox apart.
 - `lib/std/` is the standard library's source, readable Nox from top to

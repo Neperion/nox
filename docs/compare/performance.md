@@ -239,7 +239,7 @@ Shuffles and selects are still missing.
   (`{x#.3}`, `#e`, `#f`) and `f16`, `f80`, `f128` still go through
   `snprintf`.
 - **Fibers** take 256 KiB of address space each, where a Rust future
-  takes what its state needs (see [the post on function colours](https://noxlang.dev/blog/counterpoint/function-colors.html)).
+  takes what its state needs (see [the post on function colours](https://neperion.github.io/noxlang/blog/counterpoint/function-colors.html)).
 
 ### 10. Allocation speed (measured)
 
