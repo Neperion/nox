@@ -47,11 +47,10 @@ the typed form sits between checking and C.
 **Bootstrapping.** `sh bootstrap/build.sh` (`bootstrap\build.cmd` on
 Windows) builds `bin/nox` from the checked-in C of the compiler
 (`bootstrap/seed/`) with a C compiler alone, then from itself; systems
-without a seed start from the frozen Python compiler (archived as
-noxc, cloned as `bootstrap/noxc/`;
-`sh bootstrap/build.sh --from python`); stage 2 and stage 3 write
-identical C. The Python compiler still checks and builds `compiler/`, but
-gets no new features.
+without a seed get one written by `bootstrap/seeds.nox` on a machine
+where `nox` runs; stage 2 and stage 3 write identical C. The Python
+compiler that started it all is archived as noxc (decided 2026-12-14:
+nothing builds with it any more).
 
 **Checks.** The test suite (675 cases, among them 379 error messages
 pinned in `tests/errors/`) runs on `bin/nox`; a census of `NOX_GAPS=1 bin/nox
@@ -123,7 +122,7 @@ minute: fast enough to bootstrap with.
 
 - **The Python compiler is stage 0.** It stays, frozen except for
   fixes, until the Nox compiler passes everything (since phase 5, frozen
-  for good in `bootstrap/noxc/`). It builds stage 1
+  for good in `noxc/`). It builds stage 1
   (`noxc` in Nox). Stage 1 builds stage 2; stage 2 builds stage 3; stages
   2 and 3 must produce **identical C**. That fixpoint is "self-hosted".
 - **The test suite is the specification.** Its 366 tests (language,
@@ -167,7 +166,7 @@ What stage 1 will have to reproduce must be decided and written down.
   destructuring captures, `U.variant{ }`), all fixed. More will be found
   by writing the compiler in Nox; stage 0 gets each fix and its test
   first, so that both compilers agree.
-- [x] **Grammar tables as Nox.** `bootstrap/noxc/grammar/*.json` (keywords,
+- [x] **Grammar tables as Nox.** `noxc/grammar/*.json` (keywords,
   operators, types, the C backend's names) become a Nox module generated
   from the JSON, so stage 1 reads them as constants instead of parsing JSON
   at start-up. Done: `compiler/grammar.nox`, written by
@@ -391,7 +390,7 @@ The redesigned middle: the larger part of the work.
 - [x] The test suite runs on the Nox compiler by default: `tests/run.py`
   builds `bin/nox` from `compiler/nox.nox` when `compiler/` or `lib/`
   changed, then tests it (513 of 513, 2026-12-10). The Python compiler
-  moved to `bootstrap/noxc/`, frozen (decided 2026-12-10: new language
+  moved to `noxc/`, frozen (decided 2026-12-10: new language
   features go into `compiler/` only), with its own copies of the grammar
   and the C runtime; the comparisons with it moved to
   `bootstrap/check.py` (retired the same day, with the dump commands, once
@@ -403,7 +402,7 @@ The redesigned middle: the larger part of the work.
   2026-12-10), so that building Nox needs only a C compiler;
   `sh bootstrap/build.sh` (`bootstrap\build.cmd`) builds `bin/nox` from
   the seed with a C compiler alone and then from itself
-  (`sh bootstrap/build.sh --from python` where there is no seed)
+  (a system without a seed gets one from `bootstrap/seeds.nox`)
   ([`bootstrap/README.md`](../../bootstrap/README.md)).
 - [x] Editor support (`ide.py`, `semantic.py`, `lsp.py`) ported on top of
   phase 3: `nox lsp` (`compiler/names.nox`, `ide.nox`, `lsp.nox`; the
@@ -419,7 +418,7 @@ The redesigned middle: the larger part of the work.
   as their Python versions did, the seeds are written by
   `bootstrap/seeds.nox`, the playground loop is `playground/play.nox`,
   and the TLS test certificates come from OpenSSL scripts. Python is
-  left only for the frozen compiler (`build.sh --from python`) and gdb's
+  left only for gdb's
   pretty printers (`lib/gdb/nox-gdb.py`: gdb's extension language).
 
 ## After self-hosting

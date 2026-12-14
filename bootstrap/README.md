@@ -6,7 +6,6 @@ Nox compiler. This folder is where a checkout gets its first one.
 ```
 sh bootstrap/build.sh                     bin/nox, from whatever is there
 sh bootstrap/build.sh --from seed         start again from the C seed
-sh bootstrap/build.sh --from python       start again from the Python compiler
 bootstrap\build.cmd [--from seed]         the same on Windows (cmd or PowerShell)
 bin/nox run bootstrap/seeds.nox           write the seeds again, with bin/nox
 ```
@@ -59,32 +58,20 @@ some) when the compiler starts using something the
 seeded compiler doesn't know (a new feature of the language or the
 library), after `bin/nox` built from the new sources passes the tests.
 The Linux seeds come out the same on any Linux machine (`seeds.nox`
-writes the AArch64 one on x86-64 too). macOS builds from the Python
-compiler (`sh bootstrap/build.sh --from python`, see below) until it gets
-a seed, which has to be written on a Mac, since its C uses the system's
-headers.
+writes the AArch64 one on x86-64 too). The macOS seed has to be written
+on a Mac, since its C uses the system's headers. A system without a seed
+gets one the same way: `bin/nox run bootstrap/seeds.nox -- ARCH-OS`
+where nox runs and that system's C headers are at hand.
 
 ## The Python compiler
 
-`noxc` is the first Nox compiler, in Python (stage 0, about 20,000
-lines). It wrote the C of the first compiler in Nox, and it is frozen
-since the compiler builds itself (roadmap phase 5): new language features
-go into `compiler/` only. It is archived in its own repository,
-[noxc](https://github.com/Neperion/noxc), and
-stays to build a first compiler on a machine without a seed, and to make
-a seed without trusting the previous one. Clone it as `bootstrap/noxc`
-(the core repository ignores that folder):
-
-```
-git clone https://github.com/Neperion/noxc bootstrap/noxc
-sh bootstrap/build.sh --from python
-PYTHONPATH=bootstrap python3 -m noxc run examples/hello.nox
-```
-
-It has its own copies of the grammar (`noxc/grammar/`) and of the C
-runtime (`noxc/runtime/prelude.c`), and is described in its
-`INTERNALS.md`. The headers of `compiler/*.nox` name the part of it each
-file follows by its path under `bootstrap/noxc/`.
+`noxc` was the first Nox compiler, in Python (stage 0, about 20,000
+lines). It wrote the C of the first compiler in Nox, and was frozen once
+the compiler built itself (roadmap phase 5). Every supported system has
+a seed now, so nothing builds with it any more: it is archived in its own
+repository, [noxc](https://github.com/Neperion/noxc), as history. The
+headers of `compiler/*.nox` name the part of it each file follows by its
+path in that repository (`sema/types.py`, ...).
 
 While the compiler was being ported, `bin/nox` was compared with it on
 every Nox file of the repository (tokens, syntax trees, formatting, lint,

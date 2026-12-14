@@ -6,6 +6,12 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- Nothing builds with the Python compiler (noxc) any more: it is
+  archived, `sh bootstrap/build.sh --from python` is gone, and macOS
+  builds from its committed seed (`bootstrap/seed/aarch64-macos.c`) like
+  every other system. A system without a seed gets one from
+  `bin/nox run bootstrap/seeds.nox -- ARCH-OS` on a machine where `nox`
+  runs.
 - `f128` builds through C on AArch64 and RISC-V 64 Linux and on
   WebAssembly: it is C's `long double` there (IEEE quad), written as
   `__float128` before, which only x86 has.

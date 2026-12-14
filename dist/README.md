@@ -34,13 +34,10 @@ file icon's SVG for Linux; `macos/Nox.app/Contents/Resources` has both as
   for `x.nox`; removing it cleans up. The Windows installer, the macOS
   package and the whole workflow have not run yet: the first tag (or a
   test tag on a fork) is their test.
-- macOS has no C seed yet: the seeds are written on Linux, where the
-  standard library's C headers (`import("pthread.h")`, ...) can't be read
-  for macOS. The CI's macOS job writes one (`bin/nox run bootstrap/seeds.nox --
-  aarch64-macos`, uploaded as the `seed-aarch64-macos` artifact);
-  once it is committed as `bootstrap/seed/aarch64-macos.c`, macOS builds
-  from the seed like the others. Until then the macOS jobs start from the
-  frozen Python compiler (`build.sh --from python`, about 1.5 minutes).
+- The macOS seed is written on a Mac (`bin/nox run bootstrap/seeds.nox --
+  aarch64-macos`), since the standard library's C headers
+  (`import("pthread.h")`, ...) can't be read for macOS on Linux; the
+  others are written on Linux.
 - Linux is built on Ubuntu 22.04 (glibc 2.35), so older systems need the
   source. Linux on ARM, Intel Macs and Windows on ARM can follow
   (GitHub has ARM runners; the compiler cross-writes C for any target).
