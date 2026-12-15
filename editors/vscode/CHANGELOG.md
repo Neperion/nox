@@ -13,3 +13,6 @@ The first public version, released with Nox 0.x.
   Document.
 - Run, Run test and Debug code lenses, and the matching commands.
 - The Nox icon for the extension and for `.nox` files.
+- When the compiler can't be run, requests get an empty answer (no
+  endless "Loading..." on hover) and a warning offers to set `nox.path`;
+  the compiler is also looked for where the installers put it.

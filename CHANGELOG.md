@@ -6,6 +6,19 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Fixed: VS Code waited forever when it couldn't start `nox lsp`**
+  (hover said "Loading..." for good and semantic highlighting never
+  came): a compiler that can't be run (not on the PATH, a wrong
+  `nox.path`) now answers every request with nothing, says so with a
+  "Set nox.path" button, and the extension also finds the compiler where
+  the installers put it. A server that crashed for good no longer
+  leaves requests waiting either.
+- **Fixed: the language server didn't follow packages.** Names reached
+  through `import("media")` or `import("media/image.nox")` (a package of
+  build.nox, in its folder or fetched) had no highlighting, hover,
+  completion or definition; it now finds the package's file as the
+  compiler does.
+
 - **Fixed: `std.math.byte_swap` on `u24`, `u40` and other types narrower
   than their storage** swapped the padding bytes too and cut the result
   (`0x123456` gave `0x341200`); it now swaps the type's `T.bits / 8`
