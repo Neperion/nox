@@ -532,7 +532,8 @@ frees what it holds. There is no `init` or `deinit`.
   `writer(s, buffer)` and `reader(s, buffer)` as for files, `close`);
   `listen(s, address, options)` gives a `Server` (`address`, with the
   port the OS picked for port 0; `accept(s)`, `close`); UDP with
-  `udp_bind(s, address)`, a `UdpSocket` (`send_to(s, bytes, to)`,
+  `udp_bind(s, address, options)` (`UdpOptions`: `.broadcast = true` to
+  send to 255.255.255.255 or a subnet's broadcast address), a `UdpSocket` (`send_to(s, bytes, to)`,
   `receive_from(s, buffer)`, a `Received`: `len`, `from`). Errors are
   `os.Error`, which has the network's (`connection_refused`,
   `address_in_use`, `unknown_host`, ...).

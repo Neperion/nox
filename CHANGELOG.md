@@ -13,6 +13,16 @@ Every breaking change is listed with how to update.
   it. The bytes are only as steady as the file (another program can
   change or shorten it), so `nox audit` lists each call as a `mapped
   file` (safety.md, U16). `.unsupported` on WASI.
+- **UDP sockets can broadcast** (issue #19). `net.udp_bind(s, address,
+  .{ .broadcast = true })` sets `SO_BROADCAST`, so `send_to` reaches
+  255.255.255.255 or a subnet's broadcast address; without it the OS
+  refuses with `access_denied`. `UdpOptions` is where later socket options
+  go. A custom `Stream` vtable's `net_udp_bind` takes the options as a
+  third argument.
+- **Fixed: `x? mut& orelse null` into a `Result(E, ?*T)`** (issue #18)
+  made C that didn't compile: the payload was wrapped instead of its
+  address. The warning that `x?` panics no longer fires on `x? mut&`
+  under `orelse` or `=>`, which handle the null.
 - **A ZIP archive can stay in its file** (issue #21).
   `std.archive.zip.open_file(s, a, file)` reads the end record and the
   central directory alone; its `extract(s, a, entry)` reads a member's
