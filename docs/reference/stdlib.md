@@ -225,6 +225,10 @@ frees what it holds. There is no `init` or `deinit`.
   `File` (`open(s, path, options)`,
   `create(s, path)`, `close(s)`, `read(s, buffer)`, `write_all(s, bytes)`,
   `seek_to`, `seek_by`, `position`, `size`, `is_terminal`,
+  `map(s)`: the whole file mapped read-only into memory, a `Mapped`
+  (`bytes`, valid until `unmap()`, even after `close`; pages are read as
+  they are touched; another program that shortens the file meanwhile
+  makes a read past its end stop the program; `.unsupported` on WASI),
   `wait_readable(s, ns)` (true once a read won't wait: a terminal, a
   pipe; false when `ns` passes first, null: no limit; `ppoll` or `poll`,
   a console or pipe wait on Windows, a parked fiber on `Evented`);

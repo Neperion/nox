@@ -111,7 +111,8 @@ changing what a pointer points to; viewing memory as bytes is left out),
 (`builtin.assemble`: global assembly, and inline assembly, which says
 whether it may touch memory), `UTF-8 on trust`
 (`(*str).from_unchecked(bytes)` and `text.bytes_unchecked()`: text the
-code must keep UTF-8) and `safety off`
+code must keep UTF-8), `mapped file` (`file.map(s)` and
+`std.os.map_file`: bytes another program can change) and `safety off`
 (`builtin.set_runtime_safety(false)`). Nox has no `unsafe` blocks: this
 list is how the code to review is found. Only compiled code is seen: every
 procedure of the program's own files, and generic procedures where they

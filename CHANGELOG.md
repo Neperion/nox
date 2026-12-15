@@ -6,6 +6,13 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Files can be mapped into memory** (issue #21). `file.map(s)` gives a
+  `fs.Mapped` whose `bytes` are the whole file, read-only, paged in as
+  they are touched (`mmap`; `MapViewOfFile` on Windows), until
+  `unmap()`. `zip.open(view.bytes)` then reads an archive without loading
+  it. The bytes are only as steady as the file (another program can
+  change or shorten it), so `nox audit` lists each call as a `mapped
+  file` (safety.md, U16). `.unsupported` on WASI.
 - **UDP sockets can broadcast** (issue #19). `net.udp_bind(s, address,
   .{ .broadcast = true })` sets `SO_BROADCAST`, so `send_to` reaches
   255.255.255.255 or a subnet's broadcast address; without it the OS
