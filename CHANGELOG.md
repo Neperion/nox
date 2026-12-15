@@ -6,6 +6,13 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **A file imported only for its methods shows its own errors** (issue
+  #27). `_x := import("x.nox")` is never read by name, so a syntax error
+  (or a missing file) there used to show only as its methods missing
+  where they are called. It is now reported at its line. A `\"` inside an
+  f-string's `{...}` gets its own error: a string there takes plain
+  quotes, `f"{e? orelse ""&#s}"`.
+
 - **Files can be mapped into memory** (issue #21). `file.map(s)` gives a
   `fs.Mapped` whose `bytes` are the whole file, read-only, paged in as
   they are touched (`mmap`; `MapViewOfFile` on Windows), until
