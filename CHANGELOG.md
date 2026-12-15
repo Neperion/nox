@@ -6,6 +6,22 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Fixed: `std.math.byte_swap` on `u24`, `u40` and other types narrower
+  than their storage** swapped the padding bytes too and cut the result
+  (`0x123456` gave `0x341200`); it now swaps the type's `T.bits / 8`
+  bytes.
+- **Fixed: parsing types narrower than a byte.** `u3.parse("5")` panicked
+  (the base 10 doesn't fit in a `u3`); it now gives 5, and `.overflow`
+  for a number out of range. `T.parse` also takes a single `_` between
+  digits only, as Nox code does: `"1__2"` is an invalid character.
+  `json.parse` of such integers works the same way.
+- **Fixed: `json.parse` of `f32` and other floats besides `f64`** read
+  the number as an `f64` and rounded it again, which could give the
+  wrong neighbour (`1.0000000596046448` as `f32` gave 1.0, not
+  1.0000001); it now parses each type directly. A finite number too
+  large for the type (`1e39` as `f32`) is `.overflow`, as for integers,
+  not infinity.
+
 - **Files can be mapped into memory** (issue #21). `file.map(s)` gives a
   `fs.Mapped` whose `bytes` are the whole file, read-only, paged in as
   they are touched (`mmap`; `MapViewOfFile` on Windows), until
