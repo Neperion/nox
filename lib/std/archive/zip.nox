@@ -10,22 +10,37 @@
 //
 // Names point into `bytes`; `extract` allocates the contents (a stored
 // member's bytes are also `archive.stored(entry)`, without a copy).
+//
+// An archive in a file needn't be read whole: `zip.open_file` reads its
+// central directory alone, and `extract` reads each member when asked.
+//
+//   f := try std.fs.File.open(s, "data.pk3"&);
+//   defer f.close(s);
+//   archive := try zip.open_file(s, a, f);
+//   defer archive mut&.drop();
+//   it := archive&.iterator();                       // as above
+//   contents := try archive&.extract(s, a, entry);
 std := import("../../std.nox");
 using std.prelude;
 shared := import("shared.nox");
 flate := import("../compress/flate.nox");
 checksum := import("../compress/checksum.nox");
 
-export { Archive, Iterator, Entry, open }
+export { Archive, ArchiveFile, Iterator, Entry, open, open_file }
 
 Error := shared.Error;
 Kind := shared.Kind;
 Allocator := std.mem.Allocator;
+Stream := std.Stream;
+File := std.fs.File;
 
 Archive := struct {
     bytes: *[]u8,
     directory: usize,           // where the central directory starts
     count: u64,
+    // false: `bytes` is the central directory alone (`open_file`), and
+    // an entry's `data_at` is found when it is extracted
+    whole: bool = true,
 };
 
 Entry := struct {
@@ -36,7 +51,8 @@ Entry := struct {
     size: u64,
     compressed: u64,
     crc: u32,
-    data_at: usize,             // where its compressed bytes start
+    data_at: usize,             // where its compressed bytes start (0 from `open_file`)
+    header_at: u64,             // where its local header starts, in the archive
 };
 
 Iterator := struct { archive: *Archive, at: usize, left: u64 };
@@ -53,26 +69,29 @@ le64 := proc(b: *[]u8, at: usize) -> u64 {
     return u64.from(le32(b, at)) | u64.from(le32(b, at + 4)) << 32;
 };
 
+// Where the end record is, in the last bytes of an archive: 22 bytes
+// and a comment of up to 65535.
+find_end := proc(bytes: *[]u8) -> ?usize {
+    i := bytes.len - 22;
+    lowest := bytes.len - 22 - (65535 if bytes.len - 22 > 65535 else bytes.len - 22);
+    while true {
+        if le32(bytes, i) == 0x06054b50 and i + 22 + usize.from(le16(bytes, i + 20)) == bytes.len {
+            return i;
+        }
+        if i == lowest {
+            return null;
+        }
+        i -= 1;
+    }
+    return null;
+};
+
 // Finds the central directory from the end record (and ZIP64's).
 open := proc(bytes: *[]u8) -> Result(Error, Archive) {
     if bytes.len < 22 {
         return .{ .err = .truncated };
     }
-    // the end record: 22 bytes and a comment of up to 65535
-    end: ?usize = null;
-    i := bytes.len - 22;
-    lowest := bytes.len - 22 - (65535 if bytes.len - 22 > 65535 else bytes.len - 22);
-    while true {
-        if le32(bytes, i) == 0x06054b50 and i + 22 + usize.from(le16(bytes, i + 20)) == bytes.len {
-            end = i;
-            break;
-        }
-        if i == lowest {
-            break;
-        }
-        i -= 1;
-    }
-    e := end? orelse return .{ .err = .corrupt };
+    e := find_end(bytes)? orelse return .{ .err = .corrupt };
     count := u64.from(le16(bytes, e + 10));
     offset := u64.from(le32(bytes, e + 16));
     if (count == 0xffff or offset == 0xffffffff) and e >= 20 and le32(bytes, e - 20) == 0x07064b50 {
@@ -148,14 +167,11 @@ Iterator.next := proc(this: *mut Self) -> Result(Error, ?Entry) {
     if flags & 1 != 0 {
         return .{ .err = .unsupported };        // encrypted
     }
-    // the local header: its own name and extra lengths
-    if local + 30 > u64.from(b.len) or le32(b, usize.from(local)) != 0x04034b50 {
-        return .{ .err = .corrupt };
-    }
-    l := usize.from(local);
-    data_at := l + 30 + usize.from(le16(b, l + 26)) + usize.from(le16(b, l + 28));
-    if u64.from(data_at) + compressed > u64.from(b.len) {
-        return .{ .err = .truncated };
+    data_at: usize = 0;
+    if this*.archive*.whole {
+        // the local header: its own name and extra lengths
+        start := usize.from(local) if local < u64.from(b.len) else b.len;
+        data_at = try data_start(b[start..], local, compressed, u64.from(b.len));
     }
     kind: Kind = .file;
     mode: u32 = 0;
@@ -173,12 +189,25 @@ Iterator.next := proc(this: *mut Self) -> Result(Error, ?Entry) {
     if name.len > 0 and name[name.len - 1]* == '/' {
         kind = .directory;
     }
-    return Entry{ .name = name, .kind = kind, .mode = mode, .method = method, .size = size, .compressed = compressed, .crc = crc, .data_at = data_at };
+    return Entry{ .name = name, .kind = kind, .mode = mode, .method = method, .size = size, .compressed = compressed, .crc = crc, .data_at = data_at, .header_at = local };
+};
+
+// Where a member's compressed bytes start, from its local header
+// (`header`, at `local` in an archive of `total` bytes).
+data_start := proc(header: *[]u8, local: u64, compressed: u64, total: u64) -> Result(Error, usize) {
+    if header.len < 30 or le32(header, 0) != 0x04034b50 {
+        return .{ .err = .corrupt };
+    }
+    data_at := local + 30 + u64.from(le16(header, 26)) + u64.from(le16(header, 28));
+    if data_at + compressed > total {
+        return .{ .err = .truncated };
+    }
+    return usize.from(data_at);
 };
 
 // A stored member's bytes, inside the archive (null for a compressed one).
 Archive.stored := proc(this: *Self, e: Entry) -> ?*[]u8 {
-    if e.method != 0 {
+    if e.method != 0 or !this*.whole {
         return null;
     }
     return this*.bytes[e.data_at..e.data_at + usize.from(e.compressed)];
@@ -186,8 +215,15 @@ Archive.stored := proc(this: *Self, e: Entry) -> ?*[]u8 {
 
 // A member's contents, in memory from `a`, checked against its CRC-32.
 Archive.extract := proc(this: *Self, a: Allocator, e: Entry) -> Result(Error, *mut []u8) {
+    if !this*.whole {
+        return .{ .err = .unsupported };        // an `ArchiveFile`'s: its own `extract` reads them
+    }
     raw := this*.bytes[e.data_at..e.data_at + usize.from(e.compressed)];
-    out := try inflate(a, e.method, raw);
+    return checked(a, try inflate(a, e.method, raw), e);
+};
+
+// `out`, if it matches the entry's size and CRC-32 (freed if not).
+checked := proc(a: Allocator, out: *mut []u8, e: Entry) -> Result(Error, *mut []u8) {
     c: checksum.Crc32 = .{ };
     c mut&.update(out);
     if u64.from(out.len) != e.size or c&.value() != e.crc {
@@ -213,4 +249,107 @@ inflate := proc(a: Allocator, method: u16, raw: *[]u8) -> Result(Error, *mut []u
         }
         else { return .{ .err = .unsupported } }
     }
+};
+
+// ------------------------------------------------------------ in a file
+
+// A ZIP archive in a file, of which only the central directory is in
+// memory (the entries' names point into it): a member's bytes are read
+// from the file when it is extracted. The file stays the caller's to
+// close, after `drop`.
+ArchiveFile := struct {
+    file: File,
+    size: u64,                  // of the file
+    archive: Archive,           // over the central directory
+    directory: *mut []u8,
+    a: Allocator,
+};
+
+// Reads the end record and the central directory of the ZIP archive in
+// `file`, with memory from `a` (as much as the central directory).
+open_file := proc(s: Stream, a: Allocator, file: File) -> Result(Error, ArchiveFile) {
+    size := try file.size(s);
+    if size < 22 {
+        return .{ .err = .truncated };
+    }
+    // the end record, its comment, and the ZIP64 locator before them
+    tail_len: u64 = size if size < 22 + 65535 + 20 else 22 + 65535 + 20;
+    tail := try a.alloc(u8, usize.from(tail_len));
+    defer a.free(tail);
+    try read_at(s, file, size - tail_len, tail);
+    e := find_end(tail)? orelse return .{ .err = .corrupt };
+    count := u64.from(le16(tail, e + 10));
+    length := u64.from(le32(tail, e + 12));
+    offset := u64.from(le32(tail, e + 16));
+    if (count == 0xffff or length == 0xffffffff or offset == 0xffffffff) and e >= 20 and le32(tail, e - 20) == 0x07064b50 {
+        z := le64(tail, e - 20 + 8);
+        if z + 56 > size {
+            return .{ .err = .corrupt };
+        }
+        record: [56]u8 = undefined;
+        try read_at(s, file, z, record mut&[..]);
+        if le32(record&[..], 0) != 0x06064b50 {
+            return .{ .err = .corrupt };
+        }
+        count = le64(record&[..], 32);
+        length = le64(record&[..], 40);
+        offset = le64(record&[..], 48);
+    }
+    if offset > size or length > size - offset {
+        return .{ .err = .corrupt };
+    }
+    directory := try a.alloc(u8, usize.from(length));
+    if (read_at(s, file, offset, directory)).err => problem: {
+        a.free(directory);
+        return .{ .err = problem };
+    }
+    archive := Archive{ .bytes = directory, .directory = 0, .count = count, .whole = false };
+    return ArchiveFile{ .file = file, .size = size, .archive = archive, .directory = directory, .a = a };
+};
+
+// Frees the central directory (the entries' names with it).
+ArchiveFile.drop := proc(this: *mut Self) {
+    this*.a.free(this*.directory);
+    this*.directory = this*.directory[0..0];
+    this*.archive.count = 0;
+};
+
+ArchiveFile.iterator := proc(this: *Self) -> Iterator {
+    return this*.archive&.iterator();
+};
+
+// A member's contents, read from the file into memory from `a`, checked
+// against its CRC-32.
+ArchiveFile.extract := proc(this: *Self, s: Stream, a: Allocator, e: Entry) -> Result(Error, *mut []u8) {
+    header: [30]u8 = undefined;
+    if e.header_at > this*.size or this*.size - e.header_at < 30 {
+        return .{ .err = .corrupt };
+    }
+    try read_at(s, this*.file, e.header_at, header mut&[..]);
+    data_at := try data_start(header&[..], e.header_at, e.compressed, this*.size);
+    raw := try a.alloc(u8, usize.from(e.compressed));
+    if (read_at(s, this*.file, u64.from(data_at), raw)).err => problem: {
+        a.free(raw);
+        return .{ .err = problem };
+    }
+    if e.method == 0 {
+        return checked(a, raw, e);              // stored: the bytes read are the contents
+    }
+    out := inflate(a, e.method, raw);
+    a.free(raw);
+    return checked(a, try out, e);
+};
+
+// Fills `buffer` from `file` at `at`.
+read_at := proc(s: Stream, file: File, at: u64, buffer: *mut []u8) -> Result(Error) {
+    try file.seek_to(s, at);
+    done: usize = 0;
+    while done < buffer.len {
+        n := try file.read(s, buffer[done..]);
+        if n == 0 {
+            return .{ .err = .truncated };
+        }
+        done += n;
+    }
+    return .ok;
 };
