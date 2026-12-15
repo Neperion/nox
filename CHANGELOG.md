@@ -6,6 +6,26 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Fixed: `for` loops at the edges of their types** (from an outside
+  review). `for x: u64 in 0..=u64.max` ran zero times (its 2^64 count
+  wrapped to 0), and a `u128` range longer than 2^64 beside a short array
+  stopped after one item; the loop index now runs to the last pass, so
+  any count works. An open range no longer goes past its type: `for x: u3
+  in 6.., y: in [1, 2, 3]` gave `x` = 8 (and 255 counting down), which an
+  `?u3` then read as null. A checked build now panics when a pass needs a
+  value past the type's last one, a build without checks ends the loop;
+  a loop the other sequence ends first is unchanged. **Breaking** only for
+  code that relied on an open counter wrapping (`for x: u8 in 0..` beside
+  more than 256 items): count in a wider type, or wrap explicitly
+  (`u8.truncate(i)`).
+- **Fixed: a backwards range's bounds run in the order written.**
+  `note(1)..note(4) by -1` called `note(4)` first.
+- **Constants agree with the running program on `for` loops.** A loop
+  computing a top-level constant took a snapshot of an array, while the
+  program reads each item as its pass starts; both now read the item
+  then (a write to a later item during the loop is seen). Loops with `by`
+  and `T.saturating.shl` now run while compiling too. When a constant
+  can't be computed, the error's note says where running it stopped.
 - **Fixed: `std.math.byte_swap` on `u24`, `u40` and other types narrower
   than their storage** swapped the padding bytes too and cut the result
   (`0x123456` gave `0x341200`); it now swaps the type's `T.bits / 8`

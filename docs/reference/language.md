@@ -660,6 +660,18 @@ decides:
   out: `..n by -1` counts down from n - 1 without an end, like `0..` counts
   up, and `n.. by -1` is an error. An open range only goes beside a
   sequence that ends the loop. `for _ in` ignores the item.
+  A range's bounds are evaluated in the order they are written, counting
+  down too. A loop runs as many times as its shortest sequence says,
+  however many that is (`0..=u64.max` is 2^64 items). An open range ends
+  at its type's last value (its first, counting down): when a pass needs a
+  value past it, a checked build panics (`open range ran past the last
+  'u8' value`) and a build without checks ends the loop there; a loop that
+  another sequence ends first is fine (`for x: u8 in 254.., y: in [a, b]`).
+  An array is read where it is, each item when its pass starts, so a write
+  to a later item during the loop is seen (loop over a copy, `b := a;`,
+  for the items as they were); an array a call gives is made once. All of
+  this holds while compiling too: a constant a loop computes is what the
+  program would compute.
   `for (a:, b:) in pairs` takes each item apart as `(a:, b:) = item` would
   (a slice's pointer items: what they point to, copied), with the same
   rules as a destructuring declaration; not over `mut&` (the parts are
