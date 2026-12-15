@@ -6,6 +6,16 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **UDP sockets can broadcast** (issue #19). `net.udp_bind(s, address,
+  .{ .broadcast = true })` sets `SO_BROADCAST`, so `send_to` reaches
+  255.255.255.255 or a subnet's broadcast address; without it the OS
+  refuses with `access_denied`. `UdpOptions` is where later socket options
+  go. A custom `Stream` vtable's `net_udp_bind` takes the options as a
+  third argument.
+- **Fixed: `x? mut& orelse null` into a `Result(E, ?*T)`** (issue #18)
+  made C that didn't compile: the payload was wrapped instead of its
+  address. The warning that `x?` panics no longer fires on `x? mut&`
+  under `orelse` or `=>`, which handle the null.
 - **`for` can take its items apart.** `for (n:, name:) in pairs { }`
   does `(n:, name:) = item` on each pass, with the rules of a
   destructuring declaration (tuples, structs, arrays; `_`; without `:`,
