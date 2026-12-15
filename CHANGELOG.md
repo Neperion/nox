@@ -6,6 +6,13 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Files can be mapped into memory** (issue #21). `file.map(s)` gives a
+  `fs.Mapped` whose `bytes` are the whole file, read-only, paged in as
+  they are touched (`mmap`; `MapViewOfFile` on Windows), until
+  `unmap()`. `zip.open(view.bytes)` then reads an archive without loading
+  it. The bytes are only as steady as the file (another program can
+  change or shorten it), so `nox audit` lists each call as a `mapped
+  file` (safety.md, U16). `.unsupported` on WASI.
 - **`for` can take its items apart.** `for (n:, name:) in pairs { }`
   does `(n:, name:) = item` on each pass, with the rules of a
   destructuring declaration (tuples, structs, arrays; `_`; without `:`,
