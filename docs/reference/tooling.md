@@ -101,7 +101,15 @@ place that uses a feature whose mistakes Nox doesn't catch (the holes of
 main.nox:16:18: many-item pointer: index into '[*]u8' (no length to check)
 main.nox:22:30: pointer cast: '[*]u8' to '*u16' (the memory must hold a 'u16')
 2 sites in 1 file: 1 many-item pointer (U1), 1 pointer cast (U6, U7) (rows of docs/reference/safety.md)
+covers: the -O debug build, its run-time checks on; the program's own files and the instances it makes (--std adds the standard library's); not the mistakes no line marks, such as using memory after it is freed (U2-U4, U8)
 ```
+
+The last line says what the list covers. It is for one build mode (`-O
+fast` and `-O small` turn every check of safety.md section 1 off, which
+the line says), and it is an inventory of marked operations: an empty
+list doesn't show that every pointer stays valid or that memory is freed
+once (U2 to U4), nor that threads don't race (U8); those need tests,
+`--sanitize` and the `DebugAllocator`.
 
 The kinds: `many-item pointer` (indexing, slicing or arithmetic on a
 `[*]T`), `pointer cast` (`T.from` making a pointer from an integer, or

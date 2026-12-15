@@ -46,6 +46,12 @@ kept the float's value, `%` on known floats and a known `-0.0` weren't
 handled, a known value converted to `f32` wasn't rounded to it, and
 `f"{n}".allocate(a)` failed once `n` was known (an f-string's methods
 are now a `Format`'s either way). Stage 1 only (stage 0 is frozen).
+Follow-up (2026-12-16, an outside review): the error for such a local
+used where a value must be known (an array length, a type function's
+argument) names where the procedure changes it (`'n' is changed or
+pointed to in this procedure (at line 8:14)`). A target test through a
+local that is changed later still fails only at link time; the
+reference's rule says why.
 
 ### 19. A variant named `tag` hid `u.tag`
 

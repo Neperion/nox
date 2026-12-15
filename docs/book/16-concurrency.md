@@ -221,6 +221,36 @@ test_vocabulary := proc() -> Result(Error) {
 };
 ```
 
+## What a cancel does
+
+A cancel is a request, and the same code meets it the same way under
+every stream:
+
+- **Where it is seen.** `fut mut&.cancel(s)` sets a flag; the task sees
+  it at its next wait: `s.sleep`, `s.wait_while`, a network receive,
+  send or accept that waits for the socket, a read of a pipe or terminal.
+  Those return `.canceled`. Code that doesn't wait (a computation, a
+  regular file's read, a blocking C call) runs on; a long loop checks
+  `s.canceled()` itself.
+- **What an operation did.** A canceled operation either did nothing
+  (`.canceled`) or finished (its count, which may be short, as any read's
+  may). Bytes received before the cancel are in the buffer and the count
+  says how many, so a read loop handles `.canceled` the way it handles
+  the end of the input, with what it already has.
+- **Cleanup.** The task stops by returning, through its own `defer`s,
+  as on any error. `cancel` (like `await`) returns only after the task
+  has finished, so its `defer`s have run, and buffers and locals the task
+  was given by pointer are free to reuse once `cancel` returns, not
+  before. `Group.cancel` waits for every task of the group.
+- **Each stream.** With `Stream.blocking()`, `async` ran the task to the
+  end already, so `cancel` only takes its result. `Threaded` waits in
+  steps of at most 10 ms and sees a cancel within one. `Evented` cancels
+  the operation in the kernel (io_uring's cancel, `CancelIoEx` on
+  Windows).
+- **No room.** `async` never fails: where there is no thread or stack for
+  another task, it runs the task in place, as `blocking()` does.
+  `concur` fails instead, with `.unavailable` or `.system_resources`.
+
 ## A server
 
 Network code is where the event loop shines. This echo server accepts
