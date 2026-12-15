@@ -13,6 +13,12 @@ Every breaking change is listed with how to update.
   it. The bytes are only as steady as the file (another program can
   change or shorten it), so `nox audit` lists each call as a `mapped
   file` (safety.md, U16). `.unsupported` on WASI.
+- **A ZIP archive can stay in its file** (issue #21).
+  `std.archive.zip.open_file(s, a, file)` reads the end record and the
+  central directory alone; its `extract(s, a, entry)` reads a member's
+  bytes from the file when asked. A program that keeps archives open no
+  longer holds them whole in memory. `zip.Entry` has a new field,
+  `header_at`.
 - **`for` can take its items apart.** `for (n:, name:) in pairs { }`
   does `(n:, name:) = item` on each pass, with the rules of a
   destructuring declaration (tuples, structs, arrays; `_`; without `:`,
