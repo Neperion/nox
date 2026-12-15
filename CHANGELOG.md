@@ -18,6 +18,12 @@ Every breaking change is listed with how to update.
   a space after it, the `*` is a dereference whatever `x` is, so a value
   that isn't a pointer is an error instead of a silent `x * (-y)`.
   `x*-y` still lets `x`'s type decide, and `x * -y` multiplies.
+- **A file imported only for its methods shows its own errors** (issue
+  #27). `_x := import("x.nox")` is never read by name, so a syntax error
+  (or a missing file) there used to show only as its methods missing
+  where they are called. It is now reported at its line. A `\"` inside an
+  f-string's `{...}` gets its own error: a string there takes plain
+  quotes, `f"{e? orelse ""&#s}"`.
 - **Fixed: `std.math.byte_swap` on `u24`, `u40` and other types narrower
   than their storage** swapped the padding bytes too and cut the result
   (`0x123456` gave `0x341200`); it now swaps the type's `T.bits / 8`
