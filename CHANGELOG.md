@@ -16,6 +16,12 @@ Every breaking change is listed with how to update.
   made C that didn't compile: the payload was wrapped instead of its
   address. The warning that `x?` panics no longer fires on `x? mut&`
   under `orelse` or `=>`, which handle the null.
+- **A ZIP archive can stay in its file** (issue #21).
+  `std.archive.zip.open_file(s, a, file)` reads the end record and the
+  central directory alone; its `extract(s, a, entry)` reads a member's
+  bytes from the file when asked. A program that keeps archives open no
+  longer holds them whole in memory. `zip.Entry` has a new field,
+  `header_at`.
 - **`for` can take its items apart.** `for (n:, name:) in pairs { }`
   does `(n:, name:) = item` on each pass, with the rules of a
   destructuring declaration (tuples, structs, arrays; `_`; without `:`,
