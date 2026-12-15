@@ -389,7 +389,10 @@ frees what it holds. There is no `init` or `deinit`.
   CRC-checked). `tar.iterate(bytes)` and `zip.open(bytes)` walk the
   entries (`name`, `kind`: `.file`, `.directory`, `.symlink`,
   `.hard_link`, `.other`; `mode`; the data, or `zip.Archive.extract(a,
-  e)`); `format_of(bytes)` tells them apart; `unpack(s, a, bytes, dir,
+  e)`); `zip.open_file(s, a, file)` reads only the central directory of
+  an archive in a `fs.File` (`ArchiveFile`: `iterator()`, `extract(s, a,
+  e)` reads that member from the file, `drop()`; the file stays yours to
+  close); `format_of(bytes)` tells them apart; `unpack(s, a, bytes, dir,
   .{ .strip = N })` writes one out into `dir`, dropping N leading folders.
   It refuses absolute paths and `..` (`.unsafe_path`) and writes links as
   copies of their target. Errors: `archive.Error` (`.truncated`,
