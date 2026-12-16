@@ -50,12 +50,18 @@ function noxRoot(uri) {
 }
 
 // The compiler: the `nox.path` setting, else the Nox folder's bin/nox, else
-// `nox` on the PATH.
+// `nox` on the PATH, else where the installers put it (dist/README.md).
 function noxExe(root) {
     const configured = config().get('path');
     if (configured) return configured;
     const built = root && path.join(root, 'bin', 'nox' + EXE);
-    return built && fs.existsSync(built) ? built : 'nox';
+    if (built && fs.existsSync(built)) return built;
+    const dirs = (process.env.PATH || process.env.Path || '').split(path.delimiter).filter(d => d);
+    if (dirs.some(d => fs.existsSync(path.join(d, 'nox' + EXE)))) return 'nox';
+    const installed = process.platform === 'win32'
+        ? path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Nox', 'bin', 'nox.exe')
+        : '/usr/local/nox/bin/nox';
+    return fs.existsSync(installed) ? installed : 'nox';
 }
 
 // A checkout whose compiler isn't built yet: say how to build it.
@@ -80,13 +86,25 @@ class Server {
 
     start() {
         const exe = noxExe(this.root);
+        this.failed = false;
         this.child = cp.spawn(exe, ['lsp'], { cwd: this.root });
         this.child.on('error', err => {
+            // No process (not found, not runnable): no 'exit' follows, so
+            // answer what waits (the `initialize` request too, or `ready`
+            // never settles and every hover says "Loading..." for good).
+            this.failed = true;
+            for (const w of this.waiting.values()) w.resolve(null);
+            this.waiting.clear();
             output.appendLine(`nox lsp: cannot run "${exe}": ${err.message}`);
+            const fix = 'Set nox.path';
             vscode.window.showWarningMessage(notBuilt(this.root)
                 ? `Nox: the compiler isn't built yet: run "${BUILD_COMMAND}" in ${this.root}, then "Nox: Restart Language Server".`
-                : `Nox: cannot run "${exe}" for the language server (setting nox.path).`);
+                : `Nox: cannot run "${exe}" for the language server: put nox on the PATH, or set nox.path to the compiler.`, fix)
+                .then(choice => {
+                    if (choice === fix) vscode.commands.executeCommand('workbench.action.openSettings', 'nox.path');
+                });
         });
+        this.child.stdin.on('error', () => { });     // a server gone: `exit` says so
         this.child.stdout.on('data', chunk => this.receive(chunk));
         this.child.stderr.on('data', chunk => output.append(chunk.toString()));
         this.child.on('exit', code => this.exited(code));
@@ -104,9 +122,10 @@ class Server {
     exited(code) {
         for (const w of this.waiting.values()) w.resolve(null);
         this.waiting.clear();
-        if (this.stopping) return;
+        if (this.stopping || this.failed) return;
         output.appendLine(`nox lsp exited (${code})`);
         if (this.restarts++ < 5) this.ready = this.start();
+        else this.failed = true;          // requests get no answer from here on: none waits for one
     }
 
     stop() {
@@ -116,6 +135,7 @@ class Server {
     }
 
     write(msg) {
+        if (this.failed) return;
         msg.jsonrpc = '2.0';
         const body = Buffer.from(JSON.stringify(msg), 'utf8');
         try {
@@ -127,6 +147,7 @@ class Server {
     notify(method, params) { this.write({ method, params }); }
 
     request(method, params, cancel) {
+        if (this.failed) return Promise.resolve(null);
         const id = this.nextId++;
         return new Promise((resolve, reject) => {
             this.waiting.set(id, { resolve, reject });
