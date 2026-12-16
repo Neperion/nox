@@ -353,7 +353,10 @@ frees what it holds. There is no `init` or `deinit`.
   between digits; a `ParseIntError`), `f64.parse(text)` for floats (a
   `ParseFloatError`; decimal or `0x` hexadecimal, `inf`, `nan`, rounded
   exactly to the nearest value, in Nox for every float type;
-  whitespace around the number is an error), `c.digit_value()` on a `u8`. Numbers to text are
+  whitespace around the number is an error), `T.parse_prefix(text)`
+  (and `(text, base)` for integers) for the number at the start of a
+  text, C's `strtod`/`strtol`: `?(value, bytes used)`, null when there
+  is none or it doesn't fit, `c.digit_value()` on a `u8`. Numbers to text are
   f-strings, and f-strings to text are methods of `Format`
   (`std/io/reader_writer.nox`): `f.allocate(a)` (new memory),
   `f.write_to(buf)` (the start of `buf`, or `.no_space`), `f.len()` (the
@@ -377,7 +380,8 @@ frees what it holds. There is no `init` or `deinit`.
   `grapheme_width(cluster)` (an emoji with U+FE0F and a flag take 2) and
   `text_width(text)` (by cluster; controls and tab take 0). `VERSION`:
   the Unicode version of the tables (18.0.0, from tools/gen_unicode.nox).
-- `sort`: `sort` (by `<`), `sort_by(items, less_than)` (introsort, not
+- `sort`: `sort` (by `<`, or `a.order(b)` for types without `<`, so
+  text and bytes too), `sort_by(items, less_than)` (introsort, not
   stable, no allocation), `stable_sort(a, items)` and
   `stable_sort_by(a, items, less_than)` (merge sort, `O(n log n)`, equal
   items keep their order; it needs `n / 2` items of room, from `a`),
@@ -459,10 +463,13 @@ frees what it holds. There is no `init` or `deinit`.
 - `ascii`: byte classes (`is_digit`, `is_hex_digit`, `is_alpha`,
   `is_alnum`, `is_ident_start`, `is_ident`, `is_space`, `is_upper`,
   `is_lower`, `is_print`, `is_control`), `to_upper`, `to_lower`,
-  `eq_ignore_case`, `lower_in_place`, `upper_in_place`, and `Scanner`
+  `eq_ignore_case`, `order_ignore_case` (an `Order`, C's
+  `strcasecmp`), `starts_with_ignore_case`, `index_of_ignore_case`,
+  `lower_in_place`, `upper_in_place`, and `Scanner`
   (`.{ .text = t }`, for small parsers in place of regular expressions):
   `peek`, `peek_at(n)`, `next`, `at_end`, `eat(c)`, `eat_str(s)`,
-  `take_while(pred)`, `take_until(c)`, `skip_spaces`, `rest`.
+  `take_while(pred)`, `take_until(c)`, `skip_spaces`, `take_number(T)`
+  (`T.parse_prefix`), `rest`.
 - `math`: on `f32` or `f64`, giving the same type (an untyped literal is
   an `f64`; an integer is an error), `sqrt` (`builtin.sqrt`), `cbrt`,
   `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`,

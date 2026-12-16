@@ -6,6 +6,17 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **`std.sort` sorts text and bytes** (issue #34). `sort`, `stable_sort`,
+  `is_sorted` and `binary_search` take any type with `<` or an `order`
+  method, so `std.sort.sort(names)` works on `*str` and `*[]u8` items.
+- **Case-blind ordering and searching in `std.ascii`** (issue #35):
+  `order_ignore_case(a, b)` (an `Order`, for `sort_by`),
+  `starts_with_ignore_case`, `index_of_ignore_case`.
+- **Reading the number at the start of a text** (issue #36):
+  `f64.parse_prefix(text)` and `i32.parse_prefix(text, base)` give the
+  value and how many bytes it took (C's `strtod`/`strtol`), and
+  `Scanner.take_number(T)` reads one and moves past it.
+
 - **An open union that names every value needs no `else`** (issue #25).
   `union.open(u2) { stay:, move:, cell:, split: }` holds nothing it
   doesn't name, so a `switch` with a prong for each is exhaustive.
