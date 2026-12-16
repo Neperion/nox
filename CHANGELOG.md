@@ -6,6 +6,24 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **An open union that names every value needs no `else`** (issue #25).
+  `union.open(u2) { stay:, move:, cell:, split: }` holds nothing it
+  doesn't name, so a `switch` with a prong for each is exhaustive.
+  Unsigned tag types only, and every value must have its own name.
+- **Bytes printed with no specifier warn** (issue #26). `f"{name}"` with a
+  `*[]u8` or `[N]u8`, and `std.print(bytes)` (`println`, `eprint`,
+  `eprintln`), print numbers: the warning asks for `{x#s}` (text) or
+  `{x#d}` (numbers), which say the same as before without it.
+- **`x* - y` is a dereference** (issue #28). With the `*` against `x` and
+  a space after it, the `*` is a dereference whatever `x` is, so a value
+  that isn't a pointer is an error instead of a silent `x * (-y)`.
+  `x*-y` still lets `x`'s type decide, and `x * -y` multiplies.
+- **A file imported only for its methods shows its own errors** (issue
+  #27). `_x := import("x.nox")` is never read by name, so a syntax error
+  (or a missing file) there used to show only as its methods missing
+  where they are called. It is now reported at its line. A `\"` inside an
+  f-string's `{...}` gets its own error: a string there takes plain
+  quotes, `f"{e? orelse ""&#s}"`.
 - **Fixed: VS Code waited forever when it couldn't start `nox lsp`**
   (hover said "Loading..." for good and semantic highlighting never
   came): a compiler that can't be run (not on the PATH, a wrong
@@ -27,7 +45,6 @@ Every breaking change is listed with how to update.
   definition of `import`, no longer shows errors (nor does `nox check`
   given its absolute path), and hover on `import` and the other builtin
   procedures shows their declaration.
-
 - **Fixed: `std.math.byte_swap` on `u24`, `u40` and other types narrower
   than their storage** swapped the padding bytes too and cut the result
   (`0x123456` gave `0x341200`); it now swaps the type's `T.bits / 8`
