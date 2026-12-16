@@ -318,7 +318,7 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
 | `(A, B)` | tuple |
 | `struct { a: T, b: U = default }` | struct; a literal must set every field without a default (a default of `undefined` lets a literal leave the field unset: nothing is written to it, its bytes are `0xAA` in debug and safe builds, and it gives the struct no niche). Like Rust and Zig, its layout isn't fixed: fields may be reordered (today: by alignment, largest first) to save padding. `struct.ordered { }` keeps the declaration order, with C's padding (C's layout), `struct.packed { }` packs bits in declaration order (on every target: Windows too, where C compilers lay out bitfields by Microsoft's rules); a packed field that starts or ends inside a byte shares that byte with another field, so it has no address: taking the address of it, or of anything inside it, is an error (copy it out, use the copy, write it back) |
 | `struct.opaque` | a type with no fields, no size and no values, written without braces: only pointers to it (`*T`, `?*mut T`) exist, so it is a handle whose layout belongs to someone else (a C library's `DIR`, a type a module keeps private). Each one is its own type; it can have methods. A variable, field, parameter or result of the type, `p*`, `T.size`, `T{ }`, and arrays, slices or many-item pointers of it are compile errors. In C it is a struct declared and never defined |
-| `union { a: T, none: }` | tagged union; `union.raw { }` is a C union; `union.tag(u32) { a: T = 123 }` sets tag values; `union.open(u8) { a:, b: = 4 }` is every value of its tag type, some named (no payloads): `U.from(n)` takes any `u8`, a `switch` on it needs `else`, and it has no niche |
+| `union { a: T, none: }` | tagged union; `union.raw { }` is a C union; `union.tag(u32) { a: T = 123 }` sets tag values; `union.open(u8) { a:, b: = 4 }` is every value of its tag type, some named (no payloads): `U.from(n)` takes any `u8`, a `switch` on it needs `else` (unless it names every value of its tag type), and it has no niche |
 | `proc(A, B) -> R` | procedure (compile time only, like `type`) |
 | `*proc(A, B) -> R` | procedure pointer (a C function pointer), usable at run time |
 
@@ -375,7 +375,9 @@ pointers are what code passes around:
   (`[dir, "lib"&]`) is a `[N]*[]u8`.
 - **Printing**: an f-string prints text as text and bytes as numbers, like
   any slice (`[104, 105]`); `{bytes#s}` prints bytes as text, with U+FFFD
-  for each that isn't UTF-8. So what an f-string makes is UTF-8 (`allocate`
+  for each that isn't UTF-8. Bytes with no specifier warn (in an
+  f-string and given to `std.print` and its kin): `{x#s}` for the text,
+  `{x#d}` for the numbers. So what an f-string makes is UTF-8 (`allocate`
   and `write_to` give a `*mut str`).
 
 The other literals work the same way (Zig's rule). A literal known whole
@@ -455,14 +457,17 @@ Postfix binds tighter than prefix, so `?u32.size` means `?(u32.size)`;
 write `(?u32).size`.
 
 After an operand, `*` and `&` are either postfix (dereference / address
-of) or binary (multiply / bit and). Spacing never matters; the next token
-decides:
+of) or binary (multiply / bit and). The next token decides, and spacing
+matters in one case only:
 
 - nothing that starts an operand (`x* = 1`, `x&)`, `p*?`), or `.`, `[`,
   `*`, `&`, `..`: postfix (`p*.x`, `arr&[..]`, `pp**`, `p*..q`);
 - `*` followed by `(` or `-`: both readings make sense (`f*(1)` and
   `a*(b + c)`, `p*-1` and `a*-b`), so the type of the left operand
-  decides: a pointer is dereferenced, anything else is multiplied;
+  decides: a pointer is dereferenced, anything else is multiplied. But
+  `p* - 1`, with the `*` against its operand and a space after it, reads
+  as a dereference and is one: an error when `p` isn't a pointer (a
+  product is `a * -b`);
 - anything else is binary: `a*b`, `a&(b | c)`, `x&-x` (`x & (-x)`: an
   address can't be subtracted from).
 
@@ -568,7 +573,9 @@ decides:
   `U.tag_of(.eof)` is known at compile time). A `union.open(T)` also holds the values of
   `T` it doesn't name: `U.from(n)` makes one from any `T` (a named one
   known at compile time is that variant), and a `switch` on it needs an
-  `else` prong. Values convert into a union implicitly
+  `else` prong, unless the union names every value of its unsigned tag
+  type (`union.open(u2) { stay:, move:, cell:, split: }`): then a prong
+  for each variant is enough. Values convert into a union implicitly
   whenever the variant can be inferred: when exactly one variant takes
   their type (`ok` wins ties), so `return 0;` in a procedure returning
   `Result(E, i32)` is `.ok(0)`. `.name` converts to a payload-less

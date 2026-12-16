@@ -6,6 +6,24 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **An open union that names every value needs no `else`** (issue #25).
+  `union.open(u2) { stay:, move:, cell:, split: }` holds nothing it
+  doesn't name, so a `switch` with a prong for each is exhaustive.
+  Unsigned tag types only, and every value must have its own name.
+- **Bytes printed with no specifier warn** (issue #26). `f"{name}"` with a
+  `*[]u8` or `[N]u8`, and `std.print(bytes)` (`println`, `eprint`,
+  `eprintln`), print numbers: the warning asks for `{x#s}` (text) or
+  `{x#d}` (numbers), which say the same as before without it.
+- **`x* - y` is a dereference** (issue #28). With the `*` against `x` and
+  a space after it, the `*` is a dereference whatever `x` is, so a value
+  that isn't a pointer is an error instead of a silent `x * (-y)`.
+  `x*-y` still lets `x`'s type decide, and `x * -y` multiplies.
+- **A file imported only for its methods shows its own errors** (issue
+  #27). `_x := import("x.nox")` is never read by name, so a syntax error
+  (or a missing file) there used to show only as its methods missing
+  where they are called. It is now reported at its line. A `\"` inside an
+  f-string's `{...}` gets its own error: a string there takes plain
+  quotes, `f"{e? orelse ""&#s}"`.
 - **Fixed: `for` loops at the edges of their types** (from an outside
   review). `for x: u64 in 0..=u64.max` ran zero times (its 2^64 count
   wrapped to 0), and a `u128` range longer than 2^64 beside a short array
