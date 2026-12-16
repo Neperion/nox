@@ -26,6 +26,7 @@ Every `nox` block on these pages is compiled and run by the test suite.
 | [The book](book/README.md) | **The Nox book**: 18 chapters from the first program to fibers and C headers, with the reasons behind each feature and exercises. Start here. |
 | [The tour](learn/tour.md) | the whole language through small, complete programs: the book's ground in a fifth of the words |
 | [The examples](learn/examples.md) | a guided reading of the programs in `examples/`, with exercises |
+| [Bytes to text](learn/bytes-to-text.md) | moving code to `str` as UTF-8 text: what to do with each kind of data, by where it comes from |
 
 ## Compare: Nox and other languages
 

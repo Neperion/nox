@@ -35,6 +35,18 @@ Every breaking change is listed with how to update.
   where they are called. It is now reported at its line. A `\"` inside an
   f-string's `{...}` gets its own error: a string there takes plain
   quotes, `f"{e? orelse ""&#s}"`.
+- `nox audit` ends with a line saying what its list covers: the build
+  mode (with `-O fast` or `-O small`, that run-time checks are off in the
+  whole program), whose files, and that it can't show mistakes no line
+  marks (use after free, races). `nox audit -O fast` audits that build.
+- The error for a local used where a value must be known while compiling
+  (`buf: [n]u8`, `Vec(n)`) says where the procedure changes or points to
+  it, the reason it isn't known.
+- Docs: [bytes to text](docs/learn/bytes-to-text.md), moving code to the
+  UTF-8 `str` by where the data comes from; the concurrency chapter says
+  what a cancel does (where it's seen, partial operations, cleanup, each
+  stream).
+
 - **Fixed: `for` loops at the edges of their types** (from an outside
   review). `for x: u64 in 0..=u64.max` ran zero times (its 2^64 count
   wrapped to 0), and a `u128` range longer than 2^64 beside a short array
