@@ -248,7 +248,8 @@ belong to values, not to the type, so like struct fields they can have
 any name but `type` (`size`, `kind` or `tag` included). Those often get new values later, which an older program
 must still carry: `union.open(u8) { ... }` is every `u8`, some of them
 named. `Kind.from(n)` takes any `u8`, a `switch` on one needs an
-`else`, and a value it doesn't name prints as its number (`.<9>`):
+`else` (unless it names every value: four names for a `union.open(u2)`),
+and a value it doesn't name prints as its number (`.<9>`):
 
 ```nox
 std := import("std.nox");
