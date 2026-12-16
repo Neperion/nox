@@ -18,6 +18,15 @@ Every breaking change is listed with how to update.
   build.nox, in its folder or fetched) had no highlighting, hover,
   completion or definition; it now finds the package's file as the
   compiler does.
+- **Fixed: what the language server reported differed from `nox check`.**
+  A `build.nox` was checked as a program ("'deps' is neither exported nor
+  used", "not supported yet"); it is now read as the list of packages it
+  is, with its mistakes at their line. C headers of packages' native
+  libraries (gpu's `webgpu/wgpu.h`) are read with the packages' include
+  folders, as `nox check` does. `lib/builtin.nox`, opened by going to the
+  definition of `import`, no longer shows errors (nor does `nox check`
+  given its absolute path), and hover on `import` and the other builtin
+  procedures shows their declaration.
 
 - **Fixed: `std.math.byte_swap` on `u24`, `u40` and other types narrower
   than their storage** swapped the padding bytes too and cut the result
