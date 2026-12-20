@@ -6,6 +6,10 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **`std.fs.rename` replaces a file already at the new name on Windows**,
+  as it does elsewhere (C's `rename` failed there; now MoveFileEx). The
+  compiler's cache relied on it: on Windows an entry written once was
+  never updated (a build's C file placement, a skipped build's record).
 - **Builds whose files haven't changed are skipped.** `nox build`,
   `nox run` and `nox test` note every file a build reads (sources,
   `builtin.read_file`, build.nox, C headers, C and assembly files and
