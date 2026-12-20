@@ -25,6 +25,27 @@ Every breaking change is listed with how to update.
   instead of 1.26 s), checking hello world 74 ms instead of 138 ms;
   building hello world takes 79 ms instead of 169 ms, the compiler's
   debug build 2.3 s instead of 2.6 s. The output is the same.
+- **The cache drops what it no longer uses.** An entry of the compiler's
+  cache (C headers, objects, skipped builds and their programs) not used
+  for five days is removed, as in Go's build cache: a build that writes
+  to the cache looks for them once a day. Until now nothing was ever
+  removed. `std.os.set_modified(path, ns)` sets when a file last changed
+  (the cache marks what a build used with it).
+- **`std.fs.rename` replaces a file already at the new name on Windows**,
+  as it does elsewhere (C's `rename` failed there; now MoveFileEx). The
+  compiler's cache relied on it: on Windows an entry written once was
+  never updated (a build's C file placement, a skipped build's record).
+- **Builds whose files haven't changed are skipped.** `nox build`,
+  `nox run` and `nox test` note every file a build reads (sources,
+  `builtin.read_file`, build.nox, C headers, C and assembly files and
+  their headers) and the places an `import` looked first, and keep that
+  in the cache with what the build made; the next build of the same
+  command line in the same folder checks those first, and when none
+  changed, `nox build` is done and `nox run` and `nox test` run the
+  program kept in the cache, with the warnings shown again. Building the
+  unchanged compiler takes 18 ms instead of 2.4 s, hello world 13 ms
+  instead of 0.15 s. The C library and system libraries aren't looked at
+  (as in Go): `NOX_CACHE=off` builds everything.
 - **Native builds make their machine code on every core.** Once every
   procedure is lowered, the machine code of each is made on as many
   threads as there are cores (`NOX_NATIVE_THREADS=N` sets them), into

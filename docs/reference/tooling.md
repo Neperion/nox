@@ -63,8 +63,10 @@ remembered too, until it appears. Hello world builds in 0.19 s instead of
 that stays beside the machine code (the runtime, the globals' data),
 checked the same way against the headers it read; most edits leave that
 C unchanged, so it is compiled once. The cache is shared by every
-project and safe for builds running at the same time; nothing removes
-old entries yet, and deleting it costs only time.
+project and safe for builds running at the same time. As in Go's build
+cache, an entry not used for five days is removed: once a day, a build
+that writes to the cache looks for them. Deleting the cache costs only
+time.
 
 A program built through C that comes to more than about two megabytes
 of C (the compiler itself, most programs past 20,000 lines) is written
@@ -87,6 +89,29 @@ libraries, freestanding and WebAssembly targets, and programs that ask
 `builtin.stack_need` at run time (std.Stream's evented tasks do) are one
 file; `NOX_C_UNITS=N` asks for N files of procedures whatever the size
 (`1`: one).
+
+A build whose files haven't changed since the last one of the same
+command line is skipped. A build that succeeds leaves an entry in the
+cache, named by the command line (without the program's arguments,
+after `--`), the current folder, the compiler, the target and its C
+compiler, and the variables that change what it makes (`NOX_LIBC`,
+`CPATH`, ...). The entry lists what the build depended on: every file it
+read (the program's, the library's, `builtin.read_file`'s, a build.nox,
+C and assembly files on the command line and the headers they include,
+a linker script) with the hash of its contents; the places an `import`
+looked before the file it took, since a file put there later would be
+taken instead; the C headers it took from the cache; and its packages'
+libraries. When none of these has changed, `nox build` leaves the
+program it wrote where it is (when that is still there, unchanged), and
+`nox run` and `nox test` run the program they keep beside the entry; the
+warnings are written again. The compiler's debug build takes 18 ms that
+way instead of 2.4 s, and hello world's 13 ms instead of 0.15 s. As in
+Go, the C library and the other libraries the linker finds on its own
+(`-lm`) aren't looked at: after updating them, `NOX_CACHE=off` builds
+everything. `--keep-c`, `--js` and the variables that print what a build
+does (`NOX_DUMP_IR`, `NOX_NATIVE_REPORT`, `NOX_GAPS`) always build. A
+later build of the same command line replaces the entry, so there is
+one per program and command line.
 
 `nox setup` tells the system that `.nox` files are Nox source files, so
 that file managers show them with the Nox icon. It is for an unpacked

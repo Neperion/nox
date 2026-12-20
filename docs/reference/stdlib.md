@@ -257,7 +257,9 @@ frees what it holds. There is no `init` or `deinit`.
   it mut&.next()? => v: { }`), `is_terminal(handle)`, `file_ready(handle, ms)`
   (whether a read would find something, waiting at most `ms`, -1: no limit), `exit(code)`, `random_bytes(dest)` (secure
   random bytes: `getrandom` on Linux, `getentropy`, `rand_s` on Windows, the host's on
-  wasm32-freestanding), `can_execute(path)`. `has_files`,
+  wasm32-freestanding), `can_execute(path)`, `set_modified(path, ns)`
+  (when the file last changed, as `Stat.modified` gives it: nanoseconds
+  since 1970, whole seconds on Windows). `has_files`,
   `has_processes` and `has_sockets` say what the target's OS has
   (WASI: no processes or sockets; `-freestanding`: none of them): using
   one it lacks is a compile error, and a `Stream` answers
