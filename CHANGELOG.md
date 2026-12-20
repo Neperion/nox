@@ -6,6 +6,18 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Debug builds through C compile faster.** Their C (which gcc compiles
+  without optimizing) is shorter where the same thing comes back often:
+  checked integer arithmetic calls one of the prelude's operations
+  (`nox_add_int64_t`) instead of writing the check out, a `try` passing on
+  its result's only error has no `switch`, and indexing a slice read from
+  a variable keeps no copy of it. gcc spends a quarter less time on an
+  arithmetic-heavy 70,000-line program (7.2 s instead of 9.6 s, its four
+  cores together) and 5 to 15% less on others (the compiler 5%, noxed 9%,
+  media's image and sound tests 12% and 15%); the programs run as fast as
+  before. Optimized builds write the same C as before. `nox stack` lists
+  such an operation where it is on the deepest path, as it lists
+  `nox_check_index`.
 - **Reading source files is faster.** The lexer skips the UTF-8 check
   and the column counting for lines that are plain ASCII, splits lines
   with a byte search, and finds a keyword's or symbol's text and an

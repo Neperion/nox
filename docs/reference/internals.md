@@ -242,6 +242,16 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   alike take the next number. A procedure declared at the top level is
   `f_` and its name, a method `f_`, its type's name and its own
   (`f_Checker_expr`).
+- **Less C in debug builds.** The C of a debug build, which gcc compiles
+  at `-O0`, writes less where the same thing comes back often: a checked
+  `+ - * / %` of an integer type C has is a call of the prelude's
+  operation for that type (`nox_add_int64_t(a, b, "file:line:col")`,
+  `NOX_ARITH`) rather than the check written out, a `try` whose result
+  has one error returns it with no `switch`, and an index into a slice
+  whose code has no effect reads it twice rather than keeping it in a
+  temporary (`Gen.checked_op`, `Gen.read_twice`): gcc compiles
+  arithmetic-heavy code a quarter faster, other code 5 to 15% faster.
+  Optimizing builds keep the C as it was: there it gains nothing.
 - **Several C files.** A large program's C is also written as several
   files the C compiler compiles side by side (`cgen_units.nox`,
   `Gen.units`, from the one file's parts, which the generator marks as it
