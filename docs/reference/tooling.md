@@ -63,8 +63,10 @@ remembered too, until it appears. Hello world builds in 0.19 s instead of
 that stays beside the machine code (the runtime, the globals' data),
 checked the same way against the headers it read; most edits leave that
 C unchanged, so it is compiled once. The cache is shared by every
-project and safe for builds running at the same time; nothing removes
-old entries yet, and deleting it costs only time.
+project and safe for builds running at the same time. As in Go's build
+cache, an entry not used for five days is removed: once a day, a build
+that writes to the cache looks for them. Deleting the cache costs only
+time.
 
 A program built through C that comes to more than about two megabytes
 of C (the compiler itself, most programs past 20,000 lines) is written

@@ -6,6 +6,12 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **The cache drops what it no longer uses.** An entry of the compiler's
+  cache (C headers, objects, skipped builds and their programs) not used
+  for five days is removed, as in Go's build cache: a build that writes
+  to the cache looks for them once a day. Until now nothing was ever
+  removed. `std.os.set_modified(path, ns)` sets when a file last changed
+  (the cache marks what a build used with it).
 - **`std.fs.rename` replaces a file already at the new name on Windows**,
   as it does elsewhere (C's `rename` failed there; now MoveFileEx). The
   compiler's cache relied on it: on Windows an entry written once was
