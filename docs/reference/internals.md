@@ -360,7 +360,10 @@ its own linker.
   cores (`NOX_NATIVE_THREADS=N` sets them), each taking the next
   procedure and making it in memory of its own. The object then gets
   each procedure's code in the order they were written
-  (`Native.place_code`), the same bytes whatever the threads did when. A
+  (`Native.place_code`), the same bytes whatever the threads did when,
+  and however many there are: with one, the code waits all the same, as
+  which procedures are defined when a procedure is made decides whether
+  it reaches them directly or through the GOT (`x64.nox`, `Gen.near`). A
   procedure whose machine code might still fail (`x64.may_fail`: inline
   assembly, which also adds symbols, 128-bit integers, `f80`, a frame or
   a call's arguments near 2 GB) is made at once instead, so that it can
