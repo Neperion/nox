@@ -297,9 +297,9 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 ## The native code generator
 
 The native code generator (`--backend native`: `build`, `run`, `test`
-and `stack`, for x86-64 Linux so far, and the default there for `-O
-debug`, `driver.backend_for`) makes machine code itself, without the C
-compiler. It is built in stages
+and `stack`, for x86-64 Linux and Windows so far, and the default there
+for `-O debug`, `driver.backend_for`) makes machine code itself, without
+the C compiler. It is built in stages
 (roadmap, "After self-hosting"). Stage 2 made every procedure of the
 suite and of the compiler machine code; stage 3 made that code as fast
 as gcc's `-O0` build of it and the build quick (the compiler builds in
@@ -353,6 +353,34 @@ its own linker.
   `[x].repeat(n)` is a loop. A procedure goes to C whole: what its
   lowering added to the object (symbols, data) is taken back
   (`Native.mark`, `Native.undo`).
+- **Unreachable code.** Before its machine code is made, a procedure's
+  blocks that no path reaches (code after a `return`, the branch a
+  constant condition never takes) are emptied (`ir.Func.drop_unreached`),
+  as gcc drops them even at `-O0`: such code may call what the target
+  lacks, as std's `errno_location` does past its `return` for Windows.
+- **Windows.** For x86-64 Windows (`ir.Module.for_windows`) the machine
+  code follows Windows' calling convention (`x64.nox`, `Gen.win_call`,
+  `Gen.win_params`, `Gen.win_ret`): four arguments in registers by
+  position, 32 bytes above the return address for the callee to keep
+  them in, an aggregate of 1, 2, 4 or 8 bytes (and an `f16`) in an
+  integer register, any other aggregate and an `i128`, `f80` or `f128`
+  by the address of a copy, results back the same way, an `i128` in
+  `xmm0`, an `f80` or `f128` in memory the caller gives, as MinGW's gcc
+  does. A procedure saves `rsi` and `rdi` too (the copies use them),
+  keeps the room its calls need at the bottom of its frame (no `sub
+  rsp` around a call), and calls `___chkstk_ms` for a frame of a page or
+  more, which Windows grows a page at a time. `coff.nox` writes the
+  object (COFF, not ELF), with Windows' unwinding tables (`.pdata`,
+  `.xdata`, `Gen.unwind_info`: the registers saved at the top of the
+  frame, `rbp` the frame register, so that exceptions, `longjmp`, stack
+  traces and debuggers go through machine code) and the DWARF call frame
+  rules in `.debug_frame` for gdb. Data defined elsewhere is reached
+  through a pointer to it (`.refptr.NAME`, as gcc does), which MinGW's
+  start-up code fills in for a DLL's. A thread's global is reached
+  through a procedure of the C file (`Native.tls_address`): whether the
+  C compiler emulates thread-local data (gcc 13) or uses the image's
+  (newer gcc, clang) stays its business. `winapi` and `stdcall` are C's
+  calling convention there. Inline assembly stays C on Windows.
 - **Registers.** `regalloc.nox` decides where each value lives. A
   constant, or the address of a slot or a symbol plus a constant
   offset, is kept nowhere: it is made where it is used, and folded into

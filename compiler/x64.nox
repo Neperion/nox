@@ -1,6 +1,6 @@
 // The x86-64 target of the native code generator: machine code for a
 // procedure of the intermediate form (ir.nox), with the System V calling
-// convention (Linux, the BSDs, macOS).
+// convention (Linux, the BSDs, macOS), or Windows' (ir.Module.windows).
 //
 // Each instruction works in a few scratch registers (rax, rcx, rdx, r10,
 // r11, and rdi, rsi for copies), taking its operands from where the values
@@ -12,6 +12,11 @@
 // each value kept in the frame, then the callee-saved registers it uses,
 // then (a result returned in memory) the caller's pointer for it. rbp is
 // 16-byte aligned, so slots of alignment 16 are too.
+//
+// On Windows rsi and rdi are callee-saved too: every procedure saves
+// them, with the others, at the top of the frame (where the unwinding
+// table can say they are, Gen.unwind_info), and the frame ends with the
+// room its calls use (Gen.win_call): no `sub rsp` around a call.
 std := import("std.nox");
 as_text := import("text.nox").as_text;
 using std.prelude;
@@ -136,6 +141,7 @@ Gen := struct {
     sret_at: i32 = 0,        // the caller's pointer for a result in memory
     labels: *mut []u32,      // each block's
     passed: i64 = 0,         // the most bytes of arguments a call gets on the stack
+    win: bool = false,       // Windows' calling convention (ir.Module.windows)
 };
 
 Gen.val := proc(this: *Self, v: Val) -> Mem {
@@ -227,8 +233,16 @@ Gen.slot_ptr := proc(this: *Self, reg: u8, at: ra.SlotAt) -> Result(AllocError) 
 // global offset table, as with gcc's -fPIC: in a shared library another
 // library's procedure of that name may take its place (in a program the
 // linker turns the load into an `lea`).
+//
+// On Windows a procedure is always reached directly (one of a DLL through
+// the jump its import library has), and data defined elsewhere through a
+// pointer to it (`.refptr.NAME`, as gcc does: coff.nox makes them), which
+// the start-up code fills in when it is a DLL's.
 Gen.near := proc(this: *Self, k: u32) -> bool {
     s := this*.m*.syms.elems[usize.from(k)];
+    if this*.win {
+        return s*.defined or s*.kind == .func;
+    }
     return s*.defined and (s*.local or s*.hidden);
 };
 
@@ -412,12 +426,28 @@ piece_of := proc(left: u64) -> u8 {
 // itself (`nox stack`: its return address, the saved rbp, its frame, and
 // the most it passes on the stack to a call), and where each slot is
 // (its offset from rbp; one aligned to more than 16 bytes starts within
-// its room, Gen.slot_addr).
-Compiled := struct { stack: u64, slot_at: *[]i32 };
+// its room, Gen.slot_addr); on Windows, how to unwind it (an UNWIND_INFO
+// of the `.xdata` section, Gen.unwind_info).
+Compiled := struct { stack: u64, slot_at: *[]i32, unwind: *[]u8 = []& };
 
 // Writes `f`.
 compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut Asm) -> Result(Fail, Compiled) {
+    win := m*.windows;
+    if win and f*.assemblies.elems.len > 0 {
+        return Fail{ .unsupported = "inline assembly on Windows"& };
+    }
     kept := try ra.plan(a, f, m, POOL&);
+    saved := kept.used;
+    if win {
+        // rsi and rdi too: the copies use them
+        both := try a.alloc(u8, kept.used.len + 2);
+        for r: in kept.used, k: usize in 0.. {
+            both[k]* = r*;
+        }
+        both[kept.used.len]* = x.RSI;
+        both[kept.used.len + 1]* = x.RDI;
+        saved = both;
+    }
     g := Gen{
         .a = a,
         .m = m,
@@ -425,13 +455,20 @@ compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut Asm) -> R
         .as = as,
         .val_at = try alloc_i32(a, f*.vals.elems.len),
         .locs = kept.locs,
-        .saved = kept.used,
+        .saved = saved,
         .reads = kept.reads,
         .slot_at = try alloc_i32(a, f*.slots.elems.len),
         .labels = try alloc_u32(a, f*.blocks.elems.len),
+        .win = win,
     };
     // the frame
     at: i64 = 0;
+    room: i64 = 0;                              // (Windows: the registers saved, at the top)
+    if win {
+        room = (8 * i64.from(saved.len) + 15) / 16 * 16;
+        at = -room;
+        g.save_at = i32.truncate(at);
+    }
     for s: in f*.slots.elems, k: usize in 0.. {
         alignment := i64.from(s*.alignment) if s*.alignment > 0 else 1;
         size := i64.bitcast(s*.size);
@@ -453,14 +490,23 @@ compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut Asm) -> R
         at -= 16 if ir.ty_size(t*, 8) == 16 else 8;
         g.val_at[k]* = i32.truncate(at);
     }
-    at -= 8 * i64.from(g.saved.len);
-    g.save_at = i32.truncate(at);
-    if f*.ret_agg? => r: and classify(r).memory {
+    if !win {
+        at -= 8 * i64.from(g.saved.len);
+        g.save_at = i32.truncate(at);
+    }
+    if win {
+        if win_returned_in_memory(f*.ret_agg, f*.ret) {
+            g.sret_at = 16;                     // (its home: Gen.win_params)
+        }
+    } else if f*.ret_agg? => r: and classify(r).memory {
         at -= 8;
         g.sret_at = i32.truncate(at);
     }
     frame := -at;
     frame = (frame + 15) / 16 * 16;
+    if win {
+        frame += i64.bitcast(win_area(f));      // (the calls': at the bottom)
+    }
     if frame > 0x7FFF_0000 {
         return Fail{ .unsupported = "a frame over 2 GB"& };
     }
@@ -472,13 +518,28 @@ compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut Asm) -> R
     }
     try as.push(x.RBP);
     try as.mov(8, x.RBP, x.RSP);
+    if win and frame >= 4096 {
+        // each page of the frame touched in turn: Windows grows the stack
+        // only into the page below the one in use
+        try as.mov_imm(x.RAX, u64.bitcast(frame));
+        try as.call_sym(m*.chkstk);
+    }
     if frame > 0 {
         try as.alu_imm(.sub, 8, x.RSP, i32.truncate(frame));
     }
+    alloc_end := as.pos();
+    save_ends := try a.alloc(u64, g.saved.len);
     for r: in g.saved, k: usize in 0.. {
         try as.store(8, .{ .disp = g.save_at + 8 * i32.truncate(k) }, r*);
+        save_ends[k]* = as.pos();
     }
-    try g mut&.params();
+    unwind: *[]u8 = []&;
+    if win {
+        unwind = try g&.unwind_info(frame, room, alloc_end, save_ends);
+        try g mut&.win_params();
+    } else {
+        try g mut&.params();
+    }
     for b: in f*.blocks.elems, k: usize in 0.. {
         as.place(g.labels[k]*);
         g.ending = b*.term;
@@ -494,7 +555,72 @@ compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut Asm) -> R
         g.last = false;
         try g mut&.term(b*.term, k);
     }
-    return Compiled{ .stack = u64.bitcast(16 + frame + g.passed), .slot_at = g.slot_at };
+    return Compiled{ .stack = u64.bitcast(16 + frame + g.passed), .slot_at = g.slot_at, .unwind = unwind };
+};
+
+// Windows' unwinding table of the procedure (an UNWIND_INFO, version 1):
+// how to undo its prologue, from the last instruction back. The prologue
+// is written `push rbp; mov rbp, rsp; sub rsp, frame`, then the
+// registers saved with `mov` at the top of the frame; it is described as
+// if it were `push rbp; sub rsp, room; lea rbp, [rsp + room]; sub rsp,
+// frame - room` (the same rsp and rbp), so that rbp is the frame
+// register with an offset of `room`: the table says where a register is
+// saved only at or above rbp - offset.
+Gen.unwind_info := proc(this: *Self, frame: i64, room: i64, alloc_end: u64, save_ends: *[]u64) -> Result(AllocError, *[]u8) {
+    a := this*.a;
+    codes: List(u8) = .{ };
+    // (each code: the offset in the prologue after its instruction, then
+    // the operation in the low 4 bits and its register or size above)
+    n := this*.saved.len;
+    while n > 0 {
+        n -= 1;
+        try codes mut&.append(a, u8.truncate(save_ends[n]*));
+        try codes mut&.append(a, 4 | (this*.saved[n]* << 4));      // UWOP_SAVE_NONVOL
+        try codes mut&.append(a, u8.truncate(n));                  // at frame + 8n
+        try codes mut&.append(a, 0);
+    }
+    rest := frame - room;
+    if rest > 0 {
+        at := u8.truncate(alloc_end);
+        if rest <= 128 {
+            try codes mut&.append(a, at);
+            try codes mut&.append(a, 2 | (u8.truncate(rest / 8 - 1) << 4));  // UWOP_ALLOC_SMALL
+        } else if rest <= 0x7FFF8 {
+            try codes mut&.append(a, at);
+            try codes mut&.append(a, 1);                           // UWOP_ALLOC_LARGE, size / 8
+            try codes mut&.append(a, u8.truncate(rest / 8));
+            try codes mut&.append(a, u8.truncate(rest / 8 >> 8));
+        } else {
+            try codes mut&.append(a, at);
+            try codes mut&.append(a, 1 | (1 << 4));                // UWOP_ALLOC_LARGE, size
+            for shift: u64 in [0, 8, 16, 24] {
+                try codes mut&.append(a, u8.truncate(u64.bitcast(rest) >> shift));
+            }
+        }
+    }
+    try codes mut&.append(a, 4);                                   // (after `mov rbp, rsp`)
+    try codes mut&.append(a, 3);                                   // UWOP_SET_FPREG
+    if room > 0 {
+        try codes mut&.append(a, 4);
+        try codes mut&.append(a, 2 | (u8.truncate(room / 8 - 1) << 4));
+    }
+    try codes mut&.append(a, 1);                                   // (after `push rbp`)
+    try codes mut&.append(a, 0 | (x.RBP << 4));                    // UWOP_PUSH_NONVOL
+    count := codes.elems.len / 2;
+    end := alloc_end;
+    if save_ends.len > 0 {
+        end = save_ends[save_ends.len - 1]*;
+    }
+    out: List(u8) = .{ };
+    try out mut&.append(a, 1);                                     // version 1, no handler
+    try out mut&.append(a, u8.truncate(end));                      // the prologue's size
+    try out mut&.append(a, u8.truncate(count));
+    try out mut&.append(a, x.RBP | (u8.truncate(room / 16) << 4)); // frame register rbp, its offset / 16
+    try out mut&.extend(a, codes.elems);
+    if count % 2 != 0 {
+        try out mut&.extend(a, [0, 0]&);                           // (an even number of codes)
+    }
+    return out.elems;
 };
 
 // Whether `compile` might leave `f` to the C compiler (Fail.unsupported):
@@ -849,6 +975,9 @@ Gen.params := proc(this: *mut Self) -> Result(Fail) {
 };
 
 Gen.call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
+    if this*.win {
+        return this.win_call(c, dst);
+    }
     as := this*.as;
     sret := false;
     if c*.ret_agg? => r: {
@@ -963,6 +1092,274 @@ Gen.call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
         } else {
             try this.put(dst, x.RAX);
         }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ Windows calls
+
+// Windows passes the first four arguments in rcx, rdx, r8 and r9, or
+// xmm0 to xmm3 (an f32 or f64), by position, the others on the stack
+// after 32 bytes the callee may keep the four in. An aggregate of 1, 2,
+// 4 or 8 bytes is passed in an integer register, as its bytes, and so is
+// an f16; any other aggregate, and a 16-byte scalar (i128, f80, f128), is
+// copied by the caller and passed by its address. A result goes back the
+// same way in rax or xmm0 (an i128 in xmm0 too); else in memory whose
+// address the caller gives first (in rcx) and rax returns: an aggregate
+// that isn't in a register, an f80, an f128 (as MinGW's gcc does).
+WIN_ARGS := [x.RCX, x.RDX, x.R8, x.R9];
+
+// Whether aggregate `g` is passed (and returned) in a register on Windows.
+win_in_register := proc(g: *ir.Agg) -> bool {
+    return g*.size == 1 or g*.size == 2 or g*.size == 4 or g*.size == 8;
+};
+
+// Whether a scalar of type `t` is passed by the address of a copy.
+win_by_address := proc(t: ir.Ty) -> bool {
+    return t == .i128 or t == .f80 or t == .f128;
+};
+
+// Whether a scalar of type `t` is passed in a vector register.
+win_in_sse := proc(t: ir.Ty) -> bool {
+    return t == .f32 or t == .f64;
+};
+
+// Whether a result (aggregate `g`, else of type `t`) is returned in
+// memory the caller gives.
+win_returned_in_memory := proc(g: ?*ir.Agg, t: ir.Ty) -> bool {
+    if g? => agg: {
+        return !win_in_register(agg);
+    }
+    return t == .f80 or t == .f128;
+};
+
+// The room the calls of `f` use at the bottom of its frame: their
+// arguments' (with the four registers' 32 bytes), then the copies of
+// what they pass by address, each at 16 bytes.
+win_area := proc(f: *ir.Func) -> u64 {
+    most: u64 = 0;
+    for b: in f*.blocks.elems {
+        for i: in b*.insts.elems {
+            c := i*.call? orelse continue;
+            if i*.op != .call {
+                continue;
+            }
+            size := win_args_size(f, c, i*.dst);
+            for arg: in c*.args {
+                if arg*.agg? => g: {
+                    if !win_in_register(g) {
+                        size += (g*.size + 15) / 16 * 16;
+                    }
+                } else if win_by_address(f.ty(arg*.val)) {
+                    size += 16;
+                }
+            }
+            if size > most {
+                most = size;
+            }
+        }
+    }
+    return most;
+};
+
+// The bytes of the arguments of call `c` (result `dst`) on the stack,
+// the four registers' room included.
+win_args_size := proc(f: *ir.Func, c: *ir.Call, dst: Val) -> u64 {
+    n := u64.from(c*.args.len);
+    if win_call_sret(f, c, dst) {
+        n += 1;
+    }
+    if n < 4 {
+        n = 4;
+    }
+    return (n * 8 + 15) / 16 * 16;
+};
+
+// Whether call `c` gives the memory its result goes to.
+win_call_sret := proc(f: *ir.Func, c: *ir.Call, dst: Val) -> bool {
+    t: ir.Ty = .none;
+    if dst != NONE {
+        t = f.ty(dst);
+    }
+    return win_returned_in_memory(c*.ret_agg, t);
+};
+
+// The procedure's parameters, on Windows: those in registers first kept
+// in their room above the return address (where the others are), then
+// each from there into its place.
+Gen.win_params := proc(this: *mut Self) -> Result(Fail) {
+    f := this*.f;
+    as := this*.as;
+    first: usize = 0;
+    if win_returned_in_memory(f*.ret_agg, f*.ret) {
+        try as.store(8, .{ .disp = 16 }, x.RCX);          // (sret_at)
+        first = 1;
+    }
+    for p: in f*.params.elems, k: usize in 0.. {
+        at := first + k;
+        if at >= 4 {
+            break;
+        }
+        home := Mem{ .disp = 16 + 8 * i32.truncate(at) };
+        if p*.agg == null and win_in_sse(f.ty(p*.val)) {
+            try as.sse_store(true, home, u8.truncate(at));
+        } else {
+            try as.store(8, home, WIN_ARGS[at]);
+        }
+    }
+    for p: in f*.params.elems, k: usize in 0.. {
+        home := Mem{ .disp = 16 + 8 * i32.truncate(first + k) };
+        if p*.agg? => g: {
+            if win_in_register(g) {
+                try as.lea(x.RSI, home);
+            } else {
+                try as.load(8, x.RSI, home);
+            }
+            try this.slot_addr(x.RDI, p*.slot);
+            try this.copy_rsi_rdi(g*.size);
+        } else if win_by_address(f.ty(p*.val)) {
+            try as.load(8, x.RSI, home);
+            try as.load(8, x.RAX, .{ .base = x.RSI });
+            try as.load(8, x.RDX, .{ .base = x.RSI, .disp = 8 });
+            try this.put2(p*.val, x.RAX, x.RDX);
+        } else {
+            try as.load(8, x.RAX, home);
+            try this.put(p*.val, x.RAX);
+        }
+    }
+    return .ok;
+};
+
+// A call on Windows: the copies of what is passed by address, then the
+// arguments on the stack, then those in registers (rsi, rdi, rax, rcx
+// and rdx copy; r11 holds an aggregate's address, then the callee's).
+Gen.win_call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
+    as := this*.as;
+    f := this*.f;
+    sret := win_call_sret(f, c, dst);
+    first: usize = 1 if sret else 0;
+    copies := try this*.a.alloc(i32, c*.args.len);
+    at := i32.truncate(win_args_size(f, c, dst));
+    for arg: in c*.args, k: usize in 0.. {
+        copies[k]* = -1;
+        if arg*.agg? => g: {
+            if !win_in_register(g) {
+                if g*.alignment > 16 {
+                    return Fail{ .unsupported = "an argument aligned to more than 16 bytes on Windows"& };
+                }
+                try this.get(x.RSI, arg*.val);
+                try as.lea(x.RDI, .{ .base = x.RSP, .disp = at });
+                try this.copy_rsi_rdi(g*.size);
+                copies[k]* = at;
+                at += i32.truncate((g*.size + 15) / 16 * 16);
+            }
+        } else if win_by_address(f.ty(arg*.val)) {
+            try this.get2(x.RAX, x.RDX, arg*.val);
+            try as.store(8, .{ .base = x.RSP, .disp = at }, x.RAX);
+            try as.store(8, .{ .base = x.RSP, .disp = at + 8 }, x.RDX);
+            copies[k]* = at;
+            at += 16;
+        }
+    }
+    for arg: in c*.args, k: usize in 0.. {
+        if first + k < 4 {
+            continue;
+        }
+        place := Mem{ .base = x.RSP, .disp = 8 * i32.truncate(first + k) };
+        try this.win_arg(x.RAX, arg, copies[k]*);
+        try as.store(8, place, x.RAX);
+    }
+    if sret {
+        if c*.ret_agg != null {
+            try this.get(x.RCX, c*.ret_to);
+        } else {
+            try as.lea(x.RCX, this.val(dst));         // (an f80's or f128's place)
+        }
+    }
+    for arg: in c*.args, k: usize in 0.. {
+        n := first + k;
+        if n >= 4 {
+            break;
+        }
+        if arg*.agg == null and win_in_sse(f.ty(arg*.val)) {
+            try this.fget(u8.truncate(n), arg*.val);
+            if c*.fixed != NONE and k >= usize.from(c*.fixed) {
+                try as.movq_from_xmm(true, WIN_ARGS[n], u8.truncate(n));   // (`...`: in both)
+            }
+        } else {
+            try this.win_arg(WIN_ARGS[n], arg, copies[k]*);
+        }
+    }
+    if c*.callee != NONE {
+        try this.get(x.R11, c*.callee);
+    }
+    if c*.sym != NONE {
+        try as.call_sym(c*.sym);
+    } else {
+        try as.call_reg(x.R11);
+    }
+    if c*.ret_agg? => g: {
+        if win_in_register(g) {
+            try this.get(x.R11, c*.ret_to);
+            try this.store_bytes(x.R11, 0, x.RAX, g*.size);
+        }
+    } else if dst != NONE and !sret {
+        t := f.ty(dst);
+        if t == .i128 {
+            try as.movups_store(this.val(dst), 0);
+        } else if win_in_sse(t) {
+            try this.fput(dst, 0);
+        } else {
+            try this.put(dst, x.RAX);
+        }
+    }
+    return .ok;
+};
+
+// `reg` = argument `arg` as Windows passes it in an integer register:
+// its value (a float's bits), an aggregate's bytes, or the address of
+// its copy (at `copy` from rsp; -1: none).
+Gen.win_arg := proc(this: *mut Self, reg: u8, arg: *ir.Arg, copy: i32) -> Result(AllocError) {
+    if copy >= 0 {
+        return this*.as.lea(reg, .{ .base = x.RSP, .disp = copy });
+    }
+    if arg*.agg? => g: {
+        try this.get(x.R11, arg*.val);
+        return this.load_bytes(reg, x.R11, 0, g*.size);
+    }
+    return this.get(reg, arg*.val);
+};
+
+// The result of the procedure, as Windows returns it (Gen.win_call).
+Gen.win_ret := proc(this: *mut Self, v: Val) -> Result(Fail) {
+    as := this*.as;
+    f := this*.f;
+    if f*.ret_agg? => g: {
+        try this.get(x.RSI, v);
+        if win_in_register(g) {
+            try this.load_bytes(x.RAX, x.RSI, 0, g*.size);
+            return .ok;
+        }
+        try as.load(8, x.RDI, .{ .disp = this*.sret_at });
+        try this.copy_rsi_rdi(g*.size);
+        try as.load(8, x.RAX, .{ .disp = this*.sret_at });
+        return .ok;
+    }
+    if v == NONE {
+        return .ok;
+    }
+    t := f.ty(v);
+    if win_returned_in_memory(null, t) {
+        try this.get2(x.RCX, x.RDX, v);
+        try as.load(8, x.RAX, .{ .disp = this*.sret_at });
+        try as.store(8, .{ .base = x.RAX }, x.RCX);
+        try as.store(8, .{ .base = x.RAX, .disp = 8 }, x.RDX);
+    } else if t == .i128 {
+        try as.movups_load(0, this.val(v));
+    } else if win_in_sse(t) {
+        try this.fget(0, v);
+    } else {
+        try this.get(x.RAX, v);
     }
     return .ok;
 };
@@ -1578,7 +1975,9 @@ Gen.inst := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
         .sym do {
             k := u32.truncate(i*.imm);
             s := this*.m*.syms.elems[usize.from(k)];
-            if s*.kind == .tls {
+            if s*.kind == .tls and this*.win {
+                return Fail{ .unsupported = "a thread's global on Windows"& };   // (lower.nox doesn't ask)
+            } else if s*.kind == .tls {
                 // the thread pointer plus the variable's offset from it
                 try as.load_gottpoff(x.RAX, k);
                 try as.thread_pointer(x.RCX);
@@ -1972,7 +2371,9 @@ Gen.term := proc(this: *mut Self, t: ir.Term, k: usize) -> Result(Fail) {
             try as.jump_table(x.RAX, x.R11, labels);
         }
         .ret => v: do {
-            if this*.f*.ret_agg? => g: {
+            if this*.win {
+                try this.win_ret(v);
+            } else if this*.f*.ret_agg? => g: {
                 p := classify(g);
                 try this.get(x.RSI, v);
                 if p.memory {
