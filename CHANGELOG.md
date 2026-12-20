@@ -6,6 +6,19 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Debug builds for Windows make their own machine code.** The native
+  code generator, until now x86-64 Linux's, makes x86-64 Windows code
+  too: Windows' calling convention (as MinGW's gcc follows it, checked
+  against gcc on every kind of argument and result), COFF objects with
+  Windows' unwinding tables, so that exceptions, `longjmp`, stack traces
+  and debuggers go through its frames, and debug information for gdb.
+  It is the default for debug builds there, as on Linux (`--backend c`
+  goes through C); MinGW's gcc still links. A debug build of the
+  compiler for Windows takes 8.5 s instead of 32 s. On the way: code a
+  constant condition never reaches (past a `return` under `if
+  builtin.target.os == ...`) no longer makes machine code on Linux
+  either, so it no longer fails to link when it calls another system's
+  C function.
 - **Debug builds through C compile faster.** Their C (which gcc compiles
   without optimizing) is shorter where the same thing comes back often:
   checked integer arithmetic calls one of the prelude's operations

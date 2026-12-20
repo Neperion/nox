@@ -24,6 +24,7 @@ memory := import("memory.nox");
 x64_asm := import("x64_asm.nox");
 x64 := import("x64.nox");
 elf := import("elf.nox");
+coff := import("coff.nox");
 dwarf := import("dwarf.nox");
 cgen := import("cgen.nox");
 T := import("typed.nox");
@@ -109,6 +110,8 @@ Native := struct {
     datas_in_c: usize = 0,                   // and in C
     data_reasons: List(Reason) = .{ },       // why, the first reason of each
     data_in_c: bool = false,                 // NOX_NATIVE_DATA=0: every data object in C
+    tls_globals: List(*str) = .{ },          // Windows: the thread's globals machine code asked the address of (Native.tls_address)
+    tls_written: usize = 0,                  // those whose procedure the C file has
     equals: std.HashMap(Type, *str) = .{ },  // the procedure for `==` of each type asked (Native.equal_name)
     equal_types: List(Type) = .{ },          // the types, in order (finish writes them)
     format_values: List(FormatValue) = .{ }, // the procedures of `Format.from` asked (Native.format_value_name)
@@ -200,6 +203,9 @@ Native.object := proc(this: *mut Self, unit: ?dwarf.Unit) -> Result(AllocError, 
         }
     }
     try this.place_globals();
+    if this*.m.windows {
+        return coff.write(a, this*.m&, this*.codes.elems, debug);
+    }
     return elf.write(a, this*.m&, this*.codes.elems, debug);
 };
 
@@ -753,6 +759,9 @@ Lower.data_object := proc(this: *mut Self, name: *str, v: ?Value, t0: Type, how:
     if how.thread and how.section != null {
         return no("a thread's global in a section of its own"&);
     }
+    if how.thread and this*.n*.m.windows {
+        return no("a thread's global on Windows"&);
+    }
     alignment := lay.alignment if lay.alignment > how.alignment else how.alignment;
     bytes: *[]u8 = []&;
     relocs: *[]NamedReloc = []&;
@@ -1165,6 +1174,7 @@ Native.undo := proc(this: *mut Self, mark: Mark) {
 // takes the address of directly or through the GOT depends on which are
 // defined when it is made: x64.nox Gen.near).
 Native.compile := proc(this: *mut Self, f: *mut ir.Func, section: *str, hidden: bool) -> Result(AllocError, Compiling) {
+    try f.drop_unreached();
     made := Made{ .section = section, .f = f, .hidden = hidden, .as = .{ .a = this.ir() } };
     if this*.threads > 0 and !x64.may_fail(f) {
         made.later = true;
@@ -1309,7 +1319,7 @@ Native.place := proc(this: *mut Self, section: *str, f: *ir.Func, as: *x64_asm.A
         try vars mut&.append(a, .{ .name = try a.dupe_str(v*.name), .line = v*.line, .ty = v*.ty, .param = v*.param, .location = try slot_location(a, f, done, v*.slot) });
     }
     // (copies: the procedure's memory is freed, Native.flush)
-    try code*.places mut&.append(a, .{ .sym = f*.sym, .offset = base, .size = u64.from(as*.code.elems.len), .file = f*.file, .line = f*.line, .lines = try a.dupe(as*.lines.elems), .stops = f*.stops, .ret = f*.debug_ret, .vars = vars.elems });
+    try code*.places mut&.append(a, .{ .sym = f*.sym, .offset = base, .size = u64.from(as*.code.elems.len), .file = f*.file, .line = f*.line, .lines = try a.dupe(as*.lines.elems), .stops = f*.stops, .ret = f*.debug_ret, .vars = vars.elems, .unwind = try a.dupe(done.unwind) });
     if this*.dump {
         out: List(u8) = .{ };
         try f.dump(this*.m&, out mut&);
@@ -1461,10 +1471,17 @@ Frame := struct { defers: List(Deferred) = .{ } };
 // `flag`: a labeled defer's byte (1: it runs; `break @label` clears it).
 Deferred := struct { d: *T.Defer, flag: Val = NONE };
 
+// Whether calling convention `cc` (null: C's) is the one the machine
+// code follows: on x86-64 Windows `winapi` and `stdcall` are C's.
+Native.plain := proc(this: *Self, cc: ?*str) -> bool {
+    name := cc? orelse return true;
+    return this*.m.windows and (name.eq("winapi"&) or name.eq("stdcall"&));
+};
+
 lower_proc := proc(n: *mut Native, g: *mut Gen, def: *mut ProcDef, body: T.Body) -> Result(LowerError, *mut ir.Func) {
     a := n.ir();
     sig := try g*.c.signature(def);
-    if sig.callconv != null {
+    if !n.plain(sig.callconv) {
         return no("a calling convention other than C's"&);
     }
     name := try g.proc_name(def);
@@ -3016,6 +3033,15 @@ Lower.global_addr := proc(this: *mut Self, gl: *T.Global, pos: Pos) -> Result(Lo
         name = g.c_label(gl*.sym, gl*.name);
     } else {
         name = g*.raw_globals&.get(gl)? orelse return no("a global the C file doesn't name"&);
+    }
+    if gl*.is_thread and this*.n*.m.windows {
+        // where the C compiler keeps it (emulated, or in the image's
+        // thread-local data, depending on its version) is its business:
+        // the C file's procedure says (Native.tls_address)
+        if gl*.is_extern {
+            return no("a C library's thread-local variable on Windows"&);
+        }
+        return this.simple_call(try this*.n.tls_address(name), NONE, []&, .ptr);
     }
     kind: ir.SymKind = .tls if gl*.is_thread else .data;
     return this.sym_addr(try this*.n*.m mut&.sym(name, kind));
@@ -4660,6 +4686,28 @@ finish := proc(n: *mut Native, g: *mut Gen) -> Result(GenError) {
         }
     }
     try n.flush();                       // (write_proc_map reads where each procedure is)
+    return write_tls_addresses(n, g);
+};
+
+// On Windows, the symbol of the C file's procedure that returns the
+// address of this thread's global `name` (the C file defines it): the C
+// compiler decides how a thread finds its own, emulated (gcc 13) or
+// through the image's thread-local data (newer gcc, clang), so the
+// machine code doesn't. Written into the C file by write_tls_addresses.
+Native.tls_address := proc(this: *mut Self, name: *str) -> Result(AllocError, u32) {
+    proc_name := try f"nox_tls_{name}".allocate(this*.a);
+    if this*.m.sym_index&.get(proc_name) == null {
+        try this*.tls_globals mut&.append(this*.a, try this*.a.dupe_str(name));
+    }
+    return this*.m mut&.sym(proc_name, .func);
+};
+
+// The procedures Native.tls_address named, in the C file.
+write_tls_addresses := proc(n: *mut Native, g: *mut Gen) -> Result(GenError) {
+    for name: in n*.tls_globals.elems[n*.tls_written..] {
+        try g.emit(g*.helper_defs mut&, f"void *nox_tls_{name*}(void) \{ return (void *)&{name*}; \}");
+    }
+    n*.tls_written = n*.tls_globals.elems.len;
     return .ok;
 };
 
@@ -6003,7 +6051,7 @@ Lower.call := proc(this: *mut Self, c: *T.Call, t: Type, pos: Pos, tried: bool =
         .@"proc" => def: do {
             envs = try g.env_closures(def);
             sig := try g*.c.signature(def);
-            if sig.callconv != null {
+            if !this*.n.plain(sig.callconv) {
                 return no("a calling convention other than C's"&);
             }
             if this*.safe {
@@ -6022,7 +6070,7 @@ Lower.call := proc(this: *mut Self, c: *T.Call, t: Type, pos: Pos, tried: bool =
             te := d*.type_expr? orelse return no("a C function of another kind"&);
             pt := try g*.d.eval_type(te, es*.scope);
             p := pt*.kind.@"proc" orelse return no("a C function of another kind"&);
-            if p.callconv != null {
+            if !this*.n.plain(p.callconv) {
                 return no("a calling convention other than C's"&);
             }
             if p.variadic {
@@ -6038,7 +6086,7 @@ Lower.call := proc(this: *mut Self, c: *T.Call, t: Type, pos: Pos, tried: bool =
                 pt = try g.settle(pp.elem);
             }
             p := pt*.kind.@"proc" orelse return no("a call through an optional pointer"&);
-            if p.callconv != null {
+            if !this*.n.plain(p.callconv) {
                 return no("a calling convention other than C's"&);
             }
             if p.variadic {

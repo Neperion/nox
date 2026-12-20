@@ -621,7 +621,13 @@ The redesigned middle: the larger part of the work.
     `__stop_` symbols of a section, not counted as using C; the address
     of a field of a packed struct inside a byte in machine code (two
     procedures of the suite stay C for it).
-  - [ ] Stage 6: AArch64 and Windows.
+  - [ ] Stage 6: AArch64 and Windows. Windows on x86-64 is built
+    (2026-12-20): Windows' calling convention, COFF objects with their
+    unwinding tables (`.pdata`, `.xdata`) and DWARF for gdb, MinGW's gcc
+    linking; the default for debug builds there, as on Linux (the
+    compiler's debug build for Windows: 8.5 s, 32 s through C). Left:
+    AArch64 (Linux, then macOS), and Windows programs linked without a
+    C compiler.
 - No libc on hosted targets (decided 2026-12-12), with the native
   backend: a system layer that calls Linux syscalls directly and Win32
   (kernel32/ntdll) on Windows, as Zig and Go do. `libc.nox` stays a layer
