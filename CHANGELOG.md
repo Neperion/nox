@@ -6,6 +6,14 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Native builds make their machine code on every core.** Once every
+  procedure is lowered, the machine code of each is made on as many
+  threads as there are cores (`NOX_NATIVE_THREADS=N` sets them), into
+  the same object as before: on four cores the compiler's debug build
+  takes 2.7 s instead of 3.1 s (its machine code 0.17 s instead of
+  0.47 s), and a 350,000-line program's 2.7 s instead of 3.3 s.
+  `NOX_TIME=1` prints how long each step of a build took and the memory
+  in use after it.
 - **Builds through C use every core, and an edit compiles only what it
   changed.** A program with more than about two megabytes of C (the
   compiler, most programs past 20,000 lines) is written as several C

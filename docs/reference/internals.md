@@ -350,6 +350,21 @@ its own linker.
   call keeps (`rbx`, `r12` to `r15`), so nothing is saved around calls;
   when none is free, the range that ends last goes to the frame. Locals
   stay in their slots for now.
+- **On every core.** Lowering is one thread's work: it asks the
+  checker's types and the C backend's names, which change as it goes.
+  Making the machine code of a lowered procedure needs only its
+  intermediate form and the module's symbols, so once the procedure is
+  known to become machine code it waits (`Native.compile`, `Made.later`)
+  and every procedure waiting is made when the last is lowered
+  (`lower.finish`, `Native.make_later`), on as many threads as there are
+  cores (`NOX_NATIVE_THREADS=N` sets them), each taking the next
+  procedure and making it in memory of its own. The object then gets
+  each procedure's code in the order they were written
+  (`Native.place_code`), the same bytes whatever the threads did when. A
+  procedure whose machine code might still fail (`x64.may_fail`: inline
+  assembly, which also adds symbols, 128-bit integers, `f80`, a frame or
+  a call's arguments near 2 GB) is made at once instead, so that it can
+  still go to C, and so is every procedure for `nox stack`.
 - **x86-64.** `x64.nox` saves the registers it gives values in the
   prologue and computes in the others (`rax`, `rcx`, `rdx`...). A compare, or an
   overflow check, that ends its block's work sets the flags the branch
@@ -406,7 +421,9 @@ its own linker.
   `bin/nox run tests/run.nox -- --backend native` runs the suite with it (by
   default the suite builds through C, the backend every target has), and
   `NOX_NATIVE_REPORT=1` also prints the time spent lowering and making
-  machine code.
+  machine code. `NOX_TIME=1` prints how long each step of a build takes
+  (loading and checking, the procedures, the object file, the C
+  compiler, the link) and the memory in use after it (`phases.nox`).
 - **Stack sizes.** For `nox stack --backend native`, and the second
   build of a native program that asks `builtin.stack_need`, each
   procedure in machine code gives its frame (`x64.compile` returns the
