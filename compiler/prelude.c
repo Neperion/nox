@@ -4,7 +4,9 @@
  * the compiler pastes this file at the top of every generated program. It provides
  * the slice type for strings, panics and safety checks, and the formatting
  * engine behind f-strings (printing itself is written in Nox, in lib/std.nox). Everything is `static` so the
- * generated program is a single self-contained translation unit.
+ * generated program is a self-contained translation unit; a program written
+ * as several C files (NOX_UNITS, below) has this file at the top of each,
+ * and defines its state once.
  *
  * A failed check panics through std's `panic` when std is in the program
  * (NOX_STD_PANIC), so the program's handler (std.Options) gets it.
@@ -558,14 +560,39 @@ static long double nox_fmodl(long double x, long double y) {
 #define nox_fmodl(x, y) fmodl((x), (y))
 #endif
 
+/* A program written as several C files that the C compiler compiles side
+   by side (NOX_UNITS, compiler/cgen_prog.nox Gen.units): the program's own
+   procedures and data (NOX_LOCAL) are hidden symbols the files share,
+   rather than `static` (but for those only their own file names); what
+   this file defines once and keeps state in
+   (NOX_ONCE, NOX_SHARED) is defined by the first file (NOX_UNIT_MAIN) and
+   declared by the others. */
+#if defined(NOX_UNITS)
+#define NOX_LOCAL NOX_HIDDEN
+#else
+#define NOX_LOCAL static
+#endif
+#if defined(NOX_UNITS) && !defined(NOX_UNIT_MAIN)
+#define NOX_ONCE 0
+#define NOX_SHARED extern NOX_HIDDEN
+#elif defined(NOX_UNITS)
+#define NOX_ONCE 1
+#define NOX_SHARED NOX_HIDDEN
+#else
+#define NOX_ONCE 1
+#define NOX_SHARED static
+#endif
+
 /* std.libc.environment on Windows: the C runtime's `_environ`, which
    <stdlib.h> spells for the runtime the C compiler links with (the
    Universal C Runtime's `__p__environ()`, msvcrt's `_environ` variable:
    each lacks the other's name) */
-#if defined(_WIN32)
+#if defined(_WIN32) && NOX_ONCE
 uint8_t ***nox_windows_environ(void) {
     return (uint8_t ***)&_environ;
 }
+#elif defined(_WIN32)
+uint8_t ***nox_windows_environ(void);
 #endif
 
 /* procedures exported with `extern f := proc ...` */
@@ -1302,6 +1329,7 @@ static NOX_UNUSED void nox_crash_init(void *stack_top) { (void)stack_top; }
 #endif
 /* std.stream.Evented, switching fibers: the guard page below the stack
    that runs next (none: 0), for the crash handler */
+#if NOX_ONCE
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
@@ -1313,11 +1341,15 @@ void nox_rt_fiber_guard(void *at, size_t size) {
     (void)at; (void)size;
 #endif
 }
+#else
+void nox_rt_fiber_guard(void *at, size_t size);
+#endif
 
 /* called first by every thread std.thread starts (an `extern` there):
    the crash handler's stack for that thread */
 /* std.panic while it prints a panic (the printing failed): stops at once,
    without flushing or atexit procedures, which may be what failed */
+#if NOX_ONCE
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
@@ -1329,7 +1361,11 @@ NOX_NORETURN void nox_rt_panic_again(void) {
     __builtin_trap();
 #endif
 }
+#else
+NOX_NORETURN void nox_rt_panic_again(void);
+#endif
 
+#if NOX_ONCE
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
@@ -1337,6 +1373,9 @@ void nox_rt_thread_start(void) {
     char here;
     nox_crash_thread_init(&here);
 }
+#else
+void nox_rt_thread_start(void);
+#endif
 
 /* std.heap.DebugAllocator: memory the program may not touch (freed, held
    back), may write but not read yet (just allocated: undefined), or may
@@ -1359,6 +1398,7 @@ void __asan_unpoison_memory_region(void const volatile *addr, size_t size);
 #define NOX_VALGRIND 1
 #endif
 #endif
+#if NOX_ONCE
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
@@ -1371,6 +1411,10 @@ void nox_rt_mark_freed(void *p, size_t n) {
     (void)p; (void)n;
 #endif
 }
+#else
+void nox_rt_mark_freed(void *p, size_t n);
+#endif
+#if NOX_ONCE
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
@@ -1383,6 +1427,10 @@ void nox_rt_mark_undefined(void *p, size_t n) {
     (void)p; (void)n;
 #endif
 }
+#else
+void nox_rt_mark_undefined(void *p, size_t n);
+#endif
+#if NOX_ONCE
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
@@ -1395,6 +1443,9 @@ void nox_rt_mark_defined(void *p, size_t n) {
     (void)p; (void)n;
 #endif
 }
+#else
+void nox_rt_mark_defined(void *p, size_t n);
+#endif
 
 /* whether [a, a+an) and [b, b+bn) share a byte (noalias checks) */
 static NOX_UNUSED bool nox_overlaps(const void *a, size_t an, const void *b, size_t bn) {
@@ -1505,8 +1556,8 @@ static NOX_UNUSED _Alignas(16) char nox_zst[1];
    what its call recorded. (`--backend native`: lib/std/start/runtime.nox's
    instead, which macros after the globals name, Gen.trace_macros.) */
 #define NOX_TRACE_MAX 32
-static NOX_THREAD_LOCAL const char *nox_trace[NOX_TRACE_MAX];   /* each thread's own */
-static NOX_THREAD_LOCAL size_t nox_trace_len;
+NOX_SHARED NOX_THREAD_LOCAL const char *nox_trace[NOX_TRACE_MAX];   /* each thread's own */
+NOX_SHARED NOX_THREAD_LOCAL size_t nox_trace_len;
 
 static NOX_UNUSED void nox_trace_push(const char *loc) {
     if (nox_trace_len < NOX_TRACE_MAX) nox_trace[nox_trace_len] = loc;

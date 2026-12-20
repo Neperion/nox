@@ -66,6 +66,25 @@ C unchanged, so it is compiled once. The cache is shared by every
 project and safe for builds running at the same time; nothing removes
 old entries yet, and deleting it costs only time.
 
+A program built through C that comes to more than about a megabyte of C
+(the compiler itself, most programs past 20,000 lines) is written as
+several C files, as many as the computer has cores, which the C compiler
+compiles side by side; the cache keeps each file's object, so a file
+whose C didn't change isn't compiled again. On four cores the compiler
+builds with `-O safe` in 46 s instead of 150 s, and in 3 s when nothing
+changed; a 350,000-line program's debug build through C takes 15 s
+instead of 51 s. An edit still changes most files for now (the C names
+are numbered across the program, and each file declares what they
+share), so it compiles them all again. A procedure that no other file
+names stays `static` in its own, and an optimized build copies the small
+procedures a file calls into it, so the C compiler inlines them as in
+one file; it can't inline the larger ones across files, which makes the
+compiler built that way about 2.5% slower. `--keep-c`, `--coverage`,
+fuzzing, libraries, freestanding and WebAssembly targets, and programs
+that ask `builtin.stack_need` at run time (std.Stream's evented tasks
+do) are one file; `NOX_C_UNITS=N` asks for N files whatever the size
+(`1`: one).
+
 `nox setup` tells the system that `.nox` files are Nox source files, so
 that file managers show them with the Nox icon. It is for an unpacked
 archive or a checkout: the Windows installer and the Linux packages do

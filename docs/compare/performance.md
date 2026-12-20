@@ -22,7 +22,10 @@ their documented layout rules on a 64-bit target.
   (and unlike a C function pointer).
 - **The whole program is one C translation unit**, so the C compiler sees
   every procedure at once and inlines across modules. C and C++ need LTO
-  for that.
+  for that. A large program is several C files, compiled side by side
+  (see the tooling reference): each file gets its own copy of the small
+  procedures it calls, so they still inline; larger ones inline only
+  within their file (the compiler built that way is 2.5% slower).
 - **`?*T` and `?[*]T`** are one pointer, `null` stored as 0 (Rust's and
   Zig's rule for pointers).
 - **Struct fields are reordered** to save padding (largest alignment
