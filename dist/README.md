@@ -43,6 +43,6 @@ file icon's SVG for Linux; `macos/Nox.app/Contents/Resources` has both as
   (GitHub has ARM runners; the compiler cross-writes C for any target).
 - A Homebrew formula, a winget manifest and an AUR package would be
   usual next steps; none of them can show file icons.
-- `nox version` prints the version, from `VERSION` in `compiler/nox.nox`;
+- `nox version` prints the version, from `VERSION` in `compiler/version.nox`;
   the release workflow stops when the tag doesn't match it, so a release
   bumps that line first.
