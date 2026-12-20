@@ -224,20 +224,43 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   compile time is a `static const` object (`Gen.static_literal`; the
   checker decides which, `Checker.constant_literal`). An f-string with
   run-time values becomes a static formatting function (`nox_fsN`) and a
-  struct of its values (`struct nox_fenvN`); the formatting itself is the
-  Nox code of `lib/builtin/format.nox`.
+  struct of its values (`struct nox_fenvN`), one for the f-strings whose
+  C is alike; the formatting itself is the Nox code of
+  `lib/builtin/format.nox`.
+- **C names that stay put.** No name in the C is numbered in the order
+  the compiler met things, so that an edit renames nothing outside what
+  it changed: a type's number is a hash of what it is (its kind, name and
+  module, and its fields' types two levels down, `Gen.type_number`), a
+  string literal's, an f-string's and a constant object's of their
+  contents, an instance of a generic procedure's (or a method of an
+  instance of a type function, or a procedure literal) of its module,
+  name, place and compile-time arguments (`Gen.proc_key`), and a
+  temporary's counts within its procedure. Two things that come out
+  alike take the next number. A procedure declared at the top level is
+  `f_` and its name, a method `f_`, its type's name and its own
+  (`f_Checker_expr`).
 - **Several C files.** A large program's C is also written as several
-  files the C compiler compiles side by side (`Gen.units`, from the one
-  file's parts; the driver's `compile_units` runs one C compiler per core
-  and keeps each object in the cache). Each file has the prelude, the
-  types, the declarations of what the files share (`NOX_LOCAL` is then a
-  hidden symbol rather than `static`, prelude.c's `NOX_UNITS`) and the
-  procedures to be inlined; the first (`NOX_UNIT_MAIN`) has the data, the
-  string literals, the helpers, `main` and what the prelude defines once
-  (`NOX_ONCE`, `NOX_SHARED`). Procedures go by module. One that no other
-  file names stays `static`; in an optimized build, a small one that is
-  only called (never its address taken) is copied, `static`, into each
-  file that calls it, so gcc can still inline it.
+  files the C compiler compiles side by side (`cgen_units.nox`,
+  `Gen.units`, from the one file's parts, which the generator marks as it
+  writes them: `Gen.note`). The first file (`NOX_UNIT_MAIN`) has the data,
+  the string literals, the helpers that keep tables, `main` and what the
+  prelude defines once (`NOX_ONCE`, `NOX_SHARED`); each of the others the
+  procedures of some modules, about a megabyte of C. A module stays in
+  the file it was in at the last build (the cache keeps where each went,
+  `c-units/`; a module larger than a file goes procedure by procedure),
+  so an edit doesn't move the others, and the files are made afresh only
+  when they grow too uneven. Every file starts with the prelude and then
+  declares only what its C names (found by scanning it for names): the
+  types, the prototypes of other files' procedures (`NOX_LOCAL` is then a
+  hidden symbol rather than `static`, prelude.c's `NOX_UNITS`), the
+  string literals and data it reads. A procedure no other file names is
+  `static`; the helpers (f-strings, equality) and, in an optimized build,
+  the small procedures that are only called (never their address taken)
+  are copied, `static`, into each file that calls them, and a larger one
+  (up to 8 KB of C) into the one other file that calls it inside a `for`
+  loop, so gcc can still inline them. The driver's `compile_units` runs
+  one C compiler per core, the largest file first, and keeps each object
+  in the cache, so a file whose C is unchanged isn't compiled again.
 - **Numbers C may lack.** An integer stored in 128 bits (`u128`, `i128`,
   `u100`...) never meets a C operator: the generated C calls the
   prelude's `nox_u128_add`, `nox_i128_lt`, `nox_u128_from_f64`...
