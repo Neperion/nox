@@ -17,6 +17,13 @@ Every breaking change is listed with how to update.
   `rust-version`). An older compiler stops with an error naming its path
   and version, in builds, `nox fetch` and the editor. Dev builds are
   numbered from now on (`0.1.0-dev.1`), in `compiler/version.nox`.
+- **The editor and `nox check` show the same errors and warnings.**
+  `nox check build.nox` reads it as a list of packages, as the language
+  server does (no more "'deps' is neither exported nor used" and "not
+  supported yet"), with syntax errors at their line; a `build.nox` that
+  can't be read no longer stops `nox check` of the program before it
+  starts. tests/ide/check.nox compares the two file by file. A compiler
+  with no `lib/` beside it now says so when `import("std.nox")` fails.
 - **`std.sort` sorts text and bytes** (issue #34). `sort`, `stable_sort`,
   `is_sorted` and `binary_search` take any type with `<` or an `order`
   method, so `std.sort.sort(names)` works on `*str` and `*[]u8` items.

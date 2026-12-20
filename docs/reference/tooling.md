@@ -837,6 +837,9 @@ a list of strings, relative to the package's folder.
 
 `build`, `run`, `test`, `check` and the other commands that compile
 download what is missing before they start (`fetching NAME: URL`).
+`check` and `audit` go on when that fails, as the language server does:
+a `build.nox` that can't be read is an error in it (`nox check
+build.nox`) and where its packages are imported.
 `nox fetch` downloads it without building (`--target T` for another
 system), and `nox fetch --save NAME URL` downloads URL, works out its
 hash and whether it has one top folder, and writes the entry into
@@ -851,8 +854,11 @@ and links become copies of their target.
 
 **The language server.** `bin/nox lsp` speaks the Language Server
 Protocol over standard input and output, so any editor with an LSP client
-can use it. It gives errors and warnings as you type (every error of the
-file, as `check` finds them), semantic highlighting, go to definition,
+can use it. It gives errors and warnings as you type: the same ones,
+at the same lines, as `nox check FILE` prints for that file (the errors
+of a file it imports are shown on the first line, with their place; that
+file's warnings show when it is open). A `build.nox` is read as a list of
+packages by both, so `deps` is never "unused". Semantic highlighting, go to definition,
 references, hover (types and compile-time values), outline, completion,
 rename, formatting, signature help inside a call, quick fixes for the
 explicit `&`, `mut&` and `*` Nox asks for (and `_` for an unused name),
