@@ -111,6 +111,8 @@ open document.
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
+| `a64.nox` | the intermediate form to AArch64 machine code, with the AAPCS64 calling convention (Linux) |
+| `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
@@ -297,9 +299,9 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 ## The native code generator
 
 The native code generator (`--backend native`: `build`, `run`, `test`
-and `stack`, for x86-64 Linux and Windows so far, and the default there
-for `-O debug`, `driver.backend_for`) makes machine code itself, without
-the C compiler. It is built in stages
+and `stack`, for x86-64 Linux and Windows and AArch64 Linux so far, and
+the default there for `-O debug`, `driver.backend_for`) makes machine
+code itself, without the C compiler. It is built in stages
 (roadmap, "After self-hosting"). Stage 2 made every procedure of the
 suite and of the compiler machine code; stage 3 made that code as fast
 as gcc's `-O0` build of it and the build quick (the compiler builds in
@@ -381,6 +383,29 @@ its own linker.
   C compiler emulates thread-local data (gcc 13) or uses the image's
   (newer gcc, clang) stays its business. `winapi` and `stdcall` are C's
   calling convention there. Inline assembly stays C on Windows.
+- **AArch64.** For AArch64 Linux (`ir.Module.aarch64`) `a64.nox` makes
+  the machine code from the same intermediate form, and `a64_asm.nox`
+  encodes it into the buffer, labels and relocations of `x64_asm.nox`
+  (the relocations AArch64 adds: `call26`, `page21`, `lo12` and their
+  GOT forms). Calls follow AAPCS64 (`lay_out`): integers in `x0` to
+  `x7` and floats in `v0` to `v7`, each counted apart; an aggregate of
+  one to four floats of one type (an HFA) in as many vector registers;
+  any other aggregate of up to 16 bytes in one or two integer
+  registers, an `i128` in an even pair; a bigger one by the address of a
+  copy; a result in memory through `x8`; checked against gcc on every
+  kind of argument and result. A procedure keeps `x29` as its frame
+  pointer and `sp` fixed after the prologue, with the room its calls
+  need at the bottom of the frame; values get `x19` to `x28`, and it
+  computes in `x9` to `x15` and `x17` (`x16` is the assembler's: an
+  offset no instruction holds goes through it). A branch that can't
+  reach (a conditional one goes 1 MB) makes the procedure again with the
+  long forms (`a64.compile`). `elf.nox` writes the object for AArch64
+  (its relocations, the call frame rules of `x29` and `x30`); a thread's
+  global is reached through C (`ir.Module.tls_via_c`), as on Windows,
+  and inline assembly stays C. A debug build runs under
+  `qemu-aarch64` in the suite (`tests/run.nox`, case "aarch64-linux"),
+  and the compiler built this way writes the same C for itself as the
+  x86-64 one.
 - **Registers.** `regalloc.nox` decides where each value lives. A
   constant, or the address of a slot or a symbol plus a constant
   offset, is kept nowhere: it is made where it is used, and folded into

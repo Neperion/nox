@@ -6,6 +6,16 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Debug builds for AArch64 Linux make their own machine code.** The
+  native code generator makes AArch64 code too, with its calling
+  convention (AAPCS64, checked against gcc on every kind of argument and
+  result: floats in vector registers, aggregates of up to four floats in
+  as many, the others of up to 16 bytes in two integer registers) and
+  the ELF relocations and unwinding rules of the machine. It is the
+  default for debug builds there (`--backend c` goes through C); gcc
+  still links. A debug build of the compiler for AArch64 takes 2.7 s
+  instead of 12.6 s, and the compiler built this way writes, under
+  QEMU, the same C for itself as the x86-64 one.
 - **Debug builds for Windows make their own machine code.** The native
   code generator, until now x86-64 Linux's, makes x86-64 Windows code
   too: Windows' calling convention (as MinGW's gcc follows it, checked
