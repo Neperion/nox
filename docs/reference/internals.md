@@ -355,8 +355,8 @@ its own linker.
   Making the machine code of a lowered procedure needs only its
   intermediate form and the module's symbols, so once the procedure is
   known to become machine code it waits (`Native.compile`, `Made.later`)
-  and every procedure waiting is made when the last is lowered
-  (`lower.finish`, `Native.make_later`), on as many threads as there are
+  and every 1,000 procedures written the waiting ones are made
+  (`Native.flush`, `Native.make_later`), on as many threads as there are
   cores (`NOX_NATIVE_THREADS=N` sets them), each taking the next
   procedure and making it in memory of its own. The object then gets
   each procedure's code in the order they were written
@@ -368,6 +368,15 @@ its own linker.
   assembly, which also adds symbols, 128-bit integers, `f80`, a frame or
   a call's arguments near 2 GB) is made at once instead, so that it can
   still go to C, and so is every procedure for `nox stack`.
+- **Memory.** What a procedure needs only while it is written (its
+  lowering, its intermediate form, its machine code before it goes in
+  the object) is in memory of its own (`Native.ir`, and the threads'),
+  freed with the batch once its code is in the object (`Native.flush`),
+  so a build holds one batch's at a time: the 350,000-line program needs
+  1.1 GB instead of 1.85 GB. What outlives the procedure is copied where
+  it is kept: a symbol's name (`ir.Module.sym`), a constant's bytes
+  (`Native.data`), a note for `NOX_NATIVE_REPORT`, the debug lines and
+  names (`Native.place`).
 - **x86-64.** `x64.nox` saves the registers it gives values in the
   prologue and computes in the others (`rax`, `rcx`, `rdx`...). A compare, or an
   overflow check, that ends its block's work sets the flags the branch
