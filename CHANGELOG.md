@@ -6,6 +6,13 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **The editor and `nox check` show the same errors and warnings.**
+  `nox check build.nox` reads it as a list of packages, as the language
+  server does (no more "'deps' is neither exported nor used" and "not
+  supported yet"), with syntax errors at their line; a `build.nox` that
+  can't be read no longer stops `nox check` of the program before it
+  starts. tests/ide/check.nox compares the two file by file. A compiler
+  with no `lib/` beside it now says so when `import("std.nox")` fails.
 - **`std.sort` sorts text and bytes** (issue #34). `sort`, `stable_sort`,
   `is_sorted` and `binary_search` take any type with `<` or an `order`
   method, so `std.sort.sort(names)` works on `*str` and `*[]u8` items.
