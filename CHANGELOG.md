@@ -6,6 +6,17 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **`nox install`** installs the compiler that runs it, with its library,
+  for the current user (`%LOCALAPPDATA%\Programs\Nox` on Windows, as the
+  installer does, `~/.local/share/nox` elsewhere), puts it on the `PATH`
+  and runs `nox setup`. From a checkout: `bin/nox install` after
+  `bootstrap/build`, so projects use the installed nox while `bin/nox`
+  stays the one being worked on. `--into DIR` copies the files only.
+- **`build.nox` can name the Nox it needs**: `nox_version :=
+  "0.1.0-dev.1";` is a minimum (Zig's `minimum_zig_version`, Cargo's
+  `rust-version`). An older compiler stops with an error naming its path
+  and version, in builds, `nox fetch` and the editor. Dev builds are
+  numbered from now on (`0.1.0-dev.1`), in `compiler/version.nox`.
 - **`std.sort` sorts text and bytes** (issue #34). `sort`, `stable_sort`,
   `is_sorted` and `binary_search` take any type with `<` or an `order`
   method, so `std.sort.sort(names)` works on `*str` and `*[]u8` items.

@@ -75,6 +75,12 @@ On Windows, install [MSYS2](https://www.msys2.org/), run
 `bootstrap/README.md` explains the seeds, and how other systems get a first
 compiler.
 
+`bin/nox install` then installs that compiler for your user, where the
+installer would (`%LOCALAPPDATA%\Programs\Nox` on Windows, `~/.local/share/nox`
+elsewhere), and puts it on your `PATH`, so your projects and editor use it
+while `bin/nox` stays the one you work on. A project's `build.nox` can say
+which Nox it needs: `nox_version := "0.1.0-dev.1";`.
+
 ## Using it
 
 ```

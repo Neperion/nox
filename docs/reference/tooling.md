@@ -23,6 +23,7 @@ bin/nox lsp                               the language server for editors (stdin
 bin/nox fetch                             download the packages build.nox names (see Packages)
 bin/nox fetch --save NAME URL             add a package to build.nox with its hash (--target T: one target's download)
 bin/nox setup                             give .nox files the Nox icon for this user (--remove: undo)
+bin/nox install                           install this compiler for this user, on the PATH (--into DIR: the files only)
 bin/nox version                           the release and the system it runs on (also --version)
 bin/nox tokens|ast|typed file.nox         debugging views
 ```
@@ -78,6 +79,21 @@ On macOS there is nothing to do: `Nox.app`, from the installer, declares
 the type. `nox setup --remove` undoes it, and `nox setup --into DIR`
 writes the two Linux files under `DIR` (a package's `usr/share`)
 without registering anything.
+
+`nox install` installs the compiler that runs it, and its standard
+library, for the current user, so that every project and the editor use
+one nox, as Go, Zig and rustup do: on Windows in
+`%LOCALAPPDATA%\Programs\Nox` (`bin\nox.exe`, `lib\`), where the
+installer puts it, with `bin` added to the user's `PATH`; elsewhere in
+`~/.local/share/nox` (`$XDG_DATA_HOME/nox`) with a link
+`~/.local/bin/nox`. Then the installed nox runs `nox setup`. From a
+checkout of the compiler: `bootstrap\build.cmd` (or `sh
+bootstrap/build.sh`), then `bin\nox install`. The checkout's `bin/nox`
+stays the compiler being worked on; the installed one changes only when
+it is installed again. It replaces what was there; a running `nox.exe`
+(an editor's `nox lsp`) is renamed to `nox.old0.exe` and deleted by the
+next install. `nox install --into DIR` copies `bin` and `lib` into `DIR`
+and does nothing else.
 
 ## The compiler itself
 
@@ -762,6 +778,7 @@ and the nearest `build.nox` above the importing file says what that name
 is, in a constant `deps` (read by the compiler as written, never run):
 
 ```nox
+nox_version := "0.1.0-dev.1";
 deps := .{
     .gpu = .{ .url = "https://example.org/gpu-0.1.tar.gz", .hash = "sha256-9f2c...", .strip = 1 },
     .shapes = .{ .path = "../shapes" },
@@ -776,6 +793,17 @@ deps := .{
     },
 };
 ```
+
+`nox_version`, when it is there, is the oldest Nox the project builds
+with, as Zig's `minimum_zig_version` or Cargo's `rust-version`: a
+compiler older than it stops (`nox build`, `run`, `check`, `fetch`, and
+the editor on `build.nox`) with an error that names the compiler and its
+version (`nox version`), so an out-of-date `nox` doesn't fail in
+stranger ways. A version is `MAJOR.MINOR.PATCH`, with a pre-release
+after a `-` (`0.1.0-dev.2`), ordered as semantic versions are; between
+releases, the number after `dev.` in `compiler/version.nox` goes up when
+a change is one that projects may need. The `build.nox` of a package is
+checked the same way.
 
 A path with `.nox` or a `/` stays a file next to the importer, as
 before. Each dependency is one of:
