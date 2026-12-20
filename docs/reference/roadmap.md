@@ -625,9 +625,13 @@ The redesigned middle: the larger part of the work.
     (2026-12-20): Windows' calling convention, COFF objects with their
     unwinding tables (`.pdata`, `.xdata`) and DWARF for gdb, MinGW's gcc
     linking; the default for debug builds there, as on Linux (the
-    compiler's debug build for Windows: 8.5 s, 32 s through C). Left:
-    AArch64 (Linux, then macOS), and Windows programs linked without a
-    C compiler.
+    compiler's debug build for Windows: 8.5 s, 32 s through C). AArch64
+    Linux is built (2026-12-20): AAPCS64, its relocations and call frame
+    rules, run under `qemu-aarch64` by the suite; the default for debug
+    builds there (the compiler's debug build for it: 2.7 s, 12.6 s
+    through C). Left: AArch64 macOS, inline assembly in AArch64 machine
+    code (it stays C), and Windows programs linked without a C
+    compiler.
 - No libc on hosted targets (decided 2026-12-12), with the native
   backend: a system layer that calls Linux syscalls directly and Win32
   (kernel32/ntdll) on Windows, as Zig and Go do. `libc.nox` stays a layer

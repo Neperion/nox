@@ -1,0 +1,1532 @@
+// The AArch64 target of the native code generator: machine code for a
+// procedure of the intermediate form (ir.nox), with the procedure call
+// standard of AArch64 Linux (AAPCS64).
+//
+// Each instruction works in a few scratch registers (x9 to x15, x17),
+// taking its operands from where the values are kept (regalloc.nox): a
+// callee-saved register (x19 to x28) for as many as fit, else an 8-byte
+// place of the frame; constants and the addresses of slots and symbols
+// are made where they are used. x16 is the assembler's (a64_asm.nox).
+//
+// The frame, below the frame record (the caller's x29 and the return
+// address, which x29 points at): the procedure's slots, then a place for
+// each value kept in the frame, then the callee-saved registers it uses,
+// then (a result returned in memory) the caller's pointer for it; at the
+// bottom the room its calls take: the arguments passed on the stack, and
+// the copies of those passed by address. sp doesn't move after the
+// prologue, so the frame is reached from sp, with positive offsets.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+x := import("x64_asm.nox");
+e := import("a64_asm.nox");
+ra := import("regalloc.nox");
+x64 := import("x64.nox");
+
+export { compile }
+
+Enc := e.Enc;
+Mem := e.Mem;
+Val := ir.Val;
+NONE := ir.NONE;
+Fail := x64.Fail;
+Compiled := x64.Compiled;
+
+// The registers values are kept in: those calls keep, which the
+// instructions never use as scratch.
+POOL: [10]u8 = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+
+// scratch registers
+X9: u8 = 9;
+X10: u8 = 10;
+X11: u8 = 11;
+X12: u8 = 12;
+X13: u8 = 13;
+X14: u8 = 14;    // copies: the destination
+X15: u8 = 15;    // copies: the source
+X17: u8 = 17;
+X8: u8 = 8;      // the address of a result returned in memory
+
+// No flags left for the branch.
+NO_CC: u8 = 0xFF;
+
+Gen := struct {
+    a: Allocator,
+    m: *mut ir.Module,
+    f: *ir.Func,
+    e: *mut Enc,
+    val_at: *mut []i32,      // a value's place: [x29 + val_at[v]] (kept in the frame)
+    locs: *mut []ra.Loc,     // where each value is kept
+    saved: *[]u8,            // the callee-saved registers used, saved at [x29 + save_at]
+    save_at: i32 = 0,
+    reads: *[]u32,           // how many times each value is read
+    ending: ir.Term = .none, // the end of the block being written
+    last: bool = false,      // the instruction being written is its last
+    cc: u8 = NO_CC,          // the condition that instruction left for the branch that ends the block
+    slot_at: *mut []i32,
+    sret_at: i32 = 0,        // the caller's pointer for a result in memory
+    labels: *mut []u32,      // each block's
+    frame: i64 = 0,          // sp = x29 - frame
+    copies_at: u64 = 0,      // where the copies of the arguments passed by address start (sp + this)
+};
+
+// [x29 + disp], reached from sp.
+Gen.at := proc(this: *Self, disp: i64) -> Mem {
+    return .{ .base = e.SP, .disp = this*.frame + disp };
+};
+
+Gen.val := proc(this: *Self, v: Val) -> Mem {
+    return this.at(i64.from(this*.val_at[usize.from(v)]*));
+};
+
+Gen.width := proc(this: *Self, v: Val) -> u8 {
+    return u8.truncate(ir.ty_size(this*.f.ty(v), 8));
+};
+
+// `reg` = value `v`, zero-extended (`signed`: sign-extended) to 64 bits
+// (a 16-byte value: its low half).
+Gen.get := proc(this: *Self, reg: u8, v: Val, signed: bool = false) -> Result(AllocError) {
+    w := this.width(v);
+    switch this*.locs[usize.from(v)]* {
+        .frame do { return this*.e.load(8 if w > 8 else w, reg, this.val(v), signed) }
+        .reg => r: do {
+            // (kept zero-extended: Gen.put)
+            if signed and w < 8 {
+                return this*.e.extend(true, w, reg, r);
+            }
+            return this*.e.mov(reg, r);
+        }
+        .konst => c: do { return this*.e.mov_imm(reg, u64.bitcast(fit(c, w, signed))) }
+        .slot => at: do { return this.slot_ptr(reg, at) }
+        .sym => at: do { return this.sym_ptr(reg, at.sym, at.offset) }
+        .disp => at: do {
+            if this*.locs[usize.from(at.val)]*.reg => r: {
+                return this*.e.add_imm(reg, r, at.offset);
+            }
+            try this.get(reg, at.val);
+            return this*.e.add_imm(reg, reg, at.offset);
+        }
+    }
+};
+
+// The register holding value `v` as `get` would make it: its own, or
+// `scratch` with it.
+Gen.reg_of := proc(this: *Self, v: Val, scratch: u8, signed: bool = false) -> Result(AllocError, u8) {
+    if this*.locs[usize.from(v)]*.reg => r: and !(signed and this.width(v) < 8) {
+        return r;
+    }
+    try this.get(scratch, v, signed);
+    return scratch;
+};
+
+// Value `v` = `reg` (its low bytes, as many as its type has).
+Gen.put := proc(this: *Self, v: Val, reg: u8) -> Result(AllocError) {
+    switch this*.locs[usize.from(v)]* {
+        .frame do { return this*.e.store(this.width(v), this.val(v), reg) }
+        .reg => r: do { return this*.e.extend(false, this.width(v), r, reg) }
+        else { return .ok }                     // (made where it is used)
+    }
+};
+
+// Whether `v` is made where it is used, not by its instruction.
+Gen.remade := proc(this: *Self, v: Val) -> bool {
+    switch this*.locs[usize.from(v)]* {
+        .konst, .slot, .sym, .disp do { return true }
+        else { return false }
+    }
+};
+
+// The low `w` bytes of `c`, zero-extended (`signed`: sign-extended).
+fit := proc(c: i64, w: u8, signed: bool) -> i64 {
+    if w >= 8 {
+        return c;
+    }
+    bits := u32.from(w) * 8;
+    low := u64.bitcast(c) & ((u64.from(1) << bits) - 1);
+    if signed and low & (u64.from(1) << (bits - 1)) != 0 {
+        return i64.bitcast(low | ~((u64.from(1) << bits) - 1));
+    }
+    return i64.bitcast(low);
+};
+
+// Value `v` as a constant (extended as `get` would), if it is one.
+Gen.konst := proc(this: *Self, v: Val, signed: bool = false) -> ?i64 {
+    if this*.locs[usize.from(v)]*.konst => c: {
+        return fit(c, this.width(v), signed);
+    }
+    return null;
+};
+
+// `reg` = the address of a slot plus an offset.
+Gen.slot_ptr := proc(this: *Self, reg: u8, at: ra.SlotAt) -> Result(AllocError) {
+    if this*.f*.slots.elems[usize.from(at.slot)]*.alignment <= 16 {
+        disp := i64.from(this*.slot_at[usize.from(at.slot)]*) + at.offset;
+        return this*.e.add_imm(reg, e.SP, this*.frame + disp);
+    }
+    try this.slot_addr(reg, at.slot);
+    return this*.e.add_imm(reg, reg, at.offset);
+};
+
+// `reg` = the address of slot `k` (one aligned to more than 16 bytes
+// rounded up within its room).
+Gen.slot_addr := proc(this: *Self, reg: u8, k: u32) -> Result(AllocError) {
+    disp := i64.from(this*.slot_at[usize.from(k)]*);
+    alignment := i64.from(this*.f*.slots.elems[usize.from(k)]*.alignment);
+    if alignment <= 16 {
+        return this*.e.add_imm(reg, e.SP, this*.frame + disp);
+    }
+    try this*.e.add_imm(reg, e.SP, this*.frame + disp + alignment - 16);
+    try this*.e.mov_imm(X17 if reg != X17 else X13, u64.bitcast(-alignment));
+    return this*.e.alu(.@"and", true, reg, reg, X17 if reg != X17 else X13);
+};
+
+// Whether symbol `k` is reached relative to the code: defined here and
+// not seen outside. Another's address is loaded from the global offset
+// table, as with gcc's -fPIC (in a shared library another library's
+// symbol of that name may take its place).
+Gen.near := proc(this: *Self, k: u32) -> bool {
+    s := this*.m*.syms.elems[usize.from(k)];
+    return s*.defined and (s*.local or s*.hidden);
+};
+
+// `reg` = the address of symbol `k` plus `offset` (not a thread-local one).
+Gen.sym_ptr := proc(this: *Self, reg: u8, k: u32, offset: i64) -> Result(AllocError) {
+    if this.near(k) {
+        return this*.e.sym_addr(reg, k, offset);
+    }
+    try this*.e.got_addr(reg, k);
+    return this*.e.add_imm(reg, reg, offset);
+};
+
+// A float value and a vector register (an f16 in its low 2 bytes, as
+// passed; an f128 in all 16).
+Gen.fget := proc(this: *Self, vreg: u8, v: Val) -> Result(AllocError) {
+    return this*.e.fload(this.width(v), vreg, this.val(v));
+};
+
+Gen.fput := proc(this: *Self, v: Val, vreg: u8) -> Result(AllocError) {
+    return this*.e.fstore(this.width(v), this.val(v), vreg);
+};
+
+// A value of 16 bytes (i128, f128): `v` in `lo` and `hi`.
+Gen.wide := proc(this: *Self, v: Val) -> bool {
+    return v != NONE and ir.ty_size(this*.f.ty(v), 8) == 16;
+};
+
+Gen.get2 := proc(this: *Self, lo: u8, hi: u8, v: Val) -> Result(AllocError) {
+    m := this.val(v);
+    try this*.e.load(8, lo, m);
+    return this*.e.load(8, hi, .{ .base = m.base, .disp = m.disp + 8 });
+};
+
+Gen.put2 := proc(this: *Self, v: Val, lo: u8, hi: u8) -> Result(AllocError) {
+    m := this.val(v);
+    try this*.e.store(8, m, lo);
+    return this*.e.store(8, .{ .base = m.base, .disp = m.disp + 8 }, hi);
+};
+
+// Loads exactly `n` bytes (0 to 8: none of an empty aggregate) at
+// [base + disp] into `reg`, zero-extended (x12 helps).
+Gen.load_bytes := proc(this: *Self, reg: u8, base: u8, disp: i64, n: u64) -> Result(AllocError) {
+    en := this*.e;
+    if n == 0 {
+        return .ok;
+    }
+    if n == 8 or n == 4 or n == 2 or n == 1 {
+        return en.load(u8.truncate(n), reg, .{ .base = base, .disp = disp });
+    }
+    // 3, 5, 6, 7: the low part, then the rest shifted in
+    low: u64 = 4 if n > 4 else 2;
+    try en.load(u8.truncate(low), reg, .{ .base = base, .disp = disp });
+    try this.load_bytes(X12, base, disp + i64.bitcast(low), n - low);
+    return en.alu(.orr, true, reg, reg, X12, .lsl, u8.truncate(low * 8));
+};
+
+// Stores the low `n` bytes (1 to 8) of `reg` at [base + disp] (x12 helps;
+// `reg` is kept).
+Gen.store_bytes := proc(this: *Self, base: u8, disp: i64, reg: u8, n: u64) -> Result(AllocError) {
+    en := this*.e;
+    at: u64 = 0;
+    while at < n {
+        piece := piece_of(n - at);
+        if at == 0 {
+            try en.store(piece, .{ .base = base, .disp = disp }, reg);
+        } else {
+            try en.shift_imm(.lsr, X12, reg, u8.truncate(at * 8));
+            try en.store(piece, .{ .base = base, .disp = disp + i64.bitcast(at) }, X12);
+        }
+        at += u64.from(piece);
+    }
+    return .ok;
+};
+
+SHORT_COPY: u64 = 64;
+
+// The largest move (8, 4, 2 or 1 bytes) that `left` bytes take.
+piece_of := proc(left: u64) -> u8 {
+    if left >= 8 {
+        return 8;
+    }
+    if left >= 4 {
+        return 4;
+    }
+    return 2 if left >= 2 else 1;
+};
+
+// Copies `size` bytes from [x15] to [x14] (x12 and x13 are used; x14 and
+// x15 move on past a long copy).
+Gen.copy := proc(this: *mut Self, size: u64) -> Result(AllocError) {
+    en := this*.e;
+    tail := size;
+    if size > SHORT_COPY {
+        loop := try en.label();
+        try en.mov_imm(X13, size / 8);
+        en.place(loop);
+        try en.access_step(.load, 8, X12, X15, 8, false);
+        try en.access_step(.store, 8, X12, X14, 8, false);
+        try en.word(0xF100_0400 | (u32.from(X13) << 5) | u32.from(X13));     // subs x13, x13, #1
+        tail = size % 8;
+        try en.bcond(e.NE, loop);
+    }
+    at: u64 = 0;
+    while at < tail {
+        n := piece_of(tail - at);
+        try en.load(n, X12, .{ .base = X15, .disp = i64.bitcast(at) });
+        try en.store(n, .{ .base = X14, .disp = i64.bitcast(at) }, X12);
+        at += u64.from(n);
+    }
+    return .ok;
+};
+
+// `size` bytes at [x14] = `byte` (x12 and x13 are used).
+Gen.fill := proc(this: *mut Self, size: u64, byte: u8) -> Result(AllocError) {
+    en := this*.e;
+    if byte == 0 {
+        try en.mov_imm(X12, 0);
+    } else {
+        try en.mov_imm(X12, u64.from(byte) * 0x0101_0101_0101_0101);
+    }
+    tail := size;
+    if size > SHORT_COPY {
+        loop := try en.label();
+        try en.mov_imm(X13, size / 8);
+        en.place(loop);
+        try en.access_step(.store, 8, X12, X14, 8, false);
+        try en.word(0xF100_0400 | (u32.from(X13) << 5) | u32.from(X13));     // subs x13, x13, #1
+        try en.bcond(e.NE, loop);
+        tail = size % 8;
+    }
+    at: u64 = 0;
+    while at < tail {
+        n := piece_of(tail - at);
+        try en.store(n, .{ .base = X14, .disp = i64.bitcast(at) }, X12);
+        at += u64.from(n);
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ procedures
+
+// Writes `f` (its code in `as`).
+compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut x.Asm) -> Result(Fail, Compiled) {
+    if f*.assemblies.elems.len > 0 {
+        return Fail{ .unsupported = "inline assembly on AArch64"& };
+    }
+    en := Enc{ .as = as };
+    switch write(a, m, f, en mut&) {
+        .ok => done: do { return done }
+        .err => why: do {
+            far := false;
+            if why.unsupported => text: {
+                far = text.eq(TOO_FAR);
+            }
+            if !far {
+                return why;
+            }
+        }
+    }
+    // a procedure over a megabyte: conditional branches over `b`s
+    as*.code mut&.truncate(0);
+    as*.relocs mut&.truncate(0);
+    as*.labels mut&.truncate(0);
+    as*.fixups mut&.truncate(0);
+    as*.lines mut&.truncate(0);
+    en = Enc{ .as = as, .long = true };
+    return write(a, m, f, en mut&);
+};
+
+// (write: a conditional branch too far for its instruction)
+TOO_FAR := "a branch too far"&;
+
+write := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, en: *mut Enc) -> Result(Fail, Compiled) {
+    kept := try ra.plan(a, f, m, POOL&);
+    g := Gen{
+        .a = a,
+        .m = m,
+        .f = f,
+        .e = en,
+        .val_at = try alloc_i32(a, f*.vals.elems.len),
+        .locs = kept.locs,
+        .saved = kept.used,
+        .reads = kept.reads,
+        .slot_at = try alloc_i32(a, f*.slots.elems.len),
+        .labels = try alloc_u32(a, f*.blocks.elems.len),
+    };
+    // the frame
+    at: i64 = 0;
+    for s: in f*.slots.elems, k: usize in 0.. {
+        alignment := i64.from(s*.alignment) if s*.alignment > 0 else 1;
+        size := i64.bitcast(s*.size);
+        if alignment > 16 {
+            // x29 is only 16-aligned: room to move up to the alignment
+            // (Gen.slot_addr), from a 16-aligned start
+            size += alignment - 16;
+            alignment = 16;
+        }
+        at -= size;
+        at = at / alignment * alignment if at % alignment == 0 else (at / alignment - 1) * alignment;
+        g.slot_at[k]* = i32.truncate(at);
+    }
+    at = at / 8 * 8 if at % 8 == 0 else (at / 8 - 1) * 8;
+    for t: in f*.vals.elems, k: usize in 0.. {
+        if g.locs[k]* != .frame {
+            continue;
+        }
+        at -= 16 if ir.ty_size(t*, 8) == 16 else 8;
+        g.val_at[k]* = i32.truncate(at);
+    }
+    at -= 8 * i64.from(g.saved.len);
+    g.save_at = i32.truncate(at);
+    if f*.ret_agg? => r: and returned_in_memory(r) {
+        at -= 8;
+        g.sret_at = i32.truncate(at);
+    }
+    area := try call_area(a, f);
+    g.copies_at = area.copies_at;
+    frame := (-at + 15) / 16 * 16 + i64.bitcast(area.size);
+    if frame > 0x7FFF_0000 {
+        return Fail{ .unsupported = "a frame over 2 GB"& };
+    }
+    g.frame = frame;
+    for l: in g.labels {
+        l* = try en.label();
+    }
+    if f*.line != 0 {
+        try en*.as.line(f*.line);               // (the prologue: the procedure's own line)
+    }
+    try en.push_frame();
+    try en.mov(e.FP, e.SP);
+    try en.add_imm(e.SP, e.SP, -frame);
+    for r: in g.saved, k: usize in 0.. {
+        try en.store(8, g&.at(i64.from(g.save_at) + 8 * i64.from(k)), r*);
+    }
+    try g mut&.params();
+    for b: in f*.blocks.elems, k: usize in 0.. {
+        en.place(g.labels[k]*);
+        g.ending = b*.term;
+        g.cc = NO_CC;
+        n := b*.insts.elems.len;
+        while n > 0 and b*.insts.elems[n - 1]*.op == .line {
+            n -= 1;                             // (lines after the last instruction make no code)
+        }
+        for i: in b*.insts.elems, j: usize in 0.. {
+            g.last = j + 1 == n;
+            try g mut&.inst(i);
+        }
+        g.last = false;
+        try g mut&.term(b*.term, k);
+    }
+    if !en.finish() {
+        return Fail{ .unsupported = TOO_FAR };
+    }
+    return Compiled{ .stack = u64.bitcast(16 + frame), .slot_at = g.slot_at };
+};
+
+alloc_i32 := proc(a: Allocator, n: usize) -> Result(AllocError, *mut []i32) {
+    out := try a.alloc(i32, n);
+    for v: in out {
+        v* = 0;
+    }
+    return out;
+};
+
+alloc_u32 := proc(a: Allocator, n: usize) -> Result(AllocError, *mut []u32) {
+    out := try a.alloc(u32, n);
+    for v: in out {
+        v* = 0;
+    }
+    return out;
+};
+
+// ------------------------------------------------------------ calls
+
+// How an aggregate is passed: a homogeneous float aggregate (1 to 4 floats
+// of one type, each in a vector register), in one or two integer
+// registers (16 bytes or less), or (bigger) by the address of a copy.
+Hfa := struct { ty: ir.Ty, count: u8, size: u8 };
+
+hfa_of := proc(g: *ir.Agg) -> ?Hfa {
+    if g*.parts.len == 0 or g*.parts.len > 4 {
+        return null;
+    }
+    t := g*.parts[0]*.ty;
+    if !ir.is_float(t) or t == .f80 {
+        return null;
+    }
+    size := u64.from(ir.ty_size(t, 8));
+    for p: in g*.parts, k: usize in 0.. {
+        if p*.ty != t or p*.offset != u64.from(k) * size {
+            return null;
+        }
+    }
+    if g*.size != u64.from(g*.parts.len) * size {
+        return null;
+    }
+    return Hfa{ .ty = t, .count = u8.truncate(g*.parts.len), .size = u8.truncate(size) };
+};
+
+returned_in_memory := proc(g: *ir.Agg) -> bool {
+    return hfa_of(g) == null and g*.size > 16;
+};
+
+// Where each argument of a call (or parameter of the procedure) goes.
+Where := union {
+    int: u8,                 // this integer register
+    int_pair: u8,            // this one and the next (an i128)
+    vec: u8,                 // this vector register (a float)
+    hfa: HfaIn,              // these vector registers (a float aggregate)
+    agg_regs: u8,            // the aggregate's bytes in this register and (over 8 bytes) the next
+    by_ref: ByRef,           // the address of a copy, in this register or on the stack
+    stack: u64,              // this offset of the argument area
+    none:,                   // nothing (an empty aggregate)
+};
+
+HfaIn := struct { first: u8, hfa: Hfa };
+ByRef := struct { reg: u8 = 0xFF, stack: u64 = 0, copy: u64 };
+
+// The places of a call's arguments, the size of the stack area they take
+// and the room the copies take after it.
+Layout := struct { wheres: *mut []Where, stack: u64, copies: u64 };
+
+lay_out := proc(a: Allocator, args: *[]ir.Arg, f: *ir.Func) -> Result(Fail, Layout) {
+    wheres := try a.alloc(Where, args.len);
+    ngrn: u8 = 0;
+    nsrn: u8 = 0;
+    nsaa: u64 = 0;
+    copies: u64 = 0;
+    for arg: in args, k: usize in 0.. {
+        if arg*.agg? => g: {
+            if hfa_of(g)? => h: {
+                if nsrn + h.count <= 8 {
+                    wheres[k]* = .{ .hfa = .{ .first = nsrn, .hfa = h } };
+                    nsrn += h.count;
+                    continue;
+                }
+                nsrn = 8;
+                alignment: u64 = 16 if g*.alignment >= 16 else 8;
+                nsaa = (nsaa + alignment - 1) / alignment * alignment;
+                wheres[k]* = .{ .stack = nsaa };
+                nsaa += (g*.size + 7) / 8 * 8;
+                continue;
+            }
+            if g*.size == 0 {
+                wheres[k]* = .none;
+                continue;
+            }
+            if g*.size > 16 {
+                if g*.alignment > 16 {
+                    return Fail{ .unsupported = "an aggregate argument aligned to more than 16 bytes"& };
+                }
+                copy := copies;
+                copies += (g*.size + 15) / 16 * 16;
+                if ngrn < 8 {
+                    wheres[k]* = .{ .by_ref = .{ .reg = ngrn, .copy = copy } };
+                    ngrn += 1;
+                } else {
+                    wheres[k]* = .{ .by_ref = .{ .stack = nsaa, .copy = copy } };
+                    nsaa += 8;
+                }
+                continue;
+            }
+            n := u8.truncate((g*.size + 7) / 8);
+            if g*.alignment >= 16 {
+                ngrn = (ngrn + 1) / 2 * 2;
+            }
+            if ngrn + n <= 8 {
+                wheres[k]* = .{ .agg_regs = ngrn };
+                ngrn += n;
+                continue;
+            }
+            ngrn = 8;
+            alignment: u64 = 16 if g*.alignment >= 16 else 8;
+            nsaa = (nsaa + alignment - 1) / alignment * alignment;
+            wheres[k]* = .{ .stack = nsaa };
+            nsaa += (g*.size + 7) / 8 * 8;
+            continue;
+        }
+        t := f.ty(arg*.val);
+        if t == .i128 {
+            ngrn = (ngrn + 1) / 2 * 2;
+            if ngrn + 2 <= 8 {
+                wheres[k]* = .{ .int_pair = ngrn };
+                ngrn += 2;
+                continue;
+            }
+            ngrn = 8;
+            nsaa = (nsaa + 15) / 16 * 16;
+            wheres[k]* = .{ .stack = nsaa };
+            nsaa += 16;
+            continue;
+        }
+        if ir.is_float(t) {
+            if t == .f80 {
+                return Fail{ .unsupported = "an f80 on AArch64"& };
+            }
+            if nsrn < 8 {
+                wheres[k]* = .{ .vec = nsrn };
+                nsrn += 1;
+                continue;
+            }
+            if t == .f128 {
+                nsaa = (nsaa + 15) / 16 * 16;
+                wheres[k]* = .{ .stack = nsaa };
+                nsaa += 16;
+                continue;
+            }
+            wheres[k]* = .{ .stack = nsaa };
+            nsaa += 8;
+            continue;
+        }
+        if ngrn < 8 {
+            wheres[k]* = .{ .int = ngrn };
+            ngrn += 1;
+            continue;
+        }
+        wheres[k]* = .{ .stack = nsaa };
+        nsaa += 8;
+    }
+    return .{ .wheres = wheres, .stack = (nsaa + 15) / 16 * 16, .copies = copies };
+};
+
+// The room at the bottom of the frame the procedure's calls take: the
+// most any takes on the stack, then the copies of aggregates passed by
+// address.
+Area := struct { size: u64, copies_at: u64 };
+
+call_area := proc(a: Allocator, f: *ir.Func) -> Result(Fail, Area) {
+    stack: u64 = 0;
+    copies: u64 = 0;
+    for b: in f*.blocks.elems {
+        for i: in b*.insts.elems {
+            c := i*.call? orelse continue;
+            lay := try lay_out(a, c*.args, f);
+            if lay.stack > stack {
+                stack = lay.stack;
+            }
+            if lay.copies > copies {
+                copies = lay.copies;
+            }
+        }
+    }
+    if stack + copies > 0x4000_0000 {
+        return Fail{ .unsupported = "a call with over 1 GB of arguments"& };
+    }
+    return .{ .size = stack + copies, .copies_at = stack };
+};
+
+// The procedure's parameters, from their registers and the caller's
+// stack into their places.
+Gen.params := proc(this: *mut Self) -> Result(Fail) {
+    f := this*.f;
+    en := this*.e;
+    if f*.ret_agg? => r: and returned_in_memory(r) {
+        try en.store(8, this.at(i64.from(this*.sret_at)), X8);
+    }
+    args := try this*.a.alloc(ir.Arg, f*.params.elems.len);
+    for p: in f*.params.elems, k: usize in 0.. {
+        args[k]* = .{ .val = p*.val, .agg = p*.agg };
+    }
+    lay := try lay_out(this*.a, args, f);
+    // registers first (the copies below use x12 to x15)
+    for p: in f*.params.elems, k: usize in 0.. {
+        switch lay.wheres[k]* {
+            .int => r: do { try this.put(p*.val, r) }
+            .int_pair => r: do { try this.put2(p*.val, r, r + 1) }
+            .vec => r: do { try this.fput(p*.val, r) }
+            .hfa => h: do {
+                try this.slot_addr(X14, p*.slot);
+                for n: u8 in 0..h.hfa.count {
+                    try en.fstore(h.hfa.size, .{ .base = X14, .disp = i64.from(n) * i64.from(h.hfa.size) }, h.first + n);
+                }
+            }
+            .agg_regs => r: do {
+                g := p*.agg?;
+                try this.slot_addr(X14, p*.slot);
+                try this.store_bytes(X14, 0, r, 8 if g*.size > 8 else g*.size);
+                if g*.size > 8 {
+                    try this.store_bytes(X14, 8, r + 1, g*.size - 8);
+                }
+            }
+            else { }
+        }
+    }
+    for p: in f*.params.elems, k: usize in 0.. {
+        switch lay.wheres[k]* {
+            .by_ref => br: do {
+                if br.reg != 0xFF {
+                    try en.mov(X15, br.reg);
+                } else {
+                    try en.load(8, X15, this.at(16 + i64.bitcast(br.stack)));
+                }
+                try this.slot_addr(X14, p*.slot);
+                try this.copy(p*.agg?*.size);
+            }
+            .stack => off: do {
+                from := this.at(16 + i64.bitcast(off));
+                if p*.agg? => g: {
+                    try en.add_imm(X15, from.base, from.disp);
+                    try this.slot_addr(X14, p*.slot);
+                    try this.copy(g*.size);
+                } else if this.wide(p*.val) {
+                    try en.load(8, X9, from);
+                    try en.load(8, X10, .{ .base = from.base, .disp = from.disp + 8 });
+                    try this.put2(p*.val, X9, X10);
+                } else {
+                    try en.load(8, X9, from);
+                    try this.put(p*.val, X9);
+                }
+            }
+            else { }
+        }
+    }
+    return .ok;
+};
+
+Gen.call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
+    en := this*.e;
+    lay := try lay_out(this*.a, c*.args, this*.f);
+    // the copies and the arguments on the stack (x9 to x15)
+    for arg: in c*.args, k: usize in 0.. {
+        switch lay.wheres[k]* {
+            .by_ref => br: do {
+                at := i64.bitcast(this*.copies_at + br.copy);
+                try this.get(X15, arg*.val);
+                try en.add_imm(X14, e.SP, at);
+                try this.copy(arg*.agg?*.size);
+                if br.reg == 0xFF {
+                    try en.add_imm(X9, e.SP, at);
+                    try en.store(8, .{ .disp = i64.bitcast(br.stack) }, X9);
+                }
+            }
+            .stack => off: do {
+                to := Mem{ .disp = i64.bitcast(off) };
+                if arg*.agg? => g: {
+                    try this.get(X15, arg*.val);
+                    try en.add_imm(X14, e.SP, to.disp);
+                    try this.copy(g*.size);
+                } else if this.wide(arg*.val) {
+                    try this.get2(X9, X10, arg*.val);
+                    try en.store(8, to, X9);
+                    try en.store(8, .{ .disp = to.disp + 8 }, X10);
+                } else if ir.is_float(this*.f.ty(arg*.val)) {
+                    try en.load(this.width(arg*.val), X9, this.val(arg*.val));
+                    try en.store(8, to, X9);
+                } else {
+                    try this.get(X9, arg*.val);
+                    try en.store(8, to, X9);
+                }
+            }
+            else { }
+        }
+    }
+    // then the registers
+    if c*.ret_agg? => r: and returned_in_memory(r) {
+        try this.get(X8, c*.ret_to);
+    }
+    for arg: in c*.args, k: usize in 0.. {
+        switch lay.wheres[k]* {
+            .int => r: do { try this.get(r, arg*.val) }
+            .int_pair => r: do { try this.get2(r, r + 1, arg*.val) }
+            .vec => r: do { try this.fget(r, arg*.val) }
+            .hfa => h: do {
+                try this.get(X17, arg*.val);
+                for n: u8 in 0..h.hfa.count {
+                    try en.fload(h.hfa.size, h.first + n, .{ .base = X17, .disp = i64.from(n) * i64.from(h.hfa.size) });
+                }
+            }
+            .agg_regs => r: do {
+                g := arg*.agg?;
+                try this.get(X17, arg*.val);
+                try this.load_bytes(r, X17, 0, 8 if g*.size > 8 else g*.size);
+                if g*.size > 8 {
+                    try this.load_bytes(r + 1, X17, 8, g*.size - 8);
+                }
+            }
+            .by_ref => br: do {
+                if br.reg != 0xFF {
+                    try en.add_imm(br.reg, e.SP, i64.bitcast(this*.copies_at + br.copy));
+                }
+            }
+            else { }
+        }
+    }
+    if c*.sym != NONE {
+        try en.bl_sym(c*.sym);
+    } else {
+        try this.get(X17, c*.callee);
+        try en.blr(X17);
+    }
+    // the result
+    if c*.ret_agg? => g: {
+        if returned_in_memory(g) {
+            return .ok;
+        }
+        try this.get(X17, c*.ret_to);
+        if hfa_of(g)? => h: {
+            for n: u8 in 0..h.count {
+                try en.fstore(h.size, .{ .base = X17, .disp = i64.from(n) * i64.from(h.size) }, n);
+            }
+            return .ok;
+        }
+        try this.store_bytes(X17, 0, 0, 8 if g*.size > 8 else g*.size);
+        if g*.size > 8 {
+            try this.store_bytes(X17, 8, 1, g*.size - 8);
+        }
+    } else if dst != NONE {
+        if ir.is_float(this*.f.ty(dst)) {
+            try this.fput(dst, 0);
+        } else if this.wide(dst) {
+            try this.put2(dst, 0, 1);
+        } else {
+            try this.put(dst, 0);
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ instructions
+
+// Whether value `v` (an i8 that is 1 when the condition holds) is only the
+// condition of the branch right after the instruction being written: then
+// that instruction leaves its flags (condition `cc`) for the branch, and
+// the value isn't made.
+Gen.fuses := proc(this: *Self, v: Val) -> bool {
+    if !this*.last or v == NONE or this*.reads[usize.from(v)]* != 1 {
+        return false;
+    }
+    if this*.ending.branch => br: {
+        return br.cond == v;
+    }
+    return false;
+};
+
+// Value `v` = 1 when condition `cc` holds (or `cc` left for the branch
+// after it).
+Gen.condition := proc(this: *mut Self, v: Val, cc: u8) -> Result(AllocError) {
+    if v == NONE {
+        return .ok;
+    }
+    if this.fuses(v) {
+        this*.cc = cc;
+        return .ok;
+    }
+    // (in x17: the instructions setting the flags may have their result
+    // in x9-x15 still, to put after this)
+    try this*.e.cset(X17, cc);
+    return this.put(v, X17);
+};
+
+int_cc := proc(op: ir.Op) -> u8 {
+    switch op {
+        .eq do { return e.EQ }
+        .ne do { return e.NE }
+        .slt do { return e.LT }
+        .sle do { return e.LE }
+        .sgt do { return e.GT }
+        .sge do { return e.GE }
+        .ult do { return e.LO }
+        .ule do { return e.LS }
+        .ugt do { return e.HI }
+        else { return e.HS }
+    }
+};
+
+// The condition of a float comparison after `fcmp a, b` (false when
+// either is NaN, but for `!=`).
+float_cc := proc(op: ir.Op) -> u8 {
+    switch op {
+        .feq do { return e.EQ }
+        .fne do { return e.NE }
+        .flt do { return e.MI }
+        .fle do { return e.LS }
+        .fgt do { return e.GT }
+        else { return e.GE }
+    }
+};
+
+// `rd = rn op b`, with an immediate when `b` is a small constant.
+Gen.alu_val := proc(this: *mut Self, op: e.Alu, rd: u8, rn: u8, b: Val, scratch: u8) -> Result(AllocError) {
+    if this.konst(b)? => n: and (op == .add or op == .sub) and n >= 0 and n < 4096 {
+        return this*.e.add_imm(rd, rn, -n if op == .sub else n);
+    }
+    rm := try this.reg_of(b, scratch);
+    return this*.e.alu(op, true, rd, rn, rm);
+};
+
+// The flags of `a - b` (64 bits), each extended to 64 bits (`signed`).
+Gen.compare := proc(this: *mut Self, a: Val, b: Val, signed: bool) -> Result(AllocError) {
+    rn := try this.reg_of(a, X9, signed);
+    if this.konst(b, signed)? => n: and n > -4096 and n < 4096 {
+        return this*.e.cmp_imm(true, rn, n);
+    }
+    rm := try this.reg_of(b, X10, signed);
+    return this*.e.cmp(true, rn, rm);
+};
+
+// The memory at value `a` (an address) plus `disp`: from sp for a slot,
+// from the register `a` is kept in, or else through `scratch`.
+Gen.mem_at := proc(this: *Self, a: Val, disp: i64, scratch: u8) -> Result(AllocError, Mem) {
+    switch this*.locs[usize.from(a)]* {
+        .slot => at: do {
+            if this*.f*.slots.elems[usize.from(at.slot)]*.alignment <= 16 {
+                return this.at(i64.from(this*.slot_at[usize.from(at.slot)]*) + at.offset + disp);
+            }
+        }
+        .reg => r: do { return .{ .base = r, .disp = disp } }
+        .disp => at: do {
+            if this*.locs[usize.from(at.val)]*.reg => r: {
+                return .{ .base = r, .disp = at.offset + disp };
+            }
+            try this.get(scratch, at.val);
+            return .{ .base = scratch, .disp = at.offset + disp };
+        }
+        else { }
+    }
+    try this.get(scratch, a);
+    return .{ .base = scratch, .disp = disp };
+};
+
+// `reg` = the address of memory `m`.
+Gen.address := proc(this: *Self, reg: u8, m: Mem) -> Result(AllocError) {
+    return this*.e.add_imm(reg, m.base, m.disp);
+};
+
+Gen.inst := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
+    en := this*.e;
+    f := this*.f;
+    if i*.op == .line {
+        try en*.as.line(u32.truncate(i*.imm));
+        return .ok;
+    }
+    if i*.dst != NONE and this.remade(i*.dst) {
+        return .ok;                             // (made where it is used)
+    }
+    if i*.op != .call and (this.wide(i*.dst) or this.wide(i*.a) and is_compare(i*.op) or i*.op == .store and this.wide(i*.b)) {
+        return this.inst128(i);
+    }
+    switch i*.op {
+        .iconst, .fconst do {
+            try en.mov_imm(X9, u64.bitcast(i*.imm));
+            try this.put(i*.dst, X9);
+        }
+        .mov, .bits do {
+            try this.get(X9, i*.a);
+            try this.put(i*.dst, X9);
+        }
+        .add, .sub, .band, .bor, .bxor do {
+            op: e.Alu = .add;
+            switch i*.op {
+                .sub do { op = .sub }
+                .band do { op = .@"and" }
+                .bor do { op = .orr }
+                .bxor do { op = .eor }
+                else { }
+            }
+            rn := try this.reg_of(i*.a, X9);
+            try this.alu_val(op, X9, rn, i*.b, X10);
+            try this.put(i*.dst, X9);
+        }
+        .mul do {
+            rn := try this.reg_of(i*.a, X9);
+            rm := try this.reg_of(i*.b, X10);
+            try en.mul(X9, rn, rm);
+            try this.put(i*.dst, X9);
+        }
+        .sdiv, .srem, .udiv, .urem do {
+            // extended to 64 bits: the quotient of narrower types is the
+            // same (the lowering keeps INT_MIN / -1 and division by 0 away)
+            signed := i*.op == .sdiv or i*.op == .srem;
+            rn := try this.reg_of(i*.a, X9, signed);
+            rm := try this.reg_of(i*.b, X10, signed);
+            try en.div(signed, X11, rn, rm);
+            if i*.op == .srem or i*.op == .urem {
+                try en.madd(true, X11, X11, rm, rn);         // a - (a / b) * b
+            }
+            try this.put(i*.dst, X11);
+        }
+        .shl, .shr, .sar do {
+            rn := try this.reg_of(i*.a, X9, i*.op == .sar);
+            op: e.Shift = .lsl;
+            if i*.op == .shr {
+                op = .lsr;
+            } else if i*.op == .sar {
+                op = .asr;
+            }
+            if this.konst(i*.b)? => n: and n >= 0 and n < 64 {
+                try en.shift_imm(op, X9, rn, u8.truncate(u64.bitcast(n)));
+            } else {
+                rm := try this.reg_of(i*.b, X10);
+                try en.shift(op, X9, rn, rm);
+            }
+            try this.put(i*.dst, X9);
+        }
+        .neg, .bnot do {
+            rn := try this.reg_of(i*.a, X9);
+            if i*.op == .neg {
+                try en.neg(X9, rn);
+            } else {
+                try en.mvn(X9, rn);
+            }
+            try this.put(i*.dst, X9);
+        }
+        .add_ovf_s, .add_ovf_u, .sub_ovf_s, .sub_ovf_u do {
+            w := this.width(i*.a);
+            signed := i*.op == .add_ovf_s or i*.op == .sub_ovf_s;
+            is_add := i*.op == .add_ovf_s or i*.op == .add_ovf_u;
+            if w >= 4 {
+                rn := try this.reg_of(i*.a, X9);
+                rm := try this.reg_of(i*.b, X10);
+                try en.alu(.adds if is_add else .subs, w == 8, X9, rn, rm);
+                cc := e.VS;
+                if !signed {
+                    cc = e.HS if is_add else e.LO;
+                }
+                try this.condition(i*.dst2, cc);
+            } else {
+                // in 64 bits, from the operands extended: it overflowed when
+                // the result isn't its low bytes extended
+                rn := try this.reg_of(i*.a, X9, signed);
+                rm := try this.reg_of(i*.b, X10, signed);
+                try en.alu(.add if is_add else .sub, true, X9, rn, rm);
+                try en.extend(signed, w, X12, X9);
+                try en.cmp(true, X12, X9);
+                try this.condition(i*.dst2, e.NE);
+            }
+            try this.put(i*.dst, X9);
+        }
+        .mul_ovf_s, .mul_ovf_u do {
+            w := this.width(i*.a);
+            signed := i*.op == .mul_ovf_s;
+            rn := try this.reg_of(i*.a, X9, signed);
+            rm := try this.reg_of(i*.b, X10, signed);
+            try en.mul(X11, rn, rm);
+            if w == 8 {
+                // the high half isn't the low half's sign (0, unsigned)
+                try en.mulh(signed, X12, rn, rm);
+                if signed {
+                    try en.alu(.subs, true, e.ZR, X12, X11, .asr, 63);
+                } else {
+                    try en.cmp_imm(true, X12, 0);
+                }
+            } else {
+                // (the full product fits in 64 bits)
+                try en.extend(signed, w, X12, X11);
+                try en.cmp(true, X12, X11);
+            }
+            try this.condition(i*.dst2, e.NE);
+            try this.put(i*.dst, X11);
+        }
+        .fadd, .fsub, .fmul, .fdiv do {
+            double := f.ty(i*.dst) == .f64;
+            try this.fget(0, i*.a);
+            try this.fget(1, i*.b);
+            op: e.Fop = .add;
+            switch i*.op {
+                .fsub do { op = .sub }
+                .fmul do { op = .mul }
+                .fdiv do { op = .div }
+                else { }
+            }
+            try en.farith(op, double, 0, 0, 1);
+            try this.fput(i*.dst, 0);
+        }
+        .fsqrt do {
+            try this.fget(0, i*.a);
+            try en.fsqrt(f.ty(i*.dst) == .f64, 0, 0);
+            try this.fput(i*.dst, 0);
+        }
+        .fneg do {
+            // the sign bit flipped
+            try this.get(X9, i*.a);
+            bit: u64 = 0x8000_0000_0000_0000;
+            if f.ty(i*.dst) == .f32 {
+                bit = 0x8000_0000;
+            } else if f.ty(i*.dst) == .f16 {
+                bit = 0x8000;
+            }
+            try en.mov_imm(X10, bit);
+            try en.alu(.eor, true, X9, X9, X10);
+            try this.put(i*.dst, X9);
+        }
+        .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge do {
+            signed := i*.op == .slt or i*.op == .sle or i*.op == .sgt or i*.op == .sge;
+            try this.compare(i*.a, i*.b, signed);
+            try this.condition(i*.dst, int_cc(i*.op));
+        }
+        .feq, .fne, .flt, .fle, .fgt, .fge do {
+            try this.fget(0, i*.a);
+            try this.fget(1, i*.b);
+            try en.fcmp(f.ty(i*.a) == .f64, 0, 1);
+            try this.condition(i*.dst, float_cc(i*.op));
+        }
+        .sext do {
+            try this.get(X9, i*.a, true);
+            try this.put(i*.dst, X9);
+        }
+        .zext, .trunc do {
+            try this.get(X9, i*.a);
+            try this.put(i*.dst, X9);
+        }
+        .fext, .ftrunc do {
+            try this.fget(0, i*.a);
+            try en.fcvt(i*.op == .fext, 0, 0);
+            try this.fput(i*.dst, 0);
+        }
+        .s2f, .u2f do {
+            signed := i*.op == .s2f;
+            try this.get(X9, i*.a, signed);
+            try en.int_to_float(signed, f.ty(i*.dst) == .f64, 0, X9);
+            try this.fput(i*.dst, 0);
+        }
+        .f2s, .f2u do {
+            try this.fget(0, i*.a);
+            try en.float_to_int(i*.op == .f2s, f.ty(i*.a) == .f64, X9, 0);
+            try this.put(i*.dst, X9);
+        }
+        .load do {
+            at := try this.mem_at(i*.a, i*.imm, X17);
+            w := this.width(i*.dst);
+            if i*.flags & ir.ATOMIC != 0 and i*.imm2 != ir.ORDER_RELAXED {
+                try this.address(X17, at);
+                try en.ldar(w, X9, X17);
+                try this.put(i*.dst, X9);
+            } else if this*.locs[usize.from(i*.dst)]*.reg => r: {
+                try en.load(w, r, at);          // (zero-extended, as kept)
+            } else {
+                try en.load(w, X9, at);
+                try this.put(i*.dst, X9);
+            }
+        }
+        .store do {
+            at := try this.mem_at(i*.a, i*.imm, X17);
+            w := this.width(i*.b);
+            if i*.flags & ir.ATOMIC != 0 and i*.imm2 != ir.ORDER_RELAXED {
+                try this.address(X17, at);
+                rt := try this.reg_of(i*.b, X10);
+                try en.stlr(w, rt, X17);
+            } else if this.konst(i*.b)? => n: and n == 0 {
+                try en.store(w, at, e.ZR);
+            } else {
+                rt := try this.reg_of(i*.b, X10);
+                try en.store(w, at, rt);
+            }
+        }
+        .slot do {
+            try this.slot_addr(X9, u32.truncate(i*.imm));
+            try this.put(i*.dst, X9);
+        }
+        .sym do {
+            k := u32.truncate(i*.imm);
+            if this*.m*.syms.elems[usize.from(k)]*.kind == .tls {
+                return Fail{ .unsupported = "a thread's global on AArch64"& };    // (lower.nox doesn't ask)
+            }
+            try this.sym_ptr(X9, k, i*.imm2);
+            try this.put(i*.dst, X9);
+        }
+        .copy do {
+            try this.get(X14, i*.a);
+            try this.get(X15, i*.b);
+            try this.copy(u64.bitcast(i*.imm));
+        }
+        .fill do {
+            try this.get(X14, i*.a);
+            try this.fill(u64.bitcast(i*.imm), u8.truncate(u64.bitcast(i*.imm2) & 0xFF));
+        }
+        .move do {
+            // byte by byte up, or down from the last byte when the
+            // destination starts inside the source (x14 - x15 below x13)
+            try this.get(X14, i*.a);
+            try this.get(X15, i*.b);
+            try this.get(X13, i*.c);
+            up := try en.label();
+            down := try en.label();
+            done := try en.label();
+            try en.cbz(false, X13, done);
+            try en.alu(.sub, true, X12, X14, X15);
+            try en.cmp(true, X12, X13);
+            try en.bcond(e.HS, up);
+            try en.alu(.add, true, X15, X15, X13);
+            try en.alu(.add, true, X14, X14, X13);
+            en.place(down);
+            try en.access_step(.load, 1, X12, X15, -1, true);
+            try en.access_step(.store, 1, X12, X14, -1, true);
+            try en.word(0xF100_0400 | (u32.from(X13) << 5) | u32.from(X13));     // subs x13, x13, #1
+            try en.bcond(e.NE, down);
+            try en.b(done);
+            en.place(up);
+            try en.access_step(.load, 1, X12, X15, 1, false);
+            try en.access_step(.store, 1, X12, X14, 1, false);
+            try en.word(0xF100_0400 | (u32.from(X13) << 5) | u32.from(X13));
+            try en.bcond(e.NE, up);
+            en.place(done);
+        }
+        .call do {
+            try this.call(i*.call?, i*.dst);
+        }
+        .trap do {
+            try en.trap();
+        }
+        // read-modify-write as an exclusive load and store, again until
+        // the store happens (acquire and release: as strong as any order)
+        .xchg do {
+            w := this.width(i*.b);
+            try this.get(X14, i*.a);
+            rt := try this.reg_of(i*.b, X10);
+            again := try en.label();
+            en.place(again);
+            try en.ldaxr(w, X9, X14);
+            try en.stlxr(w, X11, rt, X14);
+            try en.cbz(true, X11, again);
+            try this.put(i*.dst, X9);
+        }
+        .fetch_add do {
+            w := this.width(i*.b);
+            try this.get(X14, i*.a);
+            rm := try this.reg_of(i*.b, X10);
+            again := try en.label();
+            en.place(again);
+            try en.ldaxr(w, X9, X14);
+            try en.alu(.add, true, X12, X9, rm);
+            try en.stlxr(w, X11, X12, X14);
+            try en.cbz(true, X11, again);
+            try this.put(i*.dst, X9);
+        }
+        .cmpxchg do {
+            w := this.width(i*.c);
+            try this.get(X14, i*.a);
+            try this.get(X10, i*.b);
+            rt := try this.reg_of(i*.c, X12);
+            again := try en.label();
+            failed := try en.label();
+            done := try en.label();
+            en.place(again);
+            try en.ldaxr(w, X9, X14);
+            try en.cmp(true, X9, X10);
+            try en.bcond(e.NE, failed);
+            try en.stlxr(w, X11, rt, X14);
+            try en.cbz(true, X11, again);
+            try en.mov_imm(X13, 1);
+            try en.b(done);
+            en.place(failed);
+            try en.clrex();
+            try en.mov_imm(X13, 0);
+            en.place(done);
+            try this.put(i*.dst, X9);
+            try this.put(i*.dst2, X13);
+        }
+        .fence do {
+            if i*.imm2 != ir.ORDER_RELAXED {
+                try en.dmb();
+            }
+        }
+        .pause do {
+            try en.yield();
+        }
+        .assembly do {
+            return Fail{ .unsupported = "inline assembly on AArch64"& };
+        }
+        .frame do {
+            try this.put(i*.dst, e.FP);        // (every procedure keeps one: the prologue)
+        }
+        .line do { }                            // (above)
+    }
+    return .ok;
+};
+
+is_compare := proc(op: ir.Op) -> bool {
+    switch op {
+        .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge do { return true }
+        else { return false }
+    }
+};
+
+// An instruction on 16-byte values (i128, and f128 moved): each in two
+// registers, a in x9:x10 and b in x11:x12.
+Gen.inst128 := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
+    en := this*.e;
+    switch i*.op {
+        .iconst, .fconst do {
+            try en.mov_imm(X9, u64.bitcast(i*.imm));
+            try en.mov_imm(X10, u64.bitcast(i*.imm2));
+        }
+        .mov, .bits do {
+            try this.get2(X9, X10, i*.a);
+        }
+        .load do {
+            at := try this.mem_at(i*.a, i*.imm, X17);
+            try en.load(8, X9, at);
+            try en.load(8, X10, .{ .base = at.base, .disp = at.disp + 8 });
+        }
+        .store do {
+            at := try this.mem_at(i*.a, i*.imm, X17);
+            try this.get2(X9, X10, i*.b);
+            try en.store(8, at, X9);
+            try en.store(8, .{ .base = at.base, .disp = at.disp + 8 }, X10);
+            return .ok;
+        }
+        .add, .sub, .band, .bor, .bxor, .add_ovf_s, .add_ovf_u, .sub_ovf_s, .sub_ovf_u do {
+            try this.get2(X9, X10, i*.a);
+            try this.get2(X11, X12, i*.b);
+            low: e.Alu = .adds;
+            high: e.Alu = .adcs;
+            switch i*.op {
+                .sub, .sub_ovf_s, .sub_ovf_u do {
+                    low = .subs;
+                    high = .sbcs;
+                }
+                .band do {
+                    low = .@"and";
+                    high = .@"and";
+                }
+                .bor do {
+                    low = .orr;
+                    high = .orr;
+                }
+                .bxor do {
+                    low = .eor;
+                    high = .eor;
+                }
+                else { }
+            }
+            try en.alu(low, true, X9, X9, X11);
+            try en.alu(high, true, X10, X10, X12);
+            if i*.dst2 != NONE {
+                is_add := i*.op == .add_ovf_s or i*.op == .add_ovf_u;
+                cc := e.VS;
+                if i*.op == .add_ovf_u or i*.op == .sub_ovf_u {
+                    cc = e.HS if is_add else e.LO;
+                }
+                try en.cset(X13, cc);
+                try this.put(i*.dst2, X13);
+            }
+        }
+        .mul do {
+            // the low 128 bits: lo*lo in full, plus the two cross products' low halves in the high half
+            try this.get2(X9, X10, i*.a);
+            try this.get2(X11, X12, i*.b);
+            try en.mulh(false, X13, X9, X11);
+            try en.madd(false, X13, X9, X12, X13);
+            try en.madd(false, X13, X10, X11, X13);
+            try en.mul(X9, X9, X11);
+            try en.mov(X10, X13);
+        }
+        .shl, .shr, .sar do {
+            // the amount is below 128: by 64 or more, one half moves to
+            // the other; below, the bits crossing over are shifted by
+            // 63 - n after a shift by 1 (a shift by 64 - n would be one
+            // by 0 when n is)
+            try this.get2(X9, X10, i*.a);
+            try this.get(X11, i*.b);
+            big := try en.label();
+            done := try en.label();
+            try en.shift_imm(.lsr, X13, X11, 6);
+            try en.cbz(true, X13, big);
+            try en.mvn(X13, X11);                       // (63 - n, in the low 6 bits)
+            if i*.op == .shl {
+                try en.shift_imm(.lsr, X12, X9, 1);
+                try en.shift(.lsr, X12, X12, X13);
+                try en.shift(.lsl, X10, X10, X11);
+                try en.alu(.orr, true, X10, X10, X12);
+                try en.shift(.lsl, X9, X9, X11);
+            } else {
+                try en.shift_imm(.lsl, X12, X10, 1);
+                try en.shift(.lsl, X12, X12, X13);
+                try en.shift(.lsr, X9, X9, X11);
+                try en.alu(.orr, true, X9, X9, X12);
+                try en.shift(.lsr if i*.op == .shr else .asr, X10, X10, X11);
+            }
+            try en.b(done);
+            en.place(big);
+            if i*.op == .shl {
+                try en.shift(.lsl, X10, X9, X11);
+                try en.mov_imm(X9, 0);
+            } else if i*.op == .shr {
+                try en.shift(.lsr, X9, X10, X11);
+                try en.mov_imm(X10, 0);
+            } else {
+                try en.shift(.asr, X9, X10, X11);
+                try en.shift_imm(.asr, X10, X10, 63);
+            }
+            en.place(done);
+        }
+        .neg do {
+            try this.get2(X9, X10, i*.a);
+            try en.alu(.subs, true, X9, e.ZR, X9);
+            try en.alu(.sbc, true, X10, e.ZR, X10);
+        }
+        .bnot do {
+            try this.get2(X9, X10, i*.a);
+            try en.mvn(X9, X9);
+            try en.mvn(X10, X10);
+        }
+        .sext do {
+            try this.get(X9, i*.a, true);
+            try en.shift_imm(.asr, X10, X9, 63);
+        }
+        .zext do {
+            try this.get(X9, i*.a);
+            try en.mov_imm(X10, 0);
+        }
+        .eq, .ne do {
+            try this.get2(X9, X10, i*.a);
+            try this.get2(X11, X12, i*.b);
+            try en.alu(.eor, true, X9, X9, X11);
+            try en.alu(.eor, true, X10, X10, X12);
+            try en.alu(.orr, true, X9, X9, X10);
+            try en.cmp_imm(true, X9, 0);
+            try this.condition(i*.dst, e.EQ if i*.op == .eq else e.NE);
+            return .ok;
+        }
+        .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge do {
+            // the flags of a - b (b - a for > and <=) over both halves
+            swapped := i*.op == .sgt or i*.op == .sle or i*.op == .ugt or i*.op == .ule;
+            try this.get2(X9, X10, i*.b if swapped else i*.a);
+            try this.get2(X11, X12, i*.a if swapped else i*.b);
+            try en.alu(.subs, true, e.ZR, X9, X11);
+            try en.alu(.sbcs, true, e.ZR, X10, X12);
+            cc := e.LT;
+            switch i*.op {
+                .sle, .sge do { cc = e.GE }
+                .ult, .ugt do { cc = e.LO }
+                .ule, .uge do { cc = e.HS }
+                else { }
+            }
+            try this.condition(i*.dst, cc);
+            return .ok;
+        }
+        else { return Fail{ .unsupported = try f"`{i*.op}` of 128-bit values".allocate(this*.a) } }
+    }
+    try this.put2(i*.dst, X9, X10);
+    return .ok;
+};
+
+// Whether `insts` make no code: none, or only lines.
+only_lines := proc(insts: *[]ir.Inst) -> bool {
+    for i: in insts {
+        if i*.op != .line {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Where a jump to block `b` ends up: past the blocks that only jump on
+// (the lowering leaves many, where branches meet).
+Gen.through := proc(this: *Self, b: u32) -> u32 {
+    at := b;
+    for step: usize in 0..8 {
+        blk := this*.f*.blocks.elems[usize.from(at)];
+        if !only_lines(blk*.insts.elems) {
+            break;
+        }
+        to := blk*.term.jump orelse break;
+        if to == at {
+            break;
+        }
+        at = to;
+    }
+    return at;
+};
+
+Gen.term := proc(this: *mut Self, t: ir.Term, k: usize) -> Result(Fail) {
+    en := this*.e;
+    switch t {
+        .none do { return Fail{ .unsupported = "a block without an end"& } }
+        .jump => to0: do {
+            to := this.through(to0);
+            if usize.from(to) != k + 1 {
+                try en.b(this*.labels[usize.from(to)]*);
+            }
+        }
+        .branch => br: do {
+            yes := this.through(br.yes);
+            no_b := this.through(br.no);
+            cc := this*.cc;
+            if cc == NO_CC {
+                r := try this.reg_of(br.cond, X9);
+                if usize.from(yes) == k + 1 {
+                    try en.cbz(false, r, this*.labels[usize.from(no_b)]*);
+                } else {
+                    try en.cbz(true, r, this*.labels[usize.from(yes)]*);
+                    if usize.from(no_b) != k + 1 {
+                        try en.b(this*.labels[usize.from(no_b)]*);
+                    }
+                }
+                return .ok;
+            }
+            if usize.from(yes) == k + 1 {
+                try en.bcond(cc ^ 1, this*.labels[usize.from(no_b)]*);
+            } else {
+                try en.bcond(cc, this*.labels[usize.from(yes)]*);
+                if usize.from(no_b) != k + 1 {
+                    try en.b(this*.labels[usize.from(no_b)]*);
+                }
+            }
+        }
+        .table => tb: do {
+            n := tb.to.len - 1;
+            try this.get(X9, tb.index);
+            try en.cmp_imm(true, X9, i64.from(n));
+            try en.bcond(e.HS, this*.labels[usize.from(this.through(tb.to[n]*))]*);
+            labels := try this*.a.alloc(u32, n);
+            for l: in labels, to: in tb.to[0..n] {
+                l* = this*.labels[usize.from(this.through(to*))]*;
+            }
+            try en.jump_table(X9, labels);
+        }
+        .ret => v: do {
+            if this*.f*.ret_agg? => g: {
+                try this.get(X15, v);
+                if returned_in_memory(g) {
+                    try en.load(8, X14, this.at(i64.from(this*.sret_at)));
+                    try this.copy(g*.size);
+                } else if hfa_of(g)? => h: {
+                    for n: u8 in 0..h.count {
+                        try en.fload(h.size, n, .{ .base = X15, .disp = i64.from(n) * i64.from(h.size) });
+                    }
+                } else {
+                    try this.load_bytes(0, X15, 0, 8 if g*.size > 8 else g*.size);
+                    if g*.size > 8 {
+                        try this.load_bytes(1, X15, 8, g*.size - 8);
+                    }
+                }
+            } else if v != NONE {
+                if ir.is_float(this*.f.ty(v)) {
+                    try this.fget(0, v);
+                } else if this.wide(v) {
+                    try this.get2(0, 1, v);
+                } else {
+                    try this.get(0, v);
+                }
+            }
+            for r: in this*.saved, n: usize in 0.. {
+                try en.load(8, r*, this.at(i64.from(this*.save_at) + 8 * i64.from(n)));
+            }
+            try en.mov(e.SP, e.FP);
+            try en.pop_frame();
+            try en.ret();
+        }
+        .unreachable do { try en.trap() }
+    }
+    return .ok;
+};

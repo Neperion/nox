@@ -461,14 +461,15 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   linked by nox too, into one static executable, so no C compiler is
   needed at all (hello world: 56 KB; `NOX_LINK=cc` links it with the C
   compiler instead: 93 KB); one that uses C is linked by the C
-  compiler with what stays C (the runtime, `prelude.c`). It builds `-O debug` programs for x86-64 Linux and x86-64 Windows by
-  default (`build`, `run`, `test` and `stack`; not with `--sanitize`,
-  whose checks are compiled into the C), and `--backend c` builds them
-  through C instead. The other modes and targets go through C: its code
-  is about as fast as gcc's `-O0`, so the optimized modes keep C for
-  now; `--backend native` asks for it in any mode on those two. On
-  Windows MinGW's gcc still links the program (a debug build of the
-  compiler for Windows takes 8.5 s this way, 32 s through C). The machine code is made on
+  compiler with what stays C (the runtime, `prelude.c`). It builds `-O debug` programs for x86-64 Linux, x86-64 Windows and
+  AArch64 Linux by default (`build`, `run`, `test` and `stack`; not with
+  `--sanitize`, whose checks are compiled into the C), and `--backend c`
+  builds them through C instead. The other modes and targets go through
+  C: its code is about as fast as gcc's `-O0`, so the optimized modes
+  keep C for now; `--backend native` asks for it in any mode on those
+  three. On Windows and AArch64 the C compiler still links the program
+  (a debug build of the compiler for Windows takes 8.5 s this way, 32 s
+  through C; for AArch64 2.7 s, 12.6 s through C). The machine code is made on
   every core once the procedures are lowered. A debug build of the
   compiler (80,000 lines) takes 2.7 s this way on four cores, and 14 s
   through C.
