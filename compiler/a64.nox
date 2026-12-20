@@ -9,12 +9,14 @@
 // are made where they are used. x16 is the assembler's (a64_asm.nox).
 //
 // The frame, below the frame record (the caller's x29 and the return
-// address, which x29 points at): the procedure's slots, then a place for
-// each value kept in the frame, then the callee-saved registers it uses,
-// then (a result returned in memory) the caller's pointer for it; at the
-// bottom the room its calls take: the arguments passed on the stack, and
-// the copies of those passed by address. sp doesn't move after the
-// prologue, so the frame is reached from sp, with positive offsets.
+// address, which x29 points at): the callee-saved registers it uses, in
+// pairs (x19 at x29 - 8, x20 at x29 - 16, then the next pair used: where
+// Apple's compact unwinding tables say they are), the procedure's slots,
+// then a place for each value kept in the frame, then (a result returned
+// in memory) the caller's pointer for it; at the bottom the room its
+// calls take: the arguments passed on the stack, and the copies of those
+// passed by address. sp doesn't move after the prologue, so the frame is
+// reached from sp, with positive offsets.
 std := import("std.nox");
 using std.prelude;
 ir := import("ir.nox");
@@ -57,8 +59,7 @@ Gen := struct {
     e: *mut Enc,
     val_at: *mut []i32,      // a value's place: [x29 + val_at[v]] (kept in the frame)
     locs: *mut []ra.Loc,     // where each value is kept
-    saved: *[]u8,            // the callee-saved registers used, saved at [x29 + save_at]
-    save_at: i32 = 0,
+    saved: *[]u8,            // the callee-saved registers kept, saved[k] at [x29 - 8 * (k + 1)]
     reads: *[]u32,           // how many times each value is read
     ending: ir.Term = .none, // the end of the block being written
     last: bool = false,      // the instruction being written is its last
@@ -192,6 +193,12 @@ Gen.near := proc(this: *Self, k: u32) -> bool {
 // `reg` = the address of symbol `k` plus `offset` (not a thread-local one).
 Gen.sym_ptr := proc(this: *Self, reg: u8, k: u32, offset: i64) -> Result(AllocError) {
     if this.near(k) {
+        if this*.m*.macos and (offset >= 0x80_0000 or offset < -0x80_0000) {
+            // (Mach-O keeps the addend of an instruction's relocation in
+            // 24 bits)
+            try this*.e.sym_addr(reg, k, 0);
+            return this*.e.add_imm(reg, reg, offset);
+        }
         return this*.e.sym_addr(reg, k, offset);
     }
     try this*.e.got_addr(reg, k);
@@ -367,13 +374,13 @@ write := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, en: *mut Enc) -> Res
         .e = en,
         .val_at = try alloc_i32(a, f*.vals.elems.len),
         .locs = kept.locs,
-        .saved = kept.used,
+        .saved = try saved_pairs(a, kept.used),
         .reads = kept.reads,
         .slot_at = try alloc_i32(a, f*.slots.elems.len),
         .labels = try alloc_u32(a, f*.blocks.elems.len),
     };
     // the frame
-    at: i64 = 0;
+    at := -8 * i64.from(g.saved.len);
     for s: in f*.slots.elems, k: usize in 0.. {
         alignment := i64.from(s*.alignment) if s*.alignment > 0 else 1;
         size := i64.bitcast(s*.size);
@@ -395,13 +402,11 @@ write := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, en: *mut Enc) -> Res
         at -= 16 if ir.ty_size(t*, 8) == 16 else 8;
         g.val_at[k]* = i32.truncate(at);
     }
-    at -= 8 * i64.from(g.saved.len);
-    g.save_at = i32.truncate(at);
-    if f*.ret_agg? => r: and returned_in_memory(r) {
+    if f*.ret_agg? => r: and returned_in_memory(r, m*.macos) {
         at -= 8;
         g.sret_at = i32.truncate(at);
     }
-    area := try call_area(a, f);
+    area := try call_area(a, f, m*.macos);
     g.copies_at = area.copies_at;
     frame := (-at + 15) / 16 * 16 + i64.bitcast(area.size);
     if frame > 0x7FFF_0000 {
@@ -418,7 +423,7 @@ write := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, en: *mut Enc) -> Res
     try en.mov(e.FP, e.SP);
     try en.add_imm(e.SP, e.SP, -frame);
     for r: in g.saved, k: usize in 0.. {
-        try en.store(8, g&.at(i64.from(g.save_at) + 8 * i64.from(k)), r*);
+        try en.store(8, g&.at(-8 * i64.from(k + 1)), r*);
     }
     try g mut&.params();
     for b: in f*.blocks.elems, k: usize in 0.. {
@@ -439,7 +444,43 @@ write := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, en: *mut Enc) -> Res
     if !en.finish() {
         return Fail{ .unsupported = TOO_FAR };
     }
-    return Compiled{ .stack = u64.bitcast(16 + frame), .slot_at = g.slot_at };
+    unwind: *[]u8 = []&;
+    if m*.macos {
+        // Apple's compact unwinding encoding: a frame on x29 (the frame
+        // record at its top), the pairs saved right below it
+        bytes := try a.alloc(u8, 4);
+        code := UNWIND_ARM64_MODE_FRAME | pairs_of(g.saved);
+        code.write(bytes, .little);
+        unwind = bytes;
+    }
+    return Compiled{ .stack = u64.bitcast(16 + frame), .slot_at = g.slot_at, .unwind = unwind };
+};
+
+UNWIND_ARM64_MODE_FRAME: u32 = 0x0400_0000;
+
+// The registers to save for the callee-saved ones `used`: each pair
+// (x19 and x20, x21 and x22...) one of them is in, whole and in order.
+saved_pairs := proc(a: Allocator, used: *[]u8) -> Result(AllocError, *[]u8) {
+    mask := pairs_of(used);
+    out: List(u8) = .{ };
+    for p: u8 in 0..5 {
+        if mask & (u32.from(1) << p) != 0 {
+            try out mut&.append(a, 19 + 2 * p);
+            try out mut&.append(a, 20 + 2 * p);
+        }
+    }
+    return out.elems;
+};
+
+// The pairs of callee-saved registers `used` touches: bit 0 for x19 and
+// x20, bit 1 for x21 and x22... (Apple's compact unwinding encoding's
+// bits).
+pairs_of := proc(used: *[]u8) -> u32 {
+    mask: u32 = 0;
+    for r: in used {
+        mask |= u32.from(1) << ((r* - 19) / 2);
+    }
+    return mask;
 };
 
 alloc_i32 := proc(a: Allocator, n: usize) -> Result(AllocError, *mut []i32) {
@@ -463,14 +504,16 @@ alloc_u32 := proc(a: Allocator, n: usize) -> Result(AllocError, *mut []u32) {
 // How an aggregate is passed: a homogeneous float aggregate (1 to 4 floats
 // of one type, each in a vector register), in one or two integer
 // registers (16 bytes or less), or (bigger) by the address of a copy.
+// (`apple`: on Apple's AArch64, whose C has no 128-bit float, an f128 is
+// a 16-byte struct of two integers, passed as one.)
 Hfa := struct { ty: ir.Ty, count: u8, size: u8 };
 
-hfa_of := proc(g: *ir.Agg) -> ?Hfa {
+hfa_of := proc(g: *ir.Agg, apple: bool) -> ?Hfa {
     if g*.parts.len == 0 or g*.parts.len > 4 {
         return null;
     }
     t := g*.parts[0]*.ty;
-    if !ir.is_float(t) or t == .f80 {
+    if !in_vector(t, apple) {
         return null;
     }
     size := u64.from(ir.ty_size(t, 8));
@@ -485,8 +528,15 @@ hfa_of := proc(g: *ir.Agg) -> ?Hfa {
     return Hfa{ .ty = t, .count = u8.truncate(g*.parts.len), .size = u8.truncate(size) };
 };
 
-returned_in_memory := proc(g: *ir.Agg) -> bool {
-    return hfa_of(g) == null and g*.size > 16;
+returned_in_memory := proc(g: *ir.Agg, apple: bool) -> bool {
+    return hfa_of(g, apple) == null and g*.size > 16;
+};
+
+// Whether a value of type `t` is passed in a vector register: a float,
+// but an f128 on Apple's AArch64 (two integer registers: the C compiler's
+// is a struct there), and never an f80 (x86's).
+in_vector := proc(t: ir.Ty, apple: bool) -> bool {
+    return ir.is_float(t) and t != .f80 and !(apple and t == .f128);
 };
 
 // Where each argument of a call (or parameter of the procedure) goes.
@@ -497,40 +547,61 @@ Where := union {
     hfa: HfaIn,              // these vector registers (a float aggregate)
     agg_regs: u8,            // the aggregate's bytes in this register and (over 8 bytes) the next
     by_ref: ByRef,           // the address of a copy, in this register or on the stack
-    stack: u64,              // this offset of the argument area
+    stack: Slot,             // a place of the argument area
     none:,                   // nothing (an empty aggregate)
 };
 
 HfaIn := struct { first: u8, hfa: Hfa };
 ByRef := struct { reg: u8 = 0xFF, stack: u64 = 0, copy: u64 };
 
+// An argument's place in the area of the arguments passed on the stack:
+// its offset, and the bytes a scalar takes there (8 on Linux, its own
+// size on Apple's AArch64).
+Slot := struct { at: u64, size: u8 = 8 };
+
 // The places of a call's arguments, the size of the stack area they take
 // and the room the copies take after it.
 Layout := struct { wheres: *mut []Where, stack: u64, copies: u64 };
 
-lay_out := proc(a: Allocator, args: *[]ir.Arg, f: *ir.Func) -> Result(Fail, Layout) {
+// Where AAPCS64 puts each of `args` (Linux), or (`apple`) Apple's
+// variant of it: there an i128 or an aggregate aligned to 16 takes the
+// next two integer registers (not an even pair), a scalar on the stack
+// takes its own size (the 32-bit argument of an i8 or i16 its 1 or 2
+// bytes: Arg.bytes), an aggregate of floats its own size, and each `...`
+// argument of a C variadic procedure (from `fixed` on) goes on the stack
+// in 8 bytes (16, aligned: an i128).
+lay_out := proc(a: Allocator, args: *[]ir.Arg, f: *ir.Func, apple: bool, fixed: u32) -> Result(Fail, Layout) {
     wheres := try a.alloc(Where, args.len);
     ngrn: u8 = 0;
     nsrn: u8 = 0;
     nsaa: u64 = 0;
     copies: u64 = 0;
     for arg: in args, k: usize in 0.. {
+        variadic := apple and fixed != NONE and k >= usize.from(fixed);
         if arg*.agg? => g: {
-            if hfa_of(g)? => h: {
+            if g*.size == 0 {
+                wheres[k]* = .none;
+                continue;
+            }
+            if !variadic and hfa_of(g, apple)? => h: {
                 if nsrn + h.count <= 8 {
                     wheres[k]* = .{ .hfa = .{ .first = nsrn, .hfa = h } };
                     nsrn += h.count;
                     continue;
                 }
                 nsrn = 8;
+                if apple {
+                    // its own size and alignment
+                    alignment := u64.from(g*.alignment) if g*.alignment > 0 else 1;
+                    nsaa = (nsaa + alignment - 1) / alignment * alignment;
+                    wheres[k]* = .{ .stack = .{ .at = nsaa } };
+                    nsaa += g*.size;
+                    continue;
+                }
                 alignment: u64 = 16 if g*.alignment >= 16 else 8;
                 nsaa = (nsaa + alignment - 1) / alignment * alignment;
-                wheres[k]* = .{ .stack = nsaa };
+                wheres[k]* = .{ .stack = .{ .at = nsaa } };
                 nsaa += (g*.size + 7) / 8 * 8;
-                continue;
-            }
-            if g*.size == 0 {
-                wheres[k]* = .none;
                 continue;
             }
             if g*.size > 16 {
@@ -539,71 +610,78 @@ lay_out := proc(a: Allocator, args: *[]ir.Arg, f: *ir.Func) -> Result(Fail, Layo
                 }
                 copy := copies;
                 copies += (g*.size + 15) / 16 * 16;
-                if ngrn < 8 {
+                if ngrn < 8 and !variadic {
                     wheres[k]* = .{ .by_ref = .{ .reg = ngrn, .copy = copy } };
                     ngrn += 1;
                 } else {
+                    nsaa = (nsaa + 7) / 8 * 8;
                     wheres[k]* = .{ .by_ref = .{ .stack = nsaa, .copy = copy } };
                     nsaa += 8;
                 }
                 continue;
             }
             n := u8.truncate((g*.size + 7) / 8);
-            if g*.alignment >= 16 {
+            if g*.alignment >= 16 and !apple {
                 ngrn = (ngrn + 1) / 2 * 2;
             }
-            if ngrn + n <= 8 {
+            if ngrn + n <= 8 and !variadic {
                 wheres[k]* = .{ .agg_regs = ngrn };
                 ngrn += n;
                 continue;
             }
-            ngrn = 8;
+            if !variadic {
+                ngrn = 8;
+            }
             alignment: u64 = 16 if g*.alignment >= 16 else 8;
             nsaa = (nsaa + alignment - 1) / alignment * alignment;
-            wheres[k]* = .{ .stack = nsaa };
+            wheres[k]* = .{ .stack = .{ .at = nsaa } };
             nsaa += (g*.size + 7) / 8 * 8;
             continue;
         }
         t := f.ty(arg*.val);
-        if t == .i128 {
-            ngrn = (ngrn + 1) / 2 * 2;
-            if ngrn + 2 <= 8 {
+        if t == .f80 {
+            return Fail{ .unsupported = "an f80 on AArch64"& };
+        }
+        if ir.ty_size(t, 8) == 16 and !in_vector(t, apple) {
+            // an i128 (or Apple's f128)
+            if !apple {
+                ngrn = (ngrn + 1) / 2 * 2;
+            }
+            if ngrn + 2 <= 8 and !variadic {
                 wheres[k]* = .{ .int_pair = ngrn };
                 ngrn += 2;
                 continue;
             }
-            ngrn = 8;
+            if !variadic {
+                ngrn = 8;
+            }
             nsaa = (nsaa + 15) / 16 * 16;
-            wheres[k]* = .{ .stack = nsaa };
+            wheres[k]* = .{ .stack = .{ .at = nsaa, .size = 16 } };
             nsaa += 16;
             continue;
         }
-        if ir.is_float(t) {
-            if t == .f80 {
-                return Fail{ .unsupported = "an f80 on AArch64"& };
-            }
-            if nsrn < 8 {
+        vector := ir.is_float(t);
+        if !variadic {
+            if vector and nsrn < 8 {
                 wheres[k]* = .{ .vec = nsrn };
                 nsrn += 1;
                 continue;
             }
-            if t == .f128 {
-                nsaa = (nsaa + 15) / 16 * 16;
-                wheres[k]* = .{ .stack = nsaa };
-                nsaa += 16;
+            if !vector and ngrn < 8 {
+                wheres[k]* = .{ .int = ngrn };
+                ngrn += 1;
                 continue;
             }
-            wheres[k]* = .{ .stack = nsaa };
-            nsaa += 8;
-            continue;
         }
-        if ngrn < 8 {
-            wheres[k]* = .{ .int = ngrn };
-            ngrn += 1;
-            continue;
+        size: u64 = 8;
+        if t == .f128 {
+            size = 16;
+        } else if apple and !variadic {
+            size = u64.from(arg*.bytes) if arg*.bytes > 0 else u64.from(ir.ty_size(t, 8));
         }
-        wheres[k]* = .{ .stack = nsaa };
-        nsaa += 8;
+        nsaa = (nsaa + size - 1) / size * size;
+        wheres[k]* = .{ .stack = .{ .at = nsaa, .size = u8.truncate(size) } };
+        nsaa += size;
     }
     return .{ .wheres = wheres, .stack = (nsaa + 15) / 16 * 16, .copies = copies };
 };
@@ -613,13 +691,13 @@ lay_out := proc(a: Allocator, args: *[]ir.Arg, f: *ir.Func) -> Result(Fail, Layo
 // address.
 Area := struct { size: u64, copies_at: u64 };
 
-call_area := proc(a: Allocator, f: *ir.Func) -> Result(Fail, Area) {
+call_area := proc(a: Allocator, f: *ir.Func, apple: bool) -> Result(Fail, Area) {
     stack: u64 = 0;
     copies: u64 = 0;
     for b: in f*.blocks.elems {
         for i: in b*.insts.elems {
             c := i*.call? orelse continue;
-            lay := try lay_out(a, c*.args, f);
+            lay := try lay_out(a, c*.args, f, apple, c*.fixed);
             if lay.stack > stack {
                 stack = lay.stack;
             }
@@ -639,14 +717,15 @@ call_area := proc(a: Allocator, f: *ir.Func) -> Result(Fail, Area) {
 Gen.params := proc(this: *mut Self) -> Result(Fail) {
     f := this*.f;
     en := this*.e;
-    if f*.ret_agg? => r: and returned_in_memory(r) {
+    apple := this*.m*.macos;
+    if f*.ret_agg? => r: and returned_in_memory(r, apple) {
         try en.store(8, this.at(i64.from(this*.sret_at)), X8);
     }
     args := try this*.a.alloc(ir.Arg, f*.params.elems.len);
     for p: in f*.params.elems, k: usize in 0.. {
-        args[k]* = .{ .val = p*.val, .agg = p*.agg };
+        args[k]* = .{ .val = p*.val, .agg = p*.agg, .bytes = p*.bytes };
     }
-    lay := try lay_out(this*.a, args, f);
+    lay := try lay_out(this*.a, args, f, apple, NONE);
     // registers first (the copies below use x12 to x15)
     for p: in f*.params.elems, k: usize in 0.. {
         switch lay.wheres[k]* {
@@ -681,8 +760,8 @@ Gen.params := proc(this: *mut Self) -> Result(Fail) {
                 try this.slot_addr(X14, p*.slot);
                 try this.copy(p*.agg?*.size);
             }
-            .stack => off: do {
-                from := this.at(16 + i64.bitcast(off));
+            .stack => slot: do {
+                from := this.at(16 + i64.bitcast(slot.at));
                 if p*.agg? => g: {
                     try en.add_imm(X15, from.base, from.disp);
                     try this.slot_addr(X14, p*.slot);
@@ -692,7 +771,7 @@ Gen.params := proc(this: *mut Self) -> Result(Fail) {
                     try en.load(8, X10, .{ .base = from.base, .disp = from.disp + 8 });
                     try this.put2(p*.val, X9, X10);
                 } else {
-                    try en.load(8, X9, from);
+                    try en.load(slot.size, X9, from);
                     try this.put(p*.val, X9);
                 }
             }
@@ -704,7 +783,8 @@ Gen.params := proc(this: *mut Self) -> Result(Fail) {
 
 Gen.call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
     en := this*.e;
-    lay := try lay_out(this*.a, c*.args, this*.f);
+    apple := this*.m*.macos;
+    lay := try lay_out(this*.a, c*.args, this*.f, apple, c*.fixed);
     // the copies and the arguments on the stack (x9 to x15)
     for arg: in c*.args, k: usize in 0.. {
         switch lay.wheres[k]* {
@@ -718,8 +798,8 @@ Gen.call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
                     try en.store(8, .{ .disp = i64.bitcast(br.stack) }, X9);
                 }
             }
-            .stack => off: do {
-                to := Mem{ .disp = i64.bitcast(off) };
+            .stack => slot: do {
+                to := Mem{ .disp = i64.bitcast(slot.at) };
                 if arg*.agg? => g: {
                     try this.get(X15, arg*.val);
                     try en.add_imm(X14, e.SP, to.disp);
@@ -730,17 +810,17 @@ Gen.call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
                     try en.store(8, .{ .disp = to.disp + 8 }, X10);
                 } else if ir.is_float(this*.f.ty(arg*.val)) {
                     try en.load(this.width(arg*.val), X9, this.val(arg*.val));
-                    try en.store(8, to, X9);
+                    try en.store(slot.size, to, X9);
                 } else {
                     try this.get(X9, arg*.val);
-                    try en.store(8, to, X9);
+                    try en.store(slot.size, to, X9);
                 }
             }
             else { }
         }
     }
     // then the registers
-    if c*.ret_agg? => r: and returned_in_memory(r) {
+    if c*.ret_agg? => r: and returned_in_memory(r, apple) {
         try this.get(X8, c*.ret_to);
     }
     for arg: in c*.args, k: usize in 0.. {
@@ -778,11 +858,11 @@ Gen.call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
     }
     // the result
     if c*.ret_agg? => g: {
-        if returned_in_memory(g) {
+        if returned_in_memory(g, apple) {
             return .ok;
         }
         try this.get(X17, c*.ret_to);
-        if hfa_of(g)? => h: {
+        if hfa_of(g, apple)? => h: {
             for n: u8 in 0..h.count {
                 try en.fstore(h.size, .{ .base = X17, .disp = i64.from(n) * i64.from(h.size) }, n);
             }
@@ -793,7 +873,7 @@ Gen.call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
             try this.store_bytes(X17, 8, 1, g*.size - 8);
         }
     } else if dst != NONE {
-        if ir.is_float(this*.f.ty(dst)) {
+        if in_vector(this*.f.ty(dst), apple) {
             try this.fput(dst, 0);
         } else if this.wide(dst) {
             try this.put2(dst, 0, 1);
@@ -1495,12 +1575,13 @@ Gen.term := proc(this: *mut Self, t: ir.Term, k: usize) -> Result(Fail) {
             try en.jump_table(X9, labels);
         }
         .ret => v: do {
+            apple := this*.m*.macos;
             if this*.f*.ret_agg? => g: {
                 try this.get(X15, v);
-                if returned_in_memory(g) {
+                if returned_in_memory(g, apple) {
                     try en.load(8, X14, this.at(i64.from(this*.sret_at)));
                     try this.copy(g*.size);
-                } else if hfa_of(g)? => h: {
+                } else if hfa_of(g, apple)? => h: {
                     for n: u8 in 0..h.count {
                         try en.fload(h.size, n, .{ .base = X15, .disp = i64.from(n) * i64.from(h.size) });
                     }
@@ -1511,7 +1592,7 @@ Gen.term := proc(this: *mut Self, t: ir.Term, k: usize) -> Result(Fail) {
                     }
                 }
             } else if v != NONE {
-                if ir.is_float(this*.f.ty(v)) {
+                if in_vector(this*.f.ty(v), apple) {
                     try this.fget(0, v);
                 } else if this.wide(v) {
                     try this.get2(0, 1, v);
@@ -1520,7 +1601,7 @@ Gen.term := proc(this: *mut Self, t: ir.Term, k: usize) -> Result(Fail) {
                 }
             }
             for r: in this*.saved, n: usize in 0.. {
-                try en.load(8, r*, this.at(i64.from(this*.save_at) + 8 * i64.from(n)));
+                try en.load(8, r*, this.at(-8 * i64.from(n + 1)));
             }
             try en.mov(e.SP, e.FP);
             try en.pop_frame();

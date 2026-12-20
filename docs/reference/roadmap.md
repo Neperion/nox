@@ -629,7 +629,10 @@ The redesigned middle: the larger part of the work.
     Linux is built (2026-12-20): AAPCS64, its relocations and call frame
     rules, run under `qemu-aarch64` by the suite; the default for debug
     builds there (the compiler's debug build for it: 2.7 s, 12.6 s
-    through C). Left: AArch64 macOS, inline assembly in AArch64 machine
+    through C). macOS on AArch64 is built (2026-12-21): Apple's variant
+    of the calling convention, Mach-O objects with compact unwinding
+    entries; the default for debug builds there. Left: debug
+    information in Mach-O objects, inline assembly in AArch64 machine
     code (it stays C), and Windows programs linked without a C
     compiler.
 - No libc on hosted targets (decided 2026-12-12), with the native

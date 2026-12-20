@@ -111,10 +111,11 @@ open document.
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
-| `a64.nox` | the intermediate form to AArch64 machine code, with the AAPCS64 calling convention (Linux) |
+| `a64.nox` | the intermediate form to AArch64 machine code, with the AAPCS64 calling convention (Linux) and Apple's variant of it (macOS) |
 | `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations |
+| `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
 | `link.nox` | the static linker of Linux programs on x86-64 that need no C library: reads ELF relocatable objects (`read`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols (`link`) |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
@@ -299,9 +300,9 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 ## The native code generator
 
 The native code generator (`--backend native`: `build`, `run`, `test`
-and `stack`, for x86-64 Linux and Windows and AArch64 Linux so far, and
-the default there for `-O debug`, `driver.backend_for`) makes machine
-code itself, without the C compiler. It is built in stages
+and `stack`, for x86-64 Linux and Windows and AArch64 Linux and macOS
+so far, and the default there for `-O debug`, `driver.backend_for`)
+makes machine code itself, without the C compiler. It is built in stages
 (roadmap, "After self-hosting"). Stage 2 made every procedure of the
 suite and of the compiler machine code; stage 3 made that code as fast
 as gcc's `-O0` build of it and the build quick (the compiler builds in
@@ -406,6 +407,27 @@ its own linker.
   `qemu-aarch64` in the suite (`tests/run.nox`, case "aarch64-linux"),
   and the compiler built this way writes the same C for itself as the
   x86-64 one.
+- **macOS.** On Apple's AArch64 (`ir.Module.macos`) the calls follow
+  Apple's variant of AAPCS64 (`a64.lay_out`, checked against clang): an
+  `i128` or an aggregate aligned to 16 takes the next two integer
+  registers, not an even pair; a scalar past the registers takes its own
+  size on the stack (an `i8` or `i16`, widened to 32 bits as C's caller
+  does, its 1 or 2 bytes: `ir.Arg.bytes`), a float aggregate its own
+  size; each `...` argument of a C variadic function goes on the stack
+  in 8 bytes; an `f128` is passed as the 16-byte struct C has for it
+  there (no 128-bit float). The callee-saved registers sit in pairs
+  right below the frame record (all AArch64 frames), so Apple's compact
+  unwinding encoding describes every frame (`UNWIND_ARM64_MODE_FRAME`
+  and the pairs, `Compiled.unwind`). `macho.nox` writes the object: one
+  segment, `__text`, `__TEXT,__const` (read-only data without
+  addresses), `__DATA,__const` (with them: the dynamic linker moves
+  them), `__data`, `__bss`, `__LD,__compact_unwind`; symbols get C's
+  `_`; an instruction's relocation keeps its addend in an `ADDEND`
+  entry (24 bits: `a64.Gen.sym_ptr` adds a bigger offset itself). No
+  debug information yet, and a procedure or global in a section of its
+  own stays C (Mach-O names a segment too). `tests/lang/c_abi.nox`
+  checks each kind of argument and result against the C compiler, both
+  ways, on every system.
 - **Registers.** `regalloc.nox` decides where each value lives. A
   constant, or the address of a slot or a symbol plus a constant
   offset, is kept nowhere: it is made where it is used, and folded into
