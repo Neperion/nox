@@ -791,6 +791,11 @@ list goes one item per line by ending it with a trailing `,` or `;`.
     values. Through `std.atomic.Value` or `builtin.atomic_*`; variables
     are told apart by name (`flag`, `this.mine`), array items aren't
     followed.
+
+  The warnings decided on the source alone (unused names, a local
+  declared again, a type's own name) are for the program's own files,
+  packages included: the library's (`lib/`) are kept free of them by its
+  tests, and not read again on every build.
 - C, assembly and object files given after the Nox file (`.c`, `.s`, `.S`,
   `.o`, `.a`) are compiled and linked in, and `-l NAME` links a C library
   (`nox build main.nox glue.c -l SDL2`).

@@ -6,6 +6,16 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Checking is faster.** The instances of generic procedures and type
+  functions are found by a hash of their arguments instead of a search,
+  the lint reads only the program's own files (the library's are kept
+  clean by its tests), a C header is read when one of its names is first
+  used (std's are for systems and branches a program may not use: on
+  Linux it uses none), and on Linux the compiler takes its memory in huge
+  pages. Checking the compiler takes 30% fewer instructions (0.93 s
+  instead of 1.26 s), checking hello world 74 ms instead of 138 ms;
+  building hello world takes 79 ms instead of 169 ms, the compiler's
+  debug build 2.3 s instead of 2.6 s. The output is the same.
 - **Native builds make their machine code on every core.** Once every
   procedure is lowered, the machine code of each is made on as many
   threads as there are cores (`NOX_NATIVE_THREADS=N` sets them), into
