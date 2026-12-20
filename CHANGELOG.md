@@ -6,6 +6,15 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Reading source files is faster.** The lexer skips the UTF-8 check
+  and the column counting for lines that are plain ASCII, splits lines
+  with a byte search, and finds a keyword's or symbol's text and an
+  operator's binding power in tables made at compile time instead of
+  searching for them. Checking hello world (which reads all of std)
+  takes 39% fewer instructions (52 ms instead of 68 ms), checking the
+  compiler 10% fewer.
+- `nox build -o DIR/NAME` where `DIR` doesn't exist says so instead of
+  failing with an error trace.
 - **Checking is faster.** The instances of generic procedures and type
   functions are found by a hash of their arguments instead of a search,
   the lint reads only the program's own files (the library's are kept
