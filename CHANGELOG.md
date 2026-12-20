@@ -6,6 +6,17 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Builds whose files haven't changed are skipped.** `nox build`,
+  `nox run` and `nox test` note every file a build reads (sources,
+  `builtin.read_file`, build.nox, C headers, C and assembly files and
+  their headers) and the places an `import` looked first, and keep that
+  in the cache with what the build made; the next build of the same
+  command line in the same folder checks those first, and when none
+  changed, `nox build` is done and `nox run` and `nox test` run the
+  program kept in the cache, with the warnings shown again. Building the
+  unchanged compiler takes 18 ms instead of 2.4 s, hello world 13 ms
+  instead of 0.15 s. The C library and system libraries aren't looked at
+  (as in Go): `NOX_CACHE=off` builds everything.
 - **Native builds make their machine code on every core.** Once every
   procedure is lowered, the machine code of each is made on as many
   threads as there are cores (`NOX_NATIVE_THREADS=N` sets them), into
