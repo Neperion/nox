@@ -14,6 +14,10 @@ Every breaking change is listed with how to update.
   0.47 s), and a 350,000-line program's 2.7 s instead of 3.3 s.
   `NOX_TIME=1` prints how long each step of a build took and the memory
   in use after it.
+- **Native builds use less memory.** A procedure's intermediate form and
+  machine code are freed once its code is in the object, 1,000
+  procedures at a time: the compiler's debug build needs 0.85 GB instead
+  of 1.3 GB, the 350,000-line program's 1.1 GB instead of 1.85 GB.
 - **Builds through C use every core, and an edit compiles only what it
   changed.** A program with more than about two megabytes of C (the
   compiler, most programs past 20,000 lines) is written as several C

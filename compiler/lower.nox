@@ -76,6 +76,8 @@ Native := struct {
     made: List(Made) = .{ },                 // the machine code of the procedures written, in order (Native.add_code)
     placed: usize = 0,                       // those of them in `codes` (Native.place_code)
     threads: usize = 0,                      // the threads that make machine code (Native.make_later); 0: each made at once
+    ir_arena: std.heap.ArenaAllocator,       // what the procedures being written use (Native.ir)
+    since_flush: usize = 0,                  // procedures written since it was last freed
     c_strings: std.HashMap(*[]u8, u32) = .{ },  // C strings (messages, places): their symbols
     byte_strings: std.HashMap(*[]u8, u32) = .{ },   // a string's bytes, without a 0
     added: List(Added) = .{ },               // the strings added, in order (Native.undo)
@@ -133,14 +135,49 @@ Made := struct {
 Compiling := union { made: Made, failed: *str };
 
 Native.new := proc(a: Allocator) -> Self {
-    return .{ .a = a, .m = ir.Module{ .a = a } };
+    return .{ .a = a, .m = ir.Module{ .a = a }, .ir_arena = std.heap.ArenaAllocator.new(std.heap.allocator) };
+};
+
+// The memory of what a procedure uses only while it is written: its
+// lowering, its intermediate form, its assembly. It is freed once a batch
+// of procedures has its machine code in the object (Native.flush), so a
+// build holds a batch's at a time. What outlives the procedure is copied
+// where it is kept (the module's symbols, Native.data's bytes, the notes,
+// Native.place's lines and names).
+Native.ir := proc(this: *mut Self) -> Allocator {
+    return this*.ir_arena mut&.allocator();
+};
+
+// The procedures written between two frees of their memory (Native.ir).
+BATCH: usize = 1000;
+
+// One more procedure written (made machine code or left to C): every
+// BATCH of them, their machine code made and placed, and their memory
+// freed.
+Native.written := proc(this: *mut Self) -> Result(AllocError) {
+    this*.since_flush += 1;
+    if this*.since_flush >= BATCH {
+        try this.flush();
+    }
+    return .ok;
+};
+
+// The machine code added so far in the object (Native.place_code), and
+// the memory of the procedures it came from freed.
+Native.flush := proc(this: *mut Self) -> Result(AllocError) {
+    try this.place_code();
+    this*.made mut&.truncate(0);
+    this*.placed = 0;
+    this*.since_flush = 0;
+    this*.ir_arena mut&.reset(.retain_capacity);
+    return .ok;
 };
 
 // The object file of every procedure written, with debug information
 // (`unit` set: a debug build).
 Native.object := proc(this: *mut Self, unit: ?dwarf.Unit) -> Result(AllocError, *[]u8) {
     a := this*.a;
-    try this.place_code();
+    try this.flush();
     debug: *[]dwarf.Piece = []&;
     if unit? => u: {
         procs: List(dwarf.Proc) = .{ };
@@ -485,7 +522,8 @@ note_in := proc(a: Allocator, reasons: *mut List(Reason), why: *str, name: *str)
             return .ok;
         }
     }
-    return reasons.append(a, .{ .why = why, .count = 1, .first = name });
+    // (copies: the reason may be in a procedure's memory, Native.ir)
+    return reasons.append(a, .{ .why = try a.dupe_str(why), .count = 1, .first = try a.dupe_str(name) });
 };
 
 // What Native.data and Lower.text_format remembered, for Native.undo.
@@ -501,22 +539,23 @@ Native.data := proc(this: *mut Self, bytes: *[]u8, nul: bool) -> Result(AllocErr
     } else if this*.byte_strings&.get(bytes)? => known: {
         return known;
     }
-    stored := bytes;
+    // a copy (the bytes may be in a procedure's memory: Native.ir), with
+    // the 0 after them when `nul`
+    buffer := try this*.a.alloc(u8, bytes.len + 1 if nul else bytes.len);
+    for b: in bytes, k: usize in 0.. {
+        buffer[k]* = b*;
+    }
+    kept: *[]u8 = buffer[0..bytes.len];
     if nul {
-        buffer := try this*.a.alloc(u8, bytes.len + 1);
-        for b: in bytes, k: usize in 0.. {
-            buffer[k]* = b*;
-        }
         buffer[bytes.len]* = 0;
-        stored = buffer;
     }
-    k := try this*.m mut&.constant(stored, 1);
+    k := try this*.m mut&.constant(buffer, 1);
     if nul {
-        try this*.c_strings mut&.put(this*.a, bytes, k);
+        try this*.c_strings mut&.put(this*.a, kept, k);
     } else {
-        try this*.byte_strings mut&.put(this*.a, bytes, k);
+        try this*.byte_strings mut&.put(this*.a, kept, k);
     }
-    try this*.added mut&.append(this*.a, .{ .bytes = bytes, .kind = .c_string if nul else .byte_string });
+    try this*.added mut&.append(this*.a, .{ .bytes = kept, .kind = .c_string if nul else .byte_string });
     return k;
 };
 
@@ -1125,12 +1164,12 @@ Native.undo := proc(this: *mut Self, mark: Mark) {
 // takes the address of directly or through the GOT depends on which are
 // defined when it is made: x64.nox Gen.near).
 Native.compile := proc(this: *mut Self, f: *mut ir.Func, section: *str, hidden: bool) -> Result(AllocError, Compiling) {
-    made := Made{ .section = section, .f = f, .hidden = hidden, .as = .{ .a = this*.a } };
+    made := Made{ .section = section, .f = f, .hidden = hidden, .as = .{ .a = this.ir() } };
     if this*.threads > 0 and !x64.may_fail(f) {
         made.later = true;
         return Compiling{ .made = made };
     }
-    switch x64.compile(this*.a, this*.m mut&, f, made.as mut&) {
+    switch x64.compile(this.ir(), this*.m mut&, f, made.as mut&) {
         .ok => done: do {
             made.as mut&.finish();
             made.done = done;
@@ -1159,11 +1198,14 @@ Native.add_code := proc(this: *mut Self, made: Made) -> Result(AllocError) {
 // The machine code added (Native.add_code) in its sections, in the order
 // added: what was left for later made first.
 Native.place_code := proc(this: *mut Self) -> Result(AllocError) {
-    try this.make_later();
+    arenas := try this.make_later();
     for made: in this*.made.elems[this*.placed..] {
         try this.place(made*.section, made*.f, made*.as&, made*.done);
     }
     this*.placed = this*.made.elems.len;
+    for arena: in arenas {
+        arena.drop();                        // (what place copied is all the object needs)
+    }
     return .ok;
 };
 
@@ -1173,11 +1215,12 @@ Work := struct { m: *mut ir.Module, items: *[]*mut Made, next: std.atomic.Value(
 
 // Makes the machine code left for later (Made.later), the procedures
 // shared out between `threads` threads (this one among them), the next
-// taken by whichever is free, each thread with its own memory. Each is
-// made from its procedure and the module's symbols alone, which no longer
-// change, so the object is the same however the work was shared.
-Native.make_later := proc(this: *mut Self) -> Result(AllocError) {
-    a := this*.a;
+// taken by whichever is free, each thread with its own memory (returned,
+// to drop once the code is placed). Each is made from its procedure and
+// the module's symbols alone, which don't change meanwhile, so the object
+// is the same however the work was shared.
+Native.make_later := proc(this: *mut Self) -> Result(AllocError, *mut []std.heap.ArenaAllocator) {
+    a := this.ir();
     waiting: List(*mut Made) = .{ };
     for made: in this*.made.elems[this*.placed..] {
         if made*.later {
@@ -1185,14 +1228,14 @@ Native.make_later := proc(this: *mut Self) -> Result(AllocError) {
         }
     }
     if waiting.elems.len == 0 {
-        return .ok;
+        return try a.alloc(std.heap.ArenaAllocator, 0);
     }
     s := std.Stream.blocking();
     timer := std.time.Timer.start(s);
     count := std.math.min(this*.threads, std.math.max(waiting.elems.len / 16, 1));
     arenas := try a.alloc(std.heap.ArenaAllocator, count);
     for arena: in arenas {
-        arena* = std.heap.ArenaAllocator.new(std.heap.allocator);     // (kept: the object reads the code's lines)
+        arena* = std.heap.ArenaAllocator.new(std.heap.allocator);
     }
     work := Work{ .m = this*.m mut&, .items = waiting.elems };
     threads: List(std.thread.Thread) = .{ };
@@ -1217,7 +1260,7 @@ Native.make_later := proc(this: *mut Self) -> Result(AllocError) {
             return .out_of_memory;
         }
     }
-    return .ok;
+    return arenas;
 };
 
 // A thread making machine code (Native.make_later): procedures until none
@@ -1262,9 +1305,10 @@ Native.place := proc(this: *mut Self, section: *str, f: *ir.Func, as: *x64_asm.A
     }
     vars: List(dwarf.Var) = .{ };
     for v: in f*.vars.elems {
-        try vars mut&.append(a, .{ .name = v*.name, .line = v*.line, .ty = v*.ty, .param = v*.param, .location = try slot_location(a, f, done, v*.slot) });
+        try vars mut&.append(a, .{ .name = try a.dupe_str(v*.name), .line = v*.line, .ty = v*.ty, .param = v*.param, .location = try slot_location(a, f, done, v*.slot) });
     }
-    try code*.places mut&.append(a, .{ .sym = f*.sym, .offset = base, .size = u64.from(as*.code.elems.len), .file = f*.file, .line = f*.line, .lines = as*.lines.elems, .stops = f*.stops, .ret = f*.debug_ret, .vars = vars.elems });
+    // (copies: the procedure's memory is freed, Native.flush)
+    try code*.places mut&.append(a, .{ .sym = f*.sym, .offset = base, .size = u64.from(as*.code.elems.len), .file = f*.file, .line = f*.line, .lines = try a.dupe(as*.lines.elems), .stops = f*.stops, .ret = f*.debug_ret, .vars = vars.elems });
     if this*.dump {
         out: List(u8) = .{ };
         try f.dump(this*.m&, out mut&);
@@ -1349,6 +1393,7 @@ try_proc := proc(n: *mut Native, g: *mut Gen, def: *mut ProcDef, body: T.Body) -
                         }
                     }
                     n*.pending mut&.truncate(mark.pending);
+                    try n.written();
                     return true;
                 }
                 .failed => text: do { why = text }
@@ -1365,6 +1410,7 @@ try_proc := proc(n: *mut Native, g: *mut Gen, def: *mut ProcDef, body: T.Body) -
     n.undo(mark);
     n*.in_c += 1;
     try n.note(why, def*.name);
+    try n.written();
     return false;
 };
 
@@ -1415,7 +1461,7 @@ Frame := struct { defers: List(Deferred) = .{ } };
 Deferred := struct { d: *T.Defer, flag: Val = NONE };
 
 lower_proc := proc(n: *mut Native, g: *mut Gen, def: *mut ProcDef, body: T.Body) -> Result(LowerError, *mut ir.Func) {
-    a := n*.a;
+    a := n.ir();
     sig := try g*.c.signature(def);
     if sig.callconv != null {
         return no("a calling convention other than C's"&);
@@ -3815,14 +3861,15 @@ Lower.text_format := proc(this: *mut Self, bytes: *[]u8) -> Result(LowerError, *
         return run;
     }
     fr := try this*.g.format_new();
+    kept := try n*.a.dupe(bytes);                // (kept past this procedure: Native.ir)
     if bytes.len > 0 {
-        pieces := try this*.a.alloc(cgen.FormatPiece, 1);
-        pieces[0]* = .{ .text = bytes };
+        pieces := try n*.a.alloc(cgen.FormatPiece, 1);
+        pieces[0]* = .{ .text = kept };
         fr.pieces = pieces;
     }
     try this.format_runner(fr, []&);
-    try n*.text_formats mut&.put(this*.a, bytes, fr.run);
-    try n*.added mut&.append(this*.a, .{ .bytes = bytes, .kind = .text_format });
+    try n*.text_formats mut&.put(n*.a, kept, fr.run);
+    try n*.added mut&.append(n*.a, .{ .bytes = kept, .kind = .text_format });
     return fr.run;
 };
 
@@ -3854,7 +3901,7 @@ Lower.format_runner := proc(this: *mut Self, fr: cgen.FormatRun, offsets: *[]u64
             lw.end(.{ .ret = NONE });
             switch try n.compile(f, ".text"&, true) {
                 .made => made: do {
-                    try n*.pending mut&.append(a, made);
+                    try n*.pending mut&.append(n*.a, made);
                     return .ok;
                 }
                 .failed => text: do { why = text }
@@ -4542,7 +4589,7 @@ format_value_body := proc(l: *mut Lower, w: *str, env: Val, b: Val) -> Result(Lo
 // A procedure of the object's own (Native.finish: not one of the
 // program's): `count` pointer parameters, a result of machine type `ret`.
 Native.own_proc := proc(this: *mut Self, g: *mut Gen, name: *str, count: usize, ret: ir.Ty) -> Result(GenError, Lower) {
-    a := this*.a;
+    a := this.ir();
     f := try a.create(ir.Func);
     f* = ir.Func{ .a = a, .name = name, .sym = try this*.m mut&.sym(name, .func), .stops = false, .ret = ret };
     l := Lower{ .a = a, .g = g, .n = this, .f = f, .file = ""&, .safe = false, .trap = false, .ret = g*.ty*.void_type };
@@ -4611,7 +4658,7 @@ finish := proc(n: *mut Native, g: *mut Gen) -> Result(GenError) {
             break;
         }
     }
-    try n.place_code();                  // (write_proc_map reads where each procedure is)
+    try n.flush();                       // (write_proc_map reads where each procedure is)
     return .ok;
 };
 
@@ -4629,7 +4676,7 @@ ARGV := "nox_argv_global"&;
 Entry := struct { name: *str, def: *mut ProcDef };
 
 main_glue := proc(n: *mut Native, g: *mut Gen, entries: *[]Entry, test: bool) -> Result(GenError, bool) {
-    a := n*.a;
+    a := n.ir();
     mark := n.mark();
     f := try a.create(ir.Func);
     f* = ir.Func{ .a = a, .name = "main"&, .sym = try n*.m mut&.sym("main"&, .func), .stops = false, .ret = .i32 };
@@ -4644,7 +4691,7 @@ main_glue := proc(n: *mut Native, g: *mut Gen, entries: *[]Entry, test: bool) ->
     if !try n.own_done(g, f, body, mark, "the program's main"&) {
         return false;
     }
-    try n*.globals mut&.append(a, .{ .name = ARGV, .bytes = []&, .size = 16, .alignment = 8, .writable = true, .thread = false, .section = null, .relocs = []& });
+    try n*.globals mut&.append(n*.a, .{ .name = ARGV, .bytes = []&, .size = 16, .alignment = 8, .writable = true, .thread = false, .section = null, .relocs = []& });
     return true;
 };
 
