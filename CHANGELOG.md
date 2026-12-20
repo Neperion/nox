@@ -6,17 +6,22 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
-- **Builds through C use every core.** A program with more than about a
-  megabyte of C (the compiler, most programs past 20,000 lines) is
-  written as several C files that the C compiler compiles side by side,
-  as many as there are cores, and the cache keeps each file's object. On
-  four cores the compiler builds with `-O safe` in 46 s instead of
-  150 s, and a 350,000-line program's debug build through C (Windows,
-  macOS, Arm) takes 15 s instead of 51 s; with nothing changed, 3 s. A
-  procedure no other file names stays `static`, and optimized builds
-  copy the small procedures a file calls into it, so the program runs
-  within about 2.5% of one file's speed. `NOX_C_UNITS=N` sets the number
-  of files (`1`: one).
+- **Builds through C use every core, and an edit compiles only what it
+  changed.** A program with more than about two megabytes of C (the
+  compiler, most programs past 20,000 lines) is written as several C
+  files of about a megabyte that the C compiler compiles side by side,
+  one per core, and the cache keeps each file's object. A module stays in
+  its file from build to build and the C names no longer depend on the
+  rest of the program, so an edit compiles again only the files of the
+  modules it touched. On four cores the compiler builds with `-O safe` in
+  37 s instead of 150 s, in 10 s after a one-line edit, in 3 s with
+  nothing changed; a 350,000-line program's debug build through C
+  (Windows, macOS, Arm) takes 15 s instead of 51 s, and 4.4 s after a
+  one-line edit. A procedure no other file names stays `static`, and
+  optimized builds copy into a file the small procedures it calls (and a
+  larger one it alone calls in a loop), so the program runs within about
+  2.5% of one file's speed. `NOX_C_UNITS=N` sets the number of files (`1`:
+  one).
 - **`nox install`** installs the compiler that runs it, with its library,
   for the current user (`%LOCALAPPDATA%\Programs\Nox` on Windows, as the
   installer does, `~/.local/share/nox` elsewhere), puts it on the `PATH`

@@ -24,8 +24,9 @@ their documented layout rules on a 64-bit target.
   every procedure at once and inlines across modules. C and C++ need LTO
   for that. A large program is several C files, compiled side by side
   (see the tooling reference): each file gets its own copy of the small
-  procedures it calls, so they still inline; larger ones inline only
-  within their file (the compiler built that way is 2.5% slower).
+  procedures it calls, and of a larger one only it calls in a loop, so
+  they still inline; the others inline only within their file (the
+  compiler built that way is 2.5% slower).
 - **`?*T` and `?[*]T`** are one pointer, `null` stored as 0 (Rust's and
   Zig's rule for pointers).
 - **Struct fields are reordered** to save padding (largest alignment
