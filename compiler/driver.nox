@@ -722,13 +722,16 @@ build := proc(a: Allocator, o: Options, r: target.Resolved, compiler: *[]*str, k
     }
     code := built.code;
     native := built.native;
+    units := built.units;
     // a program all in machine code: assembled and linked here
     started := try start_up(a, o, r, kind, info, built);
     if built.stack_needs.len > 0 and info == null and !(o.lib != null and o.lib?.eq("static"&)) {
         if (try fill_stack_needs(a, o, r, kind, header_cc, file, flags.elems, tmp&, built, started != null))? => filled: {
-            // made again with what `nox stack` reads, and the table filled in
+            // made again with what `nox stack` reads, and the table filled
+            // in (one C file)
             code = filled.code;
             native = filled.native;
+            units = filled.units;
         }
     }
     why := ""&;                         // why the C compiler is needed after all
@@ -843,12 +846,19 @@ build := proc(a: Allocator, o: Options, r: target.Resolved, compiler: *[]*str, k
     try argv mut&.extend(a, flags.elems);
     obj := as_text(try tmp&.join(a, "out.o"&));
     is_static := o.lib != null and o.lib?.eq("static"&);
-    input: *str = src;                       // the C, or its object
+    inputs: *[]*str = [src]&;                // the C, or its objects
     if native != null and !is_static and o.lib == null and !o.keep_c {
         if built.cache? => kept: {
             if (try compiled_c(a, kept, flags.elems, code, src, tmp&))? => c_obj: {
-                input = c_obj;
+                inputs = [c_obj]&;
             }
+        }
+    }
+    unit_failed: ?*[]u8 = null;              // what the C compiler said about one of several files
+    if units.len > 1 and native == null and !is_static and o.lib == null {
+        switch try compile_units(a, flags.elems, units, tmp&, built.cache) {
+            .objects => list: do { inputs = list }
+            .failed => said: do { unit_failed = said }
         }
     }
     if is_static {
@@ -858,13 +868,20 @@ build := proc(a: Allocator, o: Options, r: target.Resolved, compiler: *[]*str, k
         if o.lib != null {
             try argv mut&.extend(a, ["-shared"&, "-fPIC"&]&[..]);
         }
-        try argv mut&.append(a, input);
+        try argv mut&.extend(a, inputs);
         try argv mut&.extend(a, objs);
         try argv mut&.extend(a, ["-o"&, out]&[..]);
         try argv mut&.extend(a, libs.elems);
     }
-    res := try process.run(s, a, argv.elems, .{ });
-    ok := res.term == .{ .exited = 0 };
+    ok := false;
+    stderr: *[]u8 = []&;
+    if unit_failed? => said: {
+        stderr = said;
+    } else {
+        res := try process.run(s, a, argv.elems, .{ });
+        ok = res.term == .{ .exited = 0 };
+        stderr = res.stderr;
+    }
     if ok and is_static {
         _ = fs.delete_file(s, out);
         ar: List(*str) = .{ };
@@ -885,7 +902,6 @@ build := proc(a: Allocator, o: Options, r: target.Resolved, compiler: *[]*str, k
         }
         return out;
     }
-    stderr := res.stderr;
     missing := try undefined_names(a, stderr);
     if missing.len > 0 {
         eprintln(f"error: no definition of {missing} to link with");
@@ -1062,6 +1078,71 @@ compiled_c := proc(a: Allocator, kept: *mut cache.Cache, flags: *[]*str, code: *
     listed := fs.read_file(s, a, deps).ok orelse return path;
     try kept.keep_object(flags, code, src, listed, object);
     return path;
+};
+
+// What compile_units made: the objects of the C files, or what the C
+// compiler said about one it failed on.
+Compiled := union { objects: *[]*str, failed: *[]u8 };
+
+// The C files of a program written as several (Built.units), compiled
+// side by side, as many at once as there are cores; an object compiled
+// before from the same C with the same flags comes from the cache.
+compile_units := proc(a: Allocator, flags: *[]*str, units: *[]*str, tmp: *fs.TempDir, kept: ?*mut cache.Cache) -> Result(Error, Compiled) {
+    s := std.Stream.blocking();
+    n := units.len;
+    srcs := try a.alloc(*str, n);
+    objs := try a.alloc(*str, n);
+    deps := try a.alloc(*str, n);
+    todo: List(usize) = .{ };
+    for k: usize in 0..n {
+        srcs[k]* = as_text(try tmp.join(a, try f"u{k}.c".allocate(a)));
+        objs[k]* = as_text(try tmp.join(a, try f"u{k}.o".allocate(a)));
+        deps[k]* = as_text(try tmp.join(a, try f"u{k}.d".allocate(a)));
+        if kept? => c: and (try c.object(flags, units[k]*))? => bytes: and fs.write_file(s, objs[k]*, bytes) == .ok {
+            continue;                    // (compiled before)
+        }
+        try fs.write_file(s, srcs[k]*, try cgen.finish_lines(a, units[k]*, srcs[k]*));
+        try todo mut&.append(a, k);
+    }
+    jobs := std.math.max(std.thread.cpu_count(), 1);
+    failed: ?usize = null;
+    from: usize = 0;
+    while from < todo.elems.len and failed == null {
+        batch := todo.elems[from..std.math.min(from + jobs, todo.elems.len)];
+        from += batch.len;
+        running: List(process.Child) = .{ };
+        for k: in batch {
+            argv: List(*str) = .{ };
+            try argv mut&.extend(a, flags);
+            try argv mut&.extend(a, ["-c"&, srcs[k*]*, "-o"&, objs[k*]*, "-MD"&, "-MF"&, deps[k*]*]&[..]);
+            try running mut&.append(a, try process.Child.spawn(s, a, argv.elems, .{ .stdout = .ignore, .stderr = .ignore }));
+        }
+        for child: in running.elems, i: usize in 0.. {
+            term := try child.wait(s);
+            if term != .{ .exited = 0 } and failed == null {
+                failed = batch[i]*;
+            }
+        }
+    }
+    if failed? => k: {
+        // again, for what it says
+        argv: List(*str) = .{ };
+        try argv mut&.extend(a, flags);
+        try argv mut&.extend(a, ["-c"&, srcs[k]*, "-o"&, objs[k]*]&[..]);
+        res := try process.run(s, a, argv.elems, .{ });
+        return .{ .failed = res.stderr };
+    }
+    if kept? => c: and todo.elems.len > 0 {
+        // (by the C as written, not as finished: its `#line`s name this
+        // build's temporary files)
+        said := (try cache.search_list(a, flags))? orelse return .{ .objects = objs };
+        for k: in todo.elems {
+            object := fs.read_file(s, a, objs[k*]*).ok orelse continue;
+            listed := fs.read_file(s, a, deps[k*]*).ok orelse continue;
+            try c.keep_object(flags, units[k*]*, srcs[k*]*, listed, object, said);
+        }
+    }
+    return .{ .objects = objs };
 };
 
 // lib/js/nox.js, next to the compiler's lib/ (what runs a program built
@@ -1535,6 +1616,22 @@ Built := struct {
     gdb_script: *str = ""&,              // lib/gdb/nox-gdb.py for a `.debug_gdb_scripts` section ("": none)
     stack_asked: bool = false,           // `builtin.stack_need(f&)` asked at compile time, not answered yet
     stack_known: ?*std.HashMap(*str, u64) = null,   // ... and the answers it was made with
+    units: *[]*str = []&,                // the C as several files compiled side by side (cgen_prog.nox, Gen.units), when it is
+};
+
+// Whether a build through C may write the program as several C files,
+// which the C compiler then compiles side by side (one file is one core):
+// a program, or tests, for an operating system, built and linked by
+// `nox` (not `--keep-c`, whose file is the one compiled), without the
+// tools that want one file (coverage, fuzzing).
+splits_c := proc(o: Options, tgt: target.Target, kind: *str) -> bool {
+    if o.backend.eq("native"&) or o.keep_c or o.lib != null or o.fuzz != null or o.coverage != null {
+        return false;
+    }
+    if !kind.eq("exe"&) and !kind.eq("test"&) {
+        return false;
+    }
+    return !tgt.name.ends_with("-freestanding"&) and !tgt.name.starts_with("wasm32-"&);
 };
 
 // The C file of a program (`kind`: "exe", "test", "lib"), or null after
@@ -1844,6 +1941,13 @@ compile_once := proc(a: Allocator, path: *str, kind: *str, o: Options, tgt: targ
     }
     safe := mode.eq("debug"&) or mode.eq("safe"&);
     gen := cgen.Gen{ .a = a, .c = c, .d = d, .ty = ty, .safe = safe, .traces = safe, .mode = mode, .stack = info, .lines = mode.eq("debug"&) and info == null, .coverage = o.coverage != null and info == null, .soft_rt = soft_rt };
+    if info == null and known == null and splits_c(o, tgt, kind) {
+        gen.units_wanted = std.thread.cpu_count();
+        if std.os.getenv("NOX_C_UNITS"&)? => text: and usize.parse(text).ok => n: and n > 0 {
+            gen.units_wanted = n;           // (the tests: that many files, whatever the size)
+            gen.units_forced = true;
+        }
+    }
     native: ?*mut lower.Native = null;
     if o.backend.eq("native"&) {
         if !tgt.name.eq("x86_64-linux"&) {
@@ -2027,7 +2131,7 @@ compile_once := proc(a: Allocator, path: *str, kind: *str, o: Options, tgt: targ
                     n.report();
                 }
             }
-            return Built{ .code = text, .libs = gen.link_libs.elems, .linker_script = script, .flash_size = flash_size, .ram_size = ram_size, .stack_needs = gen.stack_needs.elems, .native = object, .cache = program*.cache, .assembly = c*.assembly.elems if cgen_prog.separate_assembly(tgt.name) else []&, .texts = c*.assembly.elems, .text_files = c*.assembly_from.elems, .text_calls = try assembly_calls(a, c), .gdb_script = try gen mut&.gdb_script_path(), .stack_asked = known == null and d*.stack_asked.elems.len > 0, .stack_known = known };
+            return Built{ .code = text, .libs = gen.link_libs.elems, .linker_script = script, .flash_size = flash_size, .ram_size = ram_size, .stack_needs = gen.stack_needs.elems, .native = object, .cache = program*.cache, .assembly = c*.assembly.elems if cgen_prog.separate_assembly(tgt.name) else []&, .texts = c*.assembly.elems, .text_files = c*.assembly_from.elems, .text_calls = try assembly_calls(a, c), .gdb_script = try gen mut&.gdb_script_path(), .stack_asked = known == null and d*.stack_asked.elems.len > 0, .stack_known = known, .units = gen.unit_texts };
         }
         .err => e: do {
             try report(e, gen.failed_in? orelse path);

@@ -6,6 +6,17 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Builds through C use every core.** A program with more than about a
+  megabyte of C (the compiler, most programs past 20,000 lines) is
+  written as several C files that the C compiler compiles side by side,
+  as many as there are cores, and the cache keeps each file's object. On
+  four cores the compiler builds with `-O safe` in 46 s instead of
+  150 s, and a 350,000-line program's debug build through C (Windows,
+  macOS, Arm) takes 15 s instead of 51 s; with nothing changed, 3 s. A
+  procedure no other file names stays `static`, and optimized builds
+  copy the small procedures a file calls into it, so the program runs
+  within about 2.5% of one file's speed. `NOX_C_UNITS=N` sets the number
+  of files (`1`: one).
 - **`nox install`** installs the compiler that runs it, with its library,
   for the current user (`%LOCALAPPDATA%\Programs\Nox` on Windows, as the
   installer does, `~/.local/share/nox` elsewhere), puts it on the `PATH`

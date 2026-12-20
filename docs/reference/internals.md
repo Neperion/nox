@@ -226,6 +226,18 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   run-time values becomes a static formatting function (`nox_fsN`) and a
   struct of its values (`struct nox_fenvN`); the formatting itself is the
   Nox code of `lib/builtin/format.nox`.
+- **Several C files.** A large program's C is also written as several
+  files the C compiler compiles side by side (`Gen.units`, from the one
+  file's parts; the driver's `compile_units` runs one C compiler per core
+  and keeps each object in the cache). Each file has the prelude, the
+  types, the declarations of what the files share (`NOX_LOCAL` is then a
+  hidden symbol rather than `static`, prelude.c's `NOX_UNITS`) and the
+  procedures to be inlined; the first (`NOX_UNIT_MAIN`) has the data, the
+  string literals, the helpers, `main` and what the prelude defines once
+  (`NOX_ONCE`, `NOX_SHARED`). Procedures go by module. One that no other
+  file names stays `static`; in an optimized build, a small one that is
+  only called (never its address taken) is copied, `static`, into each
+  file that calls it, so gcc can still inline it.
 - **Numbers C may lack.** An integer stored in 128 bits (`u128`, `i128`,
   `u100`...) never meets a C operator: the generated C calls the
   prelude's `nox_u128_add`, `nox_i128_lt`, `nox_u128_from_f64`...
@@ -483,7 +495,7 @@ to know:
 | a syntax node | `compiler/ast.nox` and `parser.nox`; its typed form in `typed.nox` if it needs one; `check_expr.nox` or `check_stmt.nox`; `cgen_expr.nox` or `cgen_stmt.nox`; `ctrun.nox`; and the walkers that must know every node: `lint.nox`, `fmt.nox`, `names.nox`, `tdump.nox`, `audit.nox`, `purple.nox`, `cgen_prog.nox` (`collect_*`) |
 | an error or warning | where it is decided (`check_*.nox`, `lint.nox`, `purple.nox`), plus a test in `tests/errors/` or `tests/warnings/` |
 | a safety rule | usually `check_flow.nox`; then the [safety catalogue](safety.md) |
-| runtime support code | `compiler/prelude.c` (keep everything `static`) |
+| runtime support code | `compiler/prelude.c` (keep everything `static`; state the program has one of is `NOX_SHARED`, and a function that keeps it is defined under `#if NOX_ONCE`) |
 | library code | the file of its namespace in `lib/std/` (prefer Nox plus `extern` over compiler changes; C functions are declared in `std/libc.nox`; on Linux, a system call goes through `std/os/linux.nox`, in an `if linux { } else { }` whose `else` keeps the C library's way, so Linux code reaches no C header) |
 | a Linux system call std doesn't make yet | `lib/std/os/linux.nox` (its numbers are in `linux_syscalls.nox` for every CPU: `bin/nox run tools/gen_linux_syscalls.nox` writes it from the cross compilers' `<asm/unistd.h>`), a test in `tests/std/linux.nox` |
 
