@@ -1212,6 +1212,61 @@ static NOX_NORETURN void nox_panic(const char *msg, const char *loc) {
     nox_panic_str(s, loc);
 }
 
+/* Checked `a + b`, `a - b`, `a * b`, `a / b` and `a % b` of a debug
+   build as procedures its C calls, one per C type (spaces as `_`:
+   nox_add_int64_t, nox_div_unsigned_long), rather than each check written
+   out where it is used (Gen.checked_op): less C, which gcc compiles a
+   quarter faster at -O0 in arithmetic-heavy code. `s`: whether the type
+   is signed (`x / -1` checks for the minimum, `x % -1` is 0). */
+#ifdef NOX_TRAP_CHECKS
+#define nox_fail_arith(msg, loc) __builtin_trap()
+#else
+#define nox_fail_arith(msg, loc) nox_panic(msg, loc)
+#endif
+#define NOX_ARITH(name, T, s) \
+    static inline NOX_UNUSED T nox_add_##name(T a, T b, const char *loc) { \
+        T r; if (__builtin_add_overflow(a, b, &r)) nox_fail_arith("integer overflow", loc); return r; } \
+    static inline NOX_UNUSED T nox_sub_##name(T a, T b, const char *loc) { \
+        T r; if (__builtin_sub_overflow(a, b, &r)) nox_fail_arith("integer overflow", loc); return r; } \
+    static inline NOX_UNUSED T nox_mul_##name(T a, T b, const char *loc) { \
+        T r; if (__builtin_mul_overflow(a, b, &r)) nox_fail_arith("integer overflow", loc); return r; } \
+    static inline NOX_UNUSED T nox_div_##name(T a, T d, const char *loc) { \
+        T r; if (!d) nox_fail_arith("division by zero", loc); \
+        if (s && d == (T)-1) { if (__builtin_sub_overflow((T)0, a, &r)) nox_fail_arith("integer overflow", loc); return r; } \
+        return (T)(a / d); } \
+    static inline NOX_UNUSED T nox_rem_##name(T a, T d, const char *loc) { \
+        if (!d) nox_fail_arith("division by zero", loc); \
+        return s && d == (T)-1 ? (T)0 : (T)(a % d); }
+#ifdef __CHAR_UNSIGNED__
+#define NOX_CHAR_SIGNED 0
+#else
+#define NOX_CHAR_SIGNED 1
+#endif
+NOX_ARITH(int8_t, int8_t, 1)
+NOX_ARITH(int16_t, int16_t, 1)
+NOX_ARITH(int32_t, int32_t, 1)
+NOX_ARITH(int64_t, int64_t, 1)
+NOX_ARITH(uint8_t, uint8_t, 0)
+NOX_ARITH(uint16_t, uint16_t, 0)
+NOX_ARITH(uint32_t, uint32_t, 0)
+NOX_ARITH(uint64_t, uint64_t, 0)
+NOX_ARITH(intptr_t, intptr_t, 1)
+NOX_ARITH(uintptr_t, uintptr_t, 0)
+NOX_ARITH(size_t, size_t, 0)
+NOX_ARITH(ptrdiff_t, ptrdiff_t, 1)
+NOX_ARITH(char, char, NOX_CHAR_SIGNED)
+NOX_ARITH(signed_char, signed char, 1)
+NOX_ARITH(unsigned_char, unsigned char, 0)
+NOX_ARITH(short, short, 1)
+NOX_ARITH(unsigned_short, unsigned short, 0)
+NOX_ARITH(int, int, 1)
+NOX_ARITH(unsigned_int, unsigned int, 0)
+NOX_ARITH(long, long, 1)
+NOX_ARITH(unsigned_long, unsigned long, 0)
+NOX_ARITH(long_long, long long, 1)
+NOX_ARITH(unsigned_long_long, unsigned long long, 0)
+#undef NOX_ARITH
+
 /* Crashes in debug and safe builds (noxc defines NOX_CRASH_HANDLER there,
    in programs and tests, not libraries): a stack overflow or a bad memory
    access panics like a failed check, with a message and NOX_PANIC_EXIT,
