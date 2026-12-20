@@ -6,6 +6,17 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Debug builds for macOS on Apple silicon make their own machine
+  code.** The native code generator follows Apple's variant of the
+  AArch64 calling convention (checked against clang: arguments past the
+  registers take their own size, each `...` argument 8 bytes on the
+  stack, an `i128` doesn't skip to an even register) and writes Mach-O
+  objects with compact unwinding entries, which the system's linker
+  links with the C part. It is the default for debug builds there
+  (`--backend c` goes through C); no debug information for lldb in the
+  machine code yet. A new test, `tests/lang/c_abi.nox`, checks every
+  kind of argument and result against the C compiler, both ways, on
+  each system.
 - **Debug builds for AArch64 Linux make their own machine code.** The
   native code generator makes AArch64 code too, with its calling
   convention (AAPCS64, checked against gcc on every kind of argument and
