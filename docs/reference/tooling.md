@@ -441,10 +441,12 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   compiled into the C), and `--backend c` builds them through C instead.
   The other modes and targets go through C: its code is about as fast as
   gcc's `-O0`, so the optimized modes keep C for now; `--backend native`
-  asks for it in any mode on x86-64 Linux. A debug build of the compiler
-  takes 1.65 s this way and 26 s through C.
+  asks for it in any mode on x86-64 Linux. The machine code is made on
+  every core once the procedures are lowered. A debug build of the
+  compiler (80,000 lines) takes 2.7 s this way on four cores, and 14 s
+  through C.
   `NOX_NATIVE_REPORT=1` prints how many procedures it made, and why any
-  others are C.
+  others are C; `NOX_TIME=1` how long each step of the build took.
 - **The C compiler**: `--cc NAME`, else the first of `gcc`, `cc`, `clang`
   found on the `PATH` (a debug build of a program that uses no C, on
   x86-64 Linux, needs none). On Windows, when none is, nox looks in MSYS2's

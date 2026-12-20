@@ -73,6 +73,9 @@ Native := struct {
     a: Allocator,
     m: ir.Module,
     codes: List(elf.Code) = .{ },            // `.text` first, then the sections procedures name
+    made: List(Made) = .{ },                 // the machine code of the procedures written, in order (Native.add_code)
+    placed: usize = 0,                       // those of them in `codes` (Native.place_code)
+    threads: usize = 0,                      // the threads that make machine code (Native.make_later); 0: each made at once
     c_strings: std.HashMap(*[]u8, u32) = .{ },  // C strings (messages, places): their symbols
     byte_strings: std.HashMap(*[]u8, u32) = .{ },   // a string's bytes, without a 0
     added: List(Added) = .{ },               // the strings added, in order (Native.undo)
@@ -86,7 +89,7 @@ Native := struct {
     code_ns: u64 = 0,
     shapes: std.HashMap(Type, Shape) = .{ },         // Lower.shape of each type asked
     tags: std.HashMap(*types.Union, TagAt) = .{ },   // Lower.tag_at of each union asked
-    pending: List(Pending) = .{ },           // f-string procedures of the procedure being written
+    pending: List(Made) = .{ },              // f-string procedures of the procedure being written
     text_formats: std.HashMap(*[]u8, *str) = .{ },  // the procedure of a `Format` of each text
     formats: usize = 0,                      // f-string procedures written as machine code
     formats_in_c: usize = 0,                 // and in C
@@ -110,9 +113,24 @@ Native := struct {
     run_str_done: bool = false,
 };
 
-// The machine code of an f-string's procedure (Lower.format_runner), kept
-// until the procedure using it is written (try_proc) or goes to C.
-Pending := struct { f: *mut ir.Func, as: x64_asm.Asm, done: x64.Compiled };
+// The machine code of procedure `f` for section `section` (`hidden`: not
+// seen outside the program's objects), assembled in `as` (`done`: what
+// else that made). `later`: not made yet, but it will be, on one of the
+// threads that make machine code once every procedure is lowered
+// (Native.make_later).
+Made := struct {
+    section: *str,
+    f: *mut ir.Func,
+    hidden: bool,
+    as: x64_asm.Asm,
+    done: x64.Compiled = .{ .stack = 0, .slot_at = []& },
+    later: bool = false,
+    failed: ?*str = null,                    // (made later: why it couldn't be, which x64.may_fail rules out)
+};
+
+// What making machine code gave (Native.compile): the code, or why the C
+// compiler writes the procedure.
+Compiling := union { made: Made, failed: *str };
 
 Native.new := proc(a: Allocator) -> Self {
     return .{ .a = a, .m = ir.Module{ .a = a } };
@@ -122,6 +140,7 @@ Native.new := proc(a: Allocator) -> Self {
 // (`unit` set: a debug build).
 Native.object := proc(this: *mut Self, unit: ?dwarf.Unit) -> Result(AllocError, *[]u8) {
     a := this*.a;
+    try this.place_code();
     debug: *[]dwarf.Piece = []&;
     if unit? => u: {
         procs: List(dwarf.Proc) = .{ };
@@ -1098,9 +1117,139 @@ Native.undo := proc(this: *mut Self, mark: Mark) {
     this*.pending mut&.truncate(mark.pending);
 };
 
-// Adds the machine code of `f` (assembled in `as`, `done` what else
-// that made) to section `section`.
-Native.add_code := proc(this: *mut Self, section: *str, f: *ir.Func, as: *x64_asm.Asm, done: x64.Compiled, hidden: bool) -> Result(AllocError) {
+// The machine code of `f` for section `section` (`hidden`: not seen
+// outside the program's objects): made now; or left for later
+// (Made.later) when it can't fail (x64.may_fail), the procedure then
+// decided to be machine code. Left for later on one thread too, so that
+// the code is the same whatever the number of threads (what a procedure
+// takes the address of directly or through the GOT depends on which are
+// defined when it is made: x64.nox Gen.near).
+Native.compile := proc(this: *mut Self, f: *mut ir.Func, section: *str, hidden: bool) -> Result(AllocError, Compiling) {
+    made := Made{ .section = section, .f = f, .hidden = hidden, .as = .{ .a = this*.a } };
+    if this*.threads > 0 and !x64.may_fail(f) {
+        made.later = true;
+        return Compiling{ .made = made };
+    }
+    switch x64.compile(this*.a, this*.m mut&, f, made.as mut&) {
+        .ok => done: do {
+            made.as mut&.finish();
+            made.done = done;
+            return Compiling{ .made = made };
+        }
+        .err => e: do {
+            switch e {
+                .alloc => failure: do { return failure }
+                .unsupported => why: do { return Compiling{ .failed = why } }
+            }
+        }
+    }
+};
+
+// Adds the machine code `made` to the object, after what was added
+// before (Native.place_code puts it in its section): its procedure is
+// defined here from now on (x64.nox, Gen.near).
+Native.add_code := proc(this: *mut Self, made: Made) -> Result(AllocError) {
+    try this*.made mut&.append(this*.a, made);
+    s := this*.m.syms.elems[usize.from(made.f*.sym)];
+    s*.defined = true;
+    s*.hidden = made.hidden;
+    return .ok;
+};
+
+// The machine code added (Native.add_code) in its sections, in the order
+// added: what was left for later made first.
+Native.place_code := proc(this: *mut Self) -> Result(AllocError) {
+    try this.make_later();
+    for made: in this*.made.elems[this*.placed..] {
+        try this.place(made*.section, made*.f, made*.as&, made*.done);
+    }
+    this*.placed = this*.made.elems.len;
+    return .ok;
+};
+
+// What the threads making machine code share (Native.make_later): the
+// procedures, and the next one to take.
+Work := struct { m: *mut ir.Module, items: *[]*mut Made, next: std.atomic.Value(usize) = .{ .raw = 0 } };
+
+// Makes the machine code left for later (Made.later), the procedures
+// shared out between `threads` threads (this one among them), the next
+// taken by whichever is free, each thread with its own memory. Each is
+// made from its procedure and the module's symbols alone, which no longer
+// change, so the object is the same however the work was shared.
+Native.make_later := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    waiting: List(*mut Made) = .{ };
+    for made: in this*.made.elems[this*.placed..] {
+        if made*.later {
+            try waiting mut&.append(a, made);
+        }
+    }
+    if waiting.elems.len == 0 {
+        return .ok;
+    }
+    s := std.Stream.blocking();
+    timer := std.time.Timer.start(s);
+    count := std.math.min(this*.threads, std.math.max(waiting.elems.len / 16, 1));
+    arenas := try a.alloc(std.heap.ArenaAllocator, count);
+    for arena: in arenas {
+        arena* = std.heap.ArenaAllocator.new(std.heap.allocator);     // (kept: the object reads the code's lines)
+    }
+    work := Work{ .m = this*.m mut&, .items = waiting.elems };
+    threads: List(std.thread.Thread) = .{ };
+    if std.thread.has_threads {
+        for arena: in arenas[1..] {
+            switch std.thread.Thread.spawn(std.heap.allocator, make_some, (work mut&, arena)) {
+                .ok => t: do { try threads mut&.append(a, t) }
+                .err do { break }            // (fewer threads: the others do the rest)
+            }
+        }
+    }
+    make_some(work mut&, arenas[0]);
+    for t: in threads.elems {
+        t*.join();
+    }
+    this*.code_ns += timer mut&.lap(s);
+    for made: in waiting.elems {
+        if made**.failed? => why: {
+            std.panic(f"the native code generator can't make the machine code of {made**.f*.name} after all: {why}");
+        }
+        if made**.later {
+            return .out_of_memory;
+        }
+    }
+    return .ok;
+};
+
+// A thread making machine code (Native.make_later): procedures until none
+// is left, in memory from `arena`.
+make_some := proc(work: *mut Work, arena: *mut std.heap.ArenaAllocator) {
+    a := arena.allocator();
+    while true {
+        k := work*.next mut&.fetch_add(1, .relaxed);
+        if k >= work*.items.len {
+            return;
+        }
+        made := work*.items[k]*;
+        made*.as = .{ .a = a };
+        switch x64.compile(a, work*.m, made*.f, made*.as mut&) {
+            .ok => done: do {
+                made*.as mut&.finish();
+                made*.done = done;
+                made*.later = false;
+            }
+            .err => e: do {
+                switch e {
+                    .alloc do { }                // (still `later`: out of memory)
+                    .unsupported => why: do { made*.failed = why }
+                }
+            }
+        }
+    }
+};
+
+// Puts the machine code of `f` (assembled in `as`, `done` what else that
+// made) in section `section`.
+Native.place := proc(this: *mut Self, section: *str, f: *ir.Func, as: *x64_asm.Asm, done: x64.Compiled) -> Result(AllocError) {
     a := this*.a;
     code := try this.code(section);
     while code*.text.elems.len % 16 != 0 {
@@ -1116,9 +1265,6 @@ Native.add_code := proc(this: *mut Self, section: *str, f: *ir.Func, as: *x64_as
         try vars mut&.append(a, .{ .name = v*.name, .line = v*.line, .ty = v*.ty, .param = v*.param, .location = try slot_location(a, f, done, v*.slot) });
     }
     try code*.places mut&.append(a, .{ .sym = f*.sym, .offset = base, .size = u64.from(as*.code.elems.len), .file = f*.file, .line = f*.line, .lines = as*.lines.elems, .stops = f*.stops, .ret = f*.debug_ret, .vars = vars.elems });
-    s := this*.m.syms.elems[usize.from(f*.sym)];
-    s*.defined = true;
-    s*.hidden = hidden;
     if this*.dump {
         out: List(u8) = .{ };
         try f.dump(this*.m&, out mut&);
@@ -1162,7 +1308,6 @@ Native.keep_frame := proc(this: *mut Self, info: *mut cgen.StackInfo, f: *ir.Fun
 // Writes `def` (`body`: its checked body) as machine code if the native
 // code generator handles all of it: true. False: the C backend writes it.
 try_proc := proc(n: *mut Native, g: *mut Gen, def: *mut ProcDef, body: T.Body) -> Result(GenError, bool) {
-    a := n*.a;
     k := n*.tried;
     n*.tried += 1;
     if n*.only? => range: and (k < range[0] or k >= range[1]) {
@@ -1182,24 +1327,22 @@ try_proc := proc(n: *mut Native, g: *mut Gen, def: *mut ProcDef, body: T.Body) -
     n*.lower_ns += timer mut&.lap(s);
     switch lowered {
         .ok => f: do {
-            as := x64_asm.Asm{ .a = a };
-            compiled := x64.compile(a, n*.m mut&, f, as mut&);
+            section := ".text"&;
+            if def*.lit*.section? => node: and (try g*.d.section_name(node, def*.scope))? => name: {
+                section = name;             // `proc.linksection(".ramfunc")`
+            }
+            compiled := try n.compile(f, section, g.exported(def) == null);
             n*.code_ns += timer mut&.lap(s);
             switch compiled {
-                .ok => done: do {
-                    as mut&.finish();
-                    section := ".text"&;
-                    if def*.lit*.section? => node: and (try g*.d.section_name(node, def*.scope))? => name: {
-                        section = name;             // `proc.linksection(".ramfunc")`
-                    }
-                    try n.add_code(section, f, as&, done, g.exported(def) == null);
+                .made => made: do {
+                    try n.add_code(made);
                     n*.native += 1;
                     if g*.stack? => info: {
-                        try n.keep_frame(info, f, as&, done.stack);
+                        try n.keep_frame(info, f, made.as&, made.done.stack);   // (made now: no threads with `nox stack`)
                     }
                     // and the procedures of its f-strings
                     for p: in n*.pending.elems[mark.pending..] {
-                        try n.add_code(".text"&, p*.f, p*.as&, p*.done, true);
+                        try n.add_code(p*);
                         n*.formats += 1;
                         if g*.stack? => info: {
                             try n.keep_frame(info, p*.f, p*.as&, p*.done.stack);
@@ -1208,12 +1351,7 @@ try_proc := proc(n: *mut Native, g: *mut Gen, def: *mut ProcDef, body: T.Body) -
                     n*.pending mut&.truncate(mark.pending);
                     return true;
                 }
-                .err => e: do {
-                    switch e {
-                        .alloc => failure: do { return GenError{ .alloc = failure } }
-                        .unsupported => text: do { why = text }
-                    }
-                }
+                .failed => text: do { why = text }
             }
         }
         .err => e: do {
@@ -3714,19 +3852,12 @@ Lower.format_runner := proc(this: *mut Self, fr: cgen.FormatRun, offsets: *[]u64
     switch lw.format_pieces(fr, offsets, env, b) {
         .ok do {
             lw.end(.{ .ret = NONE });
-            as := x64_asm.Asm{ .a = a };
-            switch x64.compile(a, n*.m mut&, f, as mut&) {
-                .ok => done: do {
-                    as mut&.finish();
-                    try n*.pending mut&.append(a, .{ .f = f, .as = as, .done = done });
+            switch try n.compile(f, ".text"&, true) {
+                .made => made: do {
+                    try n*.pending mut&.append(a, made);
                     return .ok;
                 }
-                .err => e: do {
-                    switch e {
-                        .alloc => failure: do { return LowerError{ .alloc = failure } }
-                        .unsupported => text: do { why = text }
-                    }
-                }
+                .failed => text: do { why = text }
             }
         }
         .err => e: do {
@@ -4430,22 +4561,15 @@ Native.own_done := proc(this: *mut Self, g: *mut Gen, f: *mut ir.Func, body: Res
     why: *str = ""&;
     switch body {
         .ok do {
-            as := x64_asm.Asm{ .a = a };
-            switch x64.compile(a, this*.m mut&, f, as mut&) {
-                .ok => done: do {
-                    as mut&.finish();
-                    try this.add_code(".text"&, f, as&, done, true);
+            switch try this.compile(f, ".text"&, true) {
+                .made => made: do {
+                    try this.add_code(made);
                     if g*.stack? => info: {
-                        try this.keep_frame(info, f, as&, done.stack);
+                        try this.keep_frame(info, f, made.as&, made.done.stack);
                     }
                     return true;
                 }
-                .err => e: do {
-                    switch e {
-                        .alloc => failure: do { return GenError{ .alloc = failure } }
-                        .unsupported => text: do { why = text }
-                    }
-                }
+                .failed => text: do { why = text }
             }
         }
         .err => e: do {
@@ -4487,6 +4611,7 @@ finish := proc(n: *mut Native, g: *mut Gen) -> Result(GenError) {
             break;
         }
     }
+    try n.place_code();                  // (write_proc_map reads where each procedure is)
     return .ok;
 };
 
