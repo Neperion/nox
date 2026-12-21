@@ -6,6 +6,14 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Faster native rebuilds after an edit, again.** Reusing a kept
+  procedure looks up each different type and procedure it names once per
+  build instead of once per mention, no longer works out its signature,
+  finds debug types by address, and reads the cache's numbers, writes
+  places and names procedures with less work. Telling generic
+  procedures apart no longer evaluates parameter types that are
+  pointers or builtin types. The 350,000-line benchmark rebuilds after
+  an edit in about 0.21 s instead of 0.24 s.
 - **No object file between the machine code and the linker.** A
   program all in machine code (x86-64 Linux, no C library) goes to
   the linker as it is laid out, without an object file written and read
