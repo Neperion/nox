@@ -74,6 +74,19 @@ export {
     has_maps,
     Mapped,
     map_file,
+    MutMapped,
+    map_shared,
+    map_shared_mut,
+    sealed_memory,
+    unix_listen,
+    unix_connect,
+    unix_pair,
+    peer_process,
+    max_fds,
+    send_with_fds,
+    receive_with_fds,
+    ReceivedFds,
+    EventFd,
     has_processes,
     has_sockets,
     linux,
@@ -556,8 +569,8 @@ extern "kernel32" CreateFileMappingW: proc.callconv(.winapi)(file: ?[*mut]u8, at
 extern "kernel32" MapViewOfFile: proc.callconv(.winapi)(mapping: [*mut]u8, access: u32, offset_high: u32, offset_low: u32, len: usize) -> ?[*mut]u8;
 extern "kernel32" UnmapViewOfFile: proc.callconv(.winapi)(at: [*mut]u8) -> i32;
 
-// The first `len` bytes of a file, mapped read-only into memory: pages
-// are read from the file as they are touched.
+// Bytes of a file mapped read-only into memory (`map_file`,
+// `map_shared`): pages are read from the file as they are touched.
 Mapped := struct {
     bytes: *[]u8,
     mapping: usize = 0,          // Windows: the file mapping's handle
@@ -2665,4 +2678,547 @@ wait_readable := proc(s: Socket, ms: i32) -> Result(Error, bool) {
             return n > 0;
         }
     }
+};
+
+// ------------------------------------------------------------ Unix domain sockets
+
+// Local sockets named by a path (std/net/unix.nox), which can also carry
+// open files: Linux, macOS and the BSDs. Windows' AF_UNIX carries no
+// files, so they are `.unsupported` there.
+
+af_unix: c.int = 1;
+
+// Linux keeps 108 bytes for the path, macOS and the BSDs 104 (with the
+// 0 after it, unless a Linux abstract name: a first byte of 0).
+unix_path_max: usize = 108 if linux_os else 104;
+
+// The C `struct sockaddr_un` of `path`, in `out`; its length.
+unix_sockaddr := proc(path: *[]u8, out: *mut [110]u8) -> Result(Error, u32) {
+    out* = [0].repeat(110);
+    abstract := linux_os and path.len > 0 and path[0]* == 0;
+    if path.len == 0 or !abstract and path.index_of_scalar(0) != null {
+        return .invalid_argument;
+    }
+    if path.len > unix_path_max or !abstract and path.len == unix_path_max {
+        return .name_too_long;
+    }
+    std.mem.copy(out[2..2 + path.len], path);
+    len := u32.truncate(2 + path.len + (0 if abstract else 1));
+    if bsd or builtin.target.os == .macos {
+        out[0]* = u8.truncate(len);          // sun_len
+        out[1]* = u8.truncate(af_unix);
+    } else {
+        u16.truncate(af_unix).write(out[0..2], builtin.target.endian);
+    }
+    return len;
+};
+
+new_unix_socket := proc() -> Result(Error, Socket) {
+    if linux_os {
+        return linux_value(linux.socket(u32.bitcast(af_unix), 1 | linux.O.CLOEXEC, 0));   // SOCK_STREAM
+    } else if windows {
+        return .unsupported;
+    } else {
+        s := posix_socket.socket(af_unix, posix_socket.SOCK_STREAM, 0);
+        if s < 0 {
+            return last_error();
+        }
+        _ = posix_fcntl.fcntl(s, 2, c.int.from(1));     // FD_CLOEXEC
+        return usize.from(s);
+    }
+};
+
+// A Unix socket listening at `path`, which must not exist yet (a socket
+// file left by an earlier run: delete it first).
+unix_listen := proc(path: *[]u8, backlog: u32) -> Result(Error, Socket) {
+    if !has_sockets {
+        no_support("sockets");
+    }
+    raw: [110]u8;
+    len := try unix_sockaddr(path, raw mut&);
+    s := try new_unix_socket();
+    fd := c.int.from(s);
+    if linux_os {
+        r := linux.bind(fd, raw&[..].ptr, len);
+        if linux.error_of(r) == null {
+            r = linux.listen(fd, backlog);
+        }
+        if linux.error_of(r)? => e: {
+            close_socket(s);
+            return Error.from_errno(e);
+        }
+    } else if !windows {
+        sa := ([*]posix_socket.struct_sockaddr).from(raw&[..].ptr);
+        if posix_socket.bind(fd, sa, c.uint.from(len)) != 0 or posix_socket.listen(fd, c.int.from(backlog)) != 0 {
+            e := last_error();
+            close_socket(s);
+            return e;
+        }
+    }
+    return s;
+};
+
+// A connection to the Unix socket listening at `path`.
+unix_connect := proc(path: *[]u8) -> Result(Error, Socket) {
+    if !has_sockets {
+        no_support("sockets");
+    }
+    raw: [110]u8;
+    len := try unix_sockaddr(path, raw mut&);
+    s := try new_unix_socket();
+    fd := c.int.from(s);
+    while true {
+        if linux_os {
+            r := linux.connect(fd, raw&[..].ptr, len);
+            if !interrupted(r) {
+                if linux.error_of(r)? => e: {
+                    close_socket(s);
+                    return Error.from_errno(e);
+                }
+                return s;
+            }
+        } else if !windows {
+            sa := ([*]posix_socket.struct_sockaddr).from(raw&[..].ptr);
+            if posix_socket.connect(fd, sa, c.uint.from(len)) == 0 {
+                return s;
+            }
+            e := last_error();
+            if !(e == .unexpected and e.unexpected == eintr) {
+                close_socket(s);
+                return e;
+            }
+        }
+    }
+};
+
+// Two Unix sockets connected to each other (C's `socketpair`): one for
+// this program, one to hand to another (`SpawnOptions.pass_fds`).
+unix_pair := proc() -> Result(Error, [2]Socket) {
+    if !has_sockets {
+        no_support("sockets");
+    }
+    fds: [2]c.int = [-1, -1];
+    if linux_os {
+        _ = try linux_value(linux.socketpair(u32.bitcast(af_unix), 1 | linux.O.CLOEXEC, 0, fds mut&));
+    } else if windows {
+        return .unsupported;
+    } else {
+        if posix_socket.socketpair(af_unix, posix_socket.SOCK_STREAM, 0, fds mut&[0..].ptr) != 0 {
+            return last_error();
+        }
+        for fd: in fds {
+            _ = posix_fcntl.fcntl(fd, 2, c.int.from(1));         // F_SETFD, FD_CLOEXEC
+        }
+    }
+    return [usize.from(fds[0]), usize.from(fds[1])];
+};
+
+// The process on the other side of a connected Unix socket (as it was
+// when it connected): Linux and macOS.
+peer_process := proc(s: Socket) -> Result(Error, u32) {
+    if !has_sockets {
+        no_support("sockets");
+    }
+    if linux_os {
+        cred: [3]u32 = [0, 0, 0];                    // struct ucred: pid, uid, gid
+        len: u32 = 12;
+        _ = try linux_value(linux.getsockopt(c.int.from(s), 1, 17, ([*mut]u8).from(cred mut&), len mut&));    // SOL_SOCKET, SO_PEERCRED
+        return cred[0];
+    } else if builtin.target.os == .macos {
+        pid: c.int = 0;
+        len: c.uint = c.uint.from(c.int.size);
+        if posix_socket.getsockopt(c.int.from(s), 0, 2, ([*mut]u8).from(pid mut&), len mut&) != 0 { // SOL_LOCAL, LOCAL_PEERPID
+            return last_error();
+        }
+        return u32.bitcast(pid);
+    } else {
+        return .unsupported;
+    }
+};
+
+// The most open files one message carries (`send_with_fds`).
+max_fds: usize = 64;
+
+// How a control message (C's `struct cmsghdr`) is laid out: the size of
+// its header, which the data follows, and the alignment of its length.
+// (FreeBSD aligns to a `long`, macOS to 4 bytes)
+cmsg_header: usize = (usize.size + 8 if linux_os else 16 if builtin.target.os == .freebsd and builtin.target.pointer_bits == 64 else 12);
+cmsg_align: usize = (usize.size if linux_os else 8 if builtin.target.os == .freebsd and builtin.target.pointer_bits == 64 else 4);
+sol_socket: u32 = 1 if linux_os else 0xffff;
+msg_dontwait: u32 = 0x40 if linux_os else 0x80;
+
+cmsg_space := proc(fds: usize) -> usize {
+    return cmsg_header + (fds * 4 + cmsg_align - 1) / cmsg_align * cmsg_align;
+};
+
+// Sends some of `bytes` (at least one, unless `bytes` is empty) and,
+// with the first of them, the open files `fds` (at most `max_fds`): the
+// other side gets new handles to the same files, which stay open here
+// too. `wait = false`: `.would_block` rather than wait for room.
+send_with_fds := proc(s: Socket, bytes: *[]u8, fds: *[]Handle, wait: bool) -> Result(Error, usize) {
+    if !has_sockets {
+        no_support("sockets");
+    }
+    if windows {
+        return .unsupported;
+    }
+    if fds.len > max_fds {
+        return .invalid_argument;
+    }
+    control: [34]u64 = [0].repeat(34);                // cmsg_space(max_fds), aligned
+    raw := ([*mut]u8).from(control mut&[..].ptr)[0..control.len * 8];
+    space: usize = 0;
+    if fds.len > 0 {
+        space = cmsg_space(fds.len);
+        length := cmsg_header + fds.len * 4;
+        if linux_os {
+            length.write(raw[0..usize.size], builtin.target.endian);
+            u32.truncate(1).write(raw[usize.size..usize.size + 4], builtin.target.endian);     // SOL_SOCKET
+            u32.truncate(1).write(raw[usize.size + 4..usize.size + 8], builtin.target.endian); // SCM_RIGHTS
+        } else {
+            u32.truncate(length).write(raw[0..4], builtin.target.endian);
+            sol_socket.write(raw[4..8], builtin.target.endian);
+            u32.truncate(1).write(raw[8..12], builtin.target.endian);                        // SCM_RIGHTS
+        }
+        for fd: in fds, i: usize in 0.. {
+            at := cmsg_header + i * 4;
+            i32.from(fd*).write(raw[at..at + 4], builtin.target.endian);
+        }
+    }
+    n := bytes.len if bytes.len <= 0x4000_0000 else 0x4000_0000;
+    while true {
+        if linux_os {
+            iov := linux.Iovec{ .base = usize.from(bytes.ptr), .len = n };
+            m := linux.Msghdr{ .iov = usize.from(iov&), .iov_len = 1, .control = usize.from(raw.ptr) if space > 0 else 0, .control_len = space };
+            r := linux.sendmsg(c.int.from(s), m&, 0x4000 | (0 if wait else msg_dontwait));    // MSG_NOSIGNAL
+            if !interrupted(r) {
+                return linux_value(r);
+            }
+        } else if !windows {
+            iov := std.mem.zeroes(posix_socket.struct_iovec);
+            iov.iov_base = ([*mut]u8).unconst(bytes.ptr);
+            iov.iov_len = posix_socket.size_t.from(n);
+            m := std.mem.zeroes(posix_socket.struct_msghdr);
+            m.msg_iov = iov mut&;
+            m.msg_iovlen = 1;
+            if space > 0 {
+                m.msg_control = raw.ptr;
+                m.msg_controllen = posix_socket.socklen_t.truncate(space);
+            }
+            old_flags := dont_wait_once(s, wait);
+            sent := posix_socket.sendmsg(c.int.from(s), m&, no_sigpipe | (0 if wait else c.int.from(msg_dontwait)));
+            e := last_error() if sent < 0 else Error{ .unsupported };    // (before `fcntl` may change errno)
+            wait_again(s, wait, old_flags);
+            if sent >= 0 {
+                return usize.from(sent);
+            }
+            if wait and builtin.target.os == .macos and e == .would_block {
+                wait_socket(s, true);
+                continue;
+            }
+            if !(e == .unexpected and e.unexpected == eintr) {
+                return e;
+            }
+        }
+    }
+};
+
+// macOS ignores MSG_DONTWAIT on sockets that block: such a socket stops
+// blocking for one call (as std/stream/evented.nox's `send_now` does);
+// its flags before, to put back with `wait_again`.
+dont_wait_once := proc(s: Socket, wait: bool) -> c.int {
+    if builtin.target.os == .macos {
+        if !wait {
+            old := posix_fcntl.fcntl(c.int.from(s), posix_fcntl.F_GETFL);
+            _ = posix_fcntl.fcntl(c.int.from(s), posix_fcntl.F_SETFL, old | posix_fcntl.O_NONBLOCK);
+            return old;
+        }
+    }
+    return 0;
+};
+
+wait_again := proc(s: Socket, wait: bool, old_flags: c.int) {
+    if builtin.target.os == .macos {
+        if !wait {
+            _ = posix_fcntl.fcntl(c.int.from(s), posix_fcntl.F_SETFL, old_flags);
+        }
+    }
+};
+
+// What `receive_with_fds` got: `len` bytes, and `fds` open files at the
+// start of the handles given.
+ReceivedFds := struct { len: usize, fds: usize };
+
+// Reads up to `into.len` bytes (0 when the other side has closed) and the
+// open files sent with them, as new handles in `fds` (closed when a
+// program is started, as std opens every file). Files beyond `fds.len`
+// (or `max_fds`) are closed. `wait = false`: `.would_block` rather than
+// wait for something to read.
+receive_with_fds := proc(s: Socket, into: *mut []u8, fds: *mut []Handle, wait: bool) -> Result(Error, ReceivedFds) {
+    if !has_sockets {
+        no_support("sockets");
+    }
+    if windows {
+        return .unsupported;
+    }
+    room := fds.len if fds.len < max_fds else max_fds;
+    // Linux closes the files that don't fit here. macOS opens them all and
+    // cuts off the list, so they would stay open with nobody knowing their
+    // handles: there it's the most a message can hold (a 2 KB mbuf
+    // cluster, on the BSDs too), and the loop below closes the rest.
+    control: [34 if linux_os else 256]u64 = [0].repeat(34 if linux_os else 256);
+    raw := ([*mut]u8).from(control mut&[..].ptr)[0..control.len * 8];
+    space := 0 if room == 0 else cmsg_space(room) if linux_os else raw.len;
+    n := into.len if into.len <= 0x4000_0000 else 0x4000_0000;
+    got: usize = 0;
+    control_len: usize = 0;
+    while true {
+        if linux_os {
+            iov := linux.Iovec{ .base = usize.from(into.ptr), .len = n };
+            m := linux.Msghdr{ .iov = usize.from(iov&), .iov_len = 1, .control = usize.from(raw.ptr) if space > 0 else 0, .control_len = space };
+            r := linux.recvmsg(c.int.from(s), m mut&, 0x4000_0000 | (0 if wait else msg_dontwait));    // MSG_CMSG_CLOEXEC
+            if interrupted(r) {
+                continue;
+            }
+            got = try linux_value(r);
+            control_len = m.control_len;
+            break;
+        } else if !windows {
+            iov := std.mem.zeroes(posix_socket.struct_iovec);
+            iov.iov_base = into.ptr;
+            iov.iov_len = posix_socket.size_t.from(n);
+            m := std.mem.zeroes(posix_socket.struct_msghdr);
+            m.msg_iov = iov mut&;
+            m.msg_iovlen = 1;
+            if space > 0 {
+                m.msg_control = raw.ptr;
+                m.msg_controllen = posix_socket.socklen_t.truncate(space);
+            }
+            old_flags := dont_wait_once(s, wait);
+            r := posix_socket.recvmsg(c.int.from(s), m mut&, 0 if wait else c.int.from(msg_dontwait));
+            e := last_error() if r < 0 else Error{ .unsupported };       // (before `fcntl` may change errno)
+            wait_again(s, wait, old_flags);
+            if r >= 0 {
+                got = usize.from(r);
+                control_len = usize.from(m.msg_controllen);
+                break;
+            }
+            if wait and builtin.target.os == .macos and e == .would_block {
+                wait_socket(s, false);
+                continue;
+            }
+            if !(e == .unexpected and e.unexpected == eintr) {
+                return e;
+            }
+        }
+    }
+    // the control messages: each a header (its length first), its data
+    // after `cmsg_header`, the next at an aligned offset
+    count: usize = 0;
+    at: usize = 0;
+    while at + cmsg_header <= control_len {
+        length: usize = 0;
+        level: u32 = 0;
+        kind: u32 = 0;
+        if linux_os {
+            length = usize.read(raw[at..at + usize.size], builtin.target.endian);
+            level = u32.read(raw[at + usize.size..at + usize.size + 4], builtin.target.endian);
+            kind = u32.read(raw[at + usize.size + 4..at + usize.size + 8], builtin.target.endian);
+        } else {
+            length = usize.from(u32.read(raw[at..at + 4], builtin.target.endian));
+            level = u32.read(raw[at + 4..at + 8], builtin.target.endian);
+            kind = u32.read(raw[at + 8..at + 12], builtin.target.endian);
+        }
+        if length < cmsg_header or at + length > control_len {
+            break;
+        }
+        if level == sol_socket and kind == 1 { // SCM_RIGHTS
+            for k: in 0..(length - cmsg_header) / 4 {
+                p := at + cmsg_header + k * 4;
+                fd := Handle.from(i32.read(raw[p..p + 4], builtin.target.endian));
+                if count < room {
+                    if !linux_os and !windows {
+                        _ = posix_fcntl.fcntl(fd, 2, c.int.from(1));    // F_SETFD, FD_CLOEXEC
+                    }
+                    fds[count]* = fd;
+                    count += 1;
+                } else {
+                    close(fd);
+                }
+            }
+        }
+        at += (length + cmsg_align - 1) / cmsg_align * cmsg_align;
+    }
+    return ReceivedFds{ .len = got, .fds = count };
+};
+
+// ------------------------------------------------------------ waking a loop
+
+// A counter that wakes a thread or a task waiting on it from anywhere:
+// `signal` adds to it (from any thread, without waiting), `handle` can be
+// read while it isn't 0 (wait on it in a poll loop, or with
+// `fs.File{ .handle = e.handle }.wait_readable(s, null)`), and `take` reads
+// and clears it. An eventfd on Linux, a pipe on macOS and the BSDs;
+// `.unsupported` on Windows (which has no handles to poll for it).
+EventFd := struct {
+    handle: Handle,
+    write_handle: Handle,        // the same on Linux, the pipe's other end elsewhere
+};
+
+EventFd.new := proc() -> Result(Error, Self) {
+    if !has_processes {
+        no_support("event handles");
+    }
+    if linux_os {
+        fd := c.int.truncate(i64.from(try linux_value(linux.eventfd2(0, linux.O.CLOEXEC | linux.O.NONBLOCK))));
+        return Self{ .handle = fd, .write_handle = fd };
+    } else if windows {
+        return .unsupported;
+    } else {
+        fds: [2]c.int = [-1, -1];
+        if posix_unistd.pipe(fds mut&[0..].ptr) != 0 {
+            return last_error();
+        }
+        for fd: in fds {
+            _ = posix_fcntl.fcntl(fd, 2, c.int.from(1));                     // F_SETFD, FD_CLOEXEC
+            _ = posix_fcntl.fcntl(fd, 4, posix_fcntl.O_NONBLOCK);            // F_SETFL
+        }
+        return Self{ .handle = fds[0], .write_handle = fds[1] };
+    }
+};
+
+// Adds one; never waits (a counter that is full, or a pipe, stays readable).
+EventFd.signal := proc(self: Self) {
+    if linux_os {
+        one: u64 = 1;
+        _ = write(self.write_handle, std.mem.as_bytes(one&));
+    } else if !windows {
+        _ = write(self.write_handle, "!"&);
+    }
+};
+
+// What was added since the last `take` (0: nothing), now cleared; never waits.
+EventFd.take := proc(self: Self) -> u64 {
+    if linux_os {
+        raw: [8]u8;
+        got := read(self.handle, raw mut&[..]).ok orelse return 0;
+        return u64.read(raw&[..], builtin.target.endian) if got == 8 else 0;
+    } else {
+        total: u64 = 0;
+        buffer: [64]u8;
+        while true {
+            got := read(self.handle, buffer mut&[..]).ok orelse return total;
+            if got == 0 {
+                return total;
+            }
+            total += u64.from(got);
+        }
+    }
+};
+
+EventFd.close := proc(self: Self) {
+    close(self.handle);
+    if self.write_handle != self.handle {
+        close(self.write_handle);
+    }
+};
+
+// ------------------------------------------------------------ shared memory
+
+// `len` bytes of a file mapped into memory, writable (`map_shared_mut`).
+MutMapped := struct {
+    bytes: *mut []u8,
+    mapping: usize = 0,          // Windows: the file mapping's handle
+};
+
+// Maps `len` bytes of the file `h` from `offset` (a multiple of the page
+// size; of 64 KiB on Windows), shared: what another program writes to the
+// file, or to its own shared mapping of it, shows in `bytes` (a Wayland
+// client's memory pool, say). Valid until `unmap`, also after `h` is closed.
+map_shared := proc(h: Handle, len: usize, offset: u64) -> Result(Error, Mapped) {
+    at := try map_with(h, len, offset, false);
+    return Mapped{ .bytes = ([*]u8).from(at.0)[0..len], .mapping = at.1 };
+};
+
+// ... and writable: what is written goes to the file, and shows in the
+// other mappings of it (`h` opened for reading and writing).
+map_shared_mut := proc(h: Handle, len: usize, offset: u64) -> Result(Error, MutMapped) {
+    at := try map_with(h, len, offset, true);
+    return MutMapped{ .bytes = ([*mut]u8).from(at.0)[0..len], .mapping = at.1 };
+};
+
+// Gives the pages back; `bytes` can't be used after.
+MutMapped.unmap := proc(self: Self) {
+    Mapped{ .bytes = self.bytes, .mapping = self.mapping }.unmap();
+};
+
+// A shared mapping: its address (`[*mut]u8` as a number) and, on
+// Windows, the file mapping's handle.
+map_with := proc(h: Handle, len: usize, offset: u64, writable: bool) -> Result(Error, (usize, usize)) {
+    if len == 0 {
+        return .invalid_argument;               // (the systems refuse 0 bytes)
+    }
+    if !has_maps {
+        return .unsupported;
+    } else if linux_os {
+        prot := linux.PROT.READ | (linux.PROT.WRITE if writable else 0);
+        at := linux.mmap(0, len, prot, linux.MAP.SHARED, h, offset);
+        if linux.error_of(at)? => e: {
+            return Error.from_errno(e);
+        }
+        return (at, 0);
+    } else if !windows {
+        prot := c.int.from(posix_mman.PROT_READ | (posix_mman.PROT_WRITE if writable else 0));
+        at := posix_mman.mmap(null, posix_mman.size_t.from(len), prot, posix_mman.MAP_SHARED, h, posix_mman.off_t.from(offset));
+        if at == null or usize.from(at?) == usize.max { // MAP_FAILED
+            return last_error();
+        }
+        return (usize.from(at?), 0);
+    } else {
+        native := _get_osfhandle(h);
+        if native == -1 {
+            return .invalid_argument;
+        }
+        file := (?[*mut]u8).from(usize.bitcast(native));
+        end := offset + u64.from(len);
+        // PAGE_READWRITE or PAGE_READONLY, then FILE_MAP_WRITE or FILE_MAP_READ
+        mapping := CreateFileMappingW(file, null, 0x04 if writable else 0x02, u32.truncate(end >> 32), u32.truncate(end), null)? orelse return Error.from_windows(GetLastError());
+        if MapViewOfFile(mapping, 0x0002 if writable else 0x0004, u32.truncate(offset >> 32), u32.truncate(offset), len)? => at: {
+            return (usize.from(at), usize.from(mapping));
+        }
+        e := Error.from_windows(GetLastError());
+        _ = CloseHandle(mapping);
+        return e;
+    }
+};
+
+// A file in memory holding `bytes`, sealed so that nobody can change
+// it any more (Linux: `memfd_create` with seals), to hand to other
+// programs that map it (a Wayland keymap): close it once handed over.
+sealed_memory := proc(bytes: *[]u8) -> Result(Error, Handle) {
+    if linux_os {
+        return sealed_linux(bytes);
+    }
+    return .unsupported;
+};
+
+sealed_linux := proc(bytes: *[]u8) -> Result(Error, Handle) {
+    fd := c.int.truncate(i64.from(try linux_value(linux.memfd_create("nox-sealed\0"&.ptr, 3))));    // MFD_CLOEXEC, MFD_ALLOW_SEALING
+    done: usize = 0;
+    while done < bytes.len {
+        n := write(fd, bytes[done..]);
+        if n.err => e: {
+            close(fd);
+            return e;
+        }
+        done += n.ok;
+    }
+    position: u64 = 0;
+    _ = linux.lseek(fd, 0, 0, position mut&);
+    // F_ADD_SEALS: F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_GROW, F_SEAL_WRITE
+    if linux.error_of(linux.fcntl(fd, 1033, 1 | 2 | 4 | 8))? => e: {
+        close(fd);
+        return Error.from_errno(e);
+    }
+    return fd;
 };
