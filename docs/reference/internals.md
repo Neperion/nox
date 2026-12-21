@@ -518,7 +518,12 @@ its own linker.
   place in the list of those its body names, `Walked`), and asked again
   in the same
   order when the procedure is reused, its answers replacing the old ones
-  in the intermediate form. The build's state is counted before and
+  in the intermediate form. A type or procedure is kept as its
+  description's bytes with their length, so a build finds each
+  different one once (`reuse.found_type`, `found_proc`), until a struct
+  or union is made (one found by its module and name may not be the
+  only one then); the result's type is kept that way too, so a reused
+  procedure's signature isn't worked out. The build's state is counted before and
   after each request (`reuse.state`, its counts weighed into one
   number): if lowering changed anything between requests (it made an
   instance, a C helper), the procedure isn't kept.
