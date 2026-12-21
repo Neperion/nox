@@ -21,6 +21,7 @@ orders := import("orders.nox");
 target := import("target.nox");
 grammar := import("grammar.nox");
 packages := import("packages.nox");
+memory := import("memory.nox");
 
 export {
     Shown,
@@ -37,6 +38,9 @@ Options := struct {
     mode: *str = "debug"&,                     // `builtin.mode` (that of the build that follows)
     is_test: bool = false,                     // `builtin.is_test()`
     is_fuzz: bool = false,                     // `builtin.is_fuzz()`
+    // set: the imported files are read and parsed, and the program's own
+    // files linted, on its threads
+    pool: ?*mut std.jobs.Pool = null,
 };
 
 // What a check found. `invalid_utf8`: the file isn't UTF-8 (nothing else
@@ -47,6 +51,7 @@ Checked := struct {
     program: *mut modules.Program,
     checker: ?*mut check.Checker = null,
     invalid_utf8: ?Shown = null,
+    scanned: usize = 0,                        // the modules (in order) uses_c looked at already
 };
 
 Held := struct { table: types.Types };
@@ -55,7 +60,7 @@ Held := struct { table: types.Types };
 // warnings come by place.
 check_text := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Result(Error, Checked) {
     found := try check_found(a, o, path, original);
-    if found.checker != null and !found.program*.types*.target.libc and !o.target.name.ends_with("-freestanding"&) and try uses_c(found.program) {
+    if found.checker != null and !found.program*.types*.target.libc and !o.target.name.ends_with("-freestanding"&) and try uses_c(found.program, found.scanned) {
         // a file reached by a computed import (`import("snd.nox" if
         // desktop else "web.nox")`) uses C: the choice made before it was
         // loaded is wrong, and what read it must be checked again
@@ -73,26 +78,109 @@ check_text := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Res
 // declaration without a value (a C function or variable). Where std can do
 // without the C library (Linux on x86-64), a program that doesn't is built
 // without it.
-uses_c := proc(program: *modules.Program) -> Result(AllocError, bool) {
-    found := false;
-    for m: in program*.modules.elems, k: usize in 0.. {
-        if m**.header != null or (k > 0 and in_library(program, m**.path)) {
-            continue;
-        }
-        try lint.nodes(*[]A.Node, m**.tree, proc(n:) -> {
-            if n.kind.decl => d: and d*.is_extern and d*.value == null {
-                found = true;
-            }
-            if n.kind.call => c: and modules.import_path(c)? => path: and path.ends_with(".h"&) {
-                found = true;
-            }
-            return !found;
-        });
-        if found {
+// (From module `start` on: those before it were looked at.)
+uses_c := proc(program: *modules.Program, start: usize) -> Result(AllocError, bool) {
+    for m: in program*.modules.elems[start..], k: usize in start.. {
+        if is_own(program, m*, k) and try module_uses_c(m*) {
             return true;
         }
     }
     return false;
+};
+
+module_uses_c := proc(m: *modules.Module) -> Result(AllocError, bool) {
+    found := false;
+    try lint.nodes(*[]A.Node, m*.tree, proc(n:) -> {
+        if n.kind.decl => d: and d*.is_extern and d*.value == null {
+            found = true;
+        }
+        if n.kind.call => c: and modules.import_path(c)? => path: and path.ends_with(".h"&) {
+            found = true;
+        }
+        return !found;
+    });
+    return found;
+};
+
+// Whether the `k`th module loaded is one of the program's own files (the
+// root, and the files it imports that aren't the library's or headers).
+is_own := proc(program: *modules.Program, m: *modules.Module, k: usize) -> bool {
+    return m*.header == null and (k == 0 or !in_library(program, m*.path));
+};
+
+// What the lint warns of in a file of the program, and whether it uses C
+// (`c`: asked), worked out for each on a thread of the pool when there is
+// one (in an arena of `shelf`, emptied once the warnings are copied out).
+Scan := struct {
+    m: *mut modules.Module,
+    c: bool,
+    shelf: *mut memory.Shelf = undefined,
+    uses_c: bool = false,
+    warnings: *mut []lint.Warning = undefined,
+    failed: ?AllocError = null,
+};
+
+scan := proc(a: Allocator, s: *mut Scan) {
+    if s*.c {
+        switch module_uses_c(s*.m) {
+            .ok => found: do { s*.uses_c = found }
+            .err => e: do {
+                s*.failed = e;
+                return;
+            }
+        }
+    }
+    switch lint.lint(a, s*.m*.tree) {
+        .ok => w: do { s*.warnings = w }
+        .err => e: do { s*.failed = e }
+    }
+};
+
+scan_apart := proc(s: *mut Scan) {
+    if s*.shelf.take()? => arena: {
+        scan(arena.allocator(), s);
+        if s*.failed == null {
+            switch memory.allocator.dupe(s*.warnings) {
+                .ok => kept: do { s*.warnings = kept }
+                .err => e: do { s*.failed = e }
+            }
+        }
+        arena.reset(.retain_capacity);
+        _ = s*.shelf.put(arena);       // (else the next job makes another)
+    } else {
+        s*.failed = .out_of_memory;
+    }
+};
+
+scan_own := proc(a: Allocator, pool: ?*mut std.jobs.Pool, program: *modules.Program, c: bool) -> Result(AllocError, *mut []Scan) {
+    scans: List(Scan) = .{ };
+    for m: in program*.modules.elems, k: usize in 0.. {
+        if is_own(program, m*, k) {
+            try scans mut&.append(a, .{ .m = m*, .c = c });
+        }
+    }
+    if pool? => p: {
+        shelf := memory.Shelf.new();
+        group := std.jobs.Group{ };
+        for s: in scans.elems {
+            s*.shelf = shelf mut&;
+            try p.spawn(group mut&, scan_apart, (s,));
+        }
+        p.wait(group mut&);
+        for s: in scans.elems {
+            if s*.failed == null {
+                kept := s*.warnings;
+                s*.warnings = try a.dupe(kept);
+                memory.allocator.free(kept);
+            }
+        }
+        shelf mut&.drop();
+        return scans.elems;
+    }
+    for s: in scans.elems {
+        scan(a, s);
+    }
+    return scans.elems;
 };
 
 // Whether `path` is a file of the library (lib/).
@@ -139,6 +227,11 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
     program := try a.create(modules.Program);
     program* = modules.Program{ .a = a, .types = table, .lib_dirs = try modules.lib_dirs(a), .cc = o.cc, .cache = try cache.open(a) };
     program*.as_builtin = program.is_lib_builtin(as_text(try std.path.normalize(a, path)));
+    if o.pool? => pool: {
+        ahead := try a.create(modules.Ahead);
+        ahead* = .{ .pool = pool, .shelf = memory.Shelf.new() };
+        program*.ahead = ahead;
+    }
     if (try syntax_error(a, original))? => e: and e.text.eq("invalid UTF-8"&) {
         return Checked{ .errors = errors.elems, .warnings = warns.elems, .program = program, .invalid_utf8 = e };
     }
@@ -169,16 +262,22 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
             }
         }
     }
-    if !table*.target.libc and !table*.target.name.ends_with("-freestanding"&) and try uses_c(program) {
-        table*.target.libc = true;      // (`builtin.target.libc`, before anything reads it)
-    }
     // the lint, on the program's own files (the library's are linted when
     // checked themselves, as the test suite does: not on every build)
-    for m: in program*.modules.elems, k: usize in 0.. {
-        if m**.header != null or (k > 0 and in_library(program, m**.path)) {
-            continue;
+    need_c := !table*.target.libc and !table*.target.name.ends_with("-freestanding"&);
+    scans := try scan_own(a, o.pool, program, need_c);
+    for s: in scans {
+        if s*.failed? => e: {
+            return Error{ .alloc = e };
         }
-        for w: in try lint.lint(a, m**.tree) {
+        if s*.uses_c {
+            table*.target.libc = true;      // (`builtin.target.libc`, before anything reads it)
+        }
+    }
+    scanned := program*.modules.elems.len;
+    for s: in scans {
+        m := s*.m&;
+        for w: in s*.warnings {
             if w*.problem.unused_import => name: {
                 if (try import_failure(a, program, m*, name))? => dg: {
                     notes: List(*str) = .{ };
@@ -315,7 +414,7 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
             try kept mut&.append(a, w*);
         }
     }
-    return Checked{ .errors = errors.elems, .warnings = kept.elems, .program = program, .checker = c };
+    return Checked{ .errors = errors.elems, .warnings = kept.elems, .program = program, .checker = c, .scanned = scanned };
 };
 
 // `import(...)`.

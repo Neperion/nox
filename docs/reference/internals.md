@@ -140,6 +140,19 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 
 ## Key mechanisms
 
+- **Reading ahead.** `nox check` and the check every build starts with
+  read and parse files on every core (a `std.jobs.Pool`, the cores or
+  `NOX_NATIVE_THREADS`). As soon as a file is parsed, the files it
+  imports at its top level are found and handed to the pool
+  (`Program.read_ahead`), each parsed into an arena taken from a shelf
+  (`memory.Shelf`: one per job running at once, not one per file, kept
+  with the program). The modules are still registered on one thread, in
+  the order they always were (`Program.load` waits for a file's parse,
+  or does it there when it failed, to say why), so nothing else changes.
+  Then each of the program's own files gets its lint and its search for
+  C (`diagnose.scan_own`) on the pool too, in memory dropped once the
+  warnings are copied. The editor's checks (`nox lsp`) don't use a pool.
+  On the 350,000-line benchmark the check takes 0.67 s instead of 1.2 s.
 - **Lazy declarations.** A top-level declaration is evaluated on first
   use (`Decls.resolve`), so declaration order doesn't matter; its state
   (`decls.State`) is `resolving` while that runs, which is how "depends on
