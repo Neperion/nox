@@ -6,6 +6,14 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Checking reads files on every core.** As soon as a file is parsed,
+  the files it imports are read and parsed on the other cores, and the
+  lint and the search for C of the program's own files run there too;
+  the modules are still registered in the same order on one thread, so
+  the errors and warnings are the same. `nox check` of the
+  350,000-line benchmark takes 0.67 s instead of 1.2 s, of the compiler
+  0.61 s instead of 0.8 s, and rebuilding the benchmark after a one-line
+  edit 1.45 s instead of 2.1 s (the compiler: 1.5 s instead of 1.75 s).
 - **Rebuilding after an edit is faster.** The register allocator finds
   where a value lives by walking back from its uses instead of solving
   every block for every value; field offsets, settled types and the
