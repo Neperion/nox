@@ -853,7 +853,7 @@ its own linker.
   (`Native.unit_fits`); the procedures of the others are written after
   all (`Gen.write_again`: replayed in full, or lowered), which may reach
   more, and the units are looked at again. After an edit, the compiler
-  takes 166 of its 168 units whole, 13,906 procedures of which 14 are
+  takes 167 of its 168 units whole, 13,912 procedures of which 14 are
   looked at one by one.
 - **Lowering apart.** A native build with a cache whose program's own
   modules have nothing kept yet (at least 256 KiB of their source: a
