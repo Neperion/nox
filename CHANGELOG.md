@@ -6,6 +6,16 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **A faster link for programs all in machine code.** The compiler's
+  own linker lays out the whole executable first and then copies and
+  relocates each piece of the program straight into its place in the
+  file, on every core, instead of filling each section and copying the
+  sections into the file again. The relocations of the code are
+  converted once instead of twice, and the program's code grows without
+  being copied. On the 350,000-line benchmark the link of an edit
+  rebuild takes about 23 ms instead of 50, the rebuild about 0.20 s
+  instead of 0.23 s, and memory goes from 323 to 242 MB (a build from an
+  empty cache: 821 to 747 MB).
 - **Faster native rebuilds after an edit, again.** Reusing a kept
   procedure looks up each different type and procedure it names once per
   build instead of once per mention, no longer works out its signature,

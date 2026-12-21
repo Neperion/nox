@@ -711,7 +711,20 @@ its own linker.
   (`fchmodat`): no C compiler or linker runs. The linker gets the
   object as `link.read` would read its file, made from the same layout
   (`elf.object`, `lower.Object.linkable`): no object file is written
-  and read back unless the C compiler needs one. A procedure that stayed C
+  and read back unless the C compiler needs one. The code's
+  relocations go to the linker's form once, from the `Code`s, and the
+  debug sections are the `dwarf.Piece`s' bytes, not copies. The linker
+  lays out the whole file (sections, symbols, section headers) before
+  writing a byte of it, then copies and relocates each input straight
+  into its place in the file (`Linker.relocate`): in pieces of about
+  8,192 relocations or 1 MiB, shared out between threads (`split`,
+  `relocate_some`; a section whose relocations aren't in order of
+  their places is one piece). Only the gaps between sections and
+  inputs are zeroed: each byte of the file is written once. The
+  program's code and its relocations grow with `memory.allocator`
+  (`Native.place`), whose big blocks the kernel moves rather than
+  copying them (`mremap`; `memory.advise` marks the heap's whole block
+  for huge pages, as a mapping split in two can't be moved). A procedure that stayed C
   (`LinkError.missing`), or assembly `asm.nox` doesn't know, sends the
   build to the C compiler as before; with no C compiler, the error names
   the procedures. `NOX_LINK=cc` always links with the C compiler.
