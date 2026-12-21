@@ -237,6 +237,11 @@ test_swap := proc() -> Result(Error) {
 };
 ```
 
+As in any declaration, a type can follow a name's `:`: `(a: u8, b: u8) =
+(1, 2);` makes two `u8`s. Where the value has a type already, the written
+one must be the same. Assigning also gives a value to names declared
+without one: after `a: i32; b: i32; (a, b) = pair;` both are set.
+
 ## Names that aren't identifiers
 
 Any text can be a name when written `@"like this"`. It's rarely needed;
