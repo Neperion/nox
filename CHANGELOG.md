@@ -6,6 +6,14 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Machine code takes less work.** The assembler adds most bytes of an
+  instruction without a call, the register planner reads each
+  instruction's operands without building a list and goes through the
+  instructions for constants once instead of twice (again only when a
+  value is used before the instruction that makes it), and looking a
+  key up in an empty hash map no longer hashes it. A one-thread edit
+  rebuild of the 350,000-line benchmark does 9.66 billion instructions
+  instead of 10.43 billion, to the same machine code.
 - **Edit rebuilds do less for each check and each lookup.** In machine
   code, the places a check can fail at are written one after another
   into one constant instead of a string and a symbol each, and the
