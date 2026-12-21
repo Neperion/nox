@@ -6,6 +6,12 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Checking is a sixth faster on several cores.** The lint's work inside
+  procedure bodies runs beside the checker instead of before it, and the
+  names each body assigns are worked out on every core before the
+  checker needs them; compile-time floats are rounded with shifts.
+  `nox check` of the 350,000-line benchmark takes 0.44 s instead of
+  0.52 s, with the same warnings and errors.
 - **Checking takes a third less memory.** A file's tokens are freed once
   it is parsed, and the syntax tree's lists no longer keep the room they
   outgrew. `nox check` of the 350,000-line benchmark peaks at 425 MB

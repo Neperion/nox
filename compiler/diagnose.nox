@@ -111,14 +111,26 @@ is_own := proc(program: *modules.Program, m: *modules.Module, k: usize) -> bool 
 // What the lint warns of in a file of the program, and whether it uses C
 // (`c`: asked), worked out for each on a thread of the pool when there is
 // one (in an arena of `shelf`, emptied once the warnings are copied out).
+// `procs`: the second part of the lint (inside procedure bodies), which
+// runs beside the checker; else the first, which runs before it, with
+// the names each procedure body assigns and changes (`names`: asked) that
+// the checker would work out one after the other.
 Scan := struct {
     m: *mut modules.Module,
     c: bool,
+    procs: bool,
+    names: bool = false,
     shelf: *mut memory.Shelf = undefined,
     uses_c: bool = false,
     warnings: *mut []lint.Warning = undefined,
+    bodies: *mut []Bodied = undefined,
+    // (on a thread: the copies made before its arena is emptied)
+    kept: *mut []lint.Warning = undefined,
+    kept_bodies: *mut []Bodied = undefined,
     failed: ?AllocError = null,
 };
+
+Bodied := struct { body: *A.Block, names: check.BodyNames };
 
 scan := proc(a: Allocator, s: *mut Scan) {
     if s*.c {
@@ -130,10 +142,60 @@ scan := proc(a: Allocator, s: *mut Scan) {
             }
         }
     }
-    switch lint.lint(a, s*.m*.tree) {
+    found := lint.lint_procs(a, s*.m*.tree) if s*.procs else lint.lint_file(a, s*.m*.tree);
+    switch found {
         .ok => w: do { s*.warnings = w }
-        .err => e: do { s*.failed = e }
+        .err => e: do {
+            s*.failed = e;
+            return;
+        }
     }
+    s*.bodies = []mut&;
+    if s*.names {
+        switch body_names_ahead(a, s*.m*.tree) {
+            .ok => b: do { s*.bodies = b }
+            .err => e: do { s*.failed = e }
+        }
+    }
+};
+
+// What every procedure body of `tree` (nested ones too) assigns and
+// changes (check.body_names): the walk of an outermost body finds the
+// bodies inside it.
+body_names_ahead := proc(a: Allocator, tree: *[]A.Node) -> Result(AllocError, *mut []Bodied) {
+    outer: List(*A.Block) = .{ };
+    try lint.nodes(*[]A.Node, tree, proc(n:) -> {
+        if n.kind.proc_lit => p: {
+            if p*.body? => body: {
+                try outer mut&.append(a, body);
+            }
+            return false;
+        }
+        return true;
+    });
+    out: List(Bodied) = .{ };
+    inner: List(*A.Block) = .{ };
+    for body: in outer.elems {
+        try out mut&.append(a, .{ .body = body*, .names = try check.names_inside(a, body*, inner mut&) });
+    }
+    for body: in inner.elems {
+        try out mut&.append(a, .{ .body = body*, .names = try check.body_names(a, body*) });
+    }
+    return out.elems;
+};
+
+// A copy of `names` in `a`.
+names_in := proc(a: Allocator, names: *check.BodyNames) -> Result(AllocError, check.BodyNames) {
+    return check.BodyNames{ .assigned = try names*.assigned&.clone(a), .changed = try names*.changed&.clone(a) };
+};
+
+// Copies of `bodies` in `a`.
+bodies_in := proc(a: Allocator, bodies: *[]Bodied) -> Result(AllocError, *mut []Bodied) {
+    out := try a.alloc(Bodied, bodies.len);
+    for b: in bodies, k: usize in 0.. {
+        out[k]* = .{ .body = b*.body, .names = try names_in(a, b*.names&) };
+    }
+    return out;
 };
 
 scan_apart := proc(s: *mut Scan) {
@@ -141,8 +203,17 @@ scan_apart := proc(s: *mut Scan) {
         scan(arena.allocator(), s);
         if s*.failed == null {
             switch memory.allocator.dupe(s*.warnings) {
-                .ok => kept: do { s*.warnings = kept }
+                .ok => kept: do { s*.kept = kept }
                 .err => e: do { s*.failed = e }
+            }
+        }
+        if s*.failed == null {
+            switch bodies_in(memory.allocator, s*.bodies) {
+                .ok => kept: do { s*.kept_bodies = kept }
+                .err => e: do {
+                    s*.failed = e;
+                    memory.allocator.free(s*.kept);
+                }
             }
         }
         arena.reset(.retain_capacity);
@@ -152,35 +223,102 @@ scan_apart := proc(s: *mut Scan) {
     }
 };
 
-scan_own := proc(a: Allocator, pool: ?*mut std.jobs.Pool, program: *modules.Program, c: bool) -> Result(AllocError, *mut []Scan) {
+// The scans of some files: started on the pool's threads (`finish` waits
+// for them), or done at once without a pool.
+Scans := struct {
+    list: *mut []Scan,
+    pool: ?*mut std.jobs.Pool,
+    group: std.jobs.Group = .{ },
+    shelf: memory.Shelf = undefined,
+    finished: bool = false,
+};
+
+start_scans := proc(a: Allocator, pool: ?*mut std.jobs.Pool, own: *[]*mut modules.Module, c: bool, procs: bool) -> Result(AllocError, *mut Scans) {
     scans: List(Scan) = .{ };
-    for m: in program*.modules.elems, k: usize in 0.. {
-        if is_own(program, m*, k) {
-            try scans mut&.append(a, .{ .m = m*, .c = c });
-        }
+    for m: in own {
+        // (without threads, the checker works the names out as it goes:
+        // it skips the bodies of generics no one instantiates)
+        try scans mut&.append(a, .{ .m = m*, .c = c, .procs = procs, .names = !procs and pool != null });
     }
+    all := try a.create(Scans);
+    all* = .{ .list = scans.elems, .pool = pool };
     if pool? => p: {
-        shelf := memory.Shelf.new();
-        group := std.jobs.Group{ };
-        for s: in scans.elems {
-            s*.shelf = shelf mut&;
-            try p.spawn(group mut&, scan_apart, (s,));
-        }
-        p.wait(group mut&);
-        for s: in scans.elems {
-            if s*.failed == null {
-                kept := s*.warnings;
-                s*.warnings = try a.dupe(kept);
-                memory.allocator.free(kept);
+        all*.shelf = memory.Shelf.new();
+        for s: in scans.elems, k: usize in 0.. {
+            s*.shelf = all*.shelf mut&;
+            if p.spawn(all*.group mut&, scan_apart, (s,)).err => e: {
+                for rest: in scans.elems[k..] {
+                    rest*.failed = e;               // (never started)
+                }
+                all.stop();
+                return e;
             }
         }
-        shelf mut&.drop();
-        return scans.elems;
+    } else {
+        all*.finished = true;
+        for s: in scans.elems {
+            scan(a, s);
+        }
     }
-    for s: in scans.elems {
-        scan(a, s);
+    return all;
+};
+
+// Waits for the scans, and copies what they found into `a`.
+Scans.finish := proc(this: *mut Self, a: Allocator) -> Result(AllocError) {
+    if this*.finished {
+        return .ok;
     }
-    return scans.elems;
+    p := this*.pool? orelse return .ok;
+    p.wait(this*.group mut&);
+    for s: in this*.list {
+        if s*.failed == null {
+            s*.warnings = try a.dupe(s*.kept);
+            s*.bodies = try bodies_in(a, s*.kept_bodies);
+        }
+    }
+    this.stop();
+    return .ok;
+};
+
+// Waits for the scans and frees what they hold (after `finish`, or
+// instead of it on the way out after an error).
+Scans.stop := proc(this: *mut Self) {
+    if this*.finished {
+        return;
+    }
+    this*.finished = true;
+    p := this*.pool? orelse return;
+    p.wait(this*.group mut&);
+    for s: in this*.list {
+        if s*.failed == null {
+            memory.allocator.free(s*.kept);
+            for b: in s*.kept_bodies {
+                b*.names.assigned mut&.drop(memory.allocator);
+                b*.names.changed mut&.drop(memory.allocator);
+            }
+            memory.allocator.free(s*.kept_bodies);
+        }
+    }
+    this*.shelf mut&.drop();
+};
+
+// The program's own files (its root, and the files it imports that
+// aren't the library's or headers).
+own_modules := proc(a: Allocator, program: *modules.Program) -> Result(AllocError, *mut []*mut modules.Module) {
+    own: List(*mut modules.Module) = .{ };
+    for m: in program*.modules.elems, k: usize in 0.. {
+        if is_own(program, m*, k) {
+            try own mut&.append(a, m*);
+        }
+    }
+    return own.elems;
+};
+
+// A warning of the lint, as shown.
+lint_shown := proc(a: Allocator, path: *str, w: *lint.Warning) -> Result(AllocError, Shown) {
+    notes := try a.alloc(*str, 1);
+    notes[0]* = w.note();
+    return Shown{ .file = path, .pos = w*.pos, .severity = "warning"&, .text = try f"{w.message()}".allocate(a), .notes = notes };
 };
 
 // Whether `path` is a file of the library (lib/).
@@ -265,8 +403,11 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
     // the lint, on the program's own files (the library's are linted when
     // checked themselves, as the test suite does: not on every build)
     need_c := !table*.target.libc and !table*.target.name.ends_with("-freestanding"&);
-    scans := try scan_own(a, o.pool, program, need_c);
-    for s: in scans {
+    own := try own_modules(a, program);
+    first := try start_scans(a, o.pool, own, need_c, false);
+    defer first.stop();
+    try first.finish(a);
+    for s: in first*.list {
         if s*.failed? => e: {
             return Error{ .alloc = e };
         }
@@ -275,7 +416,8 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
         }
     }
     scanned := program*.modules.elems.len;
-    for s: in scans {
+    ends: List(usize) = .{ };                // where each file's warnings end, for the second part's
+    for s: in first*.list {
         m := s*.m&;
         for w: in s*.warnings {
             if w*.problem.unused_import => name: {
@@ -291,10 +433,9 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
                     continue;
                 }
             }
-            notes := try a.alloc(*str, 1);
-            notes[0]* = w.note();
-            try warns mut&.append(a, .{ .file = m**.path, .pos = w*.pos, .severity = "warning"&, .text = try f"{w.message()}".allocate(a), .notes = notes });
+            try warns mut&.append(a, try lint_shown(a, m**.path, w));
         }
+        try ends mut&.append(a, warns.elems.len);
         // `_x := import("x.nox")`, kept for the methods it adds, is never
         // read nor linted: a file that doesn't load would only show as its
         // methods missing where they are called
@@ -319,12 +460,25 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
             try bare_guards(a, m*, m**.tree, false, warns mut&);
         }
     }
+    // the rest of the lint, beside the checker
+    second := try start_scans(a, o.pool, own, false, true);
+    defer second.stop();
     d := try a.create(decls_mod.Decls);
     d* = decls_mod.Decls{ .program = program };
     home := program*.modules.elems[0]*;
     c := try a.create(check.Checker);
     c* = check.Checker.new(a, d);
     c*.recover = true;
+    if o.pool != null {
+        ahead := try a.create(std.HashMap(*A.Block, check.BodyNames));
+        ahead* = .{ };
+        for s: in first*.list {
+            for b: in s*.bodies {
+                try ahead.put(a, b*.body, b*.names);
+            }
+        }
+        c*.names_ahead = ahead;
+    }
     c*.keep_bodies = true;               // `nox audit` and the Stream lint (purple.nox) read them
     c*.names = o.names;
     c*.mode = o.mode;
@@ -380,6 +534,22 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
     try purple.lint(a, c, home);
     // a store, then a load of another variable, mirrored elsewhere (orders.nox)
     try orders.lint(a, c, home);
+    // each file's warnings from inside its procedures after its others
+    try second.finish(a);
+    linted: List(Shown) = .{ };
+    from: usize = 0;
+    for s: in second*.list, k: usize in 0.. {
+        if s*.failed? => e: {
+            return Error{ .alloc = e };
+        }
+        try linted mut&.extend(a, warns.elems[from..ends.elems[k]*]);
+        from = ends.elems[k]*;
+        for w: in s*.warnings {
+            try linted mut&.append(a, try lint_shown(a, s*.m*.path, w));
+        }
+    }
+    try linted mut&.extend(a, warns.elems[from..]);
+    warns = linted;
     for e: in c*.errors.elems {
         x := try shown(a, e, "error"&, path);
         if repaired.dropped.len > 0 and x.file.eq(path) and x.text.starts_with("use of undeclared identifier '"&) {
