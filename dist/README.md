@@ -28,8 +28,9 @@ file icon's SVG for Linux; `macos/Nox.app/Contents/Resources` has both as
 
 ## Making a release
 
-1. Set `VERSION` in `compiler/version.nox`, and in CHANGELOG.md give the
-   entries under "Unreleased" that version and the date.
+1. Set `VERSION` in `compiler/version.nox`, and run
+   `bin/nox run tools/changelog.nox -- 0.1.0-dev.1`, which puts the entries
+   of `changes/` in CHANGELOG.md under that version and today's date.
 2. Look over `release-notes.md`, the text of the release (the workflow puts
    the version in for `VERSION`).
 3. When that is on main and CI is green, push the tag: `git tag v0.1.0-dev.1
