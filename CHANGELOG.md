@@ -6,6 +6,17 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Faster native rebuilds again, and faster file reads.**
+  `std.fs.read_file` reads a file straight into memory of its size in a
+  few calls (it read 4 KB a call into memory that grew), and on Linux
+  with the C library, `Stream.now` reads the clock without a system
+  call. In the compiler, an edit rebuild no longer reads the clock for
+  each procedure nor asks for the current folder for each declaration;
+  the check record keeps what each module shows, a module's text is
+  hashed once, the kept machine code is mapped rather than copied, and
+  replayed procedures use flat tables. The 350,000-line benchmark's
+  edit rebuild takes 0.31 s instead of 0.38 s; the compiler's, 0.83 s
+  instead of 0.90 s.
 - **Native rebuilds parse only what they read of unchanged files.** A
   file whose text is the same as when the earlier build's check and lint
   found nothing in it, and every file of the library, are parsed

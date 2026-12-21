@@ -725,6 +725,17 @@ its own linker.
   they write (`cgen.FormatItem`: texts, and values' types by what they
   are), so replaying the procedure doesn't need its body.
 
+- **Little else per file.** The record also keeps what each module
+  showed (`reuse.interfaces`) with the hash of its text and of which of
+  its procedures were read: the same again is taken as it was
+  (`Memo.kept`), not worked out from the text. A module's text is
+  hashed once, as it is loaded (`Module.hash`). The files of the
+  cache's `lowered/` are mapped, not read (`reuse.cache_bytes`; read on
+  Windows, where a mapped file can't be replaced), and a replayed
+  procedure's symbols, places and debug types are mapped in flat tables
+  (`reuse.Numbers`). Whether a build is up to date looks at the sizes of
+  its files before hashing any (`uptodate.same_sizes`).
+
 ## Bootstrapping
 
 `bin/nox` is built by a Nox compiler from the sources of the checkout:
