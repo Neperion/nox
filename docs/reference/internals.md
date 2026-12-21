@@ -755,7 +755,7 @@ its own linker.
   it, running it while compiling, making an instance, a lint) parses it
   then, under a lock, into memory of its own. A pass that only needs to
   know whether a body says something (`undefined`, for a parameter a
-  call frees) looks at its text first (`ProcLit.may_say`). The lazy
+  call frees) looks at its text first, once (`ProcLit.may_undefine`). The lazy
   parse is checked against the whole one: if a body the record noted is
   read another way after all (the region of another procedure, or read
   as a block), the file is parsed again without the record's regions.
