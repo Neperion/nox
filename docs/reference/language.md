@@ -145,7 +145,14 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   set by C like `&buffer`), the address of a constant (that constant
   itself), and a pointer made from a number (`std.mem.empty(T)`, a
   register). It can't read or write a `static` through such a pointer:
-  its value exists only in the running program. A global whose value
+  its value exists only in the running program. It may allocate, as in
+  Zig: `Allocator.alloc`, `realloc`, `create`, `free`, `destroy` and
+  `mem.copy` work on memory of the compiler's (whichever allocator is
+  passed), so a `List` can grow and a parser can build its tables
+  (`DATE := regex.must(std.heap.allocator, pattern);` compiles the
+  pattern while building, and a bad one is a build error); what the
+  constant still points at becomes read-only data of the program, which
+  nothing may free. A global whose value
   uses itself (`a := b + 1; b := a + 1;`) is an error ("depends on
   itself"). Constants are read-only memory (writing to one through a
   converted pointer crashes). Nothing is zero-initialized implicitly: a

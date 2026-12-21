@@ -34,9 +34,10 @@ main := proc() {
 };
 ```
 
-**Status: 0.x.** Nox is usable and tested (the compiler builds itself), but
-the language still changes between minor versions. Every breaking change is
-listed in [CHANGELOG.md](CHANGELOG.md) with how to update your code.
+**Status: development builds.** Nox is usable and tested (the compiler builds
+itself), but the language and the library still change from one build to the
+next (`0.1.0-dev.1`, ...), with no promise that code keeps working.
+[CHANGELOG.md](CHANGELOG.md) lists what changed.
 
 ## What it's like
 
