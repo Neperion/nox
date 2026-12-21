@@ -6,6 +6,11 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Checking takes a third less memory.** A file's tokens are freed once
+  it is parsed, and the syntax tree's lists no longer keep the room they
+  outgrew. `nox check` of the 350,000-line benchmark peaks at 425 MB
+  instead of 666 MB (of the compiler: 370 MB instead of 481 MB), and
+  building it at 0.9 GB instead of 1.16 GB.
 - **Less work for each check and each error in the compiler.** The
   compiler's error values are 24 bytes instead of 112 (the message is
   kept apart), so the millions of results it returns are smaller to clear

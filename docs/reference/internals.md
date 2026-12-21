@@ -74,7 +74,7 @@ open document.
 | **Front end** | |
 | `lexer.nox` | source text to tokens, one line at a time (no token spans two lines); an f-string's `{ }` expressions are lexed in place |
 | `ast.nox` | the syntax tree: a node is a position and a union of kinds, never changed once built |
-| `parser.nox` | tokens to a syntax tree: a Pratt parser with binding powers from the grammar's levels, and three flags for the ambiguities (`no_struct`, `no_arrow`, `no_ternary`); the first error stops the parse |
+| `parser.nox` | tokens to a syntax tree: a Pratt parser with binding powers from the grammar's levels, and three flags for the ambiguities (`no_struct`, `no_arrow`, `no_ternary`); the first error stops the parse. The tokens, and lists while they grow, are in memory of their own, given back once the file is parsed (`Parser.kept` copies a finished list where the tree stays) |
 | `lint.nox` | warnings decided on the syntax tree: unused imports and locals, top-level declarations neither exported nor used, a local declared again before its value is used, a type's own name instead of `Self` |
 | `fmt.nox` | `nox fmt`: the standard layout (a group whose last item ends with its separator goes one item per line); the result must parse to the same tree |
 | **Declarations** | |
@@ -483,7 +483,7 @@ its own linker.
   freed with the batch once its code is in the object
   (`Native.take_back`, `Native.flush`), so a build holds two batches' at
   a time (the one being lowered, the one whose code the threads make):
-  the 350,000-line program needs 1.1 GB instead of 1.85 GB. What outlives the procedure is copied where
+  the 350,000-line program needs 0.9 GB instead of 1.85 GB. What outlives the procedure is copied where
   it is kept: a symbol's name (`ir.Module.sym`), a constant's bytes
   (`Native.data`), a note for `NOX_NATIVE_REPORT`, the debug lines and
   names (`Native.place`).
