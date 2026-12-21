@@ -1464,9 +1464,10 @@ negative numbers with a sign (`-2a`); `c` prints an integer as a character;
 `f"{n#^+9.2f}"` is Python's `f"{n:^+9.2f}"`.
 What a value prints: a slice prints what it points to (a `*str` its text,
 `[1, 2]` for a `*[]i32`, `[104, 105]` for a `*[]u8`: bytes are numbers
-unless `#s` asks for their text, with U+FFFD for bytes that aren't UTF-8),
-and `{text*}` prints the same as `{text}`; other pointers print their
-address. A `c.str` prints its text.
+unless `#s` asks for their text, with U+FFFD for bytes that aren't UTF-8,
+as it does of a `[N]u8` and a pointer to one), and `{text*}` prints the
+same as `{text}`; other pointers print their address. A `c.str` prints
+its text.
 
 ### Format strings at run time
 
