@@ -117,7 +117,7 @@ open document.
 | `a64.nox` | the intermediate form to AArch64 machine code, with the AAPCS64 calling convention (Linux) and Apple's variant of it (macOS) |
 | `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
-| `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations |
+| `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`) or as the linker here reads one (`object`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
 | `link.nox` | the static linker of Linux programs on x86-64 that need no C library: reads ELF relocatable objects (`read`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols (`link`) |
@@ -519,8 +519,9 @@ its own linker.
   in the same
   order when the procedure is reused, its answers replacing the old ones
   in the intermediate form. The build's state is counted before and
-  after (`reuse.counts`): if lowering changed anything no request
-  explains (it made an instance, a C helper), the procedure isn't kept.
+  after each request (`reuse.state`, its counts weighed into one
+  number): if lowering changed anything between requests (it made an
+  instance, a C helper), the procedure isn't kept.
   So a build that reuses procedures makes the same object, byte for
   byte, as one that lowers them all (NOX_REUSE=0 turns reuse off,
   NOX_REUSE_REPORT=1 says what was reused and why the rest wasn't).
@@ -545,7 +546,9 @@ its own linker.
   build would make the code (at once, or with its batch: `Native.settle`)
   each relocation is checked against what `near` says then; if one
   differs, the intermediate form is read in full and the code made from
-  it, as a build that reuses nothing would.
+  it, as a build that reuses nothing would. The intermediate form is
+  written with the code too, on the thread that makes it (`keep_form`),
+  not on the one lowering every procedure.
 - **Checked only when changed.** Such a build keeps, in the cache's
   `checked/`, what its check found of each of the program's own
   modules (`unchanged.nox`): a key made as the lowered procedures' are,
@@ -700,7 +703,10 @@ its own linker.
   build the `.debug_gdb_scripts` section that names nox-gdb.py,
   `cgen_prog.gdb_script_assembly`), links it with the object by
   `link.nox` (entry `_start`) and makes the file executable
-  (`fchmodat`): no C compiler or linker runs. A procedure that stayed C
+  (`fchmodat`): no C compiler or linker runs. The linker gets the
+  object as `link.read` would read its file, made from the same layout
+  (`elf.object`, `lower.Object.linkable`): no object file is written
+  and read back unless the C compiler needs one. A procedure that stayed C
   (`LinkError.missing`), or assembly `asm.nox` doesn't know, sends the
   build to the C compiler as before; with no C compiler, the error names
   the procedures. `NOX_LINK=cc` always links with the C compiler.
@@ -724,6 +730,17 @@ its own linker.
   The f-string procedures a lowered procedure asks for are kept by what
   they write (`cgen.FormatItem`: texts, and values' types by what they
   are), so replaying the procedure doesn't need its body.
+
+- **Little else per file.** The record also keeps what each module
+  showed (`reuse.interfaces`) with the hash of its text and of which of
+  its procedures were read: the same again is taken as it was
+  (`Memo.kept`), not worked out from the text. A module's text is
+  hashed once, as it is loaded (`Module.hash`). The files of the
+  cache's `lowered/` are mapped, not read (`reuse.cache_bytes`; read on
+  Windows, where a mapped file can't be replaced), and a replayed
+  procedure's symbols, places and debug types are mapped in flat tables
+  (`reuse.Numbers`). Whether a build is up to date looks at the sizes of
+  its files before hashing any (`uptodate.same_sizes`).
 
 ## Bootstrapping
 

@@ -6,6 +6,31 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **No object file between the machine code and the linker.** A
+  program all in machine code (x86-64 Linux, no C library) goes to
+  the linker as it is laid out, without an object file written and read
+  back, and the code is no longer copied into the object. The
+  350,000-line benchmark rebuilds after an edit in 0.27 s instead of
+  0.28 s with 333 MB instead of 394 MB, and builds from an empty cache
+  in 1.075 s instead of 1.135 s with 825 MB instead of 898 MB.
+- **Faster first native builds.** A build with nothing in the cache
+  keeps each procedure for later builds with less work on the thread
+  that lowers them: the intermediate form is written on the threads that
+  make the machine code, and the build's state around each request is
+  one weighed sum instead of 66 counts copied and compared. The
+  350,000-line benchmark builds from an empty cache in 1.09 s instead
+  of 1.26 s; the compiler, in 1.70 s instead of 1.83 s.
+- **Faster native rebuilds again, and faster file reads.**
+  `std.fs.read_file` reads a file straight into memory of its size in a
+  few calls (it read 4 KB a call into memory that grew), and on Linux
+  with the C library, `Stream.now` reads the clock without a system
+  call. In the compiler, an edit rebuild no longer reads the clock for
+  each procedure nor asks for the current folder for each declaration;
+  the check record keeps what each module shows, a module's text is
+  hashed once, the kept machine code is mapped rather than copied, and
+  replayed procedures use flat tables. The 350,000-line benchmark's
+  edit rebuild takes 0.31 s instead of 0.38 s; the compiler's, 0.83 s
+  instead of 0.90 s.
 - **Hover and go-to-definition know members named by `.name`.** The
   editor showed "field `op` (not resolved)" where only the type says
   which member a name is: `.end` returned or compared, `.{ .op = c }`,
