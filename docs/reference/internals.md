@@ -108,7 +108,7 @@ open document.
 | **Native back end** | |
 | `ir.nox` | the native code generator's intermediate form: a procedure is blocks of instructions on numbered values of a machine type (`i8` to `i128`, `f16` to `f128`, `ptr`), stack slots for locals and anything bigger, calls with the scalar parts of each aggregate (for the calling convention) |
 | `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
-| `reuse.nox` | a procedure's intermediate form kept in the cache with what its lowering asked of the build (`record`, `finish`), and read back in a later build that asks it all again (`replay`) instead of lowering it; each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`) |
+| `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`) |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
@@ -524,7 +524,18 @@ its own linker.
   nothing but a call reads (not run while compiling, not generic, not
   inline, with a declared result), plus the lines of the declarations
   whose expressions another module may lower (defaults); editing a
-  body changes only its own module's key.
+  body changes only its own module's key. Each kept procedure keeps its
+  machine code too, once made (`keep_code`: the code, its relocations
+  against the procedure's own symbols and places, its lines, its
+  variables' locations and its unwind information), and a build that
+  reuses the procedure takes that code (`Cached`) instead of making it,
+  reading only the head of the intermediate form. Whether machine code
+  reaches a symbol directly or through the global offset table depends
+  on what is defined when it is made (`ir.Module.near`), so when this
+  build would make the code (at once, or with its batch: `Native.settle`)
+  each relocation is checked against what `near` says then; if one
+  differs, the intermediate form is read in full and the code made from
+  it, as a build that reuses nothing would.
 - **x86-64.** `x64.nox` saves the registers it gives values in the
   prologue and computes in the others (`rax`, `rcx`, `rdx`...). A compare, or an
   overflow check, that ends its block's work sets the flags the branch
