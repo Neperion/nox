@@ -149,10 +149,16 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   with the program). The modules are still registered on one thread, in
   the order they always were (`Program.load` waits for a file's parse,
   or does it there when it failed, to say why), so nothing else changes.
-  Then each of the program's own files gets its lint and its search for
-  C (`diagnose.scan_own`) on the pool too, in memory dropped once the
-  warnings are copied. The editor's checks (`nox lsp`) don't use a pool.
-  On the 350,000-line benchmark the check takes 0.67 s instead of 1.2 s.
+  Then each of the program's own files gets the first part of its lint
+  (`lint.lint_file`), its search for C and the names each of its
+  procedure bodies assigns and changes (`check.body_names`, which the
+  checker would otherwise work out one body after the other) on the
+  pool too (`diagnose.start_scans`), in memory dropped once the results
+  are copied. The second part of the lint (`lint.lint_procs`, inside the
+  bodies) runs on the pool while the checker runs, and its warnings join
+  the others in the same order as before. The editor's checks (`nox
+  lsp`) don't use a pool. On the 350,000-line benchmark the check takes
+  0.44 s instead of 1.2 s.
 - **Lazy declarations.** A top-level declaration is evaluated on first
   use (`Decls.resolve`), so declaration order doesn't matter; its state
   (`decls.State`) is `resolving` while that runs, which is how "depends on
