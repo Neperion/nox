@@ -694,10 +694,9 @@ its own linker.
   struct's fields that don't fill whole bytes as bit fields, a tagged
   union as its tag (an enumeration of the variants' names) and a union
   of the payloads, an optional as its value and `has`, an array as a
-  struct of one C array, `str` the `nox_str` typedef. An f-string's procedure
-  has its f-string's line, not a statement (`ir.Func.stops`): a
-  breakpoint on that line stops only where it is written. The
-  `.eh_frame` rules were there from stage 1.
+  struct of one C array, `str` the `nox_str` typedef. An f-string's
+  procedure has no line (`ir.Func.stops`): every f-string that writes
+  the same shares it. The `.eh_frame` rules were there from stage 1.
 - **Without the C library (Linux on x86-64).** The check decides, once
   the files are loaded (`diagnose.uses_c`): a program whose own files
   import no C header and declare no C function or variable (`extern
