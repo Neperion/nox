@@ -110,6 +110,7 @@ open document.
 | `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
 | `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), an instance by its generic procedure and arguments; each description is read back once to check it finds what it describes |
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`) |
+| `unchanged.nox` | what a native build's check found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read; the next build's check doesn't lint a file whose text is the same and found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
@@ -545,6 +546,32 @@ its own linker.
   each relocation is checked against what `near` says then; if one
   differs, the intermediate form is read in full and the code made from
   it, as a build that reuses nothing would.
+- **Checked only when changed.** Such a build keeps, in the cache's
+  `checked/`, what its check found of each of the program's own
+  modules (`unchanged.nox`): a key made as the lowered procedures' are,
+  whether checking its bodies or linting its text said anything, whether
+  the lints that read bodies across the program (`purple.nox`,
+  `orders.nox`) need its bodies, whether it uses C; and the imports the
+  check met, the procedures it ran while compiling (by name), the files
+  it read. The next build of the same program for the same target and
+  options doesn't lint a file whose text is the same and found nothing
+  then, and doesn't check the bodies of a module whose key is the same
+  and whose check said nothing: a body is checked when lowering needs it
+  (`lower.body_of`, a procedure not reused), as the library's are. What
+  a skipped body would have met is taken from the record: its imports
+  (edges of the keys), the procedures it ran (read, so their bodies
+  count in what their modules show), the files it read (each must be as
+  it was, and is noted as this build's, `inputs.nox`). A build whose
+  check says anything (an error, a warning) checks the bodies it skipped
+  after all, so that it says what a whole check says; one whose files
+  start or stop using C skips nothing. Lines that are only a comment, or
+  blank, don't count in what a module shows, but where they move a
+  declaration whose expressions another module may lower. A type a type
+  function makes is named without the last arguments that are their
+  defaults (`Result(E)`), and a `with` block's method's `Self` is the type
+  it is declared for, so that what is made is the same whichever body
+  makes it first. The edit rebuild of the 350,000-line program checks
+  one module of 102 (0.42 s instead of 0.72); the compiler's, 7 of 69.
 - **x86-64.** `x64.nox` saves the registers it gives values in the
   prologue and computes in the others (`rax`, `rcx`, `rdx`...). A compare, or an
   overflow check, that ends its block's work sets the flags the branch

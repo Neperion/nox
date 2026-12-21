@@ -18,6 +18,7 @@ types := import("types.nox");
 check := import("check.nox");
 purple := import("purple.nox");
 orders := import("orders.nox");
+unchanged := import("unchanged.nox");
 target := import("target.nox");
 grammar := import("grammar.nox");
 packages := import("packages.nox");
@@ -41,6 +42,10 @@ Options := struct {
     // set: the imported files are read and parsed, and the program's own
     // files linted, on its threads
     pool: ?*mut std.jobs.Pool = null,
+    // the bodies of modules unchanged since an earlier build of the same
+    // program aren't checked (unchanged.nox): set by builds that keep
+    // what they lower (reuse.nox), which also keep what the check found
+    skip_checks: bool = false,
 };
 
 // What a check found. `invalid_utf8`: the file isn't UTF-8 (nothing else
@@ -52,6 +57,7 @@ Checked := struct {
     checker: ?*mut check.Checker = null,
     invalid_utf8: ?Shown = null,
     scanned: usize = 0,                        // the modules (in order) uses_c looked at already
+    plan: ?*mut unchanged.Plan = null,          // what an earlier build's check found (skip_checks)
 };
 
 Held := struct { table: types.Types };
@@ -404,7 +410,26 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
     // checked themselves, as the test suite does: not on every build)
     need_c := !table*.target.libc and !table*.target.name.ends_with("-freestanding"&);
     own := try own_modules(a, program);
-    first := try start_scans(a, o.pool, own, need_c, false);
+    // what an earlier build's check found (unchanged.nox): a file whose
+    // lint found nothing then, in the same text, isn't linted again
+    plan: ?*mut unchanged.Plan = null;
+    if o.skip_checks {
+        t := o.target;
+        what := try f"{t.name}|{t.cpu}|{t.libc}|{t.soft_floats}|{o.mode}|{o.is_test}|{o.is_fuzz}".allocate(a);
+        plan = try unchanged.load(a, program, what, path);
+    }
+    to_lint: List(*mut modules.Module) = .{ };
+    for m: in own {
+        if plan? => p: and (try p.lint_known(m*))? => uses: {
+            try p*.scanned mut&.put(a, m**.path, .{ .quiet = true, .uses_c = uses });
+            if uses {
+                table*.target.libc = true;
+            }
+        } else {
+            try to_lint mut&.append(a, m*);
+        }
+    }
+    first := try start_scans(a, o.pool, to_lint.elems, need_c, false);
     defer first.stop();
     try first.finish(a);
     for s: in first*.list {
@@ -414,12 +439,21 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
         if s*.uses_c {
             table*.target.libc = true;      // (`builtin.target.libc`, before anything reads it)
         }
+        if plan? => p: {
+            try p*.scanned mut&.put(a, s*.m*.path, .{ .quiet = s*.warnings.len == 0, .uses_c = s*.uses_c });
+        }
     }
     scanned := program*.modules.elems.len;
     ends: List(usize) = .{ };                // where each file's warnings end, for the second part's
-    for s: in first*.list {
-        m := s*.m&;
-        for w: in s*.warnings {
+    j: usize = 0;                            // (the files linted are some of `own`, in order)
+    for m: in own {
+        linted_here := j < first*.list.len and first*.list[j]*.m == m*;
+        warnings: *[]lint.Warning = []&;
+        if linted_here {
+            warnings = first*.list[j]*.warnings;
+            j += 1;
+        }
+        for w: in warnings {
             if w*.problem.unused_import => name: {
                 if (try import_failure(a, program, m*, name))? => dg: {
                     notes: List(*str) = .{ };
@@ -435,7 +469,9 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
             }
             try warns mut&.append(a, try lint_shown(a, m**.path, w));
         }
-        try ends mut&.append(a, warns.elems.len);
+        if linted_here {
+            try ends mut&.append(a, warns.elems.len);
+        }
         // `_x := import("x.nox")`, kept for the methods it adds, is never
         // read nor linted: a file that doesn't load would only show as its
         // methods missing where they are called
@@ -461,7 +497,7 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
         }
     }
     // the rest of the lint, beside the checker
-    second := try start_scans(a, o.pool, own, false, true);
+    second := try start_scans(a, o.pool, to_lint.elems, false, true);
     defer second.stop();
     d := try a.create(decls_mod.Decls);
     d* = decls_mod.Decls{ .program = program };
@@ -485,6 +521,12 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
     c*.is_test = o.is_test;
     c*.is_fuzz = o.is_fuzz;
     d*.runner = c.runner();
+    // the bodies of the modules unchanged since a build whose check found
+    // nothing in them aren't checked (unchanged.nox)
+    if plan? => p: {
+        try p.decide(program, d, c, table*.target.libc);
+    }
+    skipped: List(Skipped) = .{ };
     // the program's own files (not the library's), each declaration
     k: usize = 0;
     while k < program*.modules.elems.len {
@@ -493,13 +535,25 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
         if m*.header != null or m != home and modules.in_lib(m*.path) != null {
             continue;
         }
-        try check_module(a, c, table, m);
+        skip: ?*mut List(Skipped) = null;
+        if plan? => p: and p*.skip&.contains(m*.path) {
+            skip = skipped mut&;
+        }
+        try check_module(a, c, table, m, skip);
     }
     // the instances of generic procedures they made, wherever declared
-    while c*.checked_instances < c*.to_check.elems.len {
-        inst := c*.to_check.elems[c*.checked_instances]*;
-        c*.checked_instances += 1;
-        try checked_apart(a, c, inst*.def);
+    try check_instances(a, c);
+    if skipped.elems.len > 0 and errors.elems.len + c*.errors.elems.len + c*.warnings.elems.len > 0 {
+        // what the check says must be what a whole check says (which
+        // errors held_errors drops...): the bodies skipped, checked after all
+        for sk: in skipped.elems {
+            c*.home = sk*.m;
+            try checked_apart(a, c, sk*.def);
+        }
+        if plan? => p: {
+            p*.skip = .{ };
+        }
+        try check_instances(a, c);
     }
     try held_errors(a, c, program);
     // hand-written `extern` procedures against the C headers loaded
@@ -547,6 +601,11 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
         for w: in s*.warnings {
             try linted mut&.append(a, try lint_shown(a, s*.m*.path, w));
         }
+        if s*.warnings.len > 0 and plan? => p: {
+            if p*.scanned&.get(s*.m*.path)? => found: {
+                try p*.scanned mut&.put(a, s*.m*.path, .{ .quiet = false, .uses_c = found.uses_c });
+            }
+        }
     }
     try linted mut&.extend(a, warns.elems[from..]);
     warns = linted;
@@ -584,7 +643,23 @@ check_found := proc(a: Allocator, o: Options, path: *str, original: *[]u8) -> Re
             try kept mut&.append(a, w*);
         }
     }
-    return Checked{ .errors = errors.elems, .warnings = kept.elems, .program = program, .checker = c, .scanned = scanned };
+    if plan? => p: {
+        p*.loaded = program*.modules.elems.len;
+    }
+    return Checked{ .errors = errors.elems, .warnings = kept.elems, .program = program, .checker = c, .scanned = scanned, .plan = plan };
+};
+
+// A procedure of a module whose bodies weren't checked (unchanged.nox).
+Skipped := struct { m: *mut modules.Module, def: *mut decls_mod.ProcDef };
+
+// Checks the instances of generic procedures made since the last call.
+check_instances := proc(a: Allocator, c: *mut check.Checker) -> Result(Error) {
+    while c*.checked_instances < c*.to_check.elems.len {
+        inst := c*.to_check.elems[c*.checked_instances]*;
+        c*.checked_instances += 1;
+        try checked_apart(a, c, inst*.def);
+    }
+    return .ok;
 };
 
 // `import(...)`.
@@ -653,7 +728,9 @@ shown := proc(a: Allocator, d: *decls_mod.Diagnostic, severity: *str, path: *str
 };
 
 // The globals, constants and procedures a module declares.
-check_module := proc(a: Allocator, c: *mut check.Checker, table: *mut types.Types, m: *mut modules.Module) -> Result(Error) {
+// Checks module `m`: its declarations, and its procedures' bodies (put
+// in `skip` instead, if given).
+check_module := proc(a: Allocator, c: *mut check.Checker, table: *mut types.Types, m: *mut modules.Module, skip: ?*mut List(Skipped)) -> Result(Error) {
     d := c*.d;
     c*.home = m;
     for s: in m*.tree {
@@ -746,7 +823,11 @@ check_module := proc(a: Allocator, c: *mut check.Checker, table: *mut types.Type
             }
         }
         try c*.own_procs mut&.append(a, def);
-        try checked_apart(a, c, def);
+        if skip? => list: {
+            try list.append(a, .{ .m = m, .def = def });
+        } else {
+            try checked_apart(a, c, def);
+        }
     }
     return .ok;
 };
