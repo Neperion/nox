@@ -171,7 +171,8 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   `n := u32.size; buf: [n]u8;` is a `[4]u8`, and `x: f64 = 128.5;
   i8.from(x)` is the compile error a constant would give, not a run-time
   panic. It converts like a constant too (`a: u32 = 1; b: u8 = a;` is
-  accepted, since 1 fits). Its type doesn't change: declared, or decided
+  accepted, since 1 fits), but an operator takes its type, not its value:
+  with `c: u8`, `a + c` is an error, as it would be if `a` changed. Its type doesn't change: declared, or decided
   by its uses (see "Types of untyped locals"). Parameters are never
   known.
 - **Uninitialized locals.** `x: T;` declares a local whose value is
@@ -495,6 +496,9 @@ matters in one case only:
 - **Arithmetic** needs a common type. Untyped literals adapt to the other
   operand, and integers of different types are widened to the type the other
   one converts to (`u8 + u16` is `u16`; `u32 + i32` is an error). An
+  operand with a type keeps it even when its value is known: with
+  `a: i8 = 64; b: u8 = 64;`, `a + b` and `b + a` are both an error, so
+  neither the order nor the values decide the type. An
   integer meets a float when it converts to it (`u8 + f32` is an `f32`;
   `i64 + f64` is an error). `-x` on an unsigned integer is an error.
 - **Integer overflow is an error**: at compile time it doesn't compile, at
@@ -1546,7 +1550,7 @@ A value converts to another type implicitly only when no value is lost.
 
 | From | To | When |
 |---|---|---|
-| untyped integer, or an integer known at compile time | any integer type | the value fits, else an error naming the range |
+| untyped integer, or an integer known at compile time | any integer type | the value fits, else an error naming the range. The operands of an operator only convert this way when untyped: a typed one keeps its type |
 | untyped integer or float known at compile time | a float type | always; rounded to the type, too large is an error |
 | untyped float known at compile time | an integer type | the value is a whole number that fits (`a + 1.0` with `a: i32` is an `i32`) |
 | integer `S` | integer `T` | same signedness and at least as many bits, or unsigned into a signed type with more bits. C's types count with the sizes C guarantees on every target (`c.int`: 16 to 32 bits); `c.char` only to itself |
@@ -1591,7 +1595,10 @@ before types meet: `a if true else b` has `a`'s type.
 there is one (`z: u32 = a? orelse b`), else the common type of the payload
 and `y`, as above: `a: ?u8` and `b: u16` give a `u16`.
 Arithmetic and comparison operands use the integer rule above; there is
-no implicit conversion between `u8` and `i8`.
+no implicit conversion between `u8` and `i8`, even for values known at
+compile time (`a: i8 = 64; b: u8 = 64; a + b` is an error either way
+round). Only untyped values (literals, untyped constants) adapt to the
+other operand.
 
 ### Members and methods
 
