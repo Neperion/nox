@@ -117,7 +117,9 @@ frees what it holds. There is no `init` or `deinit`.
   `*mut str` copy). `(*str).from_unchecked(bytes)` takes bytes as text
   without looking and `text.bytes_unchecked()` gives a `*mut str`'s
   bytes to write: `nox audit` lists both (safety.md, U15).
-- `HashMap(K, V)`: open addressing; keys are hashed and compared through
+- `HashMap(K, V)`: open addressing (linear probing; each slot keeps 7
+  bits of its key's hash, so a lookup compares only the keys whose bits
+  match); keys are hashed and compared through
   their types (`key.hash()`, `hash.equal`), so strings compare by
   contents and structs field by field: `put`, `get`, `get_ptr`,
   `get_or_put`, `contains`, `remove`, `count`, `iterator()` (entries with
@@ -240,7 +242,8 @@ frees what it holds. There is no `init` or `deinit`.
   `exists`; `Dir.open(s, path)` then `d mut&.next(s)` (an `Entry`: `name`,
   `kind`: `.file`, `.directory`, `.sym_link`, `.other`, `.unknown`) and
   `close(s)`; `walk(s, a, root)`, a `Walker` giving every entry below,
-  depth first (`path`, `name`, `kind`, `depth`), `drop(s)` at the end;
+  depth first (`path`, `name`, `kind`, `depth`; `w mut&.skip(s)` right
+  after a directory leaves out what it holds), `drop(s)` at the end;
   `delete_tree(s, a, path)` (a directory and everything in it, never
   following symbolic links). Temporary files: `temp_dir()` (`TMPDIR`, or
   `TEMP` on Windows, else `/tmp`), `TempDir.create(s, a, prefix)` (a new directory with
@@ -259,7 +262,15 @@ frees what it holds. There is no `init` or `deinit`.
   random bytes: `getrandom` on Linux, `getentropy`, `rand_s` on Windows, the host's on
   wasm32-freestanding), `can_execute(path)`, `set_modified(path, ns)`
   (when the file last changed, as `Stat.modified` gives it: nanoseconds
-  since 1970, whole seconds on Windows). `has_files`,
+  since 1970, whole seconds on Windows). For programs that talk to
+  each other on one machine: `EventFd` (`new()`, `signal()` from any
+  thread, `take()` the count and clear it, `handle` readable while it
+  isn't 0, to wait on in a loop: an eventfd on Linux, a pipe on macOS and
+  the BSDs), `map_shared(h, len, offset)` (a `Mapped` that shows what
+  others write to the file) and `map_shared_mut(h, len, offset)` (a
+  `MutMapped` with writable `bytes`), and `sealed_memory(bytes)` (a
+  memory file nobody can change any more, Linux); the Unix socket calls
+  under `net.unix` (`unix_listen`, `send_with_fds`, ...). `has_files`,
   `has_processes` and `has_sockets` say what the target's OS has
   (WASI: no processes or sockets; `-freestanding`: none of them): using
   one it lacks is a compile error, and a `Stream` answers
@@ -413,7 +424,8 @@ frees what it holds. There is no `init` or `deinit`.
   `binary_search`.
 - `hash`: `x.hash()` (a method of every type that `T.is.hashable()`:
   any value, through its type), `equal(a, b)` (`==` with slices compared
-  by contents), `bytes`, `mix`. `sha256(bytes)` (a `[32]u8`, the same on
+  by contents), `bytes` (as wyhash hashes them: not the same across
+  Nox versions), `mix`. `sha256(bytes)` (a `[32]u8`, the same on
   every machine; `Sha256` to hash in pieces: `update`, `final`) and
   `hex(digest)` (64 lowercase digits).
 - `archive`: reading `.tar` (ustar, pax headers, GNU long names,
@@ -568,7 +580,15 @@ frees what it holds. There is no `init` or `deinit`.
   send to 255.255.255.255 or a subnet's broadcast address), a `UdpSocket` (`send_to(s, bytes, to)`,
   `receive_from(s, buffer)`, a `Received`: `len`, `from`). Errors are
   `os.Error`, which has the network's (`connection_refused`,
-  `address_in_use`, `unknown_host`, ...).
+  `address_in_use`, `unknown_host`, ...). `net.unix`: Unix domain
+  sockets (Linux, macOS, the BSDs; `.unsupported` on Windows):
+  `listen(s, path)` gives a `Server` (`accept(s)`, `close`),
+  `connect(s, path)` and `pair(s)` (two ends) a `Connection` (`read`,
+  `write_all`, `shutdown`, `close`, and `send(s, bytes, fds)` /
+  `receive(s, into, fds)`, a `Received`: `len`, `fds`, which hand over
+  open files with the bytes, at most `max_fds` at once;
+  `peer_process()`, the other side's process id on Linux and macOS). A
+  path starting with a 0 byte is a Linux abstract name.
 - `jobs`: a job system. `jobs.Pool.start(a, .{ })` starts worker threads
   (one per CPU less one; `.threads = N`), `pool.stop()` waits for the
   queue and ends them. `pool.spawn(group mut&, f, (args...))` queues

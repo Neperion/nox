@@ -108,7 +108,7 @@ open document.
 | **Native back end** | |
 | `ir.nox` | the native code generator's intermediate form: a procedure is blocks of instructions on numbered values of a machine type (`i8` to `i128`, `f16` to `f128`, `ptr`), stack slots for locals and anything bigger, calls with the scalar parts of each aggregate (for the calling convention) |
 | `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
-| `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), an instance by its generic procedure and arguments; each description is read back once to check it finds what it describes |
+| `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), or by the procedure whose body declares it (`Checker.local_type_home`), an instance by its generic procedure and arguments; each description is read back once to check it finds what it describes |
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`); the units such a program is made of, kept whole and taken back when none of their procedures changed (`Store.keep_unit`, `replay_light`) |
 | `unchanged.nox` | what a native build's check found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next build parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
@@ -572,8 +572,8 @@ its own linker.
   `checked/`, what its check found of each of the program's own
   modules (`unchanged.nox`): a key made as the lowered procedures' are,
   whether checking its bodies or linting its text said anything, whether
-  the lints that read bodies across the program (`purple.nox`,
-  `orders.nox`) need its bodies, whether it uses C; and the imports the
+  it uses C, what the lints that read bodies across the program found in
+  it (below); and the imports the
   check met, the procedures it ran while compiling (by name), the files
   it read. The next build of the same program for the same target and
   options doesn't lint a file whose text is the same and found nothing
@@ -593,7 +593,25 @@ its own linker.
   defaults (`Result(E)`), and a `with` block's method's `Self` is the type
   it is declared for, so that what is made is the same whichever body
   makes it first. The edit rebuild of the 350,000-line program checks
-  one module of 102 (0.42 s instead of 0.72); the compiler's, 7 of 69.
+  one module of 102 (0.42 s instead of 0.72); the compiler's, 1 of 73.
+- **Lints across the program.** `purple.nox` follows the calls of a
+  procedure taking a `Stream`, into other modules and the library;
+  `orders.nox` compares the atomic operations of every body. When they
+  said nothing, the record keeps what they found, by module
+  (`unchanged.LintNotes`): the procedures `purple.nox` followed (by place
+  and by name), none of which blocks the thread or waits, and the pairs
+  of `orders.nox`. The next build takes a module it doesn't check as it
+  was then (`Plan.known_quiet`, `Plan.pairs_in`). Of the modules it does
+  check, it asks again about each procedure followed then, by its name
+  (`Lint.still_quiet`), and compares their pairs with the noted ones. A
+  generic procedure or a type function needs no such look: its text is in
+  what its module shows, so its callers are checked again. If a procedure
+  blocks now, or a pair has its mirror, the bodies skipped are checked
+  after all and both lints read everything, so the warnings are those of
+  a whole check. Without notes (the lints said something, or the
+  library's text changed) every body is checked. The pairs of a generic
+  procedure's instances are kept even when its module is checked again:
+  the body that made the instance may not be.
 - **x86-64.** `x64.nox` saves the registers it gives values in the
   prologue and computes in the others (`rax`, `rcx`, `rdx`...). A compare, or an
   overflow check, that ends its block's work sets the flags the branch
@@ -747,15 +765,15 @@ its own linker.
   modules and each file of the library, where the bodies of its
   procedures are (`A.Region`: the braces, and the lines between them).
   The next build parses a file lazily when its text is the same and,
-  for the program's own, when its check and lint said nothing and the
-  lints across the program don't read it (`Plan.lazily`): the lexer
+  for the program's own, when its check and lint said nothing
+  (`Plan.lazily`): the lexer
   doesn't read the lines between the braces, the parser keeps each
   body as its braces with what it needs to parse it later
   (`A.Later`), and a pass that reads a body (`ProcLit.body`: checking
   it, running it while compiling, making an instance, a lint) parses it
   then, under a lock, into memory of its own. A pass that only needs to
   know whether a body says something (`undefined`, for a parameter a
-  call frees) looks at its text first (`ProcLit.may_say`). The lazy
+  call frees) looks at its text first, once (`ProcLit.may_undefine`). The lazy
   parse is checked against the whole one: if a body the record noted is
   read another way after all (the region of another procedure, or read
   as a block), the file is parsed again without the record's regions.
