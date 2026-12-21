@@ -6,6 +6,15 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Hover and go-to-definition know members named by `.name`.** The
+  editor showed "field `op` (not resolved)" where only the type says
+  which member a name is: `.end` returned or compared, `.{ .op = c }`,
+  `Lexer{ .text = t }`, a prong `.number =>`, `x.err => e:`. The checker
+  now notes them, so hover gives `variant .op: u8` and definition goes
+  to the declaration (in `Result(E, T)`, to what `Result` returns).
+  Methods the compiler provides (`u8.truncate(x)`, `T.has.decl("f")`,
+  `(*str).is.hashable()`) go to lib/builtin.nox, and a modifier
+  (`union.open`) is shown as one.
 - **A type after every `name:`, and destructuring initializes.** A name
   declared by taking a value apart takes a type like any other
   declaration: `(a: i32, b:) = pair;`, `for (a: i32, b:) in pairs`, and a
