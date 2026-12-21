@@ -15,6 +15,21 @@ Every breaking change is listed with how to update.
   Methods the compiler provides (`u8.truncate(x)`, `T.has.decl("f")`,
   `(*str).is.hashable()`) go to lib/builtin.nox, and a modifier
   (`union.open`) is shown as one.
+- **Native rebuilds parse only what they read of unchanged files.** A
+  file whose text is the same as when the earlier build's check and lint
+  found nothing in it, and every file of the library, are parsed
+  lazily: their procedures' bodies are kept as their braces, the lines
+  between them not even read (the earlier build noted where they are,
+  in the cache's `checked/`), and a body is parsed the first time a pass
+  reads it. The trees are the same as a whole parse's (every file of
+  the library, the compiler, the tests and the examples, compared in
+  `tests/compiler/parser.nox`). The procedure an f-string asks for is
+  also made again from what it writes (its texts, and its values' types
+  found by what they are), so a reused procedure with f-strings no
+  longer needs its body checked again. The 350,000-line benchmark's edit
+  rebuild takes 0.37 s instead of 0.44 s, 0.32 s of CPU instead of
+  0.59 s, and 400 MB instead of 485 MB; the compiler's, 0.85 s instead
+  of 0.89 s.
 - **A type after every `name:`, and destructuring initializes.** A name
   declared by taking a value apart takes a type like any other
   declaration: `(a: i32, b:) = pair;`, `for (a: i32, b:) in pairs`, and a

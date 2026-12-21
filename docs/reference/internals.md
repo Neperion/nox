@@ -74,7 +74,7 @@ open document.
 | **Front end** | |
 | `lexer.nox` | source text to tokens, one line at a time (no token spans two lines); an f-string's `{ }` expressions are lexed in place |
 | `ast.nox` | the syntax tree: a node is a position and a union of kinds, never changed once built |
-| `parser.nox` | tokens to a syntax tree: a Pratt parser with binding powers from the grammar's levels, and three flags for the ambiguities (`no_struct`, `no_arrow`, `no_ternary`); the first error stops the parse. The tokens, and lists while they grow, are in memory of their own, given back once the file is parsed (`Parser.kept` copies a finished list where the tree stays) |
+| `parser.nox` | tokens to a syntax tree: a Pratt parser with binding powers from the grammar's levels, and three flags for the ambiguities (`no_struct`, `no_arrow`, `no_ternary`); the first error stops the parse. The tokens, and lists while they grow, are in memory of their own, given back once the file is parsed (`Parser.kept` copies a finished list where the tree stays). Lazily (`parse_noting`), the bodies of procedures outside a body are kept as their braces (`ProcLit.braces`) and parsed when a pass first reads them (`ProcLit.body`, any thread), and the lines between the braces that an earlier parse of the same text noted (`A.Region`) aren't even lexed |
 | `lint.nox` | warnings decided on the syntax tree: unused imports and locals, top-level declarations neither exported nor used, a local declared again before its value is used, a type's own name instead of `Self` |
 | `fmt.nox` | `nox fmt`: the standard layout (a group whose last item ends with its separator goes one item per line); the result must parse to the same tree |
 | **Declarations** | |
@@ -110,7 +110,7 @@ open document.
 | `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
 | `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), an instance by its generic procedure and arguments; each description is read back once to check it finds what it describes |
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`) |
-| `unchanged.nox` | what a native build's check found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read; the next build's check doesn't lint a file whose text is the same and found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
+| `unchanged.nox` | what a native build's check found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next build parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
@@ -704,6 +704,26 @@ its own linker.
   (`LinkError.missing`), or assembly `asm.nox` doesn't know, sends the
   build to the C compiler as before; with no C compiler, the error names
   the procedures. `NOX_LINK=cc` always links with the C compiler.
+
+- **Parsed only when read.** The same record keeps, for each of those
+  modules and each file of the library, where the bodies of its
+  procedures are (`A.Region`: the braces, and the lines between them).
+  The next build parses a file lazily when its text is the same and,
+  for the program's own, when its check and lint said nothing and the
+  lints across the program don't read it (`Plan.lazily`): the lexer
+  doesn't read the lines between the braces, the parser keeps each
+  body as its braces with what it needs to parse it later
+  (`A.Later`), and a pass that reads a body (`ProcLit.body`: checking
+  it, running it while compiling, making an instance, a lint) parses it
+  then, under a lock, into memory of its own. A pass that only needs to
+  know whether a body says something (`undefined`, for a parameter a
+  call frees) looks at its text first (`ProcLit.may_say`). The lazy
+  parse is checked against the whole one: if a body the record noted is
+  read another way after all (the region of another procedure, or read
+  as a block), the file is parsed again without the record's regions.
+  The f-string procedures a lowered procedure asks for are kept by what
+  they write (`cgen.FormatItem`: texts, and values' types by what they
+  are), so replaying the procedure doesn't need its body.
 
 ## Bootstrapping
 
