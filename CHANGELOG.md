@@ -17,7 +17,7 @@ Every breaking change is listed with how to update.
   changed and each name it uses names the same thing; for those
   procedures it asks again only what reaches other modules, not their
   code, strings or debug information. On the 350,000-line benchmark an
-  edit rebuild takes about 0.16 s instead of 0.21 s, with 197 MB of
+  edit rebuild takes about 0.15 s instead of 0.20 s, with 199 MB of
   memory instead of 229. The debug information has one compile unit per
   module, and procedures given the same name are numbered (`f_parse_2`)
   in the order of the modules declaring them instead of the order they
