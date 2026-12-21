@@ -54,6 +54,17 @@ Every breaking change is listed with how to update.
   rebuild takes 0.37 s instead of 0.44 s, 0.32 s of CPU instead of
   0.59 s, and 400 MB instead of 485 MB; the compiler's, 0.85 s instead
   of 0.89 s.
+- **A type after every `name:`, and destructuring initializes.** A name
+  declared by taking a value apart takes a type like any other
+  declaration: `(a: i32, b:) = pair;`, `for (a: i32, b:) in pairs`, and a
+  prong's capture `.x => v: i32 do` (all were "not supported yet"). The
+  type must be the value's own, as for `x? => v: i32` and a `for`
+  capture, and a literal takes it: `(e: u8, f: u8) = (1, 2);`. A type
+  that differs is now an error that names both types everywhere, where
+  `=>` said "not supported yet". `(a, b) = pair;` now initializes `a`
+  and `b` declared without a value (`a: i32;`), where it reported "'a' is
+  used before it is initialized", and `(e:, f:) = [5, 6];` takes an
+  array literal apart.
 - **Native builds check only the modules an edit changed.** A build that
   keeps what it lowers (`--backend native` with a cache) now also keeps,
   in the cache's `checked/`, what its check found of each of the
