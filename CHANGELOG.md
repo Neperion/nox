@@ -14,10 +14,10 @@ Every breaking change is listed with how to update.
   (`cc -###`) and follows that: the same start-up files, libraries and
   options. Anything it doesn't understand links with the C compiler as
   before (`NOX_LINK_REPORT=1` says why; `NOX_LINK=cc` always does). The
-  compiler links itself in 60 ms instead of 200 ms, and its rebuild after
-  an edit takes 0.69 s instead of 0.86 s; the 350,000-line benchmark with
-  a call to `puts` rebuilds in 0.20 s instead of 0.32 s, in 217 MB
-  instead of 261 MB.
+  compiler links itself in about 50 ms instead of 200 ms, and its rebuild
+  after an edit takes 0.55 s instead of 0.71 s; the 350,000-line
+  benchmark with a call to `puts` rebuilds in 0.18 s instead of 0.32 s,
+  in 211 MB instead of 256 MB.
 
 - **An edit rebuild keeps more of the machine code it made.** The
   cache now keeps closures (lowering takes the variables a closure

@@ -883,10 +883,10 @@ its own linker.
   (`__environ`) exported at the copy. The program's own symbols that a
   shared library also defines, or reads, are exported too, so both
   find the same one. The build id is a hash of the file's bytes
-  (`id_hash`: four lanes, about 10 GB/s). Linking the compiler itself
-  this way takes 60 ms instead of 200 ms, and its edit rebuild skips
-  writing the C file's object again: 0.69 s instead of 0.86 s.
-  `NOX_LINK=cc` links with the C compiler.
+  (`id_hash`, in four independent lanes). Linking the compiler itself
+  this way takes about 50 ms instead of 200 ms, and no object file is
+  written for its machine code: its edit rebuild takes 0.55 s instead
+  of 0.71 s. `NOX_LINK=cc` links with the C compiler.
 
 ## Bootstrapping
 
