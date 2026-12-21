@@ -6,33 +6,6 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
-- **Programs with the C library are linked without the system
-  linker.** A native x86-64 Linux build of a program that uses the C
-  library now links it with Nox's own linker as well, which writes the
-  dynamically linked executable itself (imports, PLT, copy relocations,
-  symbol versions, RELRO). It asks the C compiler how it would link
-  (`cc -###`) and follows that: the same start-up files, libraries and
-  options. Anything it doesn't understand links with the C compiler as
-  before (`NOX_LINK_REPORT=1` says why; `NOX_LINK=cc` always does). The
-  compiler links itself in about 50 ms instead of 200 ms, and its rebuild
-  after an edit takes 0.55 s instead of 0.71 s; the 350,000-line
-  benchmark with a call to `puts` rebuilds in 0.18 s instead of 0.32 s,
-  in 211 MB instead of 256 MB.
-
-- **An edit rebuild keeps more of the machine code it made.** The
-  cache now keeps closures (lowering takes the variables a closure
-  uses without writing their C), a literal written as a field's default
-  (`skip: *[]T = []&`, by its bytes), and instances that name a type of
-  `lib/builtin.nox` or of a C header first used while lowering
-  (`u32.read`, atomics, `std.mem.zeroes` of a C struct); the types
-  `Thread.spawn` and `Pool.spawn` hand their threads are declared at
-  their module's top level, so the cache can name them. Before, each
-  such procedure was lowered again after every edit, and the module it
-  belongs to (`std/mem.nox`'s instances among them) couldn't be taken
-  whole. The compiler's own edit rebuild takes 0.64 s instead of 0.82 s
-  (lowering 32 ms instead of 180 ms; 164 units taken whole instead of
-  143).
-
 - **Programs with the C library are made of units too.** An x86-64
   Linux program in machine code that uses the C library is now linked
   from one object per module as well, so an edit rebuild takes each
