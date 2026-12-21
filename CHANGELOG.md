@@ -6,6 +6,23 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Programs with the C library are made of units too.** An x86-64
+  Linux program in machine code that uses the C library is now linked
+  from one object per module as well, so an edit rebuild takes each
+  unchanged module's machine code whole, as it already did for programs
+  without the C library. C functions and variables are reached through
+  the GOT, since a shared library may define them (the linker makes
+  that direct when the program does), and the C file beside the
+  objects holds only what `main` and the program's C need, sorted, the
+  same in every build, so the C compiler doesn't compile it again after
+  an edit. The
+  350,000-line benchmark with a call to `puts` rebuilds after an edit
+  in 0.30 s instead of 0.33 s (its lowering 11 ms instead of 75 ms; most
+  of what is left is the system linker, about 120 ms). Also fixed:
+  `s.len -= 1` on a slice is lowered to machine code (it fell back to
+  C), and a contested constant's name in a unit no longer depends on the
+  C of its value.
+
 - **`SpawnOptions.pass_fds` and byte seeds for `fuzz`** (#94, #95, found
   while building a Wayland compositor). A program started with
   `pass_fds` keeps those descriptors open at their numbers (Xwayland
