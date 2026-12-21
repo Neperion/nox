@@ -153,11 +153,12 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   the order they always were (`Program.load` waits for a file's parse,
   or does it there when it failed, to say why), so nothing else changes.
   Then each of the program's own files gets the first part of its lint
-  (`lint.lint_file`), its search for C and the names each of its
-  procedure bodies assigns and changes (`check.body_names`, which the
-  checker would otherwise work out one body after the other) on the
-  pool too (`diagnose.start_scans`), in memory dropped once the results
-  are copied. The second part of the lint (`lint.lint_procs`, inside the
+  (the names it uses, then `lint.file_warnings`), its search for C and
+  the names each of its procedure bodies assigns and changes
+  (`check.node_names`, which the checker would otherwise work out one
+  body after the other) on the pool too (`diagnose.start_scans`), all
+  three in one walk of the file's tree (`diagnose.walk_first`), in
+  memory dropped once the results are copied. The second part of the lint (`lint.lint_procs`, inside the
   bodies) runs on the pool while the checker runs, and its warnings join
   the others in the same order as before. Once the checker is done, the
   atomic-order lint finds the calls in each body on the pool too
