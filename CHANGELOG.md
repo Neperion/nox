@@ -31,6 +31,26 @@ Every breaking change is listed with how to update.
   replayed procedures use flat tables. The 350,000-line benchmark's
   edit rebuild takes 0.31 s instead of 0.38 s; the compiler's, 0.83 s
   instead of 0.90 s.
+- **Hover and go-to-definition know members named by `.name`.** The
+  editor showed "field `op` (not resolved)" where only the type says
+  which member a name is: `.end` returned or compared, `.{ .op = c }`,
+  `Lexer{ .text = t }`, a prong `.number =>`, `x.err => e:`. The checker
+  now notes them, so hover gives `variant .op: u8` and definition goes
+  to the declaration (in `Result(E, T)`, to what `Result` returns).
+  Methods the compiler provides (`u8.truncate(x)`, `T.has.decl("f")`,
+  `(*str).is.hashable()`) go to lib/builtin.nox, and a modifier
+  (`union.open`) is shown as one.
+- **Typed operands keep their type when their value is known.** A local
+  with a type whose value is known at compile time (nothing changes it)
+  no longer adapts to the other operand of an operator: with
+  `a: i8 = 64; b: u8 = 64;`, `a + b` was a `u8` (128) and `b + a` an
+  `i8` (an overflow error), so the order and the values decided the
+  type. Both are now "mismatched operand types 'i8' and 'u8'", as they
+  are when the values aren't known. Untyped literals and constants still
+  adapt, and an assignment still accepts a known value that fits
+  (`c: u8 = a;`). **Breaking**: to update, convert one side,
+  `u8.from(a) + b`, or use an untyped constant (`A := 64;` at the
+  top level), which still adapts.
 - **Native rebuilds parse only what they read of unchanged files.** A
   file whose text is the same as when the earlier build's check and lint
   found nothing in it, and every file of the library, are parsed
