@@ -955,7 +955,3 @@ Every breaking change is listed with how to update.
   calling a type (`[?H(null)]`), `(a:, b:) := f()`, `==` on a union with a
   slice inside, `p&.take()` where `p` already is the pointer, a variant an
   enum parameter lacks, and a local holding an unsized slice.
-
-## 0.1.0 (date to be set)
-
-The first public release.
