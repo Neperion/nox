@@ -262,7 +262,15 @@ frees what it holds. There is no `init` or `deinit`.
   random bytes: `getrandom` on Linux, `getentropy`, `rand_s` on Windows, the host's on
   wasm32-freestanding), `can_execute(path)`, `set_modified(path, ns)`
   (when the file last changed, as `Stat.modified` gives it: nanoseconds
-  since 1970, whole seconds on Windows). `has_files`,
+  since 1970, whole seconds on Windows). For programs that talk to
+  each other on one machine: `EventFd` (`new()`, `signal()` from any
+  thread, `take()` the count and clear it, `handle` readable while it
+  isn't 0, to wait on in a loop: an eventfd on Linux, a pipe on macOS and
+  the BSDs), `map_shared(h, len, offset)` (a `Mapped` that shows what
+  others write to the file) and `map_shared_mut(h, len, offset)` (a
+  `MutMapped` with writable `bytes`), and `sealed_memory(bytes)` (a
+  memory file nobody can change any more, Linux); the Unix socket calls
+  under `net.unix` (`unix_listen`, `send_with_fds`, ...). `has_files`,
   `has_processes` and `has_sockets` say what the target's OS has
   (WASI: no processes or sockets; `-freestanding`: none of them): using
   one it lacks is a compile error, and a `Stream` answers
@@ -572,7 +580,15 @@ frees what it holds. There is no `init` or `deinit`.
   send to 255.255.255.255 or a subnet's broadcast address), a `UdpSocket` (`send_to(s, bytes, to)`,
   `receive_from(s, buffer)`, a `Received`: `len`, `from`). Errors are
   `os.Error`, which has the network's (`connection_refused`,
-  `address_in_use`, `unknown_host`, ...).
+  `address_in_use`, `unknown_host`, ...). `net.unix`: Unix domain
+  sockets (Linux, macOS, the BSDs; `.unsupported` on Windows):
+  `listen(s, path)` gives a `Server` (`accept(s)`, `close`),
+  `connect(s, path)` and `pair(s)` (two ends) a `Connection` (`read`,
+  `write_all`, `shutdown`, `close`, and `send(s, bytes, fds)` /
+  `receive(s, into, fds)`, a `Received`: `len`, `fds`, which hand over
+  open files with the bytes, at most `max_fds` at once;
+  `peer_process()`, the other side's process id on Linux and macOS). A
+  path starting with a 0 byte is a Linux abstract name.
 - `jobs`: a job system. `jobs.Pool.start(a, .{ })` starts worker threads
   (one per CPU less one; `.threads = N`), `pool.stop()` waits for the
   queue and ends them. `pool.spawn(group mut&, f, (args...))` queues
