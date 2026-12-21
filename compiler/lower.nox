@@ -80,7 +80,9 @@ Native := struct {
     made: List(Made) = .{ },                 // the machine code of the procedures written, in order (Native.add_code)
     placed: usize = 0,                       // those of them in `codes` (Native.place_code)
     threads: usize = 0,                      // the threads that make machine code (Native.make_later); 0: each made at once
-    ir_arena: std.heap.ArenaAllocator,       // what the procedures being written use (Native.ir)
+    irs: [2]std.heap.ArenaAllocator,         // what the procedures being written use (Native.ir): two batches'
+    ir_now: usize = 0,                       // the one of the batch being written
+    flight: ?Flight = null,                  // the batch before, its machine code being made (Native.hand_out)
     since_flush: usize = 0,                  // procedures written since it was last freed
     c_strings: std.HashMap(*[]u8, u32) = .{ },  // C strings (messages, places): their symbols
     byte_strings: std.HashMap(*[]u8, u32) = .{ },   // a string's bytes, without a 0
@@ -141,29 +143,32 @@ Made := struct {
 Compiling := union { made: Made, failed: *str };
 
 Native.new := proc(a: Allocator) -> Self {
-    return .{ .a = a, .m = ir.Module{ .a = a }, .ir_arena = std.heap.ArenaAllocator.new(memory.allocator) };
+    irs := [std.heap.ArenaAllocator.new(memory.allocator), std.heap.ArenaAllocator.new(memory.allocator)];
+    return .{ .a = a, .m = ir.Module{ .a = a }, .irs = irs };
 };
 
 // The memory of what a procedure uses only while it is written: its
 // lowering, its intermediate form, its assembly. It is freed once a batch
-// of procedures has its machine code in the object (Native.flush), so a
-// build holds a batch's at a time. What outlives the procedure is copied
-// where it is kept (the module's symbols, Native.data's bytes, the notes,
-// Native.place's lines and names).
+// of procedures has its machine code in the object (Native.take_back,
+// Native.flush), so a build holds two batches' at a time: the one being
+// written and the one before, whose machine code is being made. What
+// outlives the procedure is copied where it is kept (the module's
+// symbols, Native.data's bytes, the notes, Native.place's lines and
+// names).
 Native.ir := proc(this: *mut Self) -> Allocator {
-    return this*.ir_arena mut&.allocator();
+    return this*.irs[this*.ir_now] mut&.allocator();
 };
 
 // The procedures written between two frees of their memory (Native.ir).
 BATCH: usize = 1000;
 
 // One more procedure written (made machine code or left to C): every
-// BATCH of them, their machine code made and placed, and their memory
-// freed.
+// BATCH of them, their machine code made (while the next batch is
+// written) and placed, and their memory freed.
 Native.written := proc(this: *mut Self) -> Result(AllocError) {
     this*.since_flush += 1;
     if this*.since_flush >= BATCH {
-        try this.flush();
+        try this.hand_out();
     }
     return .ok;
 };
@@ -171,11 +176,93 @@ Native.written := proc(this: *mut Self) -> Result(AllocError) {
 // The machine code added so far in the object (Native.place_code), and
 // the memory of the procedures it came from freed.
 Native.flush := proc(this: *mut Self) -> Result(AllocError) {
+    try this.take_back();
     try this.place_code();
     this*.made mut&.truncate(0);
     this*.placed = 0;
     this*.since_flush = 0;
-    this*.ir_arena mut&.reset(.retain_capacity);
+    this*.irs[this*.ir_now] mut&.reset(.retain_capacity);
+    return .ok;
+};
+
+// A batch of procedures handed to threads that make their machine code
+// while the next batch is written (Native.hand_out): the batch in order,
+// what the threads share, the threads and their memory, the batch's
+// memory (Native.irs).
+Flight := struct {
+    made: List(Made),
+    work: *mut Work,
+    threads: List(std.thread.Thread),
+    arenas: *mut []std.heap.ArenaAllocator,
+    ir: usize,
+};
+
+// The batch written so far handed to threads that make its machine code
+// (Native.make_later does it while this thread waits) while this thread
+// writes the next: placed once that one is handed out in turn, or when
+// everything is (Native.flush), so the object is the same as made
+// waiting. The threads see the module's symbols as they are now (which
+// procedures are defined: x64.nox, Gen.near), as made waiting would.
+Native.hand_out := proc(this: *mut Self) -> Result(AllocError) {
+    try this.take_back();
+    if this*.threads < 2 or !std.thread.has_threads {
+        return this.flush();
+    }
+    a := this.ir();
+    module := try a.create(ir.Module);
+    module* = this*.m;
+    module*.syms = .{ };
+    try module*.syms mut&.extend(a, this*.m.syms.elems);
+    batch := this*.made;
+    this*.made = .{ };
+    this*.placed = 0;
+    this*.since_flush = 0;
+    waiting: List(*mut Made) = .{ };
+    for made: in batch.elems {
+        if made*.later {
+            try waiting mut&.append(a, made);
+        }
+    }
+    work := try a.create(Work);
+    work* = Work{ .m = module, .items = waiting.elems };
+    count := std.math.min(this*.threads - 1, std.math.max(waiting.elems.len / 16, 1));
+    arenas := try a.alloc(std.heap.ArenaAllocator, count + 1);     // (the first: Native.take_back's)
+    for arena: in arenas {
+        arena* = std.heap.ArenaAllocator.new(memory.allocator);
+    }
+    threads: List(std.thread.Thread) = .{ };
+    for arena: in arenas[1..] {
+        switch std.thread.Thread.spawn(std.heap.allocator, make_some, (work, arena)) {
+            .ok => t: do { try threads mut&.append(a, t) }
+            .err do { break }                // (fewer threads: Native.take_back does the rest)
+        }
+    }
+    this*.flight = Flight{ .made = batch, .work = work, .threads = threads, .arenas = arenas, .ir = this*.ir_now };
+    this*.ir_now = 1 - this*.ir_now;
+    return .ok;
+};
+
+// The batch handed out (Native.hand_out) back: its threads done, its
+// machine code placed, its memory freed.
+Native.take_back := proc(this: *mut Self) -> Result(AllocError) {
+    flight := this*.flight? orelse return .ok;
+    this*.flight = null;
+    s := std.Stream.blocking();
+    timer := std.time.Timer.start(s);
+    for t: in flight.threads.elems {
+        t*.join();
+    }
+    make_some(flight.work, flight.arenas[0]);   // (what no thread took: one that didn't start)
+    this*.code_ns += timer mut&.lap(s);
+    try made_all(flight.work*.items);
+    for made: in flight.made.elems {
+        try this.place(made*.section, made*.f, made*.as&, made*.done);
+    }
+    for arena: in flight.arenas {
+        arena.drop();                        // (what place copied is all the object needs)
+    }
+    flight.made mut&.drop(this*.a);
+    this*.irs[flight.ir] mut&.reset(.retain_capacity);
     return .ok;
 };
 
@@ -1283,7 +1370,13 @@ Native.make_later := proc(this: *mut Self) -> Result(AllocError, *mut []std.heap
         t*.join();
     }
     this*.code_ns += timer mut&.lap(s);
-    for made: in waiting.elems {
+    try made_all(waiting.elems);
+    return arenas;
+};
+
+// Every procedure left for later made (make_some), or why not.
+made_all := proc(items: *[]*mut Made) -> Result(AllocError) {
+    for made: in items {
         if made**.failed? => why: {
             std.panic(f"the native code generator can't make the machine code of {made**.f*.name} after all: {why}");
         }
@@ -1291,7 +1384,7 @@ Native.make_later := proc(this: *mut Self) -> Result(AllocError, *mut []std.heap
             return .out_of_memory;
         }
     }
-    return arenas;
+    return .ok;
 };
 
 // A thread making machine code (Native.make_later): procedures until none
@@ -1850,8 +1943,11 @@ Lower.loc := proc(this: *mut Self, pos: Pos) -> Result(LowerError, *str) {
 Shape := union { zero:, scalar: ir.Ty, memory: types.Layout };
 
 Lower.shape := proc(this: *mut Self, t0: Type) -> Result(LowerError, Shape) {
-    t := try this*.g.settle(t0);
     n := this*.n;
+    if n*.shapes&.get(t0)? => known: {
+        return known;                       // (a settled type: settling it again gives itself)
+    }
+    t := try this*.g.settle(t0);
     if n*.shapes&.get(t)? => known: {
         return known;
     }

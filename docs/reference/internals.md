@@ -434,8 +434,11 @@ its own linker.
   the instruction (`[rbp-24]`, `[rip+x]`, `[rbx+16]`, an immediate). The
   other numbers and pointers get a register by linear scan over their
   live ranges (a value used in other blocks than its own lives through
-  every block it is live in, from a liveness pass), in the registers a
-  call keeps (`rbx`, `r12` to `r15`), so nothing is saved around calls;
+  every block between those and the block that makes it, found by
+  walking back from each block that uses it: as each value is made
+  once, that costs the blocks it lives in, not blocks × values), in the
+  registers a call keeps (`rbx`, `r12` to `r15`), so nothing is saved
+  around calls;
   when none is free, the range that ends last goes to the frame. Locals
   stay in their slots for now.
 - **On every core.** Lowering is one thread's work: it asks the
@@ -443,15 +446,20 @@ its own linker.
   Making the machine code of a lowered procedure needs only its
   intermediate form and the module's symbols, so once the procedure is
   known to become machine code it waits (`Native.compile`, `Made.later`)
-  and every 1,000 procedures written the waiting ones are made
-  (`Native.flush`, `Native.make_later`), on as many threads as there are
-  cores (`NOX_NATIVE_THREADS=N` sets them), each taking the next
-  procedure and making it in memory of its own. The object then gets
-  each procedure's code in the order they were written
-  (`Native.place_code`), the same bytes whatever the threads did when,
-  and however many there are: with one, the code waits all the same, as
-  which procedures are defined when a procedure is made decides whether
-  it reaches them directly or through the GOT (`x64.nox`, `Gen.near`). A
+  and every 1,000 procedures written the waiting ones are handed to
+  threads (`Native.hand_out`), as many as there are cores less the one
+  lowering (`NOX_NATIVE_THREADS=N` sets them), each taking the next
+  procedure and making it in memory of its own, while the next 1,000
+  are lowered; they are placed when those are handed out in turn
+  (`Native.take_back`), and the last batch is made by every core at
+  once (`Native.flush`, `Native.make_later`). The object then gets each
+  procedure's code in the order they were written (`Native.place`), the
+  same bytes whatever the threads did when, and however many there are:
+  with one, the code waits all the same, and the threads read the
+  module's symbols as they were when their batch was handed out (a
+  copy), as which procedures are defined when a procedure is made
+  decides whether it reaches them directly or through the GOT
+  (`x64.nox`, `Gen.near`). A
   procedure whose machine code might still fail (`x64.may_fail`: inline
   assembly, which also adds symbols, 128-bit integers, `f80`, a frame or
   a call's arguments near 2 GB) is made at once instead, so that it can
@@ -459,9 +467,10 @@ its own linker.
 - **Memory.** What a procedure needs only while it is written (its
   lowering, its intermediate form, its machine code before it goes in
   the object) is in memory of its own (`Native.ir`, and the threads'),
-  freed with the batch once its code is in the object (`Native.flush`),
-  so a build holds one batch's at a time: the 350,000-line program needs
-  1.1 GB instead of 1.85 GB. What outlives the procedure is copied where
+  freed with the batch once its code is in the object
+  (`Native.take_back`, `Native.flush`), so a build holds two batches' at
+  a time (the one being lowered, the one whose code the threads make):
+  the 350,000-line program needs 1.1 GB instead of 1.85 GB. What outlives the procedure is copied where
   it is kept: a symbol's name (`ir.Module.sym`), a constant's bytes
   (`Native.data`), a note for `NOX_NATIVE_REPORT`, the debug lines and
   names (`Native.place`).
