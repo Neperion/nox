@@ -946,13 +946,15 @@ is a tree-sitter grammar (with highlight, fold and indent queries) for
 editors that highlight with tree-sitter: Neovim, Helix, Zed. It lives in
 its own repository; see its README.
 
-**VS Code**: run `bin/nox run tools/editors.nox -- --install` once (and after
-changes to the extension or the grammar), then **Developer: Reload
-Window**. The extension is a client of the language server (everything
+**VS Code**: install **Nox for VS Code** (`neperion.nox-vscode`) from the
+Extensions view. To work on the extension itself, run
+`bin/nox run tools/editors.nox -- --install` from a checkout instead (and
+after changes to the extension or the grammar), then **Developer: Reload
+Window**; keep only one of the two installed. The extension is a client of the language server (everything
 above), plus the TextMate grammar, snippets (`main`, `proc`, `struct`,
 `test`, `for`, ...), Nox code blocks in the Markdown preview and the
 `$nox` problem matcher. **Run** and **Debug** appear above `main`, **Run
-test** above each test (setting `nox.codeLens`). The install also creates
+test** above each test (setting `nox.codeLens`). The checkout install also creates
 `.vscode/tasks.json`: **Ctrl+Shift+B** runs the open file, and other tasks
 run its tests or show its C code. Compile errors appear in the Problems
 panel.
