@@ -100,6 +100,7 @@ Place := struct {
     start: ?*str = null,
     count: ?*str = null,
     array: ?Type = null,         // the array's type (null: a buffer's items)
+    item_of: ?Type = null,       // the vector it is an item of, by an index only the GPU knows
 };
 
 // A value of an optional or an item, found or not.
@@ -379,6 +380,7 @@ W.at := proc(this: *Self, p: Place) -> Result(AllocError, *str) {
 W.member_of := proc(this: *Self, p: Place, name: *str) -> Result(AllocError, Place) {
     out := p;
     out.shape = try this.text(f"{p.shape}.{name}");
+    out.item_of = null;
     return out;
 };
 
@@ -391,6 +393,7 @@ W.item_of := proc(this: *Self, p: Place, index: *str) -> Result(AllocError, Plac
     out.holes = holes;
     out.start = null;
     out.count = null;
+    out.item_of = null;
     return out;
 };
 
@@ -443,23 +446,30 @@ is_signed := proc(t: *str) -> bool {
     return t.ends_with("i32"&) or t.ends_with("i32>"&);
 };
 
-// Whether `r`, `a op b` wrapped, isn't what `op` gives on integers of
-// WGSL type `t` (add, sub, mul), item by item.
-W.overflowed := proc(this: *Self, op: *str, t: *str) -> Result(AllocError, *str) {
+// Whether `a op b` wraps on integers of WGSL type `t` (add, sub, mul),
+// item by item. It says so from `a` and `b`, not from the result: Direct3D's
+// older compiler (FXC) takes `a + b < a` as never true. (`r` is the result.)
+W.overflowed := proc(this: *mut Self, op: *str, t: *str) -> Result(AllocError, *str) {
     if op.eq("add"&) {
-        return this.text(f"((a ^ r) & (b ^ r)) < {t}()") if is_signed(t) else .{ .ok = "r < a"& };
+        return this.text(f"((a ^ r) & (b ^ r)) < {t}()") if is_signed(t) else .{ .ok = "b > ~a"& };
     }
     if op.eq("sub"&) {
         return this.text(f"((a ^ b) & (a ^ r)) < {t}()") if is_signed(t) else .{ .ok = "a < b"& };
     }
-    // (WGSL divides by 0 giving the dividend, and the lowest number by -1
-    // giving itself: neither stops)
+    // (WGSL divides by 0 giving the dividend: it doesn't stop)
+    u := try unsigned_of(this*.a, t);
     if is_signed(t) {
-        low := try this.text(f"{t}(-2147483647i - 1i)");
-        return this.text(f"((a != {t}()) & (r / a != b)) | ((a == {t}(-1i)) & (b == {low})) | ((b == {t}(-1i)) & (a == {low}))");
+        size := try this.text(f"nox_size_{try plain(this*.a, t)}");
+        try this.helper(size, f"fn {size}(x: {t}) -> {u} \{\n    return select({u}(x), {u}() - {u}(x), x < {t}());\n\}");
+        return this.text(f"(b != {t}()) & ({size}(a) > select({u}(2147483647u), {u}(2147483648u), (a < {t}()) != (b < {t}())) / {size}(b))");
     }
-    return this.text(f"(a != {t}()) & (r / a != b)");
+    return this.text(f"(b != {t}()) & (a > {u}(4294967295u) / b)");
 };
+
+// What is left of `a / b` on a signed WGSL type `t`, in a helper's text.
+// Not WGSL's `%`: naga makes it SPIR-V's `OpSRem`, which Vulkan leaves
+// open for negative numbers (NVIDIA's gives others).
+SIGNED_REM := "a - a / b * b";
 
 // `x` on integers of WGSL type `t`, checked: the call of a helper made
 // for the operation and the type. A vector's items are checked at once
@@ -481,7 +491,8 @@ W.checked_op := proc(this: *mut Self, op: *str, t: *str, x: *str, y: *str, pos: 
             return this.text(f"{name}({x}, {y}, {zero}, {try this.site(pos, "integer overflow"&)})");
         }
         what = "division by zero"&;
-        try this.helper(name, f"fn {name}(a: {t}, b: {t}, n: u32) -> {t} \{\n    if any(b == {t}()) \{ nox_fail(n); \}\n    return a {sym} b;\n\}");
+        result := SIGNED_REM& if signed else try this.text(f"a {sym} b");
+        try this.helper(name, f"fn {name}(a: {t}, b: {t}, n: u32) -> {t} \{\n    if any(b == {t}()) \{ nox_fail(n); \}\n    return {result};\n\}");
     } else if op.eq("neg"&) {
         try this.helper(name, f"fn {name}(a: {t}, n: u32) -> {t} \{\n    if any(a == {low}) \{ nox_fail(n); \}\n    return -a;\n\}");
         return this.text(f"{name}({x}, {try this.site(pos, what)})");
@@ -2038,12 +2049,53 @@ W.assign := proc(this: *mut Self, asg: T.Assign) -> Result(CheckError) {
     return this.write(to, try this.operate(.{ .op = op, .left = asg.target, .right = asg.value }, now, try this.value(asg.value), asg.target*.pos), false);
 };
 
+// Writes to a place in a variable that Direct3D's older compiler (FXC)
+// can't write to in a loop, and says whether `to` is one: an item, by an
+// index only the GPU knows, of a vector (the whole vector is written) or
+// of an array in a struct (it goes through a copy of the array).
+W.write_around := proc(this: *mut Self, to: Place, value: *str) -> Result(CheckError, bool) {
+    if to.item_of? => t: {
+        last := to.holes.len - 1;
+        whole := to;
+        whole.item_of = null;
+        whole.shape = to.shape.part(0, to.shape.len - "[#]".len);
+        whole.holes = to.holes[..last];
+        v := t*.kind.vec;
+        lanes := "0u, 1u, 2u, 3u"&.part(0, v.len * 4 - 2);
+        try this.write(whole, try this.text(f"select({try this.at(whole)}, {try this.wtype(t, this*.p*.at)}({bare(value)}), vec{v.len}<u32>({lanes}) == vec{v.len}<u32>({to.holes[last]*}))"), false);
+        return .{ .ok = true };
+    }
+    first := to.shape.index_of("["&)? orelse return .{ .ok = false };
+    if !has_char(to.shape.part(0, first), '.') {
+        return .{ .ok = false };         // (an array of its own)
+    }
+    known := true;
+    for hole: in to.holes {
+        for b: in hole* {
+            known = known and (b* >= '0' and b* <= '9' or b* == 'u');
+        }
+    }
+    if known {
+        return .{ .ok = false };
+    }
+    copy := try this.temp();
+    inside := to;
+    inside.shape = try this.text(f"{copy}{to.shape.part(first, to.shape.len)}");
+    try this.line(f"var {copy} = {to.shape.part(0, first)};");
+    try this.line(f"{try this.at(inside)} = {bare(value)};");
+    try this.line(f"{to.shape.part(0, first)} = {copy};");
+    return .{ .ok = true };
+};
+
 // Writes `value` there. `fixed`: a constant, or a name.
 W.write := proc(this: *mut Self, to: Place, value: *str, fixed: bool) -> Result(CheckError) {
     if to.space == .value or to.space == .constant {
         return this.fail(this*.p*.at, "a kernel can't write here: it is a value, not a variable"&);
     }
     try this.changes(to.root);
+    if to.space == .function and try this.write_around(to, value) {
+        return .ok;
+    }
     at := try this.at(to);
     atomic := this*.facts*.atomics&.contains(to.shape);
     if !this.guarded(to) {
@@ -2132,7 +2184,9 @@ W.place := proc(this: *mut Self, e: *Expr, once: bool) -> Result(CheckError, Pla
                     if (try this.letter(ix.index, v.len))? => name: {
                         return try this.member_of(base, name);
                     }
-                    return try this.item_of(base, try this.index(ix.index, try this.text(f"{v.len}u"), v.len, once));
+                    item := try this.item_of(base, try this.index(ix.index, try this.text(f"{v.len}u"), v.len, once));
+                    item.item_of = t;
+                    return item;
                 }
                 if t*.kind.array => arr: {
                     return try this.item_of(base, try this.index(ix.index, try this.text(f"{arr.len}u"), arr.len, once));
@@ -2874,8 +2928,16 @@ W.operate := proc(this: *mut Self, b: T.Binary, x: *str, y: *str, pos: Pos) -> R
     }
     for known: in ["+"&, "-"&, "*"&, "/"&, "%"&], name: in ["add"&, "sub"&, "mul"&, "div"&, "rem"&] {
         if op.eq(known) and is_int(t) and this*.p*.safe and !this.fits(b) {
+            if op.eq("*"&) and b.left*.value != null {
+                return try this.checked_op(name, wt, y, x, pos);   // (it divides by the second)
+            }
             return try this.checked_op(name, wt, x, y, pos);
         }
+    }
+    if op.eq("%"&) and is_signed(wt) and (this.below(b.left) == null or this.below(b.right) == null) {
+        name := try this.text(f"nox_left_{try plain(this*.a, wt)}");
+        try this.helper(name, f"fn {name}(a: {wt}, b: {wt}) -> {wt} \{\n    return {SIGNED_REM&};\n\}");
+        return try this.text(f"{name}({x}, {y})");
     }
     for known: in ["+"&, "-"&, "*"&, "/"&, "%"&, "&"&, "|"&, "^"&, "=="&, "!="&, "<"&, "<="&, ">"&, ">="&] {
         if sym.eq(known) {
