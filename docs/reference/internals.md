@@ -119,7 +119,7 @@ open document.
 | `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
-| `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay |
+| `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
 | `units.nox` | an x86-64 Linux program all in machine code (with or without the C library) as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
@@ -797,11 +797,11 @@ its own linker.
   (`units.nox`, Native.unit_for): each module's procedures, its
   instances' (of its generic procedures, of its type functions'
   methods), the f-strings' (in 16 units, by a hash of what each writes:
-  `Native.format_unit`), and the helpers', each an object of its own with its own
-  symbols, copies of the strings and constants it uses, places of
-  failed checks and compile unit, plus one object of the globals' data
-  and the table of procedures (`units.globals`, made from the units'
-  objects). A unit's bytes don't depend on the order the build lowered
+  `Native.format_unit`), and the helpers', each an object of its own
+  with its own symbols, copies of the strings and constants it uses,
+  places of failed checks and compile unit, plus one object of the
+  globals' data and the table of procedures (`units.globals`, made from
+  the units' objects). A unit's bytes don't depend on the order the build lowered
   procedures in: its procedures are laid out by where they are
   declared; every symbol but a thread-local one is reached directly
   (`ir.Module.near`), not according to whether it was defined yet;
@@ -856,8 +856,12 @@ its own linker.
   (`Native.unit_fits`); the procedures of the others are written after
   all (`Gen.write_again`: replayed in full, or lowered), which may reach
   more, and the units are looked at again. After an edit, the compiler
-  takes 167 of its 168 units whole, 13,912 procedures of which 14 are
-  looked at one by one.
+  takes 183 of its 184 units whole, 16,298 procedures of which 14 are
+  looked at one by one. What asks whether the program reaches a
+  procedure must ask of these too (`Native.reaches`: std.testing's hooks,
+  `Gen.testing_hook`), not only of those with a name in the build. A
+  build that has much to keep (a first one) does it in a copy of the
+  compiler (`apart.keep`), while it compiles the C and links.
 - **Lowering apart.** A native build with a cache whose program's own
   modules have nothing kept yet (at least 256 KiB of their source: a
   first build, a cleared cache) lowers them in copies of the compiler
