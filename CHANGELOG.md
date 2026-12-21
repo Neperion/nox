@@ -6,6 +6,19 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **A first native build lowers on every core.** When a program's own
+  modules have nothing in the cache yet (a first build, a cleared
+  cache) and there are at least 256 KiB of them, the compiler lowers
+  them in copies of itself first, one per core (up to 8, with `fork` on
+  Linux and macOS), each its share of the modules and what they reach;
+  the build then replays what they kept, as an edit rebuild does, so the
+  program is the same as one built without them. The 350,000-line
+  benchmark's first build takes 0.91 s instead of 1.17 s on 4 cores, and
+  the compiler's own about 1.9 s instead of 2.0 s (much of its code is
+  generics' instances and the library's, which copies lower twice when
+  both reach them). `NOX_APART=0` turns it off, `NOX_APART=n` makes n
+  copies whatever the size.
+
 - **An edit rebuild takes each unchanged module's machine code whole.**
   A Linux program all in machine code (without the C library) is now
   linked from one object per module (its procedures, and its generic
