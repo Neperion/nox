@@ -6,6 +6,19 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Programs with the C library are linked without the system
+  linker.** A native x86-64 Linux build of a program that uses the C
+  library now links it with Nox's own linker as well, which writes the
+  dynamically linked executable itself (imports, PLT, copy relocations,
+  symbol versions, RELRO). It asks the C compiler how it would link
+  (`cc -###`) and follows that: the same start-up files, libraries and
+  options. Anything it doesn't understand links with the C compiler as
+  before (`NOX_LINK_REPORT=1` says why; `NOX_LINK=cc` always does). The
+  compiler links itself in 60 ms instead of 200 ms, and its rebuild after
+  an edit takes 0.69 s instead of 0.86 s; the 350,000-line benchmark with
+  a call to `puts` rebuilds in 0.20 s instead of 0.32 s, in 217 MB
+  instead of 261 MB.
+
 - **Programs with the C library are made of units too.** An x86-64
   Linux program in machine code that uses the C library is now linked
   from one object per module as well, so an edit rebuild takes each
