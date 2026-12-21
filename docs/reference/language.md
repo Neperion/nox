@@ -573,7 +573,9 @@ matters in one case only:
 - **Indexing**: `array[i]` is the element. `slice[i]`, `ptr_to_array[i]` and
   `many_ptr[i]` give a **pointer** to the element, so you write `s[i]*`
   (or `ap*[i]` for the element of a pointed-to array). Bounds are checked
-  (except many-item pointers).
+  (except many-item pointers). So `s[i] == t[j]` compares two addresses,
+  which warns: `s[i]* == t[j]*` compares the elements, and addresses
+  compared on purpose are written `s[i]& == t[j]&` (or held in a variable).
 - **Slicing**: `x[a..b]`, `x[a..]`, `x[..b]`, `x[..=b]`, `x[..]`. On an
   array value it is that part of the array itself, so as a value it is a
   copy (a `[b - a]T` when the bounds are known at compile time); its
@@ -911,8 +913,11 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   pointer (`?c.str` is a nullable `char *`): `extern getenv: proc(name:
   c.str) -> ?c.str;`. A string literal converts to it where one is
   expected (`getenv("HOME")`), and that literal is stored with a 0 after
-  it (one with a 0 inside is an error). No other string literal promises
-  a 0 after its bytes: a `[*]u8` for C is `"text\x00"&.ptr`. See
+  it (one with a 0 inside is an error). A literal written where a
+  read-only `[*]u8` is expected converts too, also stored with a 0 after
+  it: a C header's `const char *` field or parameter (`?[*]u8`) takes
+  `.pName = "main"`. A pointer to a literal (`"text"&`) promises no 0
+  after its bytes: a `[*]u8` for C from one is `"text\x00"&.ptr`. See
   [Sentinels and niche types](#sentinels-and-niche-types).
 - C's types are distinct types (like Zig's `c_int`), with the size of the
   C type on the target. Implicit conversions use what C *guarantees* on

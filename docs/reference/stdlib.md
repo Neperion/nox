@@ -117,7 +117,9 @@ frees what it holds. There is no `init` or `deinit`.
   `*mut str` copy). `(*str).from_unchecked(bytes)` takes bytes as text
   without looking and `text.bytes_unchecked()` gives a `*mut str`'s
   bytes to write: `nox audit` lists both (safety.md, U15).
-- `HashMap(K, V)`: open addressing; keys are hashed and compared through
+- `HashMap(K, V)`: open addressing (linear probing; each slot keeps 7
+  bits of its key's hash, so a lookup compares only the keys whose bits
+  match); keys are hashed and compared through
   their types (`key.hash()`, `hash.equal`), so strings compare by
   contents and structs field by field: `put`, `get`, `get_ptr`,
   `get_or_put`, `contains`, `remove`, `count`, `iterator()` (entries with
@@ -240,7 +242,8 @@ frees what it holds. There is no `init` or `deinit`.
   `exists`; `Dir.open(s, path)` then `d mut&.next(s)` (an `Entry`: `name`,
   `kind`: `.file`, `.directory`, `.sym_link`, `.other`, `.unknown`) and
   `close(s)`; `walk(s, a, root)`, a `Walker` giving every entry below,
-  depth first (`path`, `name`, `kind`, `depth`), `drop(s)` at the end;
+  depth first (`path`, `name`, `kind`, `depth`; `w mut&.skip(s)` right
+  after a directory leaves out what it holds), `drop(s)` at the end;
   `delete_tree(s, a, path)` (a directory and everything in it, never
   following symbolic links). Temporary files: `temp_dir()` (`TMPDIR`, or
   `TEMP` on Windows, else `/tmp`), `TempDir.create(s, a, prefix)` (a new directory with
@@ -413,7 +416,8 @@ frees what it holds. There is no `init` or `deinit`.
   `binary_search`.
 - `hash`: `x.hash()` (a method of every type that `T.is.hashable()`:
   any value, through its type), `equal(a, b)` (`==` with slices compared
-  by contents), `bytes`, `mix`. `sha256(bytes)` (a `[32]u8`, the same on
+  by contents), `bytes` (as wyhash hashes them: not the same across
+  Nox versions), `mix`. `sha256(bytes)` (a `[32]u8`, the same on
   every machine; `Sha256` to hash in pieces: `update`, `final`) and
   `hex(digest)` (64 lowercase digits).
 - `archive`: reading `.tar` (ustar, pax headers, GNU long names,
