@@ -1527,6 +1527,23 @@ static NOX_UNUSED void nox_msg_size(nox_msg *m, size_t v) {
     m->at[m->len] = 0;
 }
 
+/* `u.name` of a union holding another variant (Gen.held_helper): the
+   prefix, the name of the tag it holds (among `n` in `tags` and `names`),
+   the suffix; `other` for a tag not there */
+static NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_held(const char *prefix, const char *suffix, const uint64_t *tags, const char *const *names, size_t n, uint64_t held, const char *other, const char *loc) {
+    for (size_t i = 0; i < n; i++) {
+        if (tags[i] == held) {
+            char text[192];
+            nox_msg m = { text, 0, sizeof text };
+            nox_msg_text(&m, prefix);
+            nox_msg_text(&m, names[i]);
+            nox_msg_text(&m, suffix);
+            nox_panic(text, loc);
+        }
+    }
+    nox_panic(other, loc);
+}
+
 #ifdef NOX_TRAP_CHECKS
 /* `options.checks = .trap`: a failed check stops at once, with no text */
 #define nox_fail_index(i, len, loc) __builtin_trap()

@@ -18,7 +18,7 @@ bin/nox stack file.nox -O small           the most stack it can use (gcc; --limi
 bin/nox size  file.nox -O small           its flash and RAM, and what takes the most (--all)
 bin/nox c     file.nox -o out.c           emit the C code (its second line names the -l libraries, if any)
 bin/nox translate-c a.c b.c -o out        translate C source files into Nox (see Translating C)
-bin/nox fmt   file.nox ...                format in place (--check: only report)
+bin/nox fmt   file.nox|dir ...            format in place (--check: only report)
 bin/nox lsp                               the language server for editors (stdin/stdout)
 bin/nox fetch                             download the packages build.nox names (see Packages)
 bin/nox fetch --save NAME URL             add a package to build.nox with its hash (--target T: one target's download)
@@ -427,7 +427,9 @@ bench test_sort_speed: 82.8 ns per run (fastest batch 64.3 ns, ±2%, 90 batches 
 
 `nox fmt file.nox ...` rewrites files in the standard format (described
 under "Standard format" in the [language reference](language.md)); `--check` only reports the
-files it would change, and `nox fmt -` formats standard input. A long
+files it would change, and `nox fmt -` formats standard input. A
+directory stands for every `.nox` file under it, in name order, its
+hidden directories (`.git`) left out: `nox fmt --check compiler lib`. A long
 list goes one item per line by ending it with a trailing `,` or `;`.
 
 ## Building
