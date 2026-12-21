@@ -109,7 +109,7 @@ open document.
 | `ir.nox` | the native code generator's intermediate form: a procedure is blocks of instructions on numbered values of a machine type (`i8` to `i128`, `f16` to `f128`, `ptr`), stack slots for locals and anything bigger, calls with the scalar parts of each aggregate (for the calling convention) |
 | `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
 | `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), an instance by its generic procedure and arguments; each description is read back once to check it finds what it describes |
-| `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`) |
+| `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`); the units such a program is made of, kept whole and taken back when none of their procedures changed (`Store.keep_unit`, `replay_light`) |
 | `unchanged.nox` | what a native build's check found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next build parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
@@ -117,7 +117,8 @@ open document.
 | `a64.nox` | the intermediate form to AArch64 machine code, with the AAPCS64 calling convention (Linux) and Apple's variant of it (macOS) |
 | `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
-| `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations |
+| `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`) or as the linker here reads one (`object`) |
+| `units.nox` | a Linux program all in machine code as one object per unit (a module's procedures, its instances', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
 | `link.nox` | the static linker of Linux programs on x86-64 that need no C library: reads ELF relocatable objects (`read`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols (`link`) |
@@ -153,11 +154,12 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   the order they always were (`Program.load` waits for a file's parse,
   or does it there when it failed, to say why), so nothing else changes.
   Then each of the program's own files gets the first part of its lint
-  (`lint.lint_file`), its search for C and the names each of its
-  procedure bodies assigns and changes (`check.body_names`, which the
-  checker would otherwise work out one body after the other) on the
-  pool too (`diagnose.start_scans`), in memory dropped once the results
-  are copied. The second part of the lint (`lint.lint_procs`, inside the
+  (the names it uses, then `lint.file_warnings`), its search for C and
+  the names each of its procedure bodies assigns and changes
+  (`check.node_names`, which the checker would otherwise work out one
+  body after the other) on the pool too (`diagnose.start_scans`), all
+  three in one walk of the file's tree (`diagnose.walk_first`), in
+  memory dropped once the results are copied. The second part of the lint (`lint.lint_procs`, inside the
   bodies) runs on the pool while the checker runs, and its warnings join
   the others in the same order as before. Once the checker is done, the
   atomic-order lint finds the calls in each body on the pool too
@@ -518,9 +520,19 @@ its own linker.
   place in the list of those its body names, `Walked`), and asked again
   in the same
   order when the procedure is reused, its answers replacing the old ones
-  in the intermediate form. The build's state is counted before and
-  after (`reuse.counts`): if lowering changed anything no request
-  explains (it made an instance, a C helper), the procedure isn't kept.
+  in the intermediate form. A type or procedure is kept as its
+  description's bytes with their length, so a build finds each
+  different one once (`reuse.found_type`, `found_proc`), until a struct
+  or union is made (one found by its module and name may not be the
+  only one then); the result's type is kept that way too, so a reused
+  procedure's signature isn't worked out. A request whose answer is
+  already recorded for the procedure and changes nothing when asked
+  again (the same procedure's name, the same string, the panic
+  procedure: each check of a body asks for its file's name and the
+  panic) is recorded once, so a reused procedure asks it once. The build's state is counted before and
+  after each request (`reuse.state`, its counts weighed into one
+  number): if lowering changed anything between requests (it made an
+  instance, a C helper), the procedure isn't kept.
   So a build that reuses procedures makes the same object, byte for
   byte, as one that lowers them all (NOX_REUSE=0 turns reuse off,
   NOX_REUSE_REPORT=1 says what was reused and why the rest wasn't).
@@ -545,7 +557,9 @@ its own linker.
   build would make the code (at once, or with its batch: `Native.settle`)
   each relocation is checked against what `near` says then; if one
   differs, the intermediate form is read in full and the code made from
-  it, as a build that reuses nothing would.
+  it, as a build that reuses nothing would. The intermediate form is
+  written with the code too, on the thread that makes it (`keep_form`),
+  not on the one lowering every procedure.
 - **Checked only when changed.** Such a build keeps, in the cache's
   `checked/`, what its check found of each of the program's own
   modules (`unchanged.nox`): a key made as the lowered procedures' are,
@@ -700,7 +714,23 @@ its own linker.
   build the `.debug_gdb_scripts` section that names nox-gdb.py,
   `cgen_prog.gdb_script_assembly`), links it with the object by
   `link.nox` (entry `_start`) and makes the file executable
-  (`fchmodat`): no C compiler or linker runs. A procedure that stayed C
+  (`fchmodat`): no C compiler or linker runs. The linker gets the
+  object as `link.read` would read its file, made from the same layout
+  (`elf.object`, `lower.Object.linkable`): no object file is written
+  and read back unless the C compiler needs one. The code's
+  relocations go to the linker's form once, from the `Code`s, and the
+  debug sections are the `dwarf.Piece`s' bytes, not copies. The linker
+  lays out the whole file (sections, symbols, section headers) before
+  writing a byte of it, then copies and relocates each input straight
+  into its place in the file (`Linker.relocate`): in pieces of about
+  8,192 relocations or 1 MiB, shared out between threads (`split`,
+  `relocate_some`; a section whose relocations aren't in order of
+  their places is one piece). Only the gaps between sections and
+  inputs are zeroed: each byte of the file is written once. The
+  program's code and its relocations grow with `memory.allocator`
+  (`Native.place`), whose big blocks the kernel moves rather than
+  copying them (`mremap`; `memory.advise` marks the heap's whole block
+  for huge pages, as a mapping split in two can't be moved). A procedure that stayed C
   (`LinkError.missing`), or assembly `asm.nox` doesn't know, sends the
   build to the C compiler as before; with no C compiler, the error names
   the procedures. `NOX_LINK=cc` always links with the C compiler.
@@ -724,6 +754,54 @@ its own linker.
   The f-string procedures a lowered procedure asks for are kept by what
   they write (`cgen.FormatItem`: texts, and values' types by what they
   are), so replaying the procedure doesn't need its body.
+
+- **Little else per file.** The record also keeps what each module
+  showed (`reuse.interfaces`) with the hash of its text and of which of
+  its procedures were read: the same again is taken as it was
+  (`Memo.kept`), not worked out from the text. A module's text is
+  hashed once, as it is loaded (`Module.hash`). The files of the
+  cache's `lowered/` are mapped, not read (`reuse.cache_bytes`; read on
+  Windows, where a mapped file can't be replaced), and a replayed
+  procedure's symbols, places and debug types are mapped in flat tables
+  (`reuse.Numbers`). Whether a build is up to date looks at the sizes of
+  its files before hashing any (`uptodate.same_sizes`).
+- **One object per module.** A program all in machine code for x86-64
+  Linux without the C library (`ir.Module.whole`) is linked from units
+  (`units.nox`, Native.unit_for): each module's procedures, its
+  instances' (of its generic procedures, of its type functions'
+  methods), and the helpers', each an object of its own with its own
+  symbols, copies of the strings and constants it uses, places of
+  failed checks and compile unit, plus one object of the globals' data
+  and the table of procedures (`units.globals`, made from the units'
+  objects). A unit's bytes don't depend on the order the build lowered
+  procedures in: its procedures are laid out by where they are
+  declared; every symbol but a thread-local one is reached directly
+  (`ir.Module.near`), not according to whether it was defined yet;
+  f-string procedures and helpers are named by what they are (the
+  procedure asking and the place, a type's description); an object one
+  place names (a literal's, a constant's: `DataHow.single`) is copied
+  into the unit that names it; and the names `Gen.unique` numbered in
+  the order they were asked for are given again in the order of the
+  modules declaring them (`Native.final_names`). `NOX_LOWER_LAST_FIRST=1`
+  lowers in another order, to check that; `NOX_UNITS=0` makes one
+  object. The units are laid out on every core.
+- **Units kept whole.** A build with a cache keeps each unit it laid
+  out whose procedures are all kept (`reuse.Store.keep_unit`): its
+  object, each procedure by where its bytes are kept (`reuse.proc_id`:
+  its module's file and its place there), and for each name it uses
+  that several procedures or globals were given, which modules took
+  those names (a digest, `Native.final_names`). The next build replays
+  a procedure of a unit kept with it light (`Native.try_light`,
+  `reuse.replay_light`): it asks again only what reaches beyond the unit
+  (the procedures it names, the globals, helpers and C functions it
+  uses, its f-strings' procedures), not its code, strings, places or
+  debug types. Once every procedure is written (`Native.late_units`), a
+  unit is taken whole when it holds the same procedures, kept in the
+  same bytes, none of them made in this build, and each of its names
+  is given the same way; the procedures of the others are written after
+  all (`Gen.write_again`: replayed in full, or lowered), which may reach
+  more, and the units are looked at again. After an edit, the
+  350,000-line benchmark takes 114 of its 116 units whole.
 
 ## Bootstrapping
 

@@ -277,7 +277,7 @@ OutSection := struct {
     size: u64 = 0,
     addr: u64 = 0,
     offset: u64 = 0,             // in the file
-    bytes: List(u8) = .{ },
+    bytes: *mut []u8 = std.mem.empty(u8),     // its place in the file (Linker.write)
     index: u16 = 0,              // its section header
 };
 
@@ -392,7 +392,7 @@ Linker := struct {
     has_tls: bool = false,
     specials: std.HashMap(*str, u64) = .{ },   // the symbols the linker defines (`_end`, `__start_NAME`...)
     fde_count: u64 = 0,
-    addresses: *[]*[]u64 = []&,  // each object's symbols' addresses, once they are placed (Linker.relocate)
+    addresses: *[]*[]u64 = []&,  // each object's symbols' addresses, once they are placed (Linker.find_addresses)
 };
 
 // The executable made from `objects`, starting at symbol `entry`.
@@ -406,8 +406,7 @@ link := proc(a: Allocator, objects: *[]Object, entry: *str) -> Result(LinkError,
     phnum := try lk.layout();
     try lk.define_specials();
     try lk.check_undefined();
-    try lk.relocate();
-    try lk.write_hdr();
+    try lk.find_addresses();
     return lk.write(entry, phnum);
 };
 
@@ -509,7 +508,7 @@ Linker.make_got := proc(this: *mut Self) -> Result(LinkError) {
 };
 
 // A GOT entry's key: the symbol's definition (a global's, wherever it is).
-Linker.got_key := proc(this: *mut Self, object: usize, sym: usize, tp: bool) -> Result(LinkError, GotKey) {
+Linker.got_key := proc(this: *Self, object: usize, sym: usize, tp: bool) -> Result(LinkError, GotKey) {
     s := this*.objects[object]*.syms.elems[sym];
     if s*.bind != STB_LOCAL {
         if this*.globals&.get(s*.name)? => d: {
@@ -866,21 +865,20 @@ Linker.tp_offset := proc(this: *Self, at: u64) -> i64 {
     return i64.bitcast(at) - i64.bitcast(end);
 };
 
-Linker.got_address := proc(this: *mut Self, object: usize, sym: usize, tp: bool) -> Result(LinkError, u64) {
+Linker.got_address := proc(this: *Self, a: Allocator, object: usize, sym: usize, tp: bool) -> Result(LinkError, u64) {
     key := try this.got_key(object, sym, tp);
     for g: in this*.got.elems, k: usize in 0.. {
         if g*.object == key.object and g*.sym == key.sym and g*.tp == key.tp {
             return this*.outs.elems[this*.got_out]*.addr + u64.from(k) * 8;
         }
     }
-    return bad(this*.a, "a GOT entry missing (a linker bug)"&);
+    return bad(a, "a GOT entry missing (a linker bug)"&);
 };
 
-// The bytes of each section of the program, its inputs' bytes relocated.
-Linker.relocate := proc(this: *mut Self) -> Result(LinkError) {
+// Every symbol's address, found once rather than for each relocation
+// naming it (each undefined one is a lookup by name).
+Linker.find_addresses := proc(this: *mut Self) -> Result(LinkError) {
     a := this*.a;
-    // every symbol's address, found once rather than for each relocation
-    // naming it (each undefined one is a lookup by name)
     addresses := try a.alloc(*[]u64, this*.objects.len);
     for o: in this*.objects, k: usize in 0.. {
         found := try a.alloc(u64, o*.syms.elems.len);
@@ -890,23 +888,53 @@ Linker.relocate := proc(this: *mut Self) -> Result(LinkError) {
         addresses[k]* = found;
     }
     this*.addresses = addresses;
+    return .ok;
+};
+
+// The bytes of each section of the program in its place in `file`: its
+// inputs' bytes relocated, zeros between them (the file is written once,
+// each byte of it once: no section copied again). The inputs are copied
+// and relocated in pieces, shared out between threads.
+Linker.relocate := proc(this: *mut Self, file: *mut []u8) -> Result(LinkError) {
+    a := this*.a;
+    pieces: List(Piece) = .{ };
     for o: in this*.outs.elems {
         if o*.kind == SHT_NOBITS {
             continue;
         }
-        try o*.bytes mut&.append_n(a, 0, usize.from(o*.size));
-    }
-    for o: in this*.objects, k: usize in 0.. {
-        for s: in o*.sections.elems {
-            if s*.out == NONE or s*.kind == SHT_NOBITS {
-                continue;
+        at := usize.from(o*.offset);
+        o*.bytes = file[at..at + usize.from(o*.size)];
+        filled: usize = 0;              // (the inputs come in the order of their offsets: layout)
+        for i: in o*.inputs.elems {
+            s := this*.objects[i*.object]*.sections.elems[i*.section];
+            if s*.kind == SHT_NOBITS {
+                continue;               // (zeros: those after it fill it)
             }
-            out := this*.outs.elems[s*.out];
             base := usize.from(s*.offset);
-            std.mem.copy(out*.bytes.elems[base..base + s*.bytes.len], s*.bytes);
-            for r: in s*.relocs.elems {
-                try this.apply(k, s, out, r);
+            std.mem.set(o*.bytes[filled..base], 0);
+            filled = base + s*.bytes.len;
+            try split(a, pieces mut&, .{ .object = i*.object, .s = s, .out = o });
+        }
+        std.mem.set(o*.bytes[filled..], 0);
+    }
+    work := Work{ .linker = this, .pieces = pieces.elems };
+    threads: List(std.thread.Thread) = .{ };
+    if std.thread.has_threads {
+        count := std.math.min(std.thread.cpu_count(), pieces.elems.len / 4);
+        while threads.elems.len + 1 < count {
+            switch std.thread.Thread.spawn(std.heap.allocator, relocate_some, (work mut&,)) {
+                .ok => t: do { try threads mut&.append(a, t) }
+                .err do { break }       // (fewer threads: the others do the rest)
             }
+        }
+    }
+    relocate_some(work mut&);
+    for t: in threads.elems {
+        t*.join();
+    }
+    for p: in pieces.elems {
+        if p*.failed? => e: {
+            return e;
         }
     }
     if this*.got_out != NONE {
@@ -916,14 +944,92 @@ Linker.relocate := proc(this: *mut Self) -> Result(LinkError) {
             if e*.tp {
                 v = u64.bitcast(this.tp_offset(v));
             }
-            v.write(g*.bytes.elems[n * 8..], .little);
+            v.write(g*.bytes[n * 8..], .little);
         }
     }
     return .ok;
 };
 
-Linker.apply := proc(this: *mut Self, object: usize, s: *Section, out: *mut OutSection, r: *Rel) -> Result(LinkError) {
-    a := this*.a;
+// Part of an input section: its bytes from `start` to `end` copied into
+// its place, its relocations from `first` to `last` applied there (all in
+// those bytes); what went wrong, if anything.
+Piece := struct {
+    object: usize,
+    s: *Section,
+    out: *mut OutSection,
+    start: usize = 0,
+    end: usize = 0,
+    first: usize = 0,
+    last: usize = 0,
+    failed: ?LinkError = null,
+};
+
+// The pieces shared out (relocate_some): the next taken by whichever
+// thread is free.
+Work := struct { linker: *mut Linker, pieces: *mut []Piece, next: std.atomic.Value(usize) = .{ .raw = 0 } };
+
+PIECE_RELOCS: usize = 8192;
+PIECE_BYTES: usize = 1 << 20;
+
+// The pieces of input `whole` (its object, section and output section):
+// about PIECE_RELOCS relocations or PIECE_BYTES bytes each, cut where a
+// relocation starts at least 8 bytes after the one before. When the
+// relocations aren't in order of their places, one piece.
+split := proc(a: Allocator, pieces: *mut List(Piece), whole: Piece) -> Result(AllocError) {
+    relocs := whole.s*.relocs.elems;
+    size := whole.s*.bytes.len;
+    piece := whole;
+    for r: in relocs, k: usize in 0.. {
+        if k > 0 and r*.offset < relocs[k - 1]*.offset {
+            piece.end = size;
+            piece.last = relocs.len;
+            return pieces.append(a, piece);
+        }
+    }
+    for r: in relocs, k: usize in 0.. {
+        at := usize.from(r*.offset);
+        if (k - piece.first >= PIECE_RELOCS or at - piece.start >= PIECE_BYTES) and k > 0 and r*.offset >= relocs[k - 1]*.offset + 8 and at <= size {
+            piece.end = at;
+            piece.last = k;
+            try pieces.append(a, piece);
+            piece.start = at;
+            piece.first = k;
+        }
+    }
+    piece.last = relocs.len;
+    while size - piece.start > PIECE_BYTES and piece.first == piece.last {
+        piece.end = piece.start + PIECE_BYTES;  // (no relocations left: bytes alone)
+        try pieces.append(a, piece);
+        piece.start = piece.end;
+    }
+    piece.end = size;
+    return pieces.append(a, piece);
+};
+
+// Copies and relocates pieces of `work` until none is left (on each
+// thread of Linker.relocate). A piece's error stays in it: its message
+// made with the allocator for all threads.
+relocate_some := proc(work: *mut Work) {
+    l := work*.linker;
+    while true {
+        k := work*.next mut&.fetch_add(1, .relaxed);
+        if k >= work*.pieces.len {
+            return;
+        }
+        p := work*.pieces[k];
+        base := usize.from(p*.s*.offset);
+        std.mem.copy(p*.out*.bytes[base + p*.start..base + p*.end], p*.s*.bytes[p*.start..p*.end]);
+        for r: in p*.s*.relocs.elems[p*.first..p*.last] {
+            if l.apply(std.heap.allocator, p*.object, p*.s, p*.out, r).err => e: {
+                p*.failed = e;
+                break;
+            }
+        }
+    }
+};
+
+// (`a`: for the message of an error.)
+Linker.apply := proc(this: *Self, a: Allocator, object: usize, s: *Section, out: *OutSection, r: *Rel) -> Result(LinkError) {
     o := this*.objects[object];
     sym := usize.from(r*.sym);
     at := usize.from(s*.offset + r*.offset);
@@ -933,7 +1039,7 @@ Linker.apply := proc(this: *mut Self, object: usize, s: *Section, out: *mut OutS
     S := this.address(object, sym);
     A := r*.addend;
     P := out*.addr + s*.offset + r*.offset;
-    place := out*.bytes.elems[at..];
+    place := out*.bytes[at..];
     target := o*.syms.elems[sym];
     switch r*.kind {
         R_X86_64_NONE do { }
@@ -949,11 +1055,11 @@ Linker.apply := proc(this: *mut Self, object: usize, s: *Section, out: *mut OutS
         }
         R_X86_64_32S do { try pc32(a, o, target, place, i64.bitcast(S) + A) }
         R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_REX_GOTPCRELX do {
-            g := try this.got_address(object, sym, false);
+            g := try this.got_address(a, object, sym, false);
             try pc32(a, o, target, place, i64.bitcast(g) + A - i64.bitcast(P));
         }
         R_X86_64_GOTTPOFF do {
-            g := try this.got_address(object, sym, true);
+            g := try this.got_address(a, object, sym, true);
             try pc32(a, o, target, place, i64.bitcast(g) + A - i64.bitcast(P));
         }
         R_X86_64_TPOFF32 do { try pc32(a, o, target, place, this.tp_offset(S) + A) }
@@ -996,7 +1102,7 @@ Linker.write_hdr := proc(this: *mut Self) -> Result(LinkError) {
     Entry := struct { pc: u64, fde: u64 };
     entries: List(Entry) = .{ };
     encodings: std.HashMap(u64, u8) = .{ };      // CIE -> its FDEs' pointer encoding
-    bytes := eh*.bytes.elems;
+    bytes := eh*.bytes;
     at: usize = 0;
     while at + 8 <= bytes.len {
         length := usize.from(u32.read(bytes[at..], .little));
@@ -1018,7 +1124,7 @@ Linker.write_hdr := proc(this: *mut Self) -> Result(LinkError) {
     std.sort.sort_by(entries.elems, proc(x:, y:) -> {
         return x.pc < y.pc;
     });
-    out := hdr*.bytes.elems;
+    out := hdr*.bytes;
     out[0]* = 1;                          // version
     out[1]* = 0x1B;                       // .eh_frame's address: pc-relative, 4 bytes signed
     out[2]* = 0x03;                       // the count: 4 bytes
@@ -1109,22 +1215,6 @@ read_pointer := proc(a: Allocator, bytes: *[]u8, enc: u8, field: u64) -> Result(
 Linker.write := proc(this: *mut Self, entry: *str, phnum: u16) -> Result(LinkError, *[]u8) {
     a := this*.a;
     entry_at := (try this.global_address(entry))? orelse return bad(a, try f"no {entry} to start the program at".allocate(a));
-    // the file's size: the sections, then the symbols, then the headers
-    end: u64 = 64 + 56 * u64.from(phnum);
-    for o: in this*.outs.elems {
-        if o*.kind != SHT_NOBITS {
-            end = std.math.max(end, o*.offset + o*.size);
-        }
-    }
-    out: List(u8) = .{ };
-    try out mut&.append_n(a, 0, usize.from(end));
-    for o: in this*.outs.elems {
-        if o*.kind == SHT_NOBITS {
-            continue;
-        }
-        at := usize.from(o*.offset);
-        std.mem.copy(out.elems[at..at + o*.bytes.elems.len], o*.bytes.elems);
-    }
     // the symbols: each object's locals, then the definitions for all
     symtab: List(u8) = .{ };
     strtab: List(u8) = .{ };
@@ -1157,11 +1247,6 @@ Linker.write := proc(this: *mut Self, entry: *str, phnum: u16) -> Result(LinkErr
             count += 1;
         }
     }
-    try pad(a, out mut&, 8);
-    symtab_at := u64.from(out.elems.len);
-    try out mut&.extend(a, symtab.elems);
-    strtab_at := u64.from(out.elems.len);
-    try out mut&.extend(a, strtab.elems);
     // the section names
     shstrtab: List(u8) = .{ };
     try shstrtab mut&.append(a, 0);
@@ -1177,21 +1262,54 @@ Linker.write := proc(this: *mut Self, entry: *str, phnum: u16) -> Result(LinkErr
     try shstrtab mut&.extend(a, ".strtab\x00"&);
     shstrtab_name := u32.truncate(shstrtab.elems.len);
     try shstrtab mut&.extend(a, ".shstrtab\x00"&);
-    shstrtab_at := u64.from(out.elems.len);
-    try out mut&.extend(a, shstrtab.elems);
-    try pad(a, out mut&, 8);
-    shoff := u64.from(out.elems.len);
+    // the file: the headers, the sections, the symbols, their names, the
+    // section names, the section headers
+    headers := usize.from(64 + 56 * u64.from(phnum));
+    end := headers;
+    for o: in this*.outs.elems {
+        if o*.kind != SHT_NOBITS {
+            end = std.math.max(end, usize.from(o*.offset + o*.size));
+        }
+    }
+    symtab_at := usize.from(align_up(u64.from(end), 8));
+    strtab_at := symtab_at + symtab.elems.len;
+    shstrtab_at := strtab_at + strtab.elems.len;
+    shoff := usize.from(align_up(u64.from(shstrtab_at + shstrtab.elems.len), 8));
     shnum := u16.truncate(this*.outs.elems.len + 4);
-    try out mut&.append_n(a, 0, 64);          // the null section
+    out := try a.alloc(u8, shoff + 64 * usize.from(shnum));
+    // the sections, and zeros where none is: the headers' room (written
+    // below), and between the sections
+    std.mem.set(out[0..headers], 0);
+    filled := headers;
+    for o: in this*.outs.elems {
+        if o*.kind == SHT_NOBITS {
+            continue;
+        }
+        at := usize.from(o*.offset);
+        std.mem.set(out[filled..at], 0);
+        filled = at + usize.from(o*.size);
+    }
+    std.mem.set(out[filled..symtab_at], 0);
+    try this.relocate(out);
+    try this.write_hdr();
+    std.mem.copy(out[symtab_at..], symtab.elems);
+    std.mem.copy(out[strtab_at..], strtab.elems);
+    std.mem.copy(out[shstrtab_at..], shstrtab.elems);
+    std.mem.set(out[shstrtab_at + shstrtab.elems.len..shoff], 0);
+    // the section headers: the null section, the program's, then the
+    // symbols' and the names'
+    std.mem.set(out[shoff..shoff + 64], 0);
+    sh := shoff + 64;
     for o: in this*.outs.elems, k: usize in 0.. {
-        try section_header(a, out mut&, names[k]*, o*.kind, o*.flags, o*.addr, o*.offset, o*.size, 0, 0, o*.alignment, 0);
+        section_header(out[sh..], names[k]*, o*.kind, o*.flags, o*.addr, o*.offset, o*.size, 0, 0, o*.alignment, 0);
+        sh += 64;
     }
     symtab_index := u32.from(shnum) - 3;
-    try section_header(a, out mut&, symtab_name, SHT_SYMTAB, 0, 0, symtab_at, u64.from(symtab.elems.len), symtab_index + 1, first_global, 8, 24);
-    try section_header(a, out mut&, strtab_name, SHT_STRTAB, 0, 0, strtab_at, u64.from(strtab.elems.len), 0, 0, 1, 0);
-    try section_header(a, out mut&, shstrtab_name, SHT_STRTAB, 0, 0, shstrtab_at, u64.from(shstrtab.elems.len), 0, 0, 1, 0);
+    section_header(out[sh..], symtab_name, SHT_SYMTAB, 0, 0, u64.from(symtab_at), u64.from(symtab.elems.len), symtab_index + 1, first_global, 8, 24);
+    section_header(out[sh + 64..], strtab_name, SHT_STRTAB, 0, 0, u64.from(strtab_at), u64.from(strtab.elems.len), 0, 0, 1, 0);
+    section_header(out[sh + 128..], shstrtab_name, SHT_STRTAB, 0, 0, u64.from(shstrtab_at), u64.from(shstrtab.elems.len), 0, 0, 1, 0);
     // the file header
-    h := out.elems;
+    h := out;
     for b: in "\x7fELF"&, k: usize in 0.. {
         h[k]* = b*;
     }
@@ -1274,7 +1392,7 @@ Linker.write := proc(this: *mut Self, entry: *str, phnum: u16) -> Result(LinkErr
         ph += 56;
     }
     program_header(h[ph..], PT_GNU_STACK, 6, 0, 0, 0, 0, 16);
-    return out.elems;
+    return out;
 };
 
 // The address of the definition of `name` for all, if any.
@@ -1311,27 +1429,18 @@ Linker.add_symbol := proc(this: *mut Self, symtab: *mut List(u8), strtab: *mut L
     return .ok;
 };
 
-pad := proc(a: Allocator, out: *mut List(u8), alignment: usize) -> Result(AllocError) {
-    while out*.elems.len % alignment != 0 {
-        try out.append(a, 0);
-    }
-    return .ok;
-};
-
-section_header := proc(a: Allocator, out: *mut List(u8), name: u32, kind: u32, flags: u64, addr: u64, offset: u64, size: u64, link: u32, info: u32, alignment: u64, entsize: u64) -> Result(AllocError) {
-    h: [64]u8 = undefined;
-    name.write(h mut&[0..], .little);
-    kind.write(h mut&[4..], .little);
-    flags.write(h mut&[8..], .little);
-    addr.write(h mut&[16..], .little);
-    offset.write(h mut&[24..], .little);
-    size.write(h mut&[32..], .little);
-    link.write(h mut&[40..], .little);
-    info.write(h mut&[44..], .little);
-    alignment.write(h mut&[48..], .little);
-    entsize.write(h mut&[56..], .little);
-    try out.extend(a, h&[..]);
-    return .ok;
+// A section header (64 bytes) at the start of `h`.
+section_header := proc(h: *mut []u8, name: u32, kind: u32, flags: u64, addr: u64, offset: u64, size: u64, link: u32, info: u32, alignment: u64, entsize: u64) {
+    name.write(h[0..], .little);
+    kind.write(h[4..], .little);
+    flags.write(h[8..], .little);
+    addr.write(h[16..], .little);
+    offset.write(h[24..], .little);
+    size.write(h[32..], .little);
+    link.write(h[40..], .little);
+    info.write(h[44..], .little);
+    alignment.write(h[48..], .little);
+    entsize.write(h[56..], .little);
 };
 
 program_header := proc(h: *mut []u8, kind: u32, flags: u32, offset: u64, addr: u64, filesz: u64, memsz: u64, alignment: u64) {

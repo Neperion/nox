@@ -6,6 +6,80 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **An edit rebuild takes each unchanged module's machine code whole.**
+  A Linux program all in machine code (without the C library) is now
+  linked from one object per module (its procedures, and its generic
+  procedures' instances in another), plus one for the globals' data and
+  the table of procedures. Each is laid out in the order its procedures
+  are declared, so its bytes are the same whatever order the build
+  lowered procedures in. The cache keeps each module's object, and the
+  next build takes it as it is when none of the module's procedures
+  changed and each name it uses names the same thing; for those
+  procedures it asks again only what reaches other modules, not their
+  code, strings or debug information. On the 350,000-line benchmark an
+  edit rebuild takes about 0.15 s instead of 0.20 s, with 199 MB of
+  memory instead of 229. The debug information has one compile unit per
+  module, and procedures given the same name are numbered (`f_parse_2`)
+  in the order of the modules declaring them instead of the order they
+  were lowered in. A store of a constant into a global reached directly
+  no longer writes 4 bytes off (it couldn't happen before).
+- **`nox check` reads each file once before checking.** The first
+  part of the lint, the search for C and the names each procedure body
+  assigns are found in one walk of a file's syntax tree instead of
+  three, before the checker starts. `nox check` of the 350,000-line
+  benchmark takes 0.41 s instead of 0.43 s and the checker starts
+  sooner in every build.
+- **Reused procedures replayed with less work.** A procedure kept for
+  later builds records each string it asks for, and the procedure
+  checks jump to when they fail, once instead of at every check (most
+  of its requests were the same few asked again), and the names the
+  generated code gives are taken with one lookup when free. On the
+  350,000-line benchmark an edit rebuild replays about 290,000 requests
+  instead of 475,000 and takes about 0.19 s instead of 0.20 s, with 14
+  MB less memory, and the cache's `lowered/` is 44 MB instead of 46.
+- **A faster link for programs all in machine code.** The compiler's
+  own linker lays out the whole executable first and then copies and
+  relocates each piece of the program straight into its place in the
+  file, on every core, instead of filling each section and copying the
+  sections into the file again. The relocations of the code are
+  converted once instead of twice, and the program's code grows without
+  being copied. On the 350,000-line benchmark the link of an edit
+  rebuild takes about 23 ms instead of 50, the rebuild about 0.20 s
+  instead of 0.23 s, and memory goes from 323 to 242 MB (a build from an
+  empty cache: 821 to 747 MB).
+- **Faster native rebuilds after an edit, again.** Reusing a kept
+  procedure looks up each different type and procedure it names once per
+  build instead of once per mention, no longer works out its signature,
+  finds debug types by address, and reads the cache's numbers, writes
+  places and names procedures with less work. Telling generic
+  procedures apart no longer evaluates parameter types that are
+  pointers or builtin types. The 350,000-line benchmark rebuilds after
+  an edit in about 0.21 s instead of 0.24 s.
+- **No object file between the machine code and the linker.** A
+  program all in machine code (x86-64 Linux, no C library) goes to
+  the linker as it is laid out, without an object file written and read
+  back, and the code is no longer copied into the object. The
+  350,000-line benchmark rebuilds after an edit in 0.27 s instead of
+  0.28 s with 333 MB instead of 394 MB, and builds from an empty cache
+  in 1.075 s instead of 1.135 s with 825 MB instead of 898 MB.
+- **Faster first native builds.** A build with nothing in the cache
+  keeps each procedure for later builds with less work on the thread
+  that lowers them: the intermediate form is written on the threads that
+  make the machine code, and the build's state around each request is
+  one weighed sum instead of 66 counts copied and compared. The
+  350,000-line benchmark builds from an empty cache in 1.09 s instead
+  of 1.26 s; the compiler, in 1.70 s instead of 1.83 s.
+- **Faster native rebuilds again, and faster file reads.**
+  `std.fs.read_file` reads a file straight into memory of its size in a
+  few calls (it read 4 KB a call into memory that grew), and on Linux
+  with the C library, `Stream.now` reads the clock without a system
+  call. In the compiler, an edit rebuild no longer reads the clock for
+  each procedure nor asks for the current folder for each declaration;
+  the check record keeps what each module shows, a module's text is
+  hashed once, the kept machine code is mapped rather than copied, and
+  replayed procedures use flat tables. The 350,000-line benchmark's
+  edit rebuild takes 0.31 s instead of 0.38 s; the compiler's, 0.83 s
+  instead of 0.90 s.
 - **Smaller f-string procedures.** The text between an f-string's
   run-time values is written with one call, joined with the `{x = }`
   labels and the values known while compiling (`f"{a} = {N}!\n"` writes
