@@ -6,6 +6,25 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Native builds reuse the lowering of unchanged procedures.** With
+  `--backend native` and the cache, each procedure declared at a
+  module's top level (or attached to a type there) is kept, lowered,
+  in the cache's `lowered/` files with what its lowering asked of the
+  build, and the next build reads it back instead of lowering it again
+  when nothing it may depend on changed, asking the build the same
+  things in the same order: the object is the same, byte for byte, as
+  a build that lowers everything (every test program built twice, and
+  the compiler after edits, compared). What a procedure depends on is
+  its module's text and what the modules it sees show of themselves:
+  their text without the bodies of procedures that only calls read, so
+  editing a body, even adding lines, re-lowers only its own module's
+  procedures (the compiler after a body edit in `ir.nox` reuses 3,657
+  of its 3,935 such procedures, where whole imported texts would have
+  left 171). An edit rebuild of the 350,000-line benchmark takes
+  0.81 s instead of 0.88 s; the compiler's own rebuild gains little yet,
+  as most of its procedures are instances of generic ones, lowered in
+  every build. `NOX_REUSE=0` turns it off and `NOX_REUSE_REPORT=1` says
+  what was reused and why the rest wasn't.
 - **The atomic-order lint checks procedures on every core.** The check
   that atomic stores and loads keep their order finds the calls it looks
   at in each procedure's body on the job pool, beside the rest of the

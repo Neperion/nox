@@ -108,6 +108,7 @@ open document.
 | **Native back end** | |
 | `ir.nox` | the native code generator's intermediate form: a procedure is blocks of instructions on numbered values of a machine type (`i8` to `i128`, `f16` to `f128`, `ptr`), stack slots for locals and anything bigger, calls with the scalar parts of each aggregate (for the calling convention) |
 | `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
+| `reuse.nox` | a procedure's intermediate form kept in the cache with what its lowering asked of the build (`record`, `finish`), and read back in a later build that asks it all again (`replay`) instead of lowering it; each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`) |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
@@ -497,6 +498,33 @@ its own linker.
   it is kept: a symbol's name (`ir.Module.sym`), a constant's bytes
   (`Native.data`), a note for `NOX_NATIVE_REPORT`, the debug lines and
   names (`Native.place`).
+- **Reused between builds.** A build with `--backend native` and a
+  cache keeps each procedure it lowers (one declared at a module's top
+  level or attached to a type there: not an instance of a generic one,
+  nor a closure) in the cache's `lowered/` files, one per module
+  (`reuse.nox`), and the next build reads the intermediate form back
+  instead of lowering the procedure again when nothing it may depend on
+  changed. Lowering asks the build for names and symbols as it goes, and
+  the answers depend on what was asked before (a symbol's number, an
+  f-string procedure's `nox_fsK`, the debug type's index), so each such
+  question is a request (lower.nox: `reuse.begin`, `heard`, `leave`
+  around it): it is recorded with how to find what it named again (a
+  procedure or global by its module and name, else by its place in the
+  list of those its body names, `Walked`), and asked again in the same
+  order when the procedure is reused, its answers replacing the old ones
+  in the intermediate form. The build's state is counted before and
+  after (`reuse.counts`): if lowering changed anything no request
+  explains (it made an instance, a C helper), the procedure isn't kept.
+  So a build that reuses procedures makes the same object, byte for
+  byte, as one that lowers them all (NOX_REUSE=0 turns reuse off,
+  NOX_REUSE_REPORT=1 says what was reused and why the rest wasn't).
+  What a procedure may depend on is its module's text, and what the
+  modules it sees (imports, theirs, and those attaching to a type of
+  theirs) show: their text without the bodies of the procedures that
+  nothing but a call reads (not run while compiling, not generic, not
+  inline, with a declared result), plus the lines of the declarations
+  whose expressions another module may lower (defaults); editing a
+  body changes only its own module's key.
 - **x86-64.** `x64.nox` saves the registers it gives values in the
   prologue and computes in the others (`rax`, `rcx`, `rdx`...). A compare, or an
   overflow check, that ends its block's work sets the flags the branch
