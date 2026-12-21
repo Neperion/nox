@@ -368,7 +368,8 @@ its own linker.
   (`ir.Val`), and structs, arrays, slices and unions stay in memory,
   moved by `copy`. Operands are evaluated left to right, and each
   run-time check is the C backend's: the same condition, message and
-  location, so a program panics the same way built either way. A field
+  location, so a program panics the same way built either way (the
+  locations, one after another in one constant: `Native.locs`). A field
   of a packed struct that doesn't fill whole bytes is read and written
   through the bytes it spans (`BitField`), and a volatile register (a
   packed struct of 1, 2, 4 or 8 bytes) in one access; a large

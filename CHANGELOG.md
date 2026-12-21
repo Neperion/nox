@@ -6,6 +6,13 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Edit rebuilds do less for each check and each lookup.** In machine
+  code, the places a check can fail at are written one after another
+  into one constant instead of a string and a symbol each, and the
+  compiler's hash maps and string hash do less for each lookup
+  (`std.hash.bytes` reads a string's last bytes in a few overlapping
+  pieces, with the same hashes). An edit rebuild of the 350,000-line
+  benchmark takes 0.98 s instead of 1.03 s.
 - **Faster object files and linking, and faster `T.read`/`T.write`.**
   The linker copies sections whole instead of byte by byte and finds
   each symbol's address once, the debug information looks files up by
