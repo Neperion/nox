@@ -6,6 +6,15 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Faster object files and linking, and faster `T.read`/`T.write`.**
+  The linker copies sections whole instead of byte by byte and finds
+  each symbol's address once, the debug information looks files up by
+  hash, and `u32.read(bytes, .little)` and `x.write(bytes, .big)` shift
+  the bytes into place, which C compilers turn into one load or store
+  (`List.reserve` and `resize` call into the allocator only when the
+  list is full). An edit rebuild of the 350,000-line benchmark writes
+  its object file in 55 ms instead of 65 and links in 39 ms instead of
+  62, to the same program.
 - **Checking is a sixth faster on several cores.** The lint's work inside
   procedure bodies runs beside the checker instead of before it, and the
   names each body assigns are worked out on every core before the
