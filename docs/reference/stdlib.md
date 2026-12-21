@@ -528,7 +528,8 @@ frees what it holds. There is no `init` or `deinit`.
   once: stderr in a task of `s` (`s.concur`), or on a thread of its own
   where `s` runs no tasks; `drop(a)`); `Child.spawn(s, a, argv, options)`
   (`SpawnOptions`: `stdin`, `stdout`, `stderr` each `.inherit`, `.pipe`
-  or `.ignore`, and `cwd`) gives a `Child` whose piped streams are
+  or `.ignore`, `cwd`, `env`, `group`, and `pass_fds`, descriptors kept
+  open in the child at their numbers, on POSIX) gives a `Child` whose piped streams are
   `File`s, `close_stdin(s)`, `wait(s)` (a `Term`: `.exited(code)`,
   `.signal(n)`). `RunOptions.stdin` gives `run` the program's input
   (written by another task or thread in the same way, so a program
@@ -703,7 +704,8 @@ frees what it holds. There is no `init` or `deinit`.
   which runs `target`, a `proc(input: *[]u8) -> Result(Error)`, on inputs
   of bytes: under `nox test` the empty input, `options.seeds` and the files
   of `testdata/fuzz/TEST/` beside the test's file; under `nox test --fuzz`
-  new inputs too, until one fails (`FuzzOptions`: `seeds`, `name` of the
+  new inputs too, until one fails (`FuzzOptions`: `seeds`, text or any
+  bytes, `name` of the
   folder, `max_len`; tooling.md, "Fuzzing"); `bench(target, options)`,
   which runs `target` once under `nox test` and times it under `nox test
   --bench` (`BenchOptions`: `name`), and `keep(value)` (Zig's
