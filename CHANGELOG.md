@@ -1,8 +1,9 @@
 # Changelog
 
-Nox follows semantic versioning with the 0.x rule: a minor version
-(0.1 -> 0.2) may break code, a patch version (0.1.0 -> 0.1.1) never does.
-Every breaking change is listed with how to update.
+Nox is at development builds (`0.1.0-dev.1`, ...): any of them may break
+code, without a promise. From 0.1.0 on it follows semantic versioning with
+the 0.x rule: a minor version (0.1 -> 0.2) may break code, a patch version
+(0.1.0 -> 0.1.1) never does.
 
 ## Unreleased
 
