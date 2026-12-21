@@ -6,6 +6,18 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **A type after every `name:`, and destructuring initializes.** A name
+  declared by taking a value apart takes a type like any other
+  declaration: `(a: i32, b:) = pair;`, `for (a: i32, b:) in pairs`, and a
+  prong's capture `.x => v: i32 do` (all were "not supported yet"). The
+  type must be the value's own, as for `x? => v: i32` and a `for`
+  capture, and a literal takes it: `(e: u8, f: u8) = (1, 2);`. A type
+  that differs is now an error that names both types everywhere, where
+  `=>` said "not supported yet". `(a, b) = pair;` now initializes `a`
+  and `b` declared without a value (`a: i32;`), where it reported "'a' is
+  used before it is initialized", and `(e:, f:) = [5, 6];` takes an
+  array literal apart.
+
 - **Native builds reuse the instances of generic procedures too.** A
   procedure kept in the cache's `lowered/` files can now be an instance
   of a generic procedure or a `with` block's, found in a later build by
