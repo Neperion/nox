@@ -6,18 +6,22 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
-- **Unix domain sockets that hand over open files, `os.EventFd`, shared
-  mappings** (#93, found while building a Wayland compositor):
-  `std.net.unix` has `listen(s, path)`, `connect(s, path)` and `pair(s)`,
-  and a `Connection` whose `send(s, bytes, fds)` and
-  `receive(s, into, fds)` carry open files with the bytes (SCM_RIGHTS),
-  plus `peer_process()`; they work on every `Stream` (on an `Evented`
-  loop too). `os.EventFd` wakes a loop from another thread (eventfd on
-  Linux, a pipe on macOS and the BSDs), `os.map_shared(h, len, offset)`
-  and `os.map_shared_mut` map a file shared (listed by `nox audit` as
-  mapped files, U16), and `os.sealed_memory(bytes)` makes a sealed memory
-  file on Linux. Windows answers `.unsupported` for the sockets and
-  `EventFd` (its AF_UNIX can't carry files).
+- **Programs with the C library are made of units too.** An x86-64
+  Linux program in machine code that uses the C library is now linked
+  from one object per module as well, so an edit rebuild takes each
+  unchanged module's machine code whole, as it already did for programs
+  without the C library. C functions and variables are reached through
+  the GOT, since a shared library may define them (the linker makes
+  that direct when the program does), and the C file beside the
+  objects holds only what `main` and the program's C need, sorted, the
+  same in every build, so the C compiler doesn't compile it again after
+  an edit. The
+  350,000-line benchmark with a call to `puts` rebuilds after an edit
+  in 0.30 s instead of 0.33 s (its lowering 11 ms instead of 75 ms; most
+  of what is left is the system linker, about 120 ms). Also fixed:
+  `s.len -= 1` on a slice is lowered to machine code (it fell back to
+  C), and a contested constant's name in a unit no longer depends on the
+  C of its value.
 
 - **`SpawnOptions.pass_fds` and byte seeds for `fuzz`** (#94, #95, found
   while building a Wayland compositor). A program started with

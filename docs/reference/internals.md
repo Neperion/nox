@@ -117,9 +117,9 @@ open document.
 | `a64.nox` | the intermediate form to AArch64 machine code, with the AAPCS64 calling convention (Linux) and Apple's variant of it (macOS) |
 | `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
-| `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`) or as the linker here reads one (`object`) |
+| `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay |
-| `units.nox` | a Linux program all in machine code as one object per unit (a module's procedures, its instances', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
+| `units.nox` | an x86-64 Linux program all in machine code (with or without the C library) as one object per unit (a module's procedures, its instances', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
 | `link.nox` | the static linker of Linux programs on x86-64 that need no C library: reads ELF relocatable objects (`read`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols (`link`) |
@@ -783,9 +783,22 @@ its own linker.
   place names (a literal's, a constant's: `DataHow.single`) is copied
   into the unit that names it; and the names `Gen.unique` numbered in
   the order they were asked for are given again in the order of the
-  modules declaring them (`Native.final_names`). `NOX_LOWER_LAST_FIRST=1`
+  modules declaring them (`Native.final_names`; a constant by its
+  symbol's name, not by the C of its value). `NOX_LOWER_LAST_FIRST=1`
   lowers in another order, to check that; `NOX_UNITS=0` makes one
-  object. The units are laid out on every core.
+  object. The units are laid out on every core. A program with the C
+  library (x86-64 Linux, `ir.Module.libc`) is made of units too: a C
+  function or variable (`ir.Sym.outside`) is reached through the GOT,
+  since a shared library may define it (the linker relaxes that when
+  it doesn't), each unit is written as an object of its own
+  (`elf.file_of`) and given to the C compiler, and the C file beside
+  them holds only what `main` and the C of the program's machine code
+  need (`Gen.native_file`): its declarations sorted by kind and name,
+  types after the types they hold, names as the units give them
+  (`Native.renames`); so it is the same whatever was lowered or
+  replayed, and an edit rebuild doesn't change it. A build with
+  `--coverage` writes the C file whole, as one object
+  (`Native.c_whole`).
 - **Units kept whole.** A build with a cache keeps each unit it laid
   out whose procedures are all kept (`reuse.Store.keep_unit`): its
   object, each procedure by where its bytes are kept (`reuse.proc_id`:
