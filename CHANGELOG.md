@@ -6,6 +6,15 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **`SpawnOptions.pass_fds` and byte seeds for `fuzz`** (#94, #95, found
+  while building a Wayland compositor). A program started with
+  `pass_fds` keeps those descriptors open at their numbers (Xwayland
+  takes three at start), cleared of close-on-exec in the child only, so
+  a program another thread starts meanwhile doesn't get them; on POSIX,
+  `.unsupported` on Windows. `RunOptions` passes it on. `FuzzOptions.seeds`
+  is a `*[]*[]u8`, so a seed can be bytes that aren't text (text seeds
+  still convert).
+
 - **A first native build lowers on every core.** When a program's own
   modules have nothing in the cache yet (a first build, a cleared
   cache) and there are at least 256 KiB of them, the compiler lowers
