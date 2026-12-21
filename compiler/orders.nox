@@ -20,6 +20,7 @@ decls := import("decls.nox");
 T := import("typed.nox");
 A := import("ast.nox");
 purple := import("purple.nox");
+memory := import("memory.nox");
 
 export { lint }
 
@@ -38,14 +39,45 @@ Op := struct { access: Access, place: ?*str = null, shown: ?*str = null, order: 
 Pair := struct { stored: *str, loaded: *str, stored_shown: *str, loaded_shown: *str, file: *str, name: *str, store_line: u32, pos: Pos };
 
 // Adds the warnings of the program's own procedures (those of `home`'s
-// files, not the library's) to `c*.warnings`.
-lint := proc(a: Allocator, c: *mut Checker, home: *mut modules.Module) -> Result(AllocError) {
-    pairs: List(Pair) = .{ };
+// files, not the library's) to `c*.warnings`. Walking every body for its
+// calls is most of the work: done on the pool's threads when there is
+// one, each keeping only the calls that can be atomic operations
+// (`may_be_atomic`); those are then looked at in order here.
+lint := proc(a: Allocator, c: *mut Checker, home: *mut modules.Module, pool: ?*mut std.jobs.Pool) -> Result(AllocError) {
+    own: List(Owned) = .{ };
     for kept: in c*.bodies.elems {
-        try collect(a, c, kept*.def, kept*.body, home, pairs mut&);
+        try add_own(a, own mut&, kept*.def, kept*.body, home);
     }
     with it := c*.closures&.iterator() while it mut&.next()? => e: {
-        try collect(a, c, e.key*, e.value*, home, pairs mut&);
+        try add_own(a, own mut&, e.key*, e.value*, home);
+    }
+    atomic: List(*mut modules.Module) = .{ };    // std/atomic.nox (classify)
+    for m: in c*.d*.program*.modules.elems {
+        if modules.in_lib(m**.path) != null and modules.path_ends_with(m**.path, "std/atomic.nox"&) {
+            try atomic mut&.append(a, m*);
+        }
+    }
+    shelf := memory.Shelf.new();
+    defer shelf mut&.drop();
+    group: std.jobs.Group = .{ };
+    if pool? => p: {
+        PART: usize = 64;
+        at: usize = 0;
+        while at < own.elems.len {
+            end := std.math.min(at + PART, own.elems.len);
+            if p.spawn(group mut&, find_apart, (own.elems[at..end], atomic.elems, shelf mut&)).err => _ {
+                break;                              // (the rest found here)
+            }
+            at = end;
+        }
+        p.wait(group mut&);
+    }
+    pairs: List(Pair) = .{ };
+    for o: in own.elems {
+        if !o*.found {
+            o*.calls = try find(a, o*.body, atomic.elems);
+        }
+        try collect(a, c, o*.def, o*.file, o*.calls, pairs mut&);
     }
     for p: in pairs.elems {
         for q: in pairs.elems {
@@ -56,6 +88,62 @@ lint := proc(a: Allocator, c: *mut Checker, home: *mut modules.Module) -> Result
         }
     }
     return .ok;
+};
+
+// A body of the program's own (not the library's), and the calls in it
+// that can be atomic operations, once found.
+Owned := struct { def: *ProcDef, body: T.Body, file: *str, calls: *[]*Expr = []&, found: bool = false };
+
+add_own := proc(a: Allocator, own: *mut List(Owned), def: *ProcDef, body: T.Body, home: *mut modules.Module) -> Result(AllocError) {
+    m := decls.scope_module(def*.scope)? orelse return .ok;
+    if m != home and modules.in_lib(m*.path) != null {
+        return .ok;
+    }
+    return own.append(a, .{ .def = def, .body = body, .file = m*.path });
+};
+
+// (on a thread of the pool) The calls of some bodies that can be atomic
+// operations, in memory of the shelf's.
+find_apart := proc(part: *mut []Owned, atomic: *[]*mut modules.Module, shelf: *mut memory.Shelf) {
+    arena := shelf.take()? orelse return;
+    a := arena.allocator();
+    for o: in part {
+        // (reading the bodies alone: the walk doesn't ask the checker)
+        if find(a, o*.body, atomic).ok => calls: {
+            o*.calls = calls;
+            o*.found = true;
+        }
+    }
+    _ = shelf.put(arena);
+};
+
+// The calls of a body, in the order they run, that can be atomic
+// operations: those classify can say something of.
+find := proc(a: Allocator, body: T.Body, atomic: *[]*mut modules.Module) -> Result(AllocError, *[]*Expr) {
+    out: List(*Expr) = .{ };
+    for e: in try purple.calls_of(a, body) {
+        if may_be_atomic(e*, atomic) {
+            try out mut&.append(a, e*);
+        }
+    }
+    return out.elems;
+};
+
+may_be_atomic := proc(e: *Expr, atomic: *[]*mut modules.Module) -> bool {
+    call := e*.kind.call orelse return false;
+    switch call*.callee {
+        .intrinsic => name: do { return name.starts_with("atomic_"&) or name.eq("fence"&) }
+        .@"proc" => def: do {
+            m := decls.scope_module(def*.scope)? orelse return false;
+            for k: in atomic {
+                if k* == m {
+                    return true;
+                }
+            }
+            return false;
+        }
+        else { return false }
+    }
 };
 
 warn := proc(a: Allocator, c: *mut Checker, p: *Pair, q: *Pair) -> Result(AllocError) {
@@ -74,10 +162,10 @@ warn := proc(a: Allocator, c: *mut Checker, p: *Pair, q: *Pair) -> Result(AllocE
     return c*.warnings mut&.append(a, .{ .problem = .{ .text = text }, .pos = p*.pos, .notes = notes, .file = p*.file });
 };
 
-// The pairs of one procedure of the program, in the order its calls run.
-collect := proc(a: Allocator, c: *mut Checker, def: *ProcDef, body: T.Body, home: *mut modules.Module, out: *mut List(Pair)) -> Result(AllocError) {
-    m := decls.scope_module(def*.scope)? orelse return .ok;
-    if m != home and modules.in_lib(m*.path) != null {
+// The pairs of one procedure of the program (in `file`), from its calls
+// that can be atomic operations, in the order they run.
+collect := proc(a: Allocator, c: *mut Checker, def: *ProcDef, file: *str, calls: *[]*Expr, out: *mut List(Pair)) -> Result(AllocError) {
+    if calls.len == 0 {
         return .ok;
     }
     name := "a closure"&;
@@ -85,7 +173,7 @@ collect := proc(a: Allocator, c: *mut Checker, def: *ProcDef, body: T.Body, home
         name = try f"'{def*.name}'".allocate(a);
     }
     stores: List(Op) = .{ };
-    for e: in try purple.calls_of(a, c, body) {
+    for e: in calls {
         op := try classify(a, c, e*);
         switch op.access {
             .barrier do { stores mut&.clear() }
@@ -101,7 +189,7 @@ collect := proc(a: Allocator, c: *mut Checker, def: *ProcDef, body: T.Body, home
                     if stored.eq(loaded) or s*.order.eq("seq_cst"&) and op.order.eq("seq_cst"&) {
                         continue;
                     }
-                    try out.append(a, .{ .stored = stored, .loaded = loaded, .stored_shown = s*.shown? orelse stored, .loaded_shown = op.shown? orelse loaded, .file = m*.path, .name = name, .store_line = s*.pos.line, .pos = e**.pos });
+                    try out.append(a, .{ .stored = stored, .loaded = loaded, .stored_shown = s*.shown? orelse stored, .loaded_shown = op.shown? orelse loaded, .file = file, .name = name, .store_line = s*.pos.line, .pos = e**.pos });
                 }
             }
             .none do { }
@@ -123,7 +211,7 @@ classify := proc(a: Allocator, c: *mut Checker, e: *Expr) -> Result(AllocError, 
             }
             switch c.quiet_body(def) {
                 .ok => body: do {
-                    for inner: in try purple.calls_of(a, c, body) {
+                    for inner: in try purple.calls_of(a, body) {
                         op := try classify(a, c, inner*);
                         if op.access != .none {
                             // the method's `this.raw` is the caller's `x.raw`

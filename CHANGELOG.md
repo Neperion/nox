@@ -6,6 +6,12 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **The atomic-order lint checks procedures on every core.** The check
+  that atomic stores and loads keep their order finds the calls it looks
+  at in each procedure's body on the job pool, beside the rest of the
+  check, and only the procedures that call an atomic operation are
+  looked at closely on one thread, with the same warnings. An edit
+  rebuild of the 350,000-line benchmark takes 0.86 s instead of 0.91 s.
 - **Machine code takes less work, and edit rebuilds are 7% faster.**
   The assembler and the object writer add most bytes without a call,
   the register planner reads each instruction's operands without

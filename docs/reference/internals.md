@@ -156,8 +156,11 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   pool too (`diagnose.start_scans`), in memory dropped once the results
   are copied. The second part of the lint (`lint.lint_procs`, inside the
   bodies) runs on the pool while the checker runs, and its warnings join
-  the others in the same order as before. The editor's checks (`nox
-  lsp`) don't use a pool. On the 350,000-line benchmark the check takes
+  the others in the same order as before. Once the checker is done, the
+  atomic-order lint finds the calls in each body on the pool too
+  (`orders.find_apart`), and only the bodies that may call an atomic
+  operation are looked at closely on one thread. The editor's checks
+  (`nox lsp`) don't use a pool. On the 350,000-line benchmark the check takes
   0.44 s instead of 1.2 s.
 - **Lazy declarations.** A top-level declaration is evaluated on first
   use (`Decls.resolve`), so declaration order doesn't matter; its state
