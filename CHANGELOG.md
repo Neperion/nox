@@ -6,6 +6,13 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Less work for each check and each error in the compiler.** The
+  compiler's error values are 24 bytes instead of 112 (the message is
+  kept apart), so the millions of results it returns are smaller to clear
+  and copy, and the native code generator writes a check's place and
+  name by hand and remembers what it was last asked. Rebuilding the
+  350,000-line benchmark after a one-line edit takes 8.5% fewer
+  instructions; the errors and the machine code are the same.
 - **Checking reads files on every core.** As soon as a file is parsed,
   the files it imports are read and parsed on the other cores, and the
   lint and the search for C of the program's own files run there too;
