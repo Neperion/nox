@@ -6,6 +6,12 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Smaller f-string procedures.** The text between an f-string's
+  run-time values is written with one call, joined with the `{x = }`
+  labels and the values known while compiling (`f"{a} = {N}!\n"` writes
+  `" = 7!\n"` at once, where it made three calls). With `--backend
+  native`, f-strings written alike (same texts, value types and
+  specifiers) share one procedure, as they already did in C.
 - **Hover and go-to-definition know members named by `.name`.** The
   editor showed "field `op` (not resolved)" where only the type says
   which member a name is: `.end` returned or compared, `.{ .op = c }`,
