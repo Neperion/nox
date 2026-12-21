@@ -118,6 +118,7 @@ open document.
 | `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`) or as the linker here reads one (`object`) |
+| `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay |
 | `units.nox` | a Linux program all in machine code as one object per unit (a module's procedures, its instances', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
@@ -802,6 +803,30 @@ its own linker.
   all (`Gen.write_again`: replayed in full, or lowered), which may reach
   more, and the units are looked at again. After an edit, the
   350,000-line benchmark takes 114 of its 116 units whole.
+- **Lowering apart.** A native build with a cache whose program's own
+  modules have nothing kept yet (at least 256 KiB of their source: a
+  first build, a cleared cache) lowers them in copies of the compiler
+  first, one per core up to 8 (`apart.nox`; on Linux and macOS, with
+  `fork`), and then builds as an edit rebuild does, replaying what they
+  kept. Each copy takes its share of those modules (the biggest first,
+  each to the copy with the least source so far) and lowers every
+  procedure they declare that isn't generic or run while compiling,
+  and what those reach (the library's procedures, generics' instances,
+  procedures inside others), but the procedures declared in the other
+  copies' modules (`Native.apart`, `Gen.write_proc`); it writes no C,
+  doesn't trim the cache, and keeps its modules' files as usual and
+  what it kept of other modules as parts beside their files
+  (`reuse.Store.as_part`), which the build adds to those files once the
+  copies have ended, what a file has first staying (`Store.take_parts`).
+  A copy can't tell which procedures the program reaches, which only
+  lowering it all finds, so it lowers some the build won't use, and two
+  copies may lower the same library procedure; but the build's process
+  lowers in the same order as before, a procedure no copy kept is
+  lowered there, and the program is the same as one built without
+  copies (and as an edit rebuild of it). A copy stops at its first
+  error and keeps what it lowered before. `NOX_APART=n` makes n copies
+  whatever the size (0: none). The 350,000-line benchmark's first build
+  takes 0.91 s instead of 1.17 s.
 
 ## Bootstrapping
 
