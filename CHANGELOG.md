@@ -6,6 +6,21 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Native builds reuse the machine code of unchanged procedures too.**
+  A procedure kept in the cache's `lowered/` files now keeps its machine
+  code beside its intermediate form, and a later build that reuses the
+  procedure takes the code as it is (its symbols renumbered) instead of
+  making it again, reading the intermediate form only when the code
+  would come out different: where it reaches a symbol directly that it
+  reached through the global offset table before, or the other way,
+  which depends on what was defined when it was made. The object is
+  still the same, byte for byte, as a build that makes everything (the
+  compiler after edits, for x86-64 Linux, Windows and AArch64, and every
+  test program built twice, compared). An edit rebuild of the
+  350,000-line benchmark takes 0.70 s instead of 0.80 s, the compiler's
+  own 1.10 s instead of 1.18 s. Thread-local globals on Windows and
+  AArch64, which machine code reaches through the C file, no longer stop
+  a procedure from being kept.
 - **Native builds reuse the lowering of unchanged procedures.** With
   `--backend native` and the cache, each procedure declared at a
   module's top level (or attached to a type there) is kept, lowered,
