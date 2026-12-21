@@ -117,7 +117,7 @@ open document.
 | `a64.nox` | the intermediate form to AArch64 machine code, with the AAPCS64 calling convention (Linux) and Apple's variant of it (macOS) |
 | `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
-| `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations |
+| `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`) or as the linker here reads one (`object`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
 | `link.nox` | the static linker of Linux programs on x86-64 that need no C library: reads ELF relocatable objects (`read`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols (`link`) |
@@ -703,7 +703,10 @@ its own linker.
   build the `.debug_gdb_scripts` section that names nox-gdb.py,
   `cgen_prog.gdb_script_assembly`), links it with the object by
   `link.nox` (entry `_start`) and makes the file executable
-  (`fchmodat`): no C compiler or linker runs. A procedure that stayed C
+  (`fchmodat`): no C compiler or linker runs. The linker gets the
+  object as `link.read` would read its file, made from the same layout
+  (`elf.object`, `lower.Object.linkable`): no object file is written
+  and read back unless the C compiler needs one. A procedure that stayed C
   (`LinkError.missing`), or assembly `asm.nox` doesn't know, sends the
   build to the C compiler as before; with no C compiler, the error names
   the procedures. `NOX_LINK=cc` always links with the C compiler.

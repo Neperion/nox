@@ -6,6 +6,13 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **No object file between the machine code and the linker.** A
+  program all in machine code (x86-64 Linux, no C library) goes to
+  the linker as it is laid out, without an object file written and read
+  back, and the code is no longer copied into the object. The
+  350,000-line benchmark rebuilds after an edit in 0.27 s instead of
+  0.28 s with 333 MB instead of 394 MB, and builds from an empty cache
+  in 1.075 s instead of 1.135 s with 825 MB instead of 898 MB.
 - **Faster first native builds.** A build with nothing in the cache
   keeps each procedure for later builds with less work on the thread
   that lowers them: the intermediate form is written on the threads that
