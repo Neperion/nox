@@ -122,7 +122,8 @@ open document.
 | `units.nox` | an x86-64 Linux program all in machine code (with or without the C library) as one object per unit (a module's procedures, its instances', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
-| `link.nox` | the static linker of Linux programs on x86-64 that need no C library: reads ELF relocatable objects (`read`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols (`link`) |
+| `link.nox` | the linker of Linux programs on x86-64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
+| `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`) |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
 | `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors line by line, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
@@ -505,8 +506,9 @@ its own linker.
   names (`Native.place`).
 - **Reused between builds.** A build with `--backend native` and a
   cache keeps each procedure it lowers (one declared at a module's top
-  level or attached to a type there, or an instance of a generic one:
-  not a closure) in the cache's `lowered/` files, one per module (an
+  level or attached to a type there, an instance of a generic one, or
+  a procedure written inside either, a closure too) in the cache's
+  `lowered/` files, one per module (an
   instance in its generic procedure's, `reuse.nox`), and the next build
   reads the intermediate form back
   instead of lowering the procedure again when nothing it may depend on
@@ -545,7 +547,12 @@ its own linker.
   whose expressions another module may lower (defaults); editing a
   body changes only its own module's key. An instance's entry holds
   also what the modules its arguments name show, so it is found only
-  while they show the same. An instance a request made earlier in the
+  while they show the same (one the program loaded after the cache was
+  opened, `lib/builtin.nox` or a C header first used while lowering,
+  shows its text: `Store.shows_of`). The object of a literal whose
+  address is taken is kept by its bytes, and the constant bytes it
+  points at, when it names no symbol (`Lower.literal_data`): a field's
+  default (`[]&`) is another body's node. An instance a request made earlier in the
   same procedure (a field's default calling `mem.empty(T)`) is looked
   for when that step comes (`Step.later`). Each kept procedure keeps its
   machine code too, once made (`keep_code`: the code, its relocations
@@ -840,6 +847,46 @@ its own linker.
   error and keeps what it lowered before. `NOX_APART=n` makes n copies
   whatever the size (0: none). The 350,000-line benchmark's first build
   takes 0.91 s instead of 1.17 s.
+- **Linking with the C library itself.** A native build of an x86-64
+  Linux program with the C library (an executable or a test runner, no
+  `--lib`, sanitizers, fuzzer or linker script) links
+  it with `link.nox` too (`driver.own_dynamic`). The C compiler still
+  compiles the program's small C file (kept by its hash as before), and
+  says how it would link: `cc FLAGS -### c.o -o nox-program LIBS` prints
+  the linker's command (`link_inputs.plan`), whose start-up objects,
+  directories, libraries and options the build follows. It understands
+  the options GCC and Clang pass on Linux (`-pie`, `-dynamic-linker`,
+  `-z now`/`relro`, `--hash-style`, `--build-id`, `--as-needed`,
+  `--push-state`, `-Bstatic`, `-s`, `-L`, `-l`...); any other option, a
+  linker that isn't `ld`, an input it can't read or a symbol nothing
+  defines sends the build to the C compiler's link as before
+  (`NOX_LINK_REPORT=1` says why). `link_inputs.gather` reads the inputs
+  in the linker's order: objects, archives (only the members defining a
+  symbol still wanted, again until none is added), linker scripts
+  (`libc.so` is one: `GROUP`, `AS_NEEDED`, `INPUT`) and shared libraries
+  (`link.read_shared`: the exported symbols of `.dynsym` with their
+  versions, the `DT_SONAME`); a library given `--as-needed` is needed
+  only when it defines a symbol the program uses. `link.link_dynamic`
+  then writes a position-independent executable (or one at a fixed
+  address with `-no-pie`) loaded by the dynamic linker: `PT_PHDR`,
+  `PT_INTERP`, `PT_DYNAMIC`, `PT_GNU_RELRO`; the symbols it imports in
+  `.dynsym`, with the GNU hash table (the SysV one with
+  `--hash-style=sysv` or `both`) and the version each comes from
+  (`.gnu.version_r`: a reference without a version binds to the oldest
+  one, as `ld` does, so `pthread_cond_wait` is `GLIBC_2.3.2`'s);
+  relocations for the dynamic linker in `.rela.dyn` (`RELATIVE` for an
+  address of the program's own, `GLOB_DAT` for a GOT entry of an import,
+  `TPOFF64` for an imported thread-local; all bound at start-up, as
+  nothing is bound lazily); a 16-byte `.plt` entry per imported procedure a call
+  reaches directly; and copy relocations for data of a shared library
+  the code reads directly (`environ`, `stdout`), its other names
+  (`__environ`) exported at the copy. The program's own symbols that a
+  shared library also defines, or reads, are exported too, so both
+  find the same one. The build id is a hash of the file's bytes
+  (`id_hash`, in four independent lanes). Linking the compiler itself
+  this way takes about 50 ms instead of 200 ms, and no object file is
+  written for its machine code: its edit rebuild takes 0.55 s instead
+  of 0.71 s. `NOX_LINK=cc` links with the C compiler.
 
 ## Bootstrapping
 

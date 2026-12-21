@@ -1,0 +1,1626 @@
+// Regular expressions, matched in time linear in the text (RE2's and Go's
+// syntax, without back references or look-around), over UTF-8 text one
+// code point at a time.
+//
+// A pattern in a top-level constant is compiled while the program is
+// built: a mistake in it is a build error, and the program starts with
+// the compiled pattern as data (no code runs before `main`).
+//
+//   DATE := regex.must(std.heap.allocator, `(\d{4})-(\d{2})-(\d{2})`);
+//
+//   main := proc() -> Result(Error) {
+//       a := std.heap.allocator;
+//       if (try DATE.find(a, text))? => m: {        // a Span: m.start..m.end
+//           std.println(f"{text[m.start..m.end]#s}");
+//       }
+//       groups: [4]?regex.Span = [null].repeat(4);
+//       if try DATE.captures(a, text, groups mut&[..]) {
+//           year := groups[1]?;                    // the first group's span
+//       }
+//       user := try regex.compile(a, pattern);     // at run time: a SyntaxError
+//       defer user.drop(a);                        //   names what is wrong, and where
+//   }
+//
+// Syntax (RE2's): literals; `.` (any code point but `\n`); classes
+// `[a-z_]`, `[^...]`, `[[:alpha:]]`; `\d \D \w \W \s \S` (ASCII); escapes
+// `\n \t \r \f \v \xNN \x{N...}`, octal `\0 \012 \101`, `\.` (any
+// punctuation); anchors `^ $` (of the text, or of lines with `m`), `\A
+// \z`, `\b \B` (ASCII word boundaries); groups `(...)`, `(?:...)`,
+// `(?P<name>...)`, `(?<name>...)`; alternation `a|b`; repetition `* + ?
+// {n} {n,} {n,m}` (m at most 1000), lazy with a `?` after; flags `(?i)`
+// (letters in any case, by Unicode's simple case folding), `(?m)` (`^ $`
+// at lines), `(?s)` (`.` takes `\n` too), `(?U)` (lazy and greedy
+// swapped), for the rest of the group or as `(?i:...)`. Not there yet:
+// Unicode classes (`\pL`, `\p{Greek}`) and `\Q...\E`.
+//
+// A match is the leftmost one, and among those the one a backtracking
+// engine would find first, with the groups RE2 and Go's regexp give (a
+// repeated group is its last time through).
+//
+// Matching takes an allocator for its work memory (about the size of the
+// compiled pattern, times the groups asked for), given back before it
+// returns.
+
+export {
+    Regex,
+    Span,
+    SyntaxError,
+    Problem,
+    Matches,
+    compile,
+    must,
+}
+
+std := import("../std.nox");
+builtin := import("builtin");
+mem := import("mem.nox");
+unicode := import("unicode.nox");
+List := import("list.nox").List;
+
+Result := std.Result;
+Allocator := mem.Allocator;
+AllocError := mem.AllocError;
+
+// Where a match, or a group of it, is in the text: bytes `start..end`.
+Span := struct { start: usize, end: usize };
+
+// What is wrong with a pattern (`describe()`), and the byte of the
+// pattern where it was found (`at`).
+SyntaxError := struct { problem: Problem, at: u32 };
+
+Problem := union {
+    out_of_memory:,
+    trailing_backslash:,
+    unknown_escape:,
+    bad_escape:,
+    missing_paren:,
+    unexpected_paren:,
+    missing_bracket:,
+    bad_range:,
+    bad_class_name:,
+    nothing_to_repeat:,
+    bad_repeat:,
+    double_repeat:,
+    bad_group:,
+    look_around:,
+    back_reference:,
+    bad_flag:,
+    bad_name:,
+    duplicate_name:,
+    too_big:,
+    too_deep:,
+};
+
+// What the error means, in a few words: `e.describe()`.
+SyntaxError.describe := proc(self: Self) -> *str {
+    return self.problem.describe();
+};
+
+Problem.describe := proc(self: Self) -> *str {
+    switch self {
+        .out_of_memory do { return "out of memory"& }
+        .trailing_backslash do { return "a `\\` at the end of the pattern"& }
+        .unknown_escape do { return "an unknown escape (`\\` before a letter or digit that means nothing)"& }
+        .bad_escape do { return "a `\\x` escape that isn't `\\xNN` or `\\x{N...}` of a code point"& }
+        .missing_paren do { return "a `(` without its `)`"& }
+        .unexpected_paren do { return "a `)` without its `(`"& }
+        .missing_bracket do { return "a `[` without its `]`"& }
+        .bad_range do { return "a class range that runs backwards (`z-a`)"& }
+        .bad_class_name do { return "an unknown class name in `[:...:]`"& }
+        .nothing_to_repeat do { return "a repetition with nothing before it to repeat"& }
+        .bad_repeat do { return "a repetition count above 1000, or `{n,m}` with m below n"& }
+        .double_repeat do { return "a repetition right after another (`a**`): put the first in `(?:...)`"& }
+        .bad_group do { return "a group starting `(?` that isn't `(?:`, `(?P<name>`, `(?<name>` or flags"& }
+        .look_around do { return "look-ahead or look-behind (`(?=`, `(?!`, `(?<=`, `(?<!`), which can't run in linear time"& }
+        .back_reference do { return "a back reference (`\\1`), which can't run in linear time (`\\0`, `\\012` are octal)"& }
+        .bad_flag do { return "an unknown flag (`i`, `m`, `s` and `U` are known)"& }
+        .bad_name do { return "a group name that isn't letters, digits and `_`"& }
+        .duplicate_name do { return "two groups with the same name"& }
+        .too_big do { return "the pattern compiles to too big a program (repetitions of repetitions?)"& }
+        .too_deep do { return "groups nested more than 250 deep"& }
+    }
+};
+
+// ------------------------------------------------------------ the program
+
+// A compiled pattern: a program for a Pike VM (Thompson's construction,
+// Russ Cox's "Regular Expression Matching: the Virtual Machine Approach").
+Regex := struct {
+    program: *[]Inst,
+    ranges: *[]Range,            // the classes' ranges, each class a run of them
+    groups: usize,               // capture groups, not counting the whole match (group 0)
+    names: *[]Name,
+    prefix: *[]u8,               // bytes every match starts with (to skip ahead to)
+    anchored: bool,              // matches only at the start of the text (`\A`, `^`)
+};
+
+Name := struct { name: *[]u8, group: usize };
+
+Range := struct { lo: u32, hi: u32 };
+
+Inst := union {
+    char: Char,                  // this code point
+    class: Class,                // a code point in (or, negated, not in) these ranges
+    any:,                        // any code point but `\n`
+    any_nl:,                     // any code point
+    split: Split,                // both ways, `first` first
+    jump: u32,
+    save: u32,                   // the position into capture slot n
+    assert: Assert,              // only where this holds
+    match:,
+};
+
+Char := struct { cp: u32, fold: bool };
+Class := struct { start: u32, len: u32, negated: bool, fold: bool };
+Split := struct { first: u32, second: u32 };
+Assert := union { start_text:, end_text:, start_line:, end_line:, word:, not_word: };
+
+// The most groups inside each other (the parser and the emitter call
+// themselves for each, so a pattern from outside can't use up the stack).
+max_depth: u32 = 250;
+
+// The most instructions a program may have.
+max_program: usize = 100_000;
+
+// Gives back what `compile` allocated (not for a pattern compiled while
+// building, which is the program's data).
+Regex.drop := proc(self: Self, a: Allocator) {
+    a.free(self.program);
+    a.free(self.ranges);
+    for n: in self.names {
+        a.free(n*.name);
+    }
+    a.free(self.names);
+    a.free(self.prefix);
+};
+
+// The group named `name` (`(?P<name>...)`), for `captures`; null if none is.
+Regex.group := proc(self: Self, name: *[]u8) -> ?usize {
+    for n: in self.names {
+        if n*.name.eq(name) {
+            return n*.group;
+        }
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ parsing
+
+Node := union {
+    empty:,
+    char: Char,
+    class: Class,
+    any: bool,                   // true: `\n` too
+    assert: Assert,
+    group: Group,
+    concat: Kids,
+    alt: Kids,
+    repeat: Repeat,
+};
+
+Group := struct { child: u32, capture: ?u32 };
+Kids := struct { start: u32, len: u32 };    // into Parser.kids
+Repeat := struct { child: u32, min: u32, max: ?u32, greedy: bool };
+
+Flags := struct { fold: bool = false, multiline: bool = false, dot_nl: bool = false, swap_greed: bool = false };
+
+Parser := struct {
+    a: Allocator,
+    text: *[]u8,
+    at: usize = 0,
+    flags: Flags = .{ },
+    nodes: List(Node) = .{ },
+    kids: List(u32) = .{ },
+    ranges: List(Range) = .{ },
+    names: List(Name) = .{ },
+    groups: u32 = 0,
+    depth: u32 = 0,              // groups open at `at`
+    error: ?SyntaxError = null,
+};
+
+// A mistake at `at`: kept, and `.fail` for the caller to pass up.
+Parser.fail := proc(this: *mut Self, problem: Problem, at: usize) -> Fail {
+    if this*.error == null {
+        this*.error = SyntaxError{ .problem = problem, .at = u32.truncate(at) };
+    }
+    return .failed;
+};
+
+Fail := union { failed: };
+
+Parser.add := proc(this: *mut Self, n: Node) -> Result(Fail, u32) {
+    if this*.nodes.elems.len >= max_program {
+        return this.fail(.too_big, this*.at);
+    }
+    this*.nodes mut&.append(this*.a, n).ok orelse return this.fail(.out_of_memory, this*.at);
+    return u32.truncate(this*.nodes.elems.len - 1);
+};
+
+Parser.peek := proc(this: *Self) -> ?u8 {
+    if this*.at < this*.text.len {
+        return this*.text[this*.at]*;
+    }
+    return null;
+};
+
+// The code point at `at` (the pattern is UTF-8: a `*str`), and past it.
+Parser.next_cp := proc(this: *mut Self) -> u32 {
+    d := unicode.utf8_decode(this*.text[this*.at..]).ok orelse unicode.Decoded{ .code_point = unicode.replacement, .len = 1 };
+    this*.at += d.len;
+    return d.code_point;
+};
+
+// alternatives: `a|b|c`
+Parser.alternation := proc(this: *mut Self) -> Result(Fail, u32) {
+    first := try this.concatenation();
+    if this.peek() != '|' {
+        return first;
+    }
+    items: List(u32) = .{ };
+    defer items mut&.drop(this*.a);
+    items mut&.append(this*.a, first).ok orelse return this.fail(.out_of_memory, this*.at);
+    while this.peek() == '|' {
+        this*.at += 1;
+        next := try this.concatenation();
+        items mut&.append(this*.a, next).ok orelse return this.fail(.out_of_memory, this*.at);
+    }
+    return this.add(.{ .alt = try this.kids_of(items.elems) });
+};
+
+Parser.kids_of := proc(this: *mut Self, items: *[]u32) -> Result(Fail, Kids) {
+    start := u32.truncate(this*.kids.elems.len);
+    this*.kids mut&.extend(this*.a, items).ok orelse return this.fail(.out_of_memory, this*.at);
+    return Kids{ .start = start, .len = u32.truncate(items.len) };
+};
+
+// pieces one after another, each an atom and its repetitions
+Parser.concatenation := proc(this: *mut Self) -> Result(Fail, u32) {
+    items: List(u32) = .{ };
+    defer items mut&.drop(this*.a);
+    while this.peek()? => c: {
+        if c == '|' or c == ')' {
+            break;
+        }
+        atom := try this.atom();
+        atom = try this.repetitions(atom);
+        items mut&.append(this*.a, atom).ok orelse return this.fail(.out_of_memory, this*.at);
+    }
+    if items.elems.len == 0 {
+        return this.add(.empty);
+    }
+    if items.elems.len == 1 {
+        return items.elems[0]*;
+    }
+    return this.add(.{ .concat = try this.kids_of(items.elems) });
+};
+
+Parser.repetitions := proc(this: *mut Self, atom: u32) -> Result(Fail, u32) {
+    node := atom;
+    while this.peek()? => c: {
+        start := this*.at;
+        if node != atom and (c == '*' or c == '+' or c == '?' or c == '{' and (try this.counts()) != null) {
+            return this.fail(.double_repeat, start);    // (as RE2 and Go)
+        }
+        min: u32 = 0;
+        max: ?u32 = null;
+        if c == '*' {
+            this*.at += 1;
+        } else if c == '+' {
+            this*.at += 1;
+            min = 1;
+        } else if c == '?' {
+            this*.at += 1;
+            max = 1;
+        } else if c == '{' {
+            counts := (try this.counts())? orelse return node;   // not a count: a literal `{`
+            min = counts.0;
+            max = counts.1;
+        } else {
+            return node;
+        }
+        greedy := true;
+        if this.peek() == '?' {
+            this*.at += 1;
+            greedy = false;
+        }
+        if this*.flags.swap_greed {
+            greedy = !greedy;
+        }
+        node = try this.add(.{ .repeat = .{ .child = node, .min = min, .max = max, .greedy = greedy } });
+    }
+    return node;
+};
+
+// `{n}`, `{n,}`, `{n,m}` at `at`; null (and `at` unmoved) when it isn't one.
+Parser.counts := proc(this: *mut Self) -> Result(Fail, ?(u32, ?u32)) {
+    start := this*.at;
+    this*.at += 1;
+    min := this.number();
+    if min == null {
+        this*.at = start;
+        return null;
+    }
+    max: ?u32 = min;
+    if this.peek() == ',' {
+        this*.at += 1;
+        max = this.number();
+    }
+    if this.peek() != '}' {
+        this*.at = start;
+        return null;
+    }
+    this*.at += 1;
+    if min? > 1000 or (max != null and (max? > 1000 or max? < min?)) {
+        return this.fail(.bad_repeat, start);
+    }
+    return (min?, max);
+};
+
+// Decimal digits at `at` (at most 7 of them), or null.
+Parser.number := proc(this: *mut Self) -> ?u32 {
+    n: u32 = 0;
+    digits: usize = 0;
+    while this.peek()? => c: {
+        if c < '0' or c > '9' or digits == 7 {
+            break;
+        }
+        n = n * 10 + u32.from(c - '0');
+        digits += 1;
+        this*.at += 1;
+    }
+    return n if digits > 0 else null;
+};
+
+Parser.atom := proc(this: *mut Self) -> Result(Fail, u32) {
+    start := this*.at;
+    c := this.peek()?;
+    if c == '(' {
+        return this.group();
+    }
+    if c == '[' {
+        return this.class();
+    }
+    if c == '*' or c == '+' or c == '?' {
+        return this.fail(.nothing_to_repeat, start);
+    }
+    this*.at += 1;
+    if c == '.' {
+        return this.add(.{ .any = this*.flags.dot_nl });
+    }
+    if c == '^' {
+        return this.add(.{ .assert = .start_line if this*.flags.multiline else .start_text });
+    }
+    if c == '$' {
+        return this.add(.{ .assert = .end_line if this*.flags.multiline else .end_text });
+    }
+    if c == '\\' {
+        return this.escape(false);
+    }
+    this*.at = start;
+    cp := this.next_cp();
+    return this.add(.{ .char = this.char(cp) });
+};
+
+Parser.char := proc(this: *Self, cp: u32) -> Char {
+    return Char{ .cp = cp, .fold = this*.flags.fold and unicode.next_case(cp) != cp };
+};
+
+// After a `\` (`at` past it): a node; in a class (`in_class`), a char or
+// a class node for the class to take apart.
+Parser.escape := proc(this: *mut Self, in_class: bool) -> Result(Fail, u32) {
+    start := this*.at - 1;
+    c := this.peek()? orelse return this.fail(.trailing_backslash, start);
+    this*.at += 1;
+    switch c {
+        'd', 'D', 'w', 'W', 's', 'S' do {
+            ranges := ascii_class(c | 0x20);
+            first := u32.truncate(this*.ranges.elems.len);
+            for r: in ranges {
+                this*.ranges mut&.append(this*.a, r*).ok orelse return this.fail(.out_of_memory, start);
+            }
+            return this.add(.{ .class = .{ .start = first, .len = u32.truncate(ranges.len), .negated = c < 'a', .fold = this*.flags.fold } });
+        }
+        'b', 'B', 'A', 'z' do {
+            if in_class {
+                return this.fail(.unknown_escape, start);
+            }
+            a: Assert = .word;
+            if c == 'B' {
+                a = .not_word;
+            } else if c == 'A' {
+                a = .start_text;
+            } else if c == 'z' {
+                a = .end_text;
+            }
+            return this.add(.{ .assert = a });
+        }
+        'n' do { return this.add(.{ .char = this.char(10) }) }
+        't' do { return this.add(.{ .char = this.char(9) }) }
+        'r' do { return this.add(.{ .char = this.char(13) }) }
+        'f' do { return this.add(.{ .char = this.char(12) }) }
+        'v' do { return this.add(.{ .char = this.char(11) }) }
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' do {
+            // octal: `\0`, `\0NN`, `\NNN`; a lone `\1` is a back reference
+            if c != '0' and !(c <= '7' and this.peek() != null and this.peek()? >= '0' and this.peek()? <= '7') {
+                return this.fail(.back_reference, start);
+            }
+            n := u32.from(c - '0');
+            for _ in 0..2 {
+                d := this.peek()? orelse break;
+                if d < '0' or d > '7' {
+                    break;
+                }
+                n = n * 8 + u32.from(d - '0');
+                this*.at += 1;
+            }
+            return this.add(.{ .char = this.char(n) });
+        }
+        'x' do { return this.add(.{ .char = this.char(try this.hex(start)) }) }
+        else {
+            if c < 0x80 and !is_word_byte(c) {
+                return this.add(.{ .char = this.char(u32.from(c)) });     // `\.`, `\\`, `\-`
+            }
+            return this.fail(.unknown_escape, start);
+        }
+    }
+};
+
+// `NN` or `{N...}` after `\x`: a code point.
+Parser.hex := proc(this: *mut Self, start: usize) -> Result(Fail, u32) {
+    braced := this.peek() == '{';
+    if braced {
+        this*.at += 1;
+    }
+    n: u32 = 0;
+    digits: usize = 0;
+    while this.peek()? => c: {
+        d := hex_digit(c)? orelse break;
+        if digits == 8 or (!braced and digits == 2) {
+            break;
+        }
+        n = n * 16 + d;
+        digits += 1;
+        this*.at += 1;
+    }
+    if braced {
+        if this.peek() != '}' {
+            return this.fail(.bad_escape, start);
+        }
+        this*.at += 1;
+    }
+    if digits == 0 or (!braced and digits != 2) or n > 0x10ffff {
+        return this.fail(.bad_escape, start);
+    }
+    return n;
+};
+
+// `(` at `at`: a group, or flags.
+Parser.group := proc(this: *mut Self) -> Result(Fail, u32) {
+    start := this*.at;
+    this*.at += 1;
+    capture: ?u32 = null;
+    saved := this*.flags;
+    if this.peek() == '?' {
+        this*.at += 1;
+        c := this.peek()? orelse return this.fail(.missing_paren, start);
+        after := this*.text[this*.at..];
+        if c == '=' or c == '!' or after.starts_with("<="&) or after.starts_with("<!"&) {
+            return this.fail(.look_around, start);
+        }
+        if c == 'P' or c == '<' {
+            if c == 'P' {
+                this*.at += 1;
+                if this.peek() != '<' {
+                    return this.fail(.bad_group, start);
+                }
+            }
+            this*.at += 1;
+            name_start := this*.at;
+            while this.peek()? => n: {
+                if !is_word_byte(n) {
+                    break;
+                }
+                this*.at += 1;
+            }
+            name := this*.text[name_start..this*.at];
+            if this.peek() != '>' or name.len == 0 {
+                return this.fail(.bad_name, name_start);
+            }
+            this*.at += 1;
+            for known: in this*.names.elems {
+                if known*.name.eq(name) {
+                    return this.fail(.duplicate_name, name_start);
+                }
+            }
+            this*.groups += 1;
+            capture = this*.groups;
+            copy := this*.a.dupe(name).ok orelse return this.fail(.out_of_memory, start);
+            if this*.names mut&.append(this*.a, .{ .name = copy, .group = usize.from(this*.groups) }).err => _ {
+                this*.a.free(copy);
+                return this.fail(.out_of_memory, start);
+            }
+        } else if c == ':' {
+            this*.at += 1;
+        } else {
+            // flags: `(?im)` for the rest of the enclosing group, `(?i:...)` for this one
+            on := true;
+            while true {
+                f := this.peek()? orelse return this.fail(.missing_paren, start);
+                this*.at += 1;
+                if f == ')' {
+                    return this.add(.empty);           // (the flags stay set)
+                }
+                if f == ':' {
+                    break;
+                }
+                if f == '-' and on {
+                    on = false;
+                } else if f == 'i' {
+                    this*.flags.fold = on;
+                } else if f == 'm' {
+                    this*.flags.multiline = on;
+                } else if f == 's' {
+                    this*.flags.dot_nl = on;
+                } else if f == 'U' {
+                    this*.flags.swap_greed = on;
+                } else {
+                    return this.fail(.bad_flag, this*.at - 1);
+                }
+            }
+        }
+    } else {
+        this*.groups += 1;
+        capture = this*.groups;
+    }
+    if this*.depth == max_depth {
+        return this.fail(.too_deep, start);
+    }
+    this*.depth += 1;
+    child := try this.alternation();
+    this*.depth -= 1;
+    if this.peek() != ')' {
+        return this.fail(.missing_paren, start);
+    }
+    this*.at += 1;
+    this*.flags = saved;
+    return this.add(.{ .group = .{ .child = child, .capture = capture } });
+};
+
+// `[` at `at`: a class.
+Parser.class := proc(this: *mut Self) -> Result(Fail, u32) {
+    start := this*.at;
+    this*.at += 1;
+    negated := false;
+    if this.peek() == '^' {
+        this*.at += 1;
+        negated = true;
+    }
+    first := u32.truncate(this*.ranges.elems.len);
+    item_start := this*.at;
+    while true {
+        c := this.peek()? orelse return this.fail(.missing_bracket, start);
+        if c == ']' and this*.at > item_start {
+            this*.at += 1;
+            break;
+        }
+        if c == '[' and this*.at + 1 < this*.text.len and this*.text[this*.at + 1]* == ':' {
+            try this.class_name();
+            continue;
+        }
+        lo := try this.class_char();
+        if lo? => low: {
+            hi := low;
+            if this.peek() == '-' and this*.at + 1 < this*.text.len and this*.text[this*.at + 1]* != ']' {
+                dash := this*.at;
+                this*.at += 1;
+                hi = (try this.class_char())? orelse return this.fail(.bad_range, dash);
+                if hi < low {
+                    return this.fail(.bad_range, dash);
+                }
+            }
+            try this.range(low, hi);
+        }
+    }
+    count := u32.truncate(this*.ranges.elems.len) - first;
+    return this.add(.{ .class = .{ .start = first, .len = count, .negated = negated, .fold = this*.flags.fold } });
+};
+
+Parser.range := proc(this: *mut Self, lo: u32, hi: u32) -> Result(Fail) {
+    this*.ranges mut&.append(this*.a, .{ .lo = lo, .hi = hi }).ok orelse return this.fail(.out_of_memory, this*.at);
+    return .ok;
+};
+
+// One code point of a class; null when it was a class escape (`\d`),
+// whose ranges are added already.
+Parser.class_char := proc(this: *mut Self) -> Result(Fail, ?u32) {
+    c := this.peek()?;
+    if c != '\\' {
+        return this.next_cp();
+    }
+    this*.at += 1;
+    n := try this.escape(true);
+    node := this*.nodes.elems[n]*;
+    if node.char => ch: {
+        return ch.cp;
+    }
+    if node.class => cl: {
+        if cl.negated {
+            // `[\D]`: the ranges between this class's
+            ranges := this*.ranges.elems[cl.start..cl.start + cl.len];
+            copy: [8]Range = [Range{ .lo = 0, .hi = 0 }].repeat(8);
+            for r: in ranges, k: usize in 0.. {
+                copy[k] = r*;
+            }
+            this*.ranges mut&.truncate(usize.from(cl.start));
+            next: u32 = 0;
+            for r: in copy&[0..ranges.len] {
+                if r*.lo > next {
+                    try this.range(next, r*.lo - 1);
+                }
+                next = r*.hi + 1;
+            }
+            try this.range(next, 0x10ffff);
+        }
+        return null;
+    }
+    return this.fail(.unknown_escape, this*.at - 2);
+};
+
+// `[:name:]` at `at`, inside a class.
+Parser.class_name := proc(this: *mut Self) -> Result(Fail) {
+    start := this*.at;
+    this*.at += 2;
+    name_start := this*.at;
+    while this.peek()? => c: {
+        if c == ':' {
+            break;
+        }
+        this*.at += 1;
+    }
+    name := this*.text[name_start..this*.at];
+    if this*.at + 1 >= this*.text.len or this*.text[this*.at + 1]* != ']' {
+        return this.fail(.bad_class_name, start);
+    }
+    this*.at += 2;
+    pairs := posix_class(name)? orelse return this.fail(.bad_class_name, start);
+    for r: in pairs {
+        try this.range(r*.lo, r*.hi);
+    }
+    return .ok;
+};
+
+// The ranges of `\d` (`'d'`), `\w`, `\s`.
+ascii_class := proc(which: u8) -> *[]Range {
+    if which == 'd' {
+        return digits&[..];
+    }
+    if which == 'w' {
+        return word&[..];
+    }
+    return space&[..];
+};
+
+digits := [Range{ .lo = '0', .hi = '9' }];
+word := [Range{ .lo = '0', .hi = '9' }, Range{ .lo = 'A', .hi = 'Z' }, Range{ .lo = '_', .hi = '_' }, Range{ .lo = 'a', .hi = 'z' }];
+space := [Range{ .lo = 9, .hi = 10 }, Range{ .lo = 12, .hi = 13 }, Range{ .lo = ' ', .hi = ' ' }];
+alpha := [Range{ .lo = 'A', .hi = 'Z' }, Range{ .lo = 'a', .hi = 'z' }];
+alnum := [Range{ .lo = '0', .hi = '9' }, Range{ .lo = 'A', .hi = 'Z' }, Range{ .lo = 'a', .hi = 'z' }];
+upper := [Range{ .lo = 'A', .hi = 'Z' }];
+lower := [Range{ .lo = 'a', .hi = 'z' }];
+xdigit := [Range{ .lo = '0', .hi = '9' }, Range{ .lo = 'A', .hi = 'F' }, Range{ .lo = 'a', .hi = 'f' }];
+punct := [Range{ .lo = '!', .hi = '/' }, Range{ .lo = ':', .hi = '@' }, Range{ .lo = '[', .hi = '`' }, Range{ .lo = '{', .hi = '~' }];
+blank := [Range{ .lo = 9, .hi = 9 }, Range{ .lo = ' ', .hi = ' ' }];
+cntrl := [Range{ .lo = 0, .hi = 31 }, Range{ .lo = 127, .hi = 127 }];
+graph := [Range{ .lo = '!', .hi = '~' }];
+print := [Range{ .lo = ' ', .hi = '~' }];
+ascii := [Range{ .lo = 0, .hi = 127 }];
+posix_space := [Range{ .lo = 9, .hi = 13 }, Range{ .lo = ' ', .hi = ' ' }];
+
+POSIX_CLASSES := [
+    ("alpha"&, alpha&[..]),
+    ("digit"&, digits&[..]),
+    ("alnum"&, alnum&[..]),
+    ("upper"&, upper&[..]),
+    ("lower"&, lower&[..]),
+    ("space"&, posix_space&[..]),
+    ("xdigit"&, xdigit&[..]),
+    ("punct"&, punct&[..]),
+    ("word"&, word&[..]),
+    ("blank"&, blank&[..]),
+    ("cntrl"&, cntrl&[..]),
+    ("graph"&, graph&[..]),
+    ("print"&, print&[..]),
+    ("ascii"&, ascii&[..]),
+];
+
+posix_class := proc(name: *[]u8) -> ?*[]Range {
+    for c: in POSIX_CLASSES {
+        if name.eq(c.0) {
+            return c.1;
+        }
+    }
+    return null;
+};
+
+hex_digit := proc(c: u8) -> ?u32 {
+    if c >= '0' and c <= '9' {
+        return u32.from(c - '0');
+    }
+    if c >= 'a' and c <= 'f' {
+        return u32.from(c - 'a') + 10;
+    }
+    if c >= 'A' and c <= 'F' {
+        return u32.from(c - 'A') + 10;
+    }
+    return null;
+};
+
+is_word_byte := proc(c: u8) -> bool {
+    return c >= '0' and c <= '9' or c >= 'A' and c <= 'Z' or c >= 'a' and c <= 'z' or c == '_';
+};
+
+// Whether `a` and `b` are the same letter in other cases (Unicode's
+// simple case folding, as in RE2 and Go).
+same_letter := proc(a: u32, b: u32) -> bool {
+    other := unicode.next_case(a);
+    while other != a {
+        if other == b {
+            return true;
+        }
+        other = unicode.next_case(other);
+    }
+    return false;
+};
+
+// ------------------------------------------------------------ compiling
+
+Emitter := struct {
+    a: Allocator,
+    parser: *Parser,
+    out: List(Inst) = .{ },
+};
+
+Emitter.add := proc(this: *mut Self, inst: Inst) -> Result(Problem, u32) {
+    if this*.out.elems.len >= max_program {
+        return .too_big;
+    }
+    this*.out mut&.append(this*.a, inst).ok orelse return .out_of_memory;
+    return u32.truncate(this*.out.elems.len - 1);
+};
+
+Emitter.here := proc(this: *Self) -> u32 {
+    return u32.truncate(this*.out.elems.len);
+};
+
+// Points the split or jump at `at` to `to` (a split's second way).
+Emitter.patch := proc(this: *mut Self, at: u32, to: u32) {
+    switch this*.out.elems[at]* {
+        .split => s: do { this*.out.elems[at]* = .{ .split = .{ .first = s.first, .second = to } } }
+        .jump do { this*.out.elems[at]* = .{ .jump = to } }
+        else { }
+    }
+};
+
+Emitter.node := proc(this: *mut Self, n: u32) -> Result(Problem) {
+    switch this*.parser*.nodes.elems[n]* {
+        .empty do { }
+        .char => c: do { _ = try this.add(.{ .char = c }) }
+        .class => c: do { _ = try this.add(.{ .class = c }) }
+        .any => nl: do { _ = try this.add(.any_nl if nl else .any) }
+        .assert => a: do { _ = try this.add(.{ .assert = a }) }
+        .group => g: do {
+            if g.capture? => k: {
+                _ = try this.add(.{ .save = k * 2 });
+                try this.node(g.child);
+                _ = try this.add(.{ .save = k * 2 + 1 });
+            } else {
+                try this.node(g.child);
+            }
+        }
+        .concat => kids: do {
+            for k: in this*.parser*.kids.elems[kids.start..kids.start + kids.len] {
+                try this.node(k*);
+            }
+        }
+        .alt => kids: do {
+            // split(L1, L2); L1: a; jump end; L2: split(...) ... last; end:
+            jumps: List(u32) = .{ };
+            defer jumps mut&.drop(this*.a);
+            for k: in 0..kids.len {
+                kid := this*.parser*.kids.elems[kids.start + k]*;
+                if k + 1 < kids.len {
+                    split := try this.add(.{ .split = .{ .first = this.here() + 1, .second = 0 } });
+                    try this.node(kid);
+                    j := try this.add(.{ .jump = 0 });
+                    jumps mut&.append(this*.a, j).ok orelse return .out_of_memory;
+                    this.patch(split, this.here());
+                } else {
+                    try this.node(kid);
+                }
+            }
+            for j: in jumps.elems {
+                this.patch(j*, this.here());
+            }
+        }
+        .repeat => r: do { try this.repeat(r) }
+    }
+    return .ok;
+};
+
+// Repetitions are laid out the way RE2 and Go lay them out (after Go's
+// regexp/syntax simplify), so the groups of a match are the same as theirs:
+// x{0} is nothing, x{n,} is n-1 copies then x+, x{n,m} is n copies then
+// (x(x(x)?)?)?, a repetition of the same repetition (`(?:a*)*`) is the inner
+// one, and x* with an x that can match nothing is (x+)?.
+Emitter.repeat := proc(this: *mut Self, r: Repeat) -> Result(Problem) {
+    if r.max? => max: {
+        if max == 0 {
+            return .ok;
+        }
+        if r.min == 1 and max == 1 {
+            return this.node(r.child);
+        }
+        try this.copies(r.child, r.min);
+        if max == r.min {
+            return .ok;
+        }
+        // (x(x(x)?)?)?: split(L1, end) x split(L2, end) x ... the last x?
+        ends: List(u32) = .{ };
+        defer ends mut&.drop(this*.a);
+        for i: in r.min..max {
+            if i + 1 == max and this.shape(r.child) != .{ .quest = r.greedy } and this.shape(r.child) != .empty {
+                split := try this.add(.{ .split = .{ .first = 0, .second = 0 } });
+                ends mut&.append(this*.a, split).ok orelse return .out_of_memory;
+            } else if i + 1 < max {
+                split := try this.add(.{ .split = .{ .first = 0, .second = 0 } });
+                ends mut&.append(this*.a, split).ok orelse return .out_of_memory;
+            }
+            try this.node(r.child);
+        }
+        end := this.here();
+        for s: in ends.elems {
+            this.fork(s*, s* + 1, end, r.greedy);
+        }
+        return .ok;
+    }
+    if r.min > 0 {
+        try this.copies(r.child, r.min - 1);
+        return this.plus(r.child, r.greedy);
+    }
+    return this.star(r.child, r.greedy);
+};
+
+// Node `n`, `count` times over; just once when that adds nothing, so
+// `(?:(?:){1000}){1000}` doesn't take a million rounds.
+Emitter.copies := proc(this: *mut Self, n: u32, count: u32) -> Result(Problem) {
+    for _ in 0..count {
+        before := this.here();
+        try this.node(n);
+        if this.here() == before {
+            break;
+        }
+    }
+    return .ok;
+};
+
+// x+: L: x; split(L, next)
+Emitter.plus := proc(this: *mut Self, child: u32, greedy: bool) -> Result(Problem) {
+    shape := this.shape(child);
+    if shape == .empty or shape == .{ .plus = greedy } {
+        return this.node(child);
+    }
+    top := this.here();
+    try this.node(child);
+    split := try this.add(.{ .split = .{ .first = 0, .second = 0 } });
+    this.fork(split, top, split + 1, greedy);
+    return .ok;
+};
+
+Emitter.star := proc(this: *mut Self, child: u32, greedy: bool) -> Result(Problem) {
+    shape := this.shape(child);
+    if shape == .empty or shape == .{ .star = greedy } {
+        return this.node(child);
+    }
+    if this.nullable(child) {
+        // (x+)?: split(L, end); L: x; split(L, end); end:
+        first := try this.add(.{ .split = .{ .first = 0, .second = 0 } });
+        try this.node(child);
+        second := try this.add(.{ .split = .{ .first = 0, .second = 0 } });
+        this.fork(first, first + 1, second + 1, greedy);
+        this.fork(second, first + 1, second + 1, greedy);
+        return .ok;
+    }
+    // L: split(L+1, end); x; jump L; end:
+    top := try this.add(.{ .split = .{ .first = 0, .second = 0 } });
+    try this.node(child);
+    _ = try this.add(.{ .jump = top });
+    this.fork(top, top + 1, this.here(), greedy);
+    return .ok;
+};
+
+// What node `n` is once groups that capture nothing are seen through.
+Shape := union { other:, empty:, star: bool, plus: bool, quest: bool };   // (true: greedy)
+
+Emitter.shape := proc(this: *Self, n: u32) -> Shape {
+    switch this*.parser*.nodes.elems[n]* {
+        .empty do { return .empty }
+        .group => g: do {
+            if g.capture == null {
+                return this.shape(g.child);
+            }
+        }
+        .repeat => r: do {
+            if r.max == 0 {
+                return .empty;
+            }
+            if r.min == 1 and r.max == 1 {
+                return this.shape(r.child);
+            }
+            inner := this.shape(r.child);
+            if r.min == 0 and r.max == null {
+                return inner if inner == .empty or inner == .{ .star = r.greedy } else .{ .star = r.greedy };
+            }
+            if r.min == 1 and r.max == null {
+                return inner if inner == .empty or inner == .{ .plus = r.greedy } else .{ .plus = r.greedy };
+            }
+            if r.min == 0 and r.max == 1 {
+                return inner if inner == .empty or inner == .{ .quest = r.greedy } else .{ .quest = r.greedy };
+            }
+        }
+        else { }
+    }
+    return .other;
+};
+
+// Whether node `n` can match an empty text.
+Emitter.nullable := proc(this: *Self, n: u32) -> bool {
+    switch this*.parser*.nodes.elems[n]* {
+        .empty do { return true }
+        .assert do { return true }
+        .group => g: do { return this.nullable(g.child) }
+        .concat => kids: do {
+            for k: in this*.parser*.kids.elems[kids.start..kids.start + kids.len] {
+                if !this.nullable(k*) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        .alt => kids: do {
+            for k: in this*.parser*.kids.elems[kids.start..kids.start + kids.len] {
+                if this.nullable(k*) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .repeat => r: do { return r.min == 0 or this.nullable(r.child) }
+        else { return false }
+    }
+};
+
+// The split at `at`: to `body` first if greedy, else to `out` first.
+Emitter.fork := proc(this: *mut Self, at: u32, body: u32, out: u32, greedy: bool) {
+    if greedy {
+        this*.out.elems[at]* = .{ .split = .{ .first = body, .second = out } };
+    } else {
+        this*.out.elems[at]* = .{ .split = .{ .first = out, .second = body } };
+    }
+};
+
+// Compiles `pattern`, in memory from `a` (`drop` gives it back). While
+// building (a top-level constant), the memory is the program's data.
+compile := proc(a: Allocator, pattern: *str) -> Result(SyntaxError, Regex) {
+    p := Parser{ .a = a, .text = pattern };
+    root: u32 = 0;
+    if p mut&.alternation().ok => r: {
+        root = r;
+    }
+    if p.error == null and p.at < p.text.len {
+        _ = p mut&.fail(.unexpected_paren, p.at);   // (only a `)` stops the top level)
+    }
+    if p.error? => e: {
+        free_parser(p mut&);
+        return e;
+    }
+    em := Emitter{ .a = a, .parser = p& };
+    built := built_program(a, em mut&, root, p.groups);
+    p.nodes mut&.drop(a);
+    p.kids mut&.drop(a);
+    p.nodes = .{ };                                 // (free_parser drops them too)
+    p.kids = .{ };
+    if built.err => problem: {
+        free_parser(p mut&);
+        return SyntaxError{ .problem = problem, .at = 0 };
+    }
+    program := built.ok;
+    // (a failing to_owned_slice leaves its list to free_parser)
+    ranges := p.ranges mut&.to_owned_slice(a).ok orelse return out_of_memory(a, program, p mut&);
+    names := p.names mut&.to_owned_slice(a);
+    if names.err => _ {
+        a.free(ranges);
+        return out_of_memory(a, program, p mut&);
+    }
+    prefix := literal_prefix(a, program);
+    if prefix.err => _ {
+        for n: in names.ok {
+            a.free(n*.name);
+        }
+        a.free(names.ok);
+        a.free(ranges);
+        return out_of_memory(a, program, p mut&);
+    }
+    anchored := false;
+    if program.len > 1 and program[1]*.assert => at: {
+        anchored = at == .start_text;
+    }
+    return Regex{
+        .program = program,
+        .ranges = ranges,
+        .groups = usize.from(p.groups),
+        .names = names.ok,
+        .prefix = prefix.ok,
+        .anchored = anchored,
+    };
+};
+
+out_of_memory := proc(a: Allocator, program: *[]Inst, p: *mut Parser) -> SyntaxError {
+    a.free(program);
+    free_parser(p);
+    return SyntaxError{ .problem = .out_of_memory, .at = 0 };
+};
+
+free_parser := proc(p: *mut Parser) {
+    for n: in p*.names.elems {
+        p*.a.free(n*.name);
+    }
+    p*.names mut&.drop(p*.a);
+    p*.nodes mut&.drop(p*.a);
+    p*.kids mut&.drop(p*.a);
+    p*.ranges mut&.drop(p*.a);
+};
+
+// save 0; the pattern; save 1; match: in memory of its own size.
+built_program := proc(a: Allocator, em: *mut Emitter, root: u32, groups: u32) -> Result(Problem, *mut []Inst) {
+    done := emit(em, root, groups);
+    if done.err => problem: {
+        em*.out mut&.drop(a);
+        return problem;
+    }
+    if em*.out mut&.to_owned_slice(a).ok => program: {
+        return program;
+    }
+    em*.out mut&.drop(a);
+    return .out_of_memory;
+};
+
+emit := proc(em: *mut Emitter, root: u32, groups: u32) -> Result(Problem) {
+    if groups > 10_000 {
+        return .too_big;
+    }
+    _ = try em.add(.{ .save = 0 });
+    try em.node(root);
+    _ = try em.add(.{ .save = 1 });
+    _ = try em.add(.match);
+    return .ok;
+};
+
+// The UTF-8 bytes of the code points every match starts with.
+literal_prefix := proc(a: Allocator, program: *[]Inst) -> Result(AllocError, *mut []u8) {
+    bytes: List(u8) = .{ };
+    for inst: in program[1..] {
+        c := inst*.char orelse break;
+        if c.fold {
+            break;
+        }
+        buffer: [4]u8 = [0, 0, 0, 0];
+        n := unicode.utf8_encode(c.cp, buffer mut&).ok orelse break;
+        try bytes mut&.extend(a, buffer&[0..n]);
+    }
+    return bytes mut&.to_owned_slice(a);
+};
+
+// Compiles `pattern`, which must be right: a mistake in it stops the
+// program (while building, a top-level constant: a build error saying
+// what is wrong and where).
+must := proc(a: Allocator, pattern: *str) -> Regex {
+    re := compile(a, pattern);
+    if re.err => e: {
+        std.panic(f"regex: {e.describe()}, at byte {e.at} of `{pattern}`");
+    }
+    return re.ok;
+};
+
+// ------------------------------------------------------------ matching
+
+// Whether the pattern matches somewhere in `text`.
+Regex.is_match := proc(self: Self, a: Allocator, text: *[]u8) -> Result(AllocError, bool) {
+    return (try self.find_at(a, text, 0)) != null;
+};
+
+// The leftmost match in `text`, or null.
+Regex.find := proc(self: Self, a: Allocator, text: *[]u8) -> Result(AllocError, ?Span) {
+    return self.find_at(a, text, 0);
+};
+
+// The leftmost match starting at `start` or later (`^`, `\b` and the like
+// still see the text before `start`).
+Regex.find_at := proc(self: Self, a: Allocator, text: *[]u8, start: usize) -> Result(AllocError, ?Span) {
+    vm := try Vm.new(a, self, text, 2);
+    defer vm mut&.drop(a);
+    if vm mut&.search(start) {
+        return Span{ .start = vm.found[0]*, .end = vm.found[1]* };
+    }
+    return null;
+};
+
+// The leftmost match and its groups: `groups[0]` the whole match,
+// `groups[k]` group k (null where it took no part), for as many as
+// `groups` holds (`re.groups + 1` for all). False if there is no match.
+Regex.captures := proc(self: Self, a: Allocator, text: *[]u8, groups: *mut []?Span) -> Result(AllocError, bool) {
+    asked := groups.len if groups.len <= self.groups + 1 else self.groups + 1;
+    for g: in groups {
+        g* = null;
+    }
+    vm := try Vm.new(a, self, text, asked * 2);
+    defer vm mut&.drop(a);
+    if !vm mut&.search(0) {
+        return false;
+    }
+    vm&.spans(groups[0..asked]);
+    return true;
+};
+
+// Every match, left to right, none overlapping, in new memory (`a.free`
+// it). As in RE2 and Go, after an empty match the next one starts a code
+// point further, and an empty match right where the last one ended is
+// skipped (`a*` in `baac` finds 0..0, 1..3 and 4..4).
+Regex.find_all := proc(self: Self, a: Allocator, text: *[]u8) -> Result(AllocError, *mut []Span) {
+    all := Matches{ .vm = try Vm.new(a, self, text, 2) };
+    defer all mut&.drop(a);
+    found: List(Span) = .{ };
+    while all mut&.next()? => m: {
+        if found mut&.append(a, m).err => e: {
+            found mut&.drop(a);
+            return e;
+        }
+    }
+    if found mut&.to_owned_slice(a).ok => spans: {
+        return spans;
+    }
+    found mut&.drop(a);
+    return .out_of_memory;
+};
+
+// Every match, left to right, as `find_all` finds them, with its groups,
+// one `next` at a time; `drop` gives back its memory.
+//
+//   all := try DATE.matches(a, text);
+//   defer all mut&.drop(a);
+//   while all mut&.next()? => m: {
+//       day := all.group(3);                    // a ?Span
+//   }
+Regex.matches := proc(self: Self, a: Allocator, text: *[]u8) -> Result(AllocError, Matches) {
+    return Matches{ .vm = try Vm.new(a, self, text, (self.groups + 1) * 2) };
+};
+
+Matches := struct {
+    vm: Vm,
+    at: usize = 0,               // where the next search starts
+};
+
+// The next match; null once there are no more.
+Matches.next := proc(this: *mut Self) -> ?Span {
+    vm := this*.vm mut&;
+    while this*.at <= vm*.text.len and vm.search(this*.at) {
+        m := Span{ .start = vm*.found[0]*, .end = vm*.found[1]* };
+        skip := vm.right_after(m);
+        this*.at = vm.after(m);
+        if !skip {
+            return m;
+        }
+    }
+    this*.at = vm*.text.len + 1;
+    return null;
+};
+
+// Group `k` of the match `next` gave last (0 the whole match); null where
+// it took no part, or past the pattern's groups.
+Matches.group := proc(self: Self, k: usize) -> ?Span {
+    if k * 2 >= self.vm.slots {
+        return null;
+    }
+    s := self.vm.found[k * 2]*;
+    e := self.vm.found[k * 2 + 1]*;
+    return Span{ .start = s, .end = e } if s != unset and e != unset else null;
+};
+
+Matches.drop := proc(this: *mut Self, a: Allocator) {
+    this*.vm mut&.drop(a);
+};
+
+// `text` with every match (as `find_all` finds them) replaced by
+// `template`, in which `$1` (or `${1}`) stands for group 1's text,
+// `${name}` for a named group's, `$0` for the whole match and `$$` for a
+// `$`; in new memory (`a.free` it). A name is as long as it can be: `$1x`
+// is the group named `1x` (none: nothing), `${1}x` group 1 then `x`.
+Regex.replace_all := proc(self: Self, a: Allocator, text: *[]u8, template: *[]u8) -> Result(AllocError, *mut []u8) {
+    all := try self.matches(a, text);
+    defer all mut&.drop(a);
+    out: List(u8) = .{ };
+    done: usize = 0;
+    while all mut&.next()? => m: {
+        added := out mut&.extend(a, text[done..m.start]);
+        if added == .ok {
+            added = all.vm&.expand(a, template, out mut&);
+        }
+        if added.err => e: {
+            out mut&.drop(a);
+            return e;
+        }
+        done = m.end;
+    }
+    if out mut&.extend(a, text[done..]).err => e: {
+        out mut&.drop(a);
+        return e;
+    }
+    if out mut&.to_owned_slice(a).ok => replaced: {
+        return replaced;
+    }
+    out mut&.drop(a);
+    return .out_of_memory;
+};
+
+// Threads at one position of the text: a sparse set of program counters
+// (Briggs and Torczon), in priority order, each with its capture slots.
+Threads := struct {
+    pcs: *mut []u32,
+    sparse: *mut []u32,
+    caps: *mut []usize,
+    count: usize = 0,
+};
+
+Threads.has := proc(this: *Self, pc: u32) -> bool {
+    i := usize.from(this*.sparse[pc]*);
+    return i < this*.count and this*.pcs[i]* == pc;
+};
+
+// What is left to do while following splits: a way still to follow, or a
+// capture slot to put back.
+Job := struct { pc: u32, slot: u32 = 0, value: usize = 0, restore: bool = false };
+
+unset: usize = usize.max;
+
+// A Pike VM: every thread steps over one code point at a time, so the
+// time is the text's length times the program's.
+Vm := struct {
+    program: *[]Inst,
+    ranges: *[]Range,
+    prefix: *[]u8,
+    anchored: bool,
+    names: *[]Name,
+    text: *[]u8,
+    slots: usize,
+    lists: [2]Threads,
+    stack: *mut []Job,
+    caps: *mut []usize,          // the slots of a starting thread
+    found: *mut []usize,         // the slots of the best match so far
+    last_end: ?usize = null,     // where the last match ended (`after`)
+};
+
+Vm.new := proc(a: Allocator, re: Regex, text: *[]u8, slots: usize) -> Result(AllocError, Self) {
+    n := re.program.len;
+    memory := try a.alloc(u32, n * 4);
+    for k: in 0..memory.len {
+        memory[k]* = 0;
+    }
+    caps := a.alloc(usize, n * slots * 2 + slots * 2);
+    if caps.err => e: {
+        a.free(memory);
+        return e;
+    }
+    stack := a.alloc(Job, n + 1);
+    if stack.err => e: {
+        a.free(memory);
+        a.free(caps.ok);
+        return e;
+    }
+    c := caps.ok;
+    return Self{
+        .program = re.program,
+        .ranges = re.ranges,
+        .prefix = re.prefix,
+        .anchored = re.anchored,
+        .names = re.names,
+        .text = text,
+        .slots = slots,
+        .lists = [
+            Threads{ .pcs = memory[0..n], .sparse = memory[n..n * 2], .caps = c[0..n * slots] },
+            Threads{ .pcs = memory[n * 2..n * 3], .sparse = memory[n * 3..n * 4], .caps = c[n * slots..n * slots * 2] },
+        ],
+        .stack = stack.ok,
+        .caps = c[n * slots * 2..n * slots * 2 + slots],
+        .found = c[n * slots * 2 + slots..],
+    };
+};
+
+Vm.drop := proc(this: *mut Self, a: Allocator) {
+    a.free(this*.lists[0].pcs.ptr[0..this*.program.len * 4]);
+    n := this*.program.len * this*.slots * 2 + this*.slots * 2;
+    a.free(this*.lists[0].caps.ptr[0..n]);
+    a.free(this*.stack);
+};
+
+// Where the next search starts after match `m` (a code point on, if empty).
+Vm.after := proc(this: *mut Self, m: Span) -> usize {
+    this*.last_end = m.end;
+    if m.end > m.start {
+        return m.end;
+    }
+    if m.end >= this*.text.len {
+        return this*.text.len + 1;
+    }
+    return m.end + width_at(this*.text, m.end);
+};
+
+// Whether `m` is an empty match right where the last one ended (as in
+// `a*` after `aaa`), which `find_all` and `replace_all` skip, as RE2 and
+// Go do.
+Vm.right_after := proc(this: *Self, m: Span) -> bool {
+    return m.start == m.end and this*.last_end == m.start;
+};
+
+// The leftmost-first match starting at `start` or later: true, and its
+// slots in `found`.
+Vm.search := proc(this: *mut Self, start: usize) -> bool {
+    text := this*.text;
+    if start > text.len or this*.anchored and start > 0 {
+        return false;
+    }
+    cur: usize = 0;
+    this*.lists[0].count = 0;
+    matched := false;
+    pos := start;
+    while true {
+        if !matched and (pos == start or !this*.anchored) {
+            if this*.lists[cur].count == 0 and this*.prefix.len > 0 {
+                // nothing running: on to where the literal start is
+                skip := text[pos..].index_of(this*.prefix)? orelse return false;
+                pos += skip;
+            }
+            for k: in 0..this*.slots {
+                this*.caps[k]* = unset;
+            }
+            this.add(cur, 0, this*.caps, pos);
+        }
+        if this*.lists[cur].count == 0 {
+            return matched;
+        }
+        cp: u32 = 0;
+        width: usize = 0;
+        if pos < text.len {
+            d := unicode.utf8_decode(text[pos..]).ok orelse unicode.Decoded{ .code_point = unicode.replacement, .len = 1 };
+            cp = d.code_point;
+            width = d.len;
+        }
+        next := 1 - cur;
+        this*.lists[next].count = 0;
+        for i: in 0..this*.lists[cur].count {
+            pc := this*.lists[cur].pcs[i]*;
+            caps := this*.lists[cur].caps[i * this*.slots..(i + 1) * this*.slots];
+            takes := false;
+            switch this*.program[pc]* {
+                .match do {
+                    matched = true;
+                    std.mem.copy(this*.found, caps);
+                    break;               // the threads after this one lose to it
+                }
+                .char => c: do { takes = width > 0 and (cp == c.cp or c.fold and same_letter(cp, c.cp)) }
+                .class => c: do { takes = width > 0 and this.in_class(c, cp) }
+                .any do { takes = width > 0 and cp != '\n' }
+                .any_nl do { takes = width > 0 }
+                else { }
+            }
+            if takes {
+                this.add(next, pc + 1, caps, pos + width);
+            }
+        }
+        if width == 0 {
+            return matched;              // the end of the text
+        }
+        pos += width;
+        cur = next;
+    }
+};
+
+// Adds the thread at `pc` to list `which`, following jumps, splits, saves
+// and assertions at once (in priority order); `caps` is put back as it
+// was given.
+Vm.add := proc(this: *mut Self, which: usize, pc: u32, caps: *mut []usize, pos: usize) {
+    list := this*.lists[which] mut&;
+    sp: usize = 0;
+    this*.stack[0]* = Job{ .pc = pc };
+    sp = 1;
+    while sp > 0 {
+        sp -= 1;
+        job := this*.stack[sp]*;
+        if job.restore {
+            caps[job.slot]* = job.value;
+            continue;
+        }
+        at := job.pc;
+        while !list.has(at) {
+            k := list*.count;
+            list*.pcs[k]* = at;
+            list*.sparse[at]* = u32.truncate(k);
+            list*.count += 1;
+            switch this*.program[at]* {
+                .jump => to: do {
+                    at = to;
+                }
+                .split => s: do {
+                    this*.stack[sp]* = Job{ .pc = s.second };
+                    sp += 1;
+                    at = s.first;
+                }
+                .save => slot: do {
+                    if usize.from(slot) < this*.slots {
+                        this*.stack[sp]* = Job{ .pc = 0, .slot = slot, .value = caps[slot]*, .restore = true };
+                        sp += 1;
+                        caps[slot]* = pos;
+                    }
+                    at += 1;
+                }
+                .assert => what: do {
+                    if !holds(what, this*.text, pos) {
+                        break;
+                    }
+                    at += 1;
+                }
+                else {
+                    // a thread that waits for the next code point (or matches)
+                    std.mem.copy(list*.caps[k * this*.slots..(k + 1) * this*.slots], caps);
+                    break;
+                }
+            }
+        }
+    }
+};
+
+Vm.in_class := proc(this: *Self, c: Class, cp: u32) -> bool {
+    ranges := this*.ranges[c.start..c.start + c.len];
+    found := in_ranges(ranges, cp);
+    if c.fold and !found {
+        other := unicode.next_case(cp);
+        while other != cp and !found {
+            found = in_ranges(ranges, other);
+            other = unicode.next_case(other);
+        }
+    }
+    return found != c.negated;
+};
+
+in_ranges := proc(ranges: *[]Range, cp: u32) -> bool {
+    for r: in ranges {
+        if cp >= r*.lo and cp <= r*.hi {
+            return true;
+        }
+    }
+    return false;
+};
+
+holds := proc(what: Assert, text: *[]u8, pos: usize) -> bool {
+    switch what {
+        .start_text do { return pos == 0 }
+        .end_text do { return pos == text.len }
+        .start_line do { return pos == 0 or text[pos - 1]* == '\n' }
+        .end_line do { return pos == text.len or text[pos]* == '\n' }
+        .word do { return word_before(text, pos) != word_after(text, pos) }
+        .not_word do { return word_before(text, pos) == word_after(text, pos) }
+    }
+};
+
+word_before := proc(text: *[]u8, pos: usize) -> bool {
+    return pos > 0 and is_word_byte(text[pos - 1]*);
+};
+
+word_after := proc(text: *[]u8, pos: usize) -> bool {
+    return pos < text.len and is_word_byte(text[pos]*);
+};
+
+// How many bytes the code point at `pos` takes (1 for a byte that isn't UTF-8).
+width_at := proc(text: *[]u8, pos: usize) -> usize {
+    d := unicode.utf8_decode(text[pos..]).ok orelse return 1;
+    return d.len;
+};
+
+// The groups of the match found, as spans.
+Vm.spans := proc(this: *Self, groups: *mut []?Span) {
+    for g: in groups, k: usize in 0.. {
+        s := this*.found[k * 2]*;
+        e := this*.found[k * 2 + 1]*;
+        g* = Span{ .start = s, .end = e } if s != unset and e != unset else null;
+    }
+};
+
+// Appends `template` with `$1`, `${name}`, `$$` filled in from the match
+// found.
+Vm.expand := proc(this: *Self, a: Allocator, template: *[]u8, out: *mut List(u8)) -> Result(AllocError) {
+    i: usize = 0;
+    while i < template.len {
+        c := template[i]*;
+        if c != '$' or i + 1 == template.len {
+            try out.append(a, c);
+            i += 1;
+            continue;
+        }
+        next := template[i + 1]*;
+        if next == '$' {
+            try out.append(a, '$');
+            i += 2;
+            continue;
+        }
+        name_start := i + 1;
+        name_end := name_start;
+        end := name_start;
+        if next == '{' {
+            name_start += 1;
+            name_end = name_start;
+            while name_end < template.len and is_word_byte(template[name_end]*) {
+                name_end += 1;
+            }
+            if name_end == name_start or name_end == template.len or template[name_end]* != '}' {
+                try out.append(a, c);    // not a `${name}`: as written
+                i += 1;
+                continue;
+            }
+            end = name_end + 1;
+        } else {
+            while name_end < template.len and is_word_byte(template[name_end]*) {
+                name_end += 1;
+            }
+            end = name_end;
+        }
+        name := template[name_start..name_end];
+        group := this.group_named(name);
+        if group? => k: {
+            s := this*.found[k * 2]*;
+            e := this*.found[k * 2 + 1]*;
+            if s != unset and e != unset {
+                try out.extend(a, this*.text[s..e]);
+            }
+        } else if name.len == 0 {
+            try out.append(a, c);
+            i += 1;
+            continue;
+        }
+        i = end;
+    }
+    return .ok;
+};
+
+// Group `name` (a number, or a group's name) if the pattern has it.
+Vm.group_named := proc(this: *Self, name: *[]u8) -> ?usize {
+    if name.len == 0 {
+        return null;
+    }
+    count := this*.slots / 2;
+    n: usize = 0;
+    number := true;
+    for c: in name {
+        if c* < '0' or c* > '9' or n > count {
+            number = false;
+            break;
+        }
+        n = n * 10 + usize.from(c* - '0');
+    }
+    if number {
+        return n if n < count else null;
+    }
+    for known: in this*.names {
+        if known*.name.eq(name) {
+            return known*.group;
+        }
+    }
+    return null;
+};
