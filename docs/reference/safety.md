@@ -54,7 +54,7 @@ were tried with stage 0 on 2026-12-08 or 09, or with stage 1 on
 |---|---|---|
 | R1 | Indexing or slicing an array, slice or pointer to array out of bounds | `index out of bounds` |
 | R2 | `x?` on `null` | `attempt to unwrap null` |
-| R3 | Reading an inactive variant of a tagged union | `access of inactive union variant` |
+| R3 | Reading an inactive variant of a tagged union | `access of inactive union variant 'b' (it holds .a)`; a Result's `.ok` holding an error names it: `access of '.ok', but the Result holds the error .not_found` |
 | R4 | Integer overflow (`+ - * -x`, and `Vec` items) | `integer overflow`; `wrapping` and `checked` namespaces are the defined alternatives |
 | R5 | Division or remainder by zero | panics |
 | R6 | Shift by the bit width or more | panics |
