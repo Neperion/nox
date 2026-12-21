@@ -506,8 +506,9 @@ its own linker.
   names (`Native.place`).
 - **Reused between builds.** A build with `--backend native` and a
   cache keeps each procedure it lowers (one declared at a module's top
-  level or attached to a type there, or an instance of a generic one:
-  not a closure) in the cache's `lowered/` files, one per module (an
+  level or attached to a type there, an instance of a generic one, or
+  a procedure written inside either, a closure too) in the cache's
+  `lowered/` files, one per module (an
   instance in its generic procedure's, `reuse.nox`), and the next build
   reads the intermediate form back
   instead of lowering the procedure again when nothing it may depend on
@@ -546,7 +547,12 @@ its own linker.
   whose expressions another module may lower (defaults); editing a
   body changes only its own module's key. An instance's entry holds
   also what the modules its arguments name show, so it is found only
-  while they show the same. An instance a request made earlier in the
+  while they show the same (one the program loaded after the cache was
+  opened, `lib/builtin.nox` or a C header first used while lowering,
+  shows its text: `Store.shows_of`). The object of a literal whose
+  address is taken is kept by its bytes, and the constant bytes it
+  points at, when it names no symbol (`Lower.literal_data`): a field's
+  default (`[]&`) is another body's node. An instance a request made earlier in the
   same procedure (a field's default calling `mem.empty(T)`) is looked
   for when that step comes (`Step.later`). Each kept procedure keeps its
   machine code too, once made (`keep_code`: the code, its relocations
