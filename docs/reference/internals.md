@@ -523,7 +523,11 @@ its own linker.
   different one once (`reuse.found_type`, `found_proc`), until a struct
   or union is made (one found by its module and name may not be the
   only one then); the result's type is kept that way too, so a reused
-  procedure's signature isn't worked out. The build's state is counted before and
+  procedure's signature isn't worked out. A request whose answer is
+  already recorded for the procedure and changes nothing when asked
+  again (the same procedure's name, the same string, the panic
+  procedure: each check of a body asks for its file's name and the
+  panic) is recorded once, so a reused procedure asks it once. The build's state is counted before and
   after each request (`reuse.state`, its counts weighed into one
   number): if lowering changed anything between requests (it made an
   instance, a C helper), the procedure isn't kept.
