@@ -589,8 +589,11 @@ matters in one case only:
   `x? orelse d` / `x? orelse return e` supply a default.
 - **Equality**: `==` / `!=` compare numbers, bools, pointers (addresses),
   optionals, and structs, arrays, tuples and unions of one type member by
-  member (`c := [1, 2]` takes the other side's item type). Slices,
-  and values containing them, can't be compared: use `a.eq(b)`.
+  member (`c := [1, 2]` takes the other side's item type). An optional
+  compares with a value on either side (`q == p`, `p == q`): the value
+  converts to the optional's type, and null equals no value. Slices, and
+  values containing them (optionals of them too), can't be compared: use
+  `a.eq(b)`.
 - **Unions**: `u.name` reads the payload (panics if another variant is
   active); `u.name = v` switches the active variant. `u == .name` tests the
   tag. `U.tag_of(u)` is the raw tag (an integer of `U.tag_type`;
