@@ -6,6 +6,13 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Faster first native builds.** A build with nothing in the cache
+  keeps each procedure for later builds with less work on the thread
+  that lowers them: the intermediate form is written on the threads that
+  make the machine code, and the build's state around each request is
+  one weighed sum instead of 66 counts copied and compared. The
+  350,000-line benchmark builds from an empty cache in 1.09 s instead
+  of 1.26 s; the compiler, in 1.70 s instead of 1.83 s.
 - **Faster native rebuilds again, and faster file reads.**
   `std.fs.read_file` reads a file straight into memory of its size in a
   few calls (it read 4 KB a call into memory that grew), and on Linux

@@ -519,8 +519,9 @@ its own linker.
   in the same
   order when the procedure is reused, its answers replacing the old ones
   in the intermediate form. The build's state is counted before and
-  after (`reuse.counts`): if lowering changed anything no request
-  explains (it made an instance, a C helper), the procedure isn't kept.
+  after each request (`reuse.state`, its counts weighed into one
+  number): if lowering changed anything between requests (it made an
+  instance, a C helper), the procedure isn't kept.
   So a build that reuses procedures makes the same object, byte for
   byte, as one that lowers them all (NOX_REUSE=0 turns reuse off,
   NOX_REUSE_REPORT=1 says what was reused and why the rest wasn't).
@@ -545,7 +546,9 @@ its own linker.
   build would make the code (at once, or with its batch: `Native.settle`)
   each relocation is checked against what `near` says then; if one
   differs, the intermediate form is read in full and the code made from
-  it, as a build that reuses nothing would.
+  it, as a build that reuses nothing would. The intermediate form is
+  written with the code too, on the thread that makes it (`keep_form`),
+  not on the one lowering every procedure.
 - **Checked only when changed.** Such a build keeps, in the cache's
   `checked/`, what its check found of each of the program's own
   modules (`unchanged.nox`): a key made as the lowered procedures' are,
