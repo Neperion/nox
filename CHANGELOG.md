@@ -6,6 +6,20 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **`nox check` reads each file once before checking.** The first
+  part of the lint, the search for C and the names each procedure body
+  assigns are found in one walk of a file's syntax tree instead of
+  three, before the checker starts. `nox check` of the 350,000-line
+  benchmark takes 0.41 s instead of 0.43 s and the checker starts
+  sooner in every build.
+- **Reused procedures replayed with less work.** A procedure kept for
+  later builds records each string it asks for, and the procedure
+  checks jump to when they fail, once instead of at every check (most
+  of its requests were the same few asked again), and the names the
+  generated code gives are taken with one lookup when free. On the
+  350,000-line benchmark an edit rebuild replays about 290,000 requests
+  instead of 475,000 and takes about 0.19 s instead of 0.20 s, with 14
+  MB less memory, and the cache's `lowered/` is 44 MB instead of 46.
 - **A faster link for programs all in machine code.** The compiler's
   own linker lays out the whole executable first and then copies and
   relocates each piece of the program straight into its place in the
