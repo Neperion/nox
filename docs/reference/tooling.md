@@ -471,7 +471,7 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   other modes and targets go through C: its code is about as fast as
   gcc's `-O0`, so the optimized modes keep C for now; `--backend native`
   asks for it in any mode on those four. On macOS the C compiler still
-  links the program. The machine code is made on
+  links the program, from one object per module. The machine code is made on
   every core once the procedures are lowered. A debug build of the
   compiler (80,000 lines) takes 2.7 s this way on four cores, and 14 s
   through C.

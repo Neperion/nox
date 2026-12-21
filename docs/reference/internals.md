@@ -121,7 +121,7 @@ open document.
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
-| `units.nox` | an x86-64 program all in machine code (Linux, with or without the C library, or Windows) as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
+| `units.nox` | a program all in machine code as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
 | `link.nox` | the linker of Linux programs on x86-64 and AArch64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
@@ -462,7 +462,8 @@ its own linker.
   and the pairs, `Compiled.unwind`). `macho.nox` writes the object: one
   segment, `__text`, `__TEXT,__const` (read-only data without
   addresses), `__DATA,__const` (with them: the dynamic linker moves
-  them), `__data`, `__bss`, `__LD,__compact_unwind`; symbols get C's
+  them), `__data`, `__bss`, `__LD,__compact_unwind` (`object`, in
+  `link.nox`'s terms, as units are kept, and `file_of`, its file); symbols get C's
   `_`; an instruction's relocation keeps its addend in an `ADDEND`
   entry (24 bits: `a64.Gen.sym_ptr` adds a bigger offset itself). No
   debug information yet, and a procedure or global in a section of its
@@ -800,8 +801,8 @@ its own linker.
   procedure's symbols, places and debug types are mapped in flat tables
   (`reuse.Numbers`). Whether a build is up to date looks at the sizes of
   its files before hashing any (`uptodate.same_sizes`).
-- **One object per module.** A program all in machine code for x86-64
-  (`ir.Module.whole`) is linked from units
+- **One object per module.** A program all in machine code, for each of
+  its targets (`ir.Module.whole`), is linked from units
   (`units.nox`, Native.unit_for): each module's procedures, its
   instances' (of its generic procedures, of its type functions'
   methods), the f-strings' (in 16 units, by a hash of what each writes:
