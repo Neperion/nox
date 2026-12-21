@@ -6,6 +6,23 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **An edit rebuild takes each unchanged module's machine code whole.**
+  A Linux program all in machine code (without the C library) is now
+  linked from one object per module (its procedures, and its generic
+  procedures' instances in another), plus one for the globals' data and
+  the table of procedures. Each is laid out in the order its procedures
+  are declared, so its bytes are the same whatever order the build
+  lowered procedures in. The cache keeps each module's object, and the
+  next build takes it as it is when none of the module's procedures
+  changed and each name it uses names the same thing; for those
+  procedures it asks again only what reaches other modules, not their
+  code, strings or debug information. On the 350,000-line benchmark an
+  edit rebuild takes about 0.16 s instead of 0.21 s, with 197 MB of
+  memory instead of 229. The debug information has one compile unit per
+  module, and procedures given the same name are numbered (`f_parse_2`)
+  in the order of the modules declaring them instead of the order they
+  were lowered in. A store of a constant into a global reached directly
+  no longer writes 4 bytes off (it couldn't happen before).
 - **`nox check` reads each file once before checking.** The first
   part of the lint, the search for C and the names each procedure body
   assigns are found in one walk of a file's syntax tree instead of

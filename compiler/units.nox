@@ -1,0 +1,504 @@
+// One object per module (docs/reference/internals.md, "One object per
+// module"): the machine code of a native build laid out as one object for
+// each unit (a module's procedures, its instances' or the helpers',
+// lower.nox Native.unit_for), each with its own symbols, strings, places
+// of failed checks and debug information, and one more for the globals'
+// data. A unit's procedures are in the order of where they are declared,
+// and everything in it is numbered in that order, so its bytes don't
+// depend on the order the build lowered procedures in. The linker
+// (link.nox) joins the objects by the names of their symbols.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+elf := import("elf.nox");
+link := import("link.nox");
+dwarf := import("dwarf.nox");
+memory := import("memory.nox");
+
+export { Input, objects }
+
+// What the build made: its module (symbols, strings and constants, the
+// globals' data), its code by section (each procedure's elf.Place names
+// its unit), each unit's key (the helpers' first: "") and file, each
+// symbol's name in the output (lower.nox Native.final_names), the places
+// of failed checks, and for a debug build its compile unit and types; the
+// units an earlier build laid out as they are now (reuse.nox, "units"),
+// and what the table of procedures needs (proc_map).
+Input := struct {
+    m: *ir.Module,
+    codes: *[]elf.Code,
+    keys: *[]*str,
+    files: *[]*str,
+    names: *[]*str,
+    locs: *[]u8,
+    locs_sym: ?u32,
+    debug: ?dwarf.Unit,
+    types: *[]dwarf.Ty,
+    threads: usize,          // the threads that lay out units (this one among them)
+    kept: *[]?link.Object,   // by unit: its object as kept, or null to lay it out
+    proc_map: bool,          // the table of procedures asked for (lower.nox write_proc_map)
+    labels: *std.HashMap(*str, *str),   // there: each procedure's name, by its symbol's
+    reached: *[]*str,        // and the symbols of all the program reaches, in order
+};
+
+// Something by its name: a unit by its key, a global by its symbol's.
+Named := struct { k: usize, name: *str };
+
+// A procedure of a unit: where its Place is, and its place in the unit
+// (`rank`: its section's).
+Ref := struct { code: usize, place: usize, rank: usize, line: u32, col: u32, name: *str };
+
+// The objects of every unit, in the order of their keys, then the
+// globals'.
+objects := proc(a: Allocator, src: *Input) -> Result(AllocError, *[]link.Object) {
+    m := src*.m;
+    // the data of each local symbol (strings, constants)
+    data_of: std.HashMap(u32, usize) = .{ };
+    for d: in m*.datas.elems, k: usize in 0.. {
+        try data_of mut&.put(a, d*.sym, k);
+    }
+    // the sections in their order: `.text`, then the others by name
+    rank := try a.alloc(usize, src*.codes.len);
+    for c: in src*.codes, k: usize in 0.. {
+        r: usize = 0;
+        if !c*.name.eq(".text"&) {
+            r = 1;
+            for o: in src*.codes {
+                if !o*.name.eq(".text"&) and o*.name.order(c*.name) == .less {
+                    r += 1;
+                }
+            }
+        }
+        rank[k]* = r;
+    }
+    // each unit's procedures
+    refs := try a.alloc(List(Ref), src*.keys.len);
+    for r: in refs {
+        r* = .{ };
+    }
+    for c: in src*.codes, ck: usize in 0.. {
+        for p: in c*.places.elems, pk: usize in 0.. {
+            try refs[usize.from(p*.unit)]* mut&.append(a, .{ .code = ck, .place = pk, .rank = rank[ck]*, .line = p*.line_at, .col = p*.col_at, .name = src*.names[usize.from(p*.sym)]* });
+        }
+    }
+    order := try a.alloc(Named, src*.keys.len);
+    for o: in order, key: in src*.keys, k: usize in 0.. {
+        o* = .{ .k = k, .name = key* };
+    }
+    std.sort.sort_by(order, proc(x: Named, y: Named) -> bool { return x.name.order(y.name) == .less });
+    // each unit's procedures in order (a unit kept: its object as it is)
+    jobs: List(Job) = .{ };
+    laying: usize = 0;
+    for o: in order {
+        if src*.kept[o*.k]*? => known: {
+            try jobs mut&.append(a, .{ .k = o*.k, .refs = []&, .out = known, .kept = true });
+            continue;
+        }
+        list := refs[o*.k]*.elems;
+        if list.len == 0 {
+            continue;
+        }
+        std.sort.sort_by(list, proc(x: Ref, y: Ref) -> bool {
+            if x.rank != y.rank {
+                return x.rank < y.rank;
+            }
+            if x.line != y.line {
+                return x.line < y.line;
+            }
+            if x.col != y.col {
+                return x.col < y.col;
+            }
+            return x.name.order(y.name) == .less;
+        });
+        try jobs mut&.append(a, .{ .k = o*.k, .refs = list });
+        laying += 1;
+    }
+    // the units laid out on every core, each thread in memory of its own
+    // (kept: the objects are linked after)
+    work := Work{ .src = src, .data_of = data_of&, .jobs = jobs.elems };
+    count := std.math.min(std.math.max(src*.threads, 1), std.math.max(laying / 2, 1));
+    arenas := try a.alloc(std.heap.ArenaAllocator, count);
+    for arena: in arenas {
+        arena* = std.heap.ArenaAllocator.new(memory.allocator);
+    }
+    threads: List(std.thread.Thread) = .{ };
+    if std.thread.has_threads {
+        for arena: in arenas[1..] {
+            switch std.thread.Thread.spawn(std.heap.allocator, lay_out_some, (work mut&, arena)) {
+                .ok => t: do { try threads mut&.append(a, t) }
+                .err do { break }            // (fewer threads: the others do the rest)
+            }
+        }
+    }
+    lay_out_some(work mut&, arenas[0]);
+    for t: in threads.elems {
+        t*.join();
+    }
+    // an object of one place the program changes can't be copied into two
+    single_in: std.HashSet(u32) = .{ };
+    out: List(link.Object) = .{ };
+    for job: in jobs.elems {
+        object := job*.out? orelse return .out_of_memory;
+        try out mut&.append(a, object);
+        for k: in job*.singles {
+            if !try single_in mut&.insert(a, k*) {
+                std.panic("units: an object of one place named in two units");
+            }
+        }
+    }
+    try out mut&.append(a, try globals(a, src, data_of&, out.elems, single_in mut&));
+    return out.elems;
+};
+
+// A unit to lay out (Work): its procedures in order, and once laid out
+// its object (null: out of memory) and the objects of one place it took
+// (DataHow.single) that the program changes. Or a unit kept as it was.
+Job := struct { k: usize, refs: *[]Ref, out: ?link.Object = null, singles: *[]u32 = []&, kept: bool = false };
+
+// What the threads laying out units share: the build, the units, and the
+// next one to take.
+Work := struct {
+    src: *Input,
+    data_of: *std.HashMap(u32, usize),
+    jobs: *mut []Job,
+    next: std.atomic.Value(usize) = .{ .raw = 0 },
+};
+
+// A thread laying out units (objects): until none is left, in memory
+// from `arena`.
+lay_out_some := proc(work: *mut Work, arena: *mut std.heap.ArenaAllocator) {
+    a := arena.allocator();
+    src := work*.src;
+    m := src*.m;
+    while true {
+        k := work*.next mut&.fetch_add(1, .relaxed);
+        if k >= work*.jobs.len {
+            return;
+        }
+        job := work*.jobs[k];
+        if job*.kept {
+            continue;
+        }
+        u := Unit{ .a = a, .src = src, .data_of = work*.data_of, .m = .{ .a = a, .ptr_size = m*.ptr_size, .windows = m*.windows, .aarch64 = m*.aarch64, .macos = m*.macos } };
+        switch u mut&.lay_out(job*.refs, src*.files[job*.k]*, src*.keys[job*.k]*) {
+            .ok => object: do {
+                job*.out = object;
+                job*.singles = u.singles.elems;
+            }
+            .err do { }                      // (`out` null: out of memory)
+        }
+    }
+};
+
+// A unit being laid out: its module, and what each of the build's
+// symbols, places of failed checks and debug types is in it.
+Unit := struct {
+    a: Allocator,
+    src: *Input,
+    data_of: *std.HashMap(u32, usize),
+    m: ir.Module,
+    singles: List(u32) = .{ },                  // the objects of one place it took that the program changes
+    syms: std.HashMap(u32, u32) = .{ },
+    locs: List(u8) = .{ },
+    locs_sym: ?u32 = null,
+    loc_at: std.HashMap(*[]u8, usize) = .{ },     // each place's text: where it is in `locs`
+    types: List(dwarf.Ty) = .{ },
+    type_of: std.HashMap(u32, u32) = .{ },
+};
+
+// The object of the procedures `refs` (in order), named `key`, its
+// compile unit's file `file`.
+Unit.lay_out := proc(this: *mut Self, refs: *[]Ref, file: *str, key: *str) -> Result(AllocError, link.Object) {
+    a := this*.a;
+    src := this*.src;
+    // its procedures first, in order
+    for r: in refs {
+        p := src*.codes[r*.code]*.places.elems[r*.place];
+        s := src*.m*.syms.elems[usize.from(p*.sym)];
+        k := try this*.m mut&.sym(src*.names[usize.from(p*.sym)]*, .func);
+        u := this*.m.syms.elems[usize.from(k)];
+        u*.defined = true;
+        u*.hidden = s*.hidden;
+        try this*.syms mut&.put(a, p*.sym, k);
+    }
+    codes: List(elf.Code) = .{ };
+    for r: in refs {
+        c := src*.codes[r*.code];
+        p := c*.places.elems[r*.place];
+        code: ?*mut elf.Code = null;
+        for o: in codes.elems {
+            if o*.name.eq(c*.name) {
+                code = o;
+            }
+        }
+        if code == null {
+            try codes mut&.append(a, .{ .name = c*.name });
+            code = codes.elems[codes.elems.len - 1];
+        }
+        uc := code?;
+        while uc*.text.elems.len % 16 != 0 {
+            try uc*.text mut&.append(a, 0 if src*.m*.aarch64 else 0xCC);   // (int3; udf on AArch64)
+        }
+        base := u64.from(uc*.text.elems.len);
+        start := usize.from(p*.offset);
+        try uc*.text mut&.extend(a, c*.text.elems[start..start + usize.from(p*.size)]);
+        for rel: in c*.relocs.elems[p*.relocs_from..p*.relocs_to] {
+            (sym:, addend:) = try this.target(rel*.sym, rel*.addend);
+            try uc*.relocs mut&.append(a, .{ .offset = rel*.offset - p*.offset + base, .sym = sym, .kind = rel*.kind, .addend = addend });
+        }
+        vars := try a.alloc(dwarf.Var, p*.vars.len);
+        for v: in p*.vars, o: in vars {
+            o* = v*;
+            o*.ty = try this.debug_type(v*.ty);
+        }
+        try uc*.places mut&.append(a, .{ .sym = this*.syms&.get(p*.sym)?, .offset = base, .size = p*.size, .file = p*.file, .line = p*.line, .lines = p*.lines, .stops = p*.stops, .ret = try this.debug_type(p*.ret), .vars = vars, .unwind = p*.unwind });
+    }
+    if this*.locs_sym? => k: {
+        try this*.m.datas mut&.append(a, .{ .sym = k, .bytes = this*.locs.elems, .size = u64.from(this*.locs.elems.len), .alignment = 1, .writable = false, .relocs = []& });
+    }
+    debug: *[]dwarf.Piece = []&;
+    if src*.debug? => cu: {
+        procs: List(dwarf.Proc) = .{ };
+        ranges: List(dwarf.Range) = .{ };
+        for c: in codes.elems {
+            first := c*.places.elems[0];
+            last := c*.places.elems[c*.places.elems.len - 1];
+            try ranges mut&.append(a, .{ .sym = first*.sym, .size = last*.offset + last*.size - first*.offset });
+            for p: in c*.places.elems {
+                name := this*.m.syms.elems[usize.from(p*.sym)]*.name;
+                try procs mut&.append(a, .{ .sym = p*.sym, .name = name, .size = p*.size, .file = p*.file, .line = p*.line, .lines = p*.lines, .stops = p*.stops, .ret = p*.ret, .vars = p*.vars });
+            }
+        }
+        debug = try dwarf.make(a, .{ .name = file if file.len > 0 else cu.name, .dir = cu.dir, .producer = cu.producer }, procs.elems, ranges.elems, this*.types.elems);
+    }
+    m := try a.create(ir.Module);
+    m* = this*.m;
+    object := try elf.object(a, m, codes.elems, debug);
+    object.name = key;
+    return object;
+};
+
+// What symbol `k` of the build (with `addend`) is in the unit: one of its
+// procedures, a copy of a string or constant, its own places of failed
+// checks, or another object's symbol, by name.
+Unit.target := proc(this: *mut Self, k: u32, addend: i64) -> Result(AllocError, (u32, i64)) {
+    a := this*.a;
+    src := this*.src;
+    if src*.locs_sym? => l: and l == k {
+        // (`lea` of a place: the address 4 bytes before the next instruction)
+        start := usize.from(u64.bitcast(addend + 4));
+        if start >= src*.locs.len or start > 0 and src*.locs[start - 1]* != 0 {
+            std.panic("units: a place of a failed check reached other than by `lea`");
+        }
+        end := start;
+        while src*.locs[end]* != 0 {
+            end += 1;
+        }
+        // (once each: the build may have written the same place twice)
+        known := try this*.loc_at mut&.get_or_put(a, src*.locs[start..end]);
+        if !known.found_existing {
+            known.value* = this*.locs.elems.len;
+            try this*.locs mut&.extend(a, src*.locs[start..end + 1]);
+        }
+        sym := this*.locs_sym? orelse try this*.m mut&.local_sym("locs"&, .data);
+        this*.locs_sym = sym;
+        return (sym, addend - i64.from(start) + i64.from(known.value*));
+    }
+    if this*.syms&.get(k)? => mine: {
+        return (mine, addend);
+    }
+    s := src*.m*.syms.elems[usize.from(k)];
+    mine: u32 = 0;
+    if s*.name.eq(PROC_MAP) {
+        // (the globals' object has it: proc_map)
+        mine = try this*.m mut&.sym(PROC_MAP, .data);
+        try this*.syms mut&.put(a, k, mine);
+    } else if s*.local or s*.single {
+        // (a string or constant, a literal's object: a copy here; one the
+        // program changes must have one)
+        d: *ir.Data = src*.m*.datas.elems[this*.data_of.get(k)? orelse std.panic("units: a local symbol without data")];
+        if s*.single and d*.writable {
+            try this*.singles mut&.append(a, k);
+        }
+        mine = try this*.m mut&.local_sym("c"&, s*.kind);
+        try this*.syms mut&.put(a, k, mine);
+        relocs := try a.alloc(ir.DataReloc, d*.relocs.len);
+        for r: in d*.relocs, o: in relocs {
+            (sym:, more:) = try this.target(r*.sym, r*.addend);
+            o* = .{ .offset = r*.offset, .sym = sym, .addend = more };
+        }
+        try this*.m.datas mut&.append(a, .{ .sym = mine, .bytes = d*.bytes, .size = d*.size, .alignment = d*.alignment, .writable = d*.writable, .relocs = relocs, .section = d*.section });
+    } else {
+        mine = try this*.m mut&.sym(src*.names[usize.from(k)]*, s*.kind);
+        try this*.syms mut&.put(a, k, mine);
+    }
+    return (mine, addend);
+};
+
+// The table of the program's procedures (lower.nox write_proc_map) in the
+// globals' object, made from the units' objects (some kept from an
+// earlier build): the procedures of `.text` in the order of the units and
+// of their addresses in each, then the others, then those in no object
+// (none: units are only for programs all in machine code), each with its
+// size and name ("": an f-string's procedure).
+PROC_MAP := "nox_proc_map"&;
+
+Row := struct { name: *str, size: u64, at: u64, section: *str };
+
+Unit.proc_map := proc(this: *mut Self, objects: *[]link.Object) -> Result(AllocError) {
+    a := this*.a;
+    src := this*.src;
+    text: List(Row) = .{ };
+    others: List(Row) = .{ };
+    listed: std.HashSet(*str) = .{ };
+    for o: in objects {
+        first := text.elems.len;
+        first_other := others.elems.len;
+        for s: in o*.syms.elems {
+            if s*.kind != link.STT_FUNC or s*.section == link.SHN_UNDEF or usize.from(s*.section) >= o*.sections.elems.len {
+                continue;
+            }
+            section := o*.sections.elems[usize.from(s*.section)]*.name;
+            row := Row{ .name = s*.name, .size = s*.size, .at = s*.value, .section = section };
+            try (text mut& if section.eq(".text"&) else others mut&).append(a, row);
+            _ = try listed mut&.insert(a, s*.name);
+        }
+        std.sort.sort_by(text.elems[first..], proc(x: Row, y: Row) -> bool { return x.at < y.at });
+        std.sort.sort_by(others.elems[first_other..], proc(x: Row, y: Row) -> bool {
+            if !x.section.eq(y.section) {
+                return x.section.order(y.section) == .less;
+            }
+            return x.at < y.at;
+        });
+    }
+    for name: in src*.reached {
+        if !listed&.contains(name*) {
+            try others mut&.append(a, .{ .name = name*, .size = 0, .at = 0, .section = ""& });
+            _ = try listed mut&.insert(a, name*);
+        }
+    }
+    map := try this*.m mut&.sym(PROC_MAP, .data);
+    s := this*.m.syms.elems[usize.from(map)];
+    s*.defined = true;
+    s*.hidden = true;
+    bytes: List(u8) = .{ };
+    relocs: List(ir.DataReloc) = .{ };
+    try put_u64(a, bytes mut&, u64.from(text.elems.len));
+    try put_u64(a, bytes mut&, u64.from(text.elems.len + others.elems.len));
+    try relocs mut&.append(a, .{ .offset = 16, .sym = map, .addend = 24 });
+    try put_u64(a, bytes mut&, 0);
+    labels: std.HashMap(*str, u32) = .{ };
+    for list: in [text.elems, others.elems] {
+        for r: in list {
+            try relocs mut&.append(a, .{ .offset = u64.from(bytes.elems.len), .sym = try this*.m mut&.sym(r*.name, .func), .addend = 0 });
+            try put_u64(a, bytes mut&, 0);
+            try put_u64(a, bytes mut&, r*.size);
+            label := src*.labels.get(r*.name)? orelse ""&;
+            if label.len > 0 {
+                known := try labels mut&.get_or_put(a, label);
+                if !known.found_existing {
+                    known.value* = try this*.m mut&.local_sym("c"&, .data);
+                    try this*.m.datas mut&.append(a, .{ .sym = known.value*, .bytes = label, .size = u64.from(label.len), .alignment = 1, .writable = false, .relocs = []& });
+                }
+                try relocs mut&.append(a, .{ .offset = u64.from(bytes.elems.len), .sym = known.value*, .addend = 0 });
+            }
+            try put_u64(a, bytes mut&, 0);
+            try put_u64(a, bytes mut&, u64.from(label.len));
+        }
+    }
+    try this*.m.datas mut&.append(a, .{ .sym = map, .bytes = bytes.elems, .size = u64.from(bytes.elems.len), .alignment = 8, .writable = false, .relocs = relocs.elems });
+    return .ok;
+};
+
+put_u64 := proc(a: Allocator, bytes: *mut List(u8), v: u64) -> Result(AllocError) {
+    for k: u64 in 0..8 {
+        try bytes.append(a, u8.truncate(v >> (8 * k)));
+    }
+    return .ok;
+};
+
+// Debug type `t` of the build as the unit's (its types numbered in the
+// order its procedures name them).
+Unit.debug_type := proc(this: *mut Self, t: u32) -> Result(AllocError, u32) {
+    if t == dwarf.NO_TYPE or this*.src*.debug == null {
+        return t;
+    }
+    if this*.type_of&.get(t)? => known: {
+        return known;
+    }
+    a := this*.a;
+    k := u32.truncate(this*.types.elems.len);
+    try this*.type_of mut&.put(a, t, k);
+    given := this*.src*.types[usize.from(t)]*;
+    try this*.types mut&.append(a, given);
+    ty := given;
+    switch given {
+        .pointer => to: do { ty = .{ .pointer = try this.debug_type(to) } }
+        .defined => d: do {
+            fields := try a.alloc(dwarf.Field, d.fields.len);
+            for f: in d.fields, o: in fields {
+                o* = f*;
+                o*.ty = try this.debug_type(f*.ty);
+            }
+            mine := d;
+            mine.fields = fields;
+            ty = .{ .defined = mine };
+        }
+        .array => arr: do {
+            mine := arr;
+            mine.elem = try this.debug_type(arr.elem);
+            ty = .{ .array = mine };
+        }
+        else { }
+    }
+    this*.types.elems[usize.from(k)]* = ty;
+    return k;
+};
+
+// The object of the globals' data (the build's data whose symbols aren't
+// local), in the order of their names, with copies of the strings and
+// constants they point to, and the table of procedures of `objects`.
+globals := proc(a: Allocator, src: *Input, data_of: *std.HashMap(u32, usize), objects: *[]link.Object, single_in: *mut std.HashSet(u32)) -> Result(AllocError, link.Object) {
+    m := src*.m;
+    u := Unit{ .a = a, .src = src, .data_of = data_of, .m = .{ .a = a, .ptr_size = m*.ptr_size, .windows = m*.windows, .aarch64 = m*.aarch64, .macos = m*.macos } };
+    list: List(Named) = .{ };
+    for d: in m*.datas.elems, k: usize in 0.. {
+        s := m*.syms.elems[usize.from(d*.sym)];
+        if !s*.local and !s*.single {
+            try list mut&.append(a, .{ .k = k, .name = src*.names[usize.from(d*.sym)]* });
+        }
+    }
+    std.sort.sort_by(list.elems, proc(x: Named, y: Named) -> bool { return x.name.order(y.name) == .less });
+    // their symbols first, in order
+    for g: in list.elems {
+        d := m*.datas.elems[g*.k];
+        s := m*.syms.elems[usize.from(d*.sym)];
+        k := try u.m mut&.sym(g*.name, s*.kind);
+        mine := u.m.syms.elems[usize.from(k)];
+        mine*.defined = true;
+        mine*.hidden = s*.hidden;
+        try u.syms mut&.put(a, d*.sym, k);
+    }
+    for g: in list.elems {
+        d := m*.datas.elems[g*.k];
+        relocs := try a.alloc(ir.DataReloc, d*.relocs.len);
+        for r: in d*.relocs, o: in relocs {
+            (sym:, more:) = try u mut&.target(r*.sym, r*.addend);
+            o* = .{ .offset = r*.offset, .sym = sym, .addend = more };
+        }
+        try u.m.datas mut&.append(a, .{ .sym = u.syms&.get(d*.sym)?, .bytes = d*.bytes, .size = d*.size, .alignment = d*.alignment, .writable = d*.writable, .relocs = relocs, .section = d*.section });
+    }
+    if src*.proc_map {
+        try u mut&.proc_map(objects);
+    }
+    for k: in u.singles.elems {
+        if !try single_in.insert(a, k*) {
+            std.panic("units: an object of one place named in two units");
+        }
+    }
+    um := try a.create(ir.Module);
+    um* = u.m;
+    object := try elf.object(a, um, []&, []&);
+    object.name = "globals"&;
+    return object;
+};
