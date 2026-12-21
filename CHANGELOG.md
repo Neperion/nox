@@ -17,7 +17,26 @@ Every breaking change is listed with how to update.
   and `b` declared without a value (`a: i32;`), where it reported "'a' is
   used before it is initialized", and `(e:, f:) = [5, 6];` takes an
   array literal apart.
-
+- **Native builds check only the modules an edit changed.** A build that
+  keeps what it lowers (`--backend native` with a cache) now also keeps,
+  in the cache's `checked/`, what its check found of each of the
+  program's own modules, and the next build doesn't check the bodies of
+  a module whose text, and what the modules it sees show, are the same,
+  if checking them said nothing then; nor lint a file whose text is the
+  same. A body is checked when the build needs it after all (a
+  procedure lowered again), and a check that finds an error or a warning
+  checks the bodies it skipped too, so every message is the one a whole
+  check gives. The program built is the same, byte for byte, as one
+  built from nothing (the compiler after an edit for x86-64 Linux,
+  Windows and AArch64, every test program built twice, and a series of
+  edits with errors, warnings and new imports, compared). Comment-only
+  lines no longer change what a module shows the others. The
+  350,000-line benchmark's edit rebuild takes 0.42 s instead of 0.72 s
+  and 490 MB instead of 755 MB; the compiler's, 0.88 s instead of
+  1.13 s. Also, a type made by a type function is named without the
+  last arguments that are their defaults (`Result(E)`, however it was
+  written), and a `with` block's method's `Self` is always the type it
+  is declared for.
 - **Native builds reuse the instances of generic procedures too.** A
   procedure kept in the cache's `lowered/` files can now be an instance
   of a generic procedure or a `with` block's, found in a later build by
