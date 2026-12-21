@@ -6,6 +6,23 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Errors for plain mistakes say what the mistake is** (#86, #87, #88,
+  found while building a Wayland compositor). A parameter name declared
+  twice is an error (`duplicate parameter 'id'`; the second one used to
+  win silently). `{p#s}` of a pointer to a byte array prints its text,
+  as of the array or a slice of it, instead of its address. And six
+  mistakes that said "not supported yet" now say what is wrong: an
+  argument too many to a `with` block's method (`a.dupe(i32, items)`), a
+  method the type doesn't have though other `with` blocks declare one of
+  that name, a method of your own named `cat` or `repeat` (now just
+  called), `u16.from(k)` of a union (a note points at `K.tag_of(k)`),
+  `u32.from(p)` of a `*u8` (a note: `u32.from(p*)`), and `x mut&[a..b]`
+  of a field that is already a slice. `Attr.size` where `Attr` has a
+  variant `size` says the type's builtin `size` won, a `*` after an
+  item of an array value notes that it is the item itself, and
+  `with r := R{ .a = 1 } { ... }` says to put the literal in
+  parentheses.
+
 - **A first native build lowers on every core.** When a program's own
   modules have nothing in the cache yet (a first build, a cleared
   cache) and there are at least 256 KiB of them, the compiler lowers
