@@ -6,6 +6,17 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Rebuilding after an edit is faster.** The register allocator finds
+  where a value lives by walking back from its uses instead of solving
+  every block for every value; field offsets, settled types and the
+  answers of generic guards are worked out once; the lint's walk stops
+  at the node's kind; the machine code of one batch of procedures is
+  made on the other cores while the next is lowered; object files write
+  numbers in one step; and `List.append` skips its growth check when
+  there is room. Rebuilding the compiler after a one-line edit takes
+  1.75 s instead of 2.05 s (35% fewer instructions), the 350,000-line
+  program 1.95 s instead of 2.2 s, and the machine code is the same
+  byte for byte.
 - **Debug builds for macOS on Apple silicon make their own machine
   code.** The native code generator follows Apple's variant of the
   AArch64 calling convention (checked against clang: arguments past the
