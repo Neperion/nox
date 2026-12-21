@@ -382,8 +382,28 @@ frees what it holds. There is no `init` or `deinit`.
   (an iterator of `*[]u8`), `grapheme_end(text, start)`. Terminal
   columns: `width(cp)` (0, 1 or 2; East Asian ambiguous counts 1),
   `grapheme_width(cluster)` (an emoji with U+FE0F and a flag take 2) and
-  `text_width(text)` (by cluster; controls and tab take 0). `VERSION`:
-  the Unicode version of the tables (18.0.0, from tools/gen_unicode.nox).
+  `text_width(text)` (by cluster; controls and tab take 0).
+  `next_case(cp)`: the next code point that is the same letter in another
+  case, by simple case folding (`k`, `K`, the Kelvin sign `K`, then `k`
+  again; `cp` itself when it has none). `VERSION`: the Unicode version of
+  the tables (18.0.0, from tools/gen_unicode.nox).
+- `regex`: regular expressions in RE2's syntax, matched in time linear
+  in the text (no back references or look-around), over UTF-8 one code
+  point at a time; groups as RE2 and Go's regexp give them.
+  `compile(a, pattern)` gives a `Regex` or a `SyntaxError` (`problem`, a
+  `Problem` such as `.missing_paren`, and `at`, the byte; `describe()`);
+  `must(a, pattern)` panics instead, so a pattern in a top-level
+  constant is compiled while building, a mistake in it is a build error
+  and the program starts with the compiled pattern as data. Matching
+  takes an allocator for its work memory: `is_match(a, text)`,
+  `find(a, text)` (a `?Span`, bytes `start..end`), `find_at(a, text,
+  start)`, `captures(a, text, groups)` (fills a `*mut []?Span`: the whole
+  match, then each group), `find_all(a, text)` (new memory),
+  `matches(a, text)` (an iterator with each match's groups: `next()`,
+  `group(k)`, `drop(a)`) and `replace_all(a, text, template)` (`$1`,
+  `${name}`, `$0`, `$$`). `group(name)` gives a named group's number;
+  `drop(a)` frees a pattern compiled at run time. `(?i)` uses Unicode's
+  simple case folding; `\d \w \s \b` are ASCII.
 - `sort`: `sort` (by `<`, or `a.order(b)` for types without `<`, so
   text and bytes too), `sort_by(items, less_than)` (introsort, not
   stable, no allocation), `stable_sort(a, items)` and
