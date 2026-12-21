@@ -109,7 +109,8 @@ open document.
 | `ir.nox` | the native code generator's intermediate form: a procedure is blocks of instructions on numbered values of a machine type (`i8` to `i128`, `f16` to `f128`, `ptr`), stack slots for locals and anything bigger, calls with the scalar parts of each aggregate (for the calling convention) |
 | `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
 | `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), or by the procedure whose body declares it (`Checker.local_type_home`), an instance by its generic procedure and arguments; each description is read back once to check it finds what it describes |
-| `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`); the units such a program is made of, kept whole and taken back when none of their procedures changed (`Store.keep_unit`, `replay_light`) |
+| `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`); the units such a program is made of, kept whole (`Store.keep_unit`), and the parts of `whole.nox`'s graph: what a procedure is (`who_of`, `who_is`) and what it asked of the build (`scan_step`, `ask`) |
+| `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a native build's check found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next build parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
@@ -118,8 +119,8 @@ open document.
 | `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
-| `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay |
-| `units.nox` | an x86-64 Linux program all in machine code (with or without the C library) as one object per unit (a module's procedures, its instances', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
+| `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
+| `units.nox` | an x86-64 Linux program all in machine code (with or without the C library) as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
 | `link.nox` | the linker of Linux programs on x86-64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
@@ -351,8 +352,10 @@ its own linker.
   that this C names (`Gen.declare_native`). A program that needs no C
   at all is linked without it (see "Linking it itself" below).
   An f-string's procedure is machine code too (`Lower.format_runner`,
-  from the pieces `Gen.format_run` lists), written after the procedure
-  that uses it. With `--backend native` the C file's procedures are
+  from the pieces `Gen.format_run_of` lists), written after the first
+  procedure that uses it, and shared by all that write the same: it is
+  found and named by what it writes (`reuse.format_who`: texts, types by
+  what they are, specifiers). With `--backend native` the C file's procedures are
   `NOX_HIDDEN` (hidden visibility) instead of `static`, so that the
   object reaches them.
 - **Data.** The object holds the globals too, and every object a
@@ -693,10 +696,9 @@ its own linker.
   struct's fields that don't fill whole bytes as bit fields, a tagged
   union as its tag (an enumeration of the variants' names) and a union
   of the payloads, an optional as its value and `has`, an array as a
-  struct of one C array, `str` the `nox_str` typedef. An f-string's procedure
-  has its f-string's line, not a statement (`ir.Func.stops`): a
-  breakpoint on that line stops only where it is written. The
-  `.eh_frame` rules were there from stage 1.
+  struct of one C array, `str` the `nox_str` typedef. An f-string's
+  procedure has no line (`ir.Func.stops`): every f-string that writes
+  the same shares it. The `.eh_frame` rules were there from stage 1.
 - **Without the C library (Linux on x86-64).** The check decides, once
   the files are loaded (`diagnose.uses_c`): a program whose own files
   import no C header and declare no C function or variable (`extern
@@ -777,9 +779,8 @@ its own linker.
   parse is checked against the whole one: if a body the record noted is
   read another way after all (the region of another procedure, or read
   as a block), the file is parsed again without the record's regions.
-  The f-string procedures a lowered procedure asks for are kept by what
-  they write (`cgen.FormatItem`: texts, and values' types by what they
-  are), so replaying the procedure doesn't need its body.
+  A lowered procedure's f-strings are kept by what they write
+  (`reuse.format_who`), so replaying it doesn't need its body.
 
 - **Little else per file.** The record also keeps what each module
   showed (`reuse.interfaces`) with the hash of its text and of which of
@@ -795,21 +796,24 @@ its own linker.
   Linux without the C library (`ir.Module.whole`) is linked from units
   (`units.nox`, Native.unit_for): each module's procedures, its
   instances' (of its generic procedures, of its type functions'
-  methods), and the helpers', each an object of its own with its own
-  symbols, copies of the strings and constants it uses, places of
-  failed checks and compile unit, plus one object of the globals' data
-  and the table of procedures (`units.globals`, made from the units'
-  objects). A unit's bytes don't depend on the order the build lowered
+  methods), the f-strings' (in 16 units, by a hash of what each writes:
+  `Native.format_unit`), and the helpers', each an object of its own
+  with its own symbols, copies of the strings and constants it uses,
+  places of failed checks and compile unit, plus one object of the
+  globals' data and the table of procedures (`units.globals`, made from
+  the units' objects). A unit's bytes don't depend on the order the build lowered
   procedures in: its procedures are laid out by where they are
   declared; every symbol but a thread-local one is reached directly
   (`ir.Module.near`), not according to whether it was defined yet;
-  f-string procedures and helpers are named by what they are (the
-  procedure asking and the place, a type's description); an object one
+  f-strings' procedures and helpers are named by what they are (what
+  they write, a type's description); an object one
   place names (a literal's, a constant's: `DataHow.single`) is copied
   into the unit that names it; and the names `Gen.unique` numbered in
-  the order they were asked for are given again in the order of the
-  modules declaring them (`Native.final_names`; a constant by its
-  symbol's name, not by the C of its value). `NOX_LOWER_LAST_FIRST=1`
+  the order they were asked for are given again in the order of where
+  they are declared (`Native.final_names`: module, line, column; a
+  number is skipped when that name is another's own, as `open_2` beside
+  two procedures named `open`; a constant by its symbol's name, not by
+  the C of its value). `NOX_LOWER_LAST_FIRST=1`
   lowers in another order, to check that; `NOX_UNITS=0` makes one
   object. The units are laid out on every core. A program with the C
   library (x86-64 Linux, `ir.Module.libc`) is made of units too: a C
@@ -826,21 +830,38 @@ its own linker.
   (`Native.c_whole`).
 - **Units kept whole.** A build with a cache keeps each unit it laid
   out whose procedures are all kept (`reuse.Store.keep_unit`): its
-  object, each procedure by where its bytes are kept (`reuse.proc_id`:
-  its module's file and its place there), and for each name it uses
-  that several procedures or globals were given, which modules took
-  those names (a digest, `Native.final_names`). The next build replays
-  a procedure of a unit kept with it light (`Native.try_light`,
-  `reuse.replay_light`): it asks again only what reaches beyond the unit
-  (the procedures it names, the globals, helpers and C functions it
-  uses, its f-strings' procedures), not its code, strings, places or
-  debug types. Once every procedure is written (`Native.late_units`), a
-  unit is taken whole when it holds the same procedures, kept in the
-  same bytes, none of them made in this build, and each of its names
-  is given the same way; the procedures of the others are written after
+  object, a graph of its procedures (`whole.written`), and for each name
+  in it that several procedures or globals were given, which modules
+  took those names (a digest, `Native.share_names`). In the graph a
+  procedure is a number, with what it is (`reuse.who_of`: its place in
+  its module, an instance's arguments, by `identity.nox`), the
+  procedures it names (one of the unit by its number, another by its
+  unit and what it is) and what else it asked of the build
+  (`reuse.scan_step`: globals, C functions, types' `==`), written so
+  that another build can ask the same (`reuse.ask`). The units of
+  f-strings' procedures have one too (`whole.written_formats`, from the
+  symbols their code names), which holds while the modules of the types
+  they write show the same (`reuse.format_homes`).
+  The next build takes a unit's graph if its modules, and what they see,
+  show the same (`whole.open`), and follows it from the procedures it
+  meets there (`Native.try_light`, `Native.visit`), from unit to unit,
+  marking what is reached and asking each request once. No procedure is
+  looked up, named or replayed for that; one gets a `ProcDef` and a name
+  only when a procedure lowered in this build names it. A few are still
+  replayed by themselves (`whole.Node.alone`, `reuse.replay_light`):
+  those that asked something only their body can name, and exported ones.
+  Once every procedure is written (`Native.late_units`), a unit is taken
+  whole when all of its procedures were reached, none of them made in
+  this build, and each of its names is given the same way
+  (`Native.unit_fits`); the procedures of the others are written after
   all (`Gen.write_again`: replayed in full, or lowered), which may reach
-  more, and the units are looked at again. After an edit, the
-  350,000-line benchmark takes 114 of its 116 units whole.
+  more, and the units are looked at again. After an edit, the compiler
+  takes 183 of its 184 units whole, 16,298 procedures of which 14 are
+  looked at one by one. What asks whether the program reaches a
+  procedure must ask of these too (`Native.reaches`: std.testing's hooks,
+  `Gen.testing_hook`), not only of those with a name in the build. A
+  build that has much to keep (a first one) does it in a copy of the
+  compiler (`apart.keep`), while it compiles the C and links.
 - **Lowering apart.** A native build with a cache whose program's own
   modules have nothing kept yet (at least 256 KiB of their source: a
   first build, a cleared cache) lowers them in copies of the compiler
