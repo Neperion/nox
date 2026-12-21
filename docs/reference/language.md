@@ -268,7 +268,18 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
 - Destructuring: `(a:, b:) = tuple;` declares, `(a, b) = pair;` assigns.
   It works on tuples, arrays and structs (their fields in order, leaving
   out `()` fields), and the same targets go after `=>` and in a `for`
-  (`for (a:, b:) in pairs`).
+  (`for (a:, b:) in pairs`). Assigning writes the targets without reading
+  them, so `a: i32; b: i32; (a, b) = pair;` initializes both, and writing
+  a field (`(p.x, b) = pair`) initializes it from there on, as `p.x = v`
+  does. The value is read first: `(a, b) = (b, a)` needs both set.
+- **A type after every `name:`.** Wherever `name:` declares a name, a type
+  may follow it, and it means the same everywhere: a local
+  (`x: u8 = 1;`), a part taken apart (`(a: i32, b:) = pair;`, `for (a:
+  i32, b:) in pairs`), a capture (`x? => v: i32`, `.x => v: i32 do`,
+  `for i: u8 in 0..10`), a parameter. Where the value already has a type,
+  the declared one must be it (`'b' is declared 'i32', but its value is
+  'f64'`); a literal takes the declared type instead
+  (`(e: u8, f: u8) = (1, 2);`, `for n: usize in [0, 2]`).
 - **Alignment.** `align(N)` before the type of a local, a `static` or a
   struct field raises its alignment to `N` bytes (a power of two, at least
   the type's own): `buf: align(64) [256]u8;`. A field's alignment counts in
