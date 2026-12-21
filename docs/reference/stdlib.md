@@ -297,8 +297,10 @@ frees what it holds. There is no `init` or `deinit`.
   their bytes, for wire formats and file headers (alignment 1, not
   numbers): `BigEndian(u32).of(n)`, `x.get()`, `x mut&.set(n)`;
   `copy(dst, src)`, `set(dst, value)`, `swap(a, b)`
-  (they act on two places at once), `zeroes(T)`, `empty(T)`, `as_bytes`,
-  `align_forward`. `from_bytes(T, bytes) -> ?T` reads a value out of bytes
+  (they act on two places at once), `zeroes(T)`, `empty(T)`, `as_bytes`
+  (a value's bytes), `bytes_of(items)` (a slice's bytes, to read) and
+  `mut_bytes_of(items)` (a writable slice's, to write), `align_forward`.
+  `from_bytes(T, bytes) -> ?T` reads a value out of bytes
   from outside (a file, a packet), and `view_bytes(T, bytes) -> ?*T` sees
   them as one in place (when aligned); both give `null` unless the length
   is `T.size` and every `bool`, union tag (any value in a `union.open`),
