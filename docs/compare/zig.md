@@ -304,7 +304,8 @@ become type properties or library procedures.
 | `@cVa*` (defining variadic functions) | none: only calling C's | − |
 | `@atomic*`, `@cmpxchg*` | `builtin.atomic_*` | = |
 | `@reduce`, `@shuffle`, `@select` | `.sum()`, `.min()`, `.max()`, `.all()`, `.any()`; no shuffle or select | − |
-| GPU and wasm builtins | none | … |
+| GPU builtins (`@workGroupId`, `callconv(.spirv_kernel)`) | `proc.kernel(64)`, `builtin.gpu`, as WGSL | ≈ |
+| wasm builtins | none | … |
 
 ## Build modes and illegal behavior
 
