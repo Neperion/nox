@@ -6,6 +6,17 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Typed operands keep their type when their value is known.** A local
+  with a type whose value is known at compile time (nothing changes it)
+  no longer adapts to the other operand of an operator: with
+  `a: i8 = 64; b: u8 = 64;`, `a + b` was a `u8` (128) and `b + a` an
+  `i8` (an overflow error), so the order and the values decided the
+  type. Both are now "mismatched operand types 'i8' and 'u8'", as they
+  are when the values aren't known. Untyped literals and constants still
+  adapt, and an assignment still accepts a known value that fits
+  (`c: u8 = a;`). **Breaking**: to update, convert one side,
+  `u8.from(a) + b`, or use an untyped constant (`A := 64;` at the
+  top level), which still adapts.
 - **Native rebuilds parse only what they read of unchanged files.** A
   file whose text is the same as when the earlier build's check and lint
   found nothing in it, and every file of the library, are parsed
