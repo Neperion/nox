@@ -463,16 +463,15 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   linked by nox too, into one static executable, so no C compiler is
   needed at all (hello world: 56 KB; `NOX_LINK=cc` links it with the C
   compiler instead: 93 KB); in one that uses C, the C compiler compiles
-  what stays C (the runtime, `prelude.c`) and, on x86-64 Linux and
-  Windows, nox links it with the C library itself. It builds `-O debug` programs for x86-64 Linux, x86-64 Windows,
-  AArch64 Linux and macOS on Apple silicon by default (`build`, `run`,
+  what stays C (the runtime, `prelude.c`) and, but for macOS, nox links
+  it with the C library itself. It builds `-O debug` programs for x86-64
+  Linux, x86-64 Windows, AArch64 Linux and macOS on Apple silicon by default (`build`, `run`,
   `test` and `stack`; not with `--sanitize`, whose checks are compiled
   into the C), and `--backend c` builds them through C instead. The
   other modes and targets go through C: its code is about as fast as
   gcc's `-O0`, so the optimized modes keep C for now; `--backend native`
-  asks for it in any mode on those four. On AArch64 and macOS the C
-  compiler still links the program (a debug build of the compiler for
-  AArch64 takes 2.7 s this way, 12.6 s through C). The machine code is made on
+  asks for it in any mode on those four. On macOS the C compiler still
+  links the program. The machine code is made on
   every core once the procedures are lowered. A debug build of the
   compiler (80,000 lines) takes 2.7 s this way on four cores, and 14 s
   through C.
