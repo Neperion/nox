@@ -120,7 +120,7 @@ open document.
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay |
-| `units.nox` | an x86-64 Linux program all in machine code (with or without the C library) as one object per unit (a module's procedures, its instances', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
+| `units.nox` | an x86-64 Linux program all in machine code (with or without the C library) as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
 | `link.nox` | the linker of Linux programs on x86-64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
@@ -352,8 +352,10 @@ its own linker.
   that this C names (`Gen.declare_native`). A program that needs no C
   at all is linked without it (see "Linking it itself" below).
   An f-string's procedure is machine code too (`Lower.format_runner`,
-  from the pieces `Gen.format_run` lists), written after the procedure
-  that uses it. With `--backend native` the C file's procedures are
+  from the pieces `Gen.format_run_of` lists), written after the first
+  procedure that uses it, and shared by all that write the same: it is
+  found and named by what it writes (`reuse.format_who`: texts, types by
+  what they are, specifiers). With `--backend native` the C file's procedures are
   `NOX_HIDDEN` (hidden visibility) instead of `static`, so that the
   object reaches them.
 - **Data.** The object holds the globals too, and every object a
@@ -694,10 +696,9 @@ its own linker.
   struct's fields that don't fill whole bytes as bit fields, a tagged
   union as its tag (an enumeration of the variants' names) and a union
   of the payloads, an optional as its value and `has`, an array as a
-  struct of one C array, `str` the `nox_str` typedef. An f-string's procedure
-  has its f-string's line, not a statement (`ir.Func.stops`): a
-  breakpoint on that line stops only where it is written. The
-  `.eh_frame` rules were there from stage 1.
+  struct of one C array, `str` the `nox_str` typedef. An f-string's
+  procedure has no line (`ir.Func.stops`): every f-string that writes
+  the same shares it. The `.eh_frame` rules were there from stage 1.
 - **Without the C library (Linux on x86-64).** The check decides, once
   the files are loaded (`diagnose.uses_c`): a program whose own files
   import no C header and declare no C function or variable (`extern
@@ -778,9 +779,8 @@ its own linker.
   parse is checked against the whole one: if a body the record noted is
   read another way after all (the region of another procedure, or read
   as a block), the file is parsed again without the record's regions.
-  The f-string procedures a lowered procedure asks for are kept by what
-  they write (`cgen.FormatItem`: texts, and values' types by what they
-  are), so replaying the procedure doesn't need its body.
+  A lowered procedure's f-strings are kept by what they write
+  (`reuse.format_who`), so replaying it doesn't need its body.
 
 - **Little else per file.** The record also keeps what each module
   showed (`reuse.interfaces`) with the hash of its text and of which of
@@ -796,7 +796,8 @@ its own linker.
   Linux without the C library (`ir.Module.whole`) is linked from units
   (`units.nox`, Native.unit_for): each module's procedures, its
   instances' (of its generic procedures, of its type functions'
-  methods), and the helpers', each an object of its own with its own
+  methods), the f-strings' (in 16 units, by a hash of what each writes:
+  `Native.format_unit`), and the helpers', each an object of its own with its own
   symbols, copies of the strings and constants it uses, places of
   failed checks and compile unit, plus one object of the globals' data
   and the table of procedures (`units.globals`, made from the units'
@@ -804,8 +805,8 @@ its own linker.
   procedures in: its procedures are laid out by where they are
   declared; every symbol but a thread-local one is reached directly
   (`ir.Module.near`), not according to whether it was defined yet;
-  f-string procedures and helpers are named by what they are (the
-  procedure asking and the place, a type's description); an object one
+  f-strings' procedures and helpers are named by what they are (what
+  they write, a type's description); an object one
   place names (a literal's, a constant's: `DataHow.single`) is copied
   into the unit that names it; and the names `Gen.unique` numbered in
   the order they were asked for are given again in the order of where
@@ -836,9 +837,11 @@ its own linker.
   its module, an instance's arguments, by `identity.nox`), the
   procedures it names (one of the unit by its number, another by its
   unit and what it is) and what else it asked of the build
-  (`reuse.scan_step`: globals, C functions, its f-strings' procedures,
-  types' `==`), written so that another build can ask the same
-  (`reuse.ask`).
+  (`reuse.scan_step`: globals, C functions, types' `==`), written so
+  that another build can ask the same (`reuse.ask`). The units of
+  f-strings' procedures have one too (`whole.written_formats`, from the
+  symbols their code names), which holds while the modules of the types
+  they write show the same (`reuse.format_homes`).
   The next build takes a unit's graph if its modules, and what they see,
   show the same (`whole.open`), and follows it from the procedures it
   meets there (`Native.try_light`, `Native.visit`), from unit to unit,
