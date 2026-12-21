@@ -73,6 +73,7 @@ needs the new compiler to compile itself, regenerate the seeds with
   `tools/editors.nox` keeps their keyword lists in sync with `grammar/`.
 - `tests/`: `run.nox` and the test programs. Error tests state the expected
   first error in a `// error:` comment.
+- `changes/`: a changelog entry per pull request, until a release.
 - `docs/`: the book, the tour and the reference. Their `nox` code blocks are
   tests; mark an excerpt with `<!-- fragment -->` on the line before it.
   Lines that only make the example a whole program (the imports, a `main`
@@ -83,6 +84,9 @@ needs the new compiler to compile itself, regenerate the seeds with
 
 - One topic per pull request, with a test that fails without it.
 - Run `bin/nox fmt` on the files you touched.
+- If a user of Nox can notice the change, describe it in a new file in
+  `changes/` ([changes/README.md](changes/README.md)). Don't edit
+  `CHANGELOG.md`: a release puts the files together there.
 - Say in the description what you changed and why; link the issue.
 - The first compiler, in Python (noxc), is archived: changes go into
   `compiler/` only.

@@ -1,8 +1,9 @@
 # Changelog
 
-Nox follows semantic versioning with the 0.x rule: a minor version
-(0.1 -> 0.2) may break code, a patch version (0.1.0 -> 0.1.1) never does.
-Every breaking change is listed with how to update.
+Nox is at development builds (`0.1.0-dev.1`, ...): any of them may break
+code, without a promise. From 0.1.0 on it follows semantic versioning with
+the 0.x rule: a minor version (0.1 -> 0.2) may break code, a patch version
+(0.1.0 -> 0.1.1) never does.
 
 ## Unreleased
 
@@ -955,7 +956,3 @@ Every breaking change is listed with how to update.
   calling a type (`[?H(null)]`), `(a:, b:) := f()`, `==` on a union with a
   slice inside, `p&.take()` where `p` already is the pointer, a variant an
   enum parameter lacks, and a local holding an unsized slice.
-
-## 0.1.0 (date to be set)
-
-The first public release.
