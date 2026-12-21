@@ -368,7 +368,8 @@ its own linker.
   (`ir.Val`), and structs, arrays, slices and unions stay in memory,
   moved by `copy`. Operands are evaluated left to right, and each
   run-time check is the C backend's: the same condition, message and
-  location, so a program panics the same way built either way. A field
+  location, so a program panics the same way built either way (the
+  locations, one after another in one constant: `Native.locs`). A field
   of a packed struct that doesn't fill whole bytes is read and written
   through the bytes it spans (`BitField`), and a volatile register (a
   packed struct of 1, 2, 4 or 8 bytes) in one access; a large
@@ -465,10 +466,10 @@ its own linker.
   Making the machine code of a lowered procedure needs only its
   intermediate form and the module's symbols, so once the procedure is
   known to become machine code it waits (`Native.compile`, `Made.later`)
-  and every 1,000 procedures written the waiting ones are handed to
+  and every 250 procedures written the waiting ones are handed to
   threads (`Native.hand_out`), as many as there are cores less the one
   lowering (`NOX_NATIVE_THREADS=N` sets them), each taking the next
-  procedure and making it in memory of its own, while the next 1,000
+  procedure and making it in memory of its own, while the next 250
   are lowered; they are placed when those are handed out in turn
   (`Native.take_back`), and the last batch is made by every core at
   once (`Native.flush`, `Native.make_later`). The object then gets each

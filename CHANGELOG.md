@@ -6,6 +6,26 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Machine code takes less work, and edit rebuilds are 7% faster.**
+  The assembler and the object writer add most bytes without a call,
+  the register planner reads each instruction's operands without
+  building a list and goes through the instructions for
+  constants once instead of twice (again only when a value is used
+  before the instruction that makes it), looking a key up in an empty
+  hash map no longer hashes it, and on Linux a build no longer reads
+  its program back to hash it (the hash is only needed where file times
+  are in whole seconds). Lowered procedures go to the other cores every
+  250 instead of every 1,000, which holds less memory and leaves less
+  machine code to make at the end. An edit rebuild of the 350,000-line
+  benchmark takes 0.90 s instead of 0.97 s and peaks at 700 MB instead
+  of 760 MB.
+- **Edit rebuilds do less for each check and each lookup.** In machine
+  code, the places a check can fail at are written one after another
+  into one constant instead of a string and a symbol each, and the
+  compiler's hash maps and string hash do less for each lookup
+  (`std.hash.bytes` reads a string's last bytes in a few overlapping
+  pieces, with the same hashes). An edit rebuild of the 350,000-line
+  benchmark takes 0.98 s instead of 1.03 s.
 - **Faster object files and linking, and faster `T.read`/`T.write`.**
   The linker copies sections whole instead of byte by byte and finds
   each symbol's address once, the debug information looks files up by
