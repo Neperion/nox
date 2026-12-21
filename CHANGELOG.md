@@ -6,6 +6,21 @@ Every breaking change is listed with how to update.
 
 ## Unreleased
 
+- **Native builds reuse the instances of generic procedures too.** A
+  procedure kept in the cache's `lowered/` files can now be an instance
+  of a generic procedure or a `with` block's, found in a later build by
+  what it is: the generic procedure and the arguments it was made for.
+  Types are found the same way (a builtin by name, a struct or union by
+  its module and name, or by the type function and arguments that made
+  it, the others by their parts), so what a procedure names no longer
+  has to sit in its own body to be found again, and it is kept in the
+  generic procedure's module, its key holding what the modules of its
+  arguments show. The object is still the same, byte for byte, as a
+  build that makes everything (the compiler after edits, for x86-64
+  Linux, Windows and AArch64, and every test program built twice,
+  compared). An edit rebuild of the compiler reuses 8,370 of its 8,490
+  procedures instead of 3,660; the 350,000-line benchmark's edit
+  rebuild takes 0.74 s instead of 0.79 s.
 - **Native builds reuse the machine code of unchanged procedures too.**
   A procedure kept in the cache's `lowered/` files now keeps its machine
   code beside its intermediate form, and a later build that reuses the

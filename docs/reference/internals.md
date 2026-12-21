@@ -108,6 +108,7 @@ open document.
 | **Native back end** | |
 | `ir.nox` | the native code generator's intermediate form: a procedure is blocks of instructions on numbered values of a machine type (`i8` to `i128`, `f16` to `f128`, `ptr`), stack slots for locals and anything bigger, calls with the scalar parts of each aggregate (for the calling convention) |
 | `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
+| `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), an instance by its generic procedure and arguments; each description is read back once to check it finds what it describes |
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`) |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
@@ -500,17 +501,21 @@ its own linker.
   names (`Native.place`).
 - **Reused between builds.** A build with `--backend native` and a
   cache keeps each procedure it lowers (one declared at a module's top
-  level or attached to a type there: not an instance of a generic one,
-  nor a closure) in the cache's `lowered/` files, one per module
-  (`reuse.nox`), and the next build reads the intermediate form back
+  level or attached to a type there, or an instance of a generic one:
+  not a closure) in the cache's `lowered/` files, one per module (an
+  instance in its generic procedure's, `reuse.nox`), and the next build
+  reads the intermediate form back
   instead of lowering the procedure again when nothing it may depend on
   changed. Lowering asks the build for names and symbols as it goes, and
   the answers depend on what was asked before (a symbol's number, an
   f-string procedure's `nox_fsK`, the debug type's index), so each such
   question is a request (lower.nox: `reuse.begin`, `heard`, `leave`
   around it): it is recorded with how to find what it named again (a
-  procedure or global by its module and name, else by its place in the
-  list of those its body names, `Walked`), and asked again in the same
+  procedure, type or global by what it is, `identity.nox`: by its module
+  and name, an instance by its generic procedure and arguments, a type
+  a type function made by that function and its arguments; else by its
+  place in the list of those its body names, `Walked`), and asked again
+  in the same
   order when the procedure is reused, its answers replacing the old ones
   in the intermediate form. The build's state is counted before and
   after (`reuse.counts`): if lowering changed anything no request
@@ -524,7 +529,11 @@ its own linker.
   nothing but a call reads (not run while compiling, not generic, not
   inline, with a declared result), plus the lines of the declarations
   whose expressions another module may lower (defaults); editing a
-  body changes only its own module's key. Each kept procedure keeps its
+  body changes only its own module's key. An instance's entry holds
+  also what the modules its arguments name show, so it is found only
+  while they show the same. An instance a request made earlier in the
+  same procedure (a field's default calling `mem.empty(T)`) is looked
+  for when that step comes (`Step.later`). Each kept procedure keeps its
   machine code too, once made (`keep_code`: the code, its relocations
   against the procedure's own symbols and places, its lines, its
   variables' locations and its unwind information), and a build that
