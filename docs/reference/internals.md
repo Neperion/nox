@@ -466,10 +466,10 @@ its own linker.
   Making the machine code of a lowered procedure needs only its
   intermediate form and the module's symbols, so once the procedure is
   known to become machine code it waits (`Native.compile`, `Made.later`)
-  and every 1,000 procedures written the waiting ones are handed to
+  and every 250 procedures written the waiting ones are handed to
   threads (`Native.hand_out`), as many as there are cores less the one
   lowering (`NOX_NATIVE_THREADS=N` sets them), each taking the next
-  procedure and making it in memory of its own, while the next 1,000
+  procedure and making it in memory of its own, while the next 250
   are lowered; they are placed when those are handed out in turn
   (`Native.take_back`), and the last batch is made by every core at
   once (`Native.flush`, `Native.make_later`). The object then gets each
