@@ -7,7 +7,10 @@
 //   that uses it, `[base + index * 8 + 16]` (ir.INDEXED);
 //   a comparison only a branch asks about comes right before it, which
 //   then uses its flags;
+//   a number that is loaded for one operation is read by it, from memory
+//   (ir.FOLDED);
 //   a shift by a constant has it in `imm`, and no `b`;
+//   a division and what is left of it are one;
 //   a block entered from one that also goes elsewhere has one of its own
 //   in between if it has phis, for their moves.
 std := import("std.nox");
@@ -51,6 +54,7 @@ prepare := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError
         s = try scanned(a, g);
     }
     for b: in f*.blocks.elems {
+        one_division(b);
         for i: in b*.insts.elems {
             if (i*.op == .load or i*.op == .store) and i*.flags & ir.ATOMIC == 0 and moved(f.ty(i*.dst if i*.op == .load else i*.b)) {
                 this.address(i);
@@ -62,6 +66,8 @@ prepare := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError
                     i*.imm = d.imm & 63;
                 }
             }
+            // (the processor itself takes no more than the low bits of it)
+            this.masked(i);
             if i*.op == .fshl or i*.op == .fshr {
                 if this*.defs[ix(i*.c)]*? => d: and d.op == .iconst {
                     i*.c = NONE;
@@ -75,8 +81,66 @@ prepare := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError
     for b: in f*.blocks.elems {
         this.compare_before_select(b);
         this.compare_last(b);
+        this.fold(b);
     }
     return .ok;
+};
+
+// `a / b` and `a % b` of a block, together where the first of them is.
+one_division := proc(b: *mut ir.Block) {
+    list := b*.insts.elems;
+    n := list.len;
+    k: usize = 0;
+    while k < n {
+        i := list[k];
+        k += 1;
+        signed := i*.op == .sdiv or i*.op == .srem;
+        if !signed and i*.op != .udiv and i*.op != .urem or i*.dst2 != NONE {
+            continue;
+        }
+        whole := i*.op == .sdiv or i*.op == .udiv;
+        other: ir.Op = .srem if signed else .urem;
+        if !whole {
+            other = .sdiv if signed else .udiv;
+        }
+        for j: usize in k..n {
+            o := list[j]*;
+            if o.op != other or o.a != i*.a or o.b != i*.b or o.dst2 != NONE {
+                continue;
+            }
+            i*.dst2 = o.dst if whole else i*.dst;
+            i*.dst = i*.dst if whole else o.dst;
+            i*.op = .sdiv if signed else .udiv;
+            for at: usize in j + 1..n {
+                list[at - 1]* = list[at]*;
+            }
+            n -= 1;
+            break;
+        }
+    }
+    b*.insts mut&.truncate(n);
+};
+
+// A shift by some of the low bits of a number is one by that number.
+Shape.masked := proc(this: *Self, i: *mut ir.Inst) {
+    of := i*.b mut&;
+    switch i*.op {
+        .shl, .shr, .sar do { }
+        .fshl, .fshr do { of = i*.c mut& }
+        else { return }
+    }
+    bytes := ir.ty_size(this*.f.ty(i*.dst), 8);
+    if of* == NONE or bytes != 4 and bytes != 8 {
+        return;
+    }
+    d := this*.defs[ix(of*)]*? orelse return;
+    if d.op == .band {
+        n := this.konst_of(d.b)? orelse return;
+        least := i64.from(8 * bytes - 1);
+        if n & least == least {
+            of* = d.a;
+        }
+    }
 };
 
 // How values are read: `to` is the one type all their uses take the low
@@ -398,7 +462,7 @@ Shape.address := proc(this: *Self, i: *mut ir.Inst) {
     if d.op != .add or f.ty(d.b) != .i64 or this.konst(d.b) != null {
         return;
     }
-    if this*.defs[ix(d.a)]*? => base: and base.op == .sym {
+    if this*.defs[ix(d.a)]*? => base: and base.op == .sym and this*.uses[ix(i*.a)]* > 1 {
         return;                              // (its address takes a register: the sum may as well)
     }
     i*.flags |= ir.INDEXED;
@@ -510,4 +574,138 @@ Shape.compare_before_select := proc(this: *Self, b: *mut ir.Block) {
         }
         list[k - 1]* = kept;
     }
+};
+
+// How far back a load moves down to what uses it.
+FAR: usize = 24;
+
+// Loads whose only use is an operation of the same block, which can read
+// the memory itself: right before it, if nothing in between writes.
+Shape.fold := proc(this: *Self, b: *mut ir.Block) {
+    list := b*.insts.elems;
+    for k: usize in 1..list.len {
+        i := list[k];
+        v := this.from_memory(i);
+        if v == NONE and i*.op == .band and k + 1 < list.len and this.asks_bits(i, list[k + 1]) and this.loaded(i*.a, 1) {
+            v = i*.a;
+        }
+        if v == NONE {
+            continue;
+        }
+        j := k;
+        found := false;
+        while j > 0 and k - j < FAR {
+            j -= 1;
+            if list[j]*.dst == v {
+                found = true;
+                break;
+            }
+            if !opt_graph.pure(list[j]) and list[j]*.op != .load and list[j]*.op != .line {
+                break;
+            }
+        }
+        if !found or list[j]*.flags & (ir.VOLATILE | ir.ATOMIC) != 0 {
+            continue;
+        }
+        load := list[j]*;
+        load.flags |= ir.FOLDED;
+        while j + 1 < k {
+            list[j]* = list[j + 1]*;
+            j += 1;
+        }
+        list[j]* = load;
+    }
+};
+
+// The operand of `i` that it can read from memory (NONE: none): the
+// second, which may be the first after a turn.
+Shape.from_memory := proc(this: *Self, i: *mut ir.Inst) -> Val {
+    f := this*.f;
+    least: u32 = 4;
+    turns := false;
+    op := i*.op;
+    switch i*.op {
+        .add, .mul, .bor, .bxor, .band, .add_ovf_s, .add_ovf_u, .mul_ovf_s, .fadd, .fmul, .feq, .fne do { turns = true }
+        .sub, .sub_ovf_s, .sub_ovf_u, .fsub, .fdiv, .fgt, .fge do { }
+        .flt, .fle do {
+            // (made as the others, turned around: Gen.fcompare)
+            return i*.a if this.loaded(i*.a, 4) else NONE;
+        }
+        .eq, .ne do { turns = true }
+        .slt do {
+            op = .sgt;
+            turns = true;
+        }
+        .sle do {
+            op = .sge;
+            turns = true;
+        }
+        .sgt do {
+            op = .slt;
+            turns = true;
+        }
+        .sge do {
+            op = .sle;
+            turns = true;
+        }
+        .ult do {
+            op = .ugt;
+            turns = true;
+        }
+        .ule do {
+            op = .uge;
+            turns = true;
+        }
+        .ugt do {
+            op = .ult;
+            turns = true;
+        }
+        .uge do {
+            op = .ule;
+            turns = true;
+        }
+        else { return NONE }
+    }
+    if i*.b == NONE or i*.a == i*.b {
+        return NONE;
+    }
+    if is_compare(i*.op) {
+        least = 1;
+        if this.konst_of(i*.b)? => n: {
+            small := ir.ty_size(f.ty(i*.a), 8) < 8 or n >= -0x8000_0000 and n < 0x8000_0000;
+            return i*.a if small and this.loaded(i*.a, 1) else NONE;
+        }
+    }
+    if this.konst_of(i*.b) != null {
+        return NONE;
+    }
+    if this.loaded(i*.b, least) {
+        return i*.b;
+    }
+    if turns and this.loaded(i*.a, least) {
+        (i*.a, i*.b) = (i*.b, i*.a);
+        i*.op = op;
+        return i*.b;
+    }
+    return NONE;
+};
+
+// Whether `next` asks if `i`, a value and a mask, is 0, and nothing else
+// does anything with it (Gen.only_bits).
+Shape.asks_bits := proc(this: *Self, i: *ir.Inst, next: *ir.Inst) -> bool {
+    if next*.op != .eq and next*.op != .ne or next*.a != i*.dst or this.konst_of(next*.b) != 0 or ix(i*.dst) >= this*.uses.len or this*.uses[ix(i*.dst)]* != 1 {
+        return false;
+    }
+    n := this.konst_of(i*.b)? orelse return false;
+    return ir.ty_size(this*.f.ty(i*.a), 8) < 8 or n >= -0x8000_0000 and n < 0x8000_0000;
+};
+
+// Whether `v` is only loaded for one use, and has at least `least` bytes.
+Shape.loaded := proc(this: *Self, v: Val, least: u32) -> bool {
+    if ix(v) >= this*.uses.len or this*.uses[ix(v)]* != 1 {
+        return false;
+    }
+    d := this*.defs[ix(v)]*? orelse return false;
+    ty := this*.f.ty(v);
+    return d.op == .load and moved(ty) and ir.ty_size(ty, 8) >= least;
 };
