@@ -496,6 +496,14 @@ The redesigned middle: the larger part of the work.
   - [ ] A native optimizer, for `-O safe`: locals promoted to values
     (`opt.nox`), then the usual passes (inlining, constants, dead code,
     register hints), until its code comes close to C's at `-O3`.
+    - [x] x86-64 (2026-12-22): `--backend native` with an optimized mode.
+      The compiler built so takes 6 s on four cores (45 s through gcc).
+      Of nine programs, five run faster than gcc's (words, json, sort,
+      inflate, matmul), three within 15% (sha256, sums, regex), and text
+      formatting is a quarter slower.
+    - [ ] The register allocator and the passes of x86-64 for AArch64 and
+      Windows too.
+    - [ ] The default for `-O safe` where it is close enough (to decide).
   - [x] Stage 5: no libc, with an own linker (2026-12-13). What
     native code leaves to procedures (128-bit
     division, `f128`, `f16` and `f80` conversions, `%` of floats) is Nox
