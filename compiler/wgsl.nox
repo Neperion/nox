@@ -1,0 +1,3800 @@
+// GPU kernels as WGSL: a kernel (`proc.kernel(64)(...) { ... }`) and the
+// procedures it calls, written from their checked bodies (typed.nox) as
+// one WGSL module, the text `builtin.gpu.kernel(k).wgsl` is. WGSL is what
+// both wgpu (naga) and the browsers take, so the module runs wherever a
+// GPU library runs WGSL.
+//
+//   made := try wgsl.compile(c, def);    // made.wgsl; made.checks: the checks' places
+//
+// Parameters. A kernel's are its bindings, in order, in group 0, each a
+// storage buffer: a `*[]T` read-only items, a `*mut []T` items it
+// writes, a `*T` one value, a `*mut T` one value it writes. One of type
+// `builtin.gpu.Ids` takes the invocation's ids instead (no binding).
+// Workgroup memory is a `static.group` global. A struct keeps its Nox
+// layout (each member's room written out), so the CPU writes a buffer
+// from the same type the kernel reads.
+//
+// Pointers. WGSL passes pointers to locals only, so a pointer or slice
+// into a buffer or workgroup memory is never a value: it is the place's
+// name with its indexes worked out (Place), and a procedure given one is
+// written once for each such place (`data[#].at`), taking the indexes as
+// `u32`s. A `*T` to a local is passed as the value, a `*mut T` as WGSL's
+// `ptr<function, T>`.
+//
+// Atomics. WGSL makes a place atomic by its type, Nox by what is done to
+// it: a place that a `builtin.atomic_*` reaches is declared `atomic<T>`,
+// and its plain reads and writes are atomic loads and stores too.
+//
+// What the GPU can't do is an error at the node, in the file of the
+// procedure: recursion, procedure values, the heap, `static` variables,
+// strings, unions with payloads, integers and floats of other sizes than
+// 32 bits (`f16` aside). `usize` is 32 bits there.
+//
+// Run-time checks (debug and safe builds, `builtin.set_runtime_safety`):
+// what the CPU's checks find (an index out of bounds, an integer
+// overflow, a division by zero, a shift too large, `unreachable()`) sets
+// the fault record, the binding after the parameters: how many
+// invocations failed, then the first one's kernel (the override constant
+// `nox_kernel`, which the library sets), check (from 1: a line of
+// `builtin.gpu.kernel(k).checks`) and global id. An invocation that
+// failed writes nothing more to buffers or workgroup memory, and leaves
+// its loops; in a kernel with a barrier it runs on instead, since WGSL
+// needs every invocation of a workgroup to reach the barrier together.
+//
+// A kernel is written more than once: what a pass finds out (which places
+// are atomic, which locals change, whether there is a barrier) the next
+// one starts with (Facts), until a pass finds nothing new.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+as_text := import("text.nox").as_text;
+check := import("check.nox");
+T := import("typed.nox");
+types := import("types.nox");
+decls := import("decls.nox");
+modules := import("modules.nox");
+A := import("ast.nox");
+ctfloat := import("ctfloat.nox");
+
+export { compile }
+
+Checker := check.Checker;
+CheckError := check.CheckError;
+CompiledKernel := check.CompiledKernel;
+Type := types.Type;
+Expr := T.Expr;
+Stmt := T.Stmt;
+Local := T.Local;
+ProcDef := decls.ProcDef;
+Value := decls.Value;
+Pos := A.Pos;
+
+// The type of `t`: of a number no use decided (`n := 0;`), its default.
+settle := proc(t: Type) -> Type {
+    if t*.kind.flex => f: {
+        root := f.root();
+        return root*.bound? orelse root*.usual;
+    }
+    return t;
+};
+
+// What a place is in: WGSL's address spaces, as far as they differ here.
+Space := union {
+    function:,                   // a procedure's own variable
+    value:,                      // a value with a name (read-only)
+    constant:,                   // a constant of the module
+    storage:,                    // the kernel's buffers
+    workgroup:,                  // `static.group`
+};
+
+// A place in memory, or a slice of one.
+Place := struct {
+    space: Space,
+    // its WGSL, each index a `#` (`data[#].at`), and the indexes: what a
+    // procedure is written for, and what an atomic place is known by
+    shape: *str,
+    holes: *[]*str = []&,
+    root: ?*Local = null,        // .function: the variable it is in
+    // a slice (`*[]T`): the array's place, with where it starts (null:
+    // 0) and its length (null: a whole buffer's)
+    start: ?*str = null,
+    count: ?*str = null,
+    array: ?Type = null,         // the array's type (null: a buffer's items)
+    item_of: ?Type = null,       // the vector it is an item of, by an index only the GPU knows
+};
+
+// A value of an optional or an item, found or not.
+Found := struct {
+    ok: *str,                    // whether it is there, a `bool`
+    value: *str = ""&,           // it (read only where it is there)
+    place: ?Place = null,        // where it is, when the capture is a pointer
+};
+
+// A name a condition gives a value (`if x? => v: { }`), for its body.
+Bound := struct { what: *T.Fallible, found: Found };
+
+// The innermost statement a `break` could leave.
+Inside := union { nothing:, loop:, @"switch":, unrolled: };
+
+// What the passes over a kernel find out.
+Facts := struct {
+    bodies: std.HashMap(*mut ProcDef, T.Body) = .{ },
+    globals: std.HashMap(*T.Global, *str) = .{ },    // what the module calls each global it uses
+    atomics: std.HashSet(*str) = .{ },           // the shapes of atomic places
+    changed: std.HashSet(*Local) = .{ },         // locals written after their declaration
+    barrier: bool = false,                       // the kernel has one, itself or in a procedure
+    fails: bool = false,                         // it has run-time checks
+    grew: bool = false,
+};
+
+// The procedure being written.
+Proc := struct {
+    def: *mut ProcDef,
+    file: *str,
+    key: *str = ""&,             // the places it is written for
+    from: ?*Proc = null,         // its caller, and where
+    from_pos: Pos = .{ .line = 0, .col = 0 },
+    at: Pos,                     // the last expression seen, for errors about statements
+    safe: bool,                  // run-time checks here
+    ret: Type,
+    out: List(u8) = .{ },
+    far: List(u8) = .{ },        // variables declared at its start
+    depth: usize = 1,
+    held: u32 = 0,               // blocks being written that end before their values are used
+    inside: Inside = .nothing,
+    left: ?*str = null,          // set by a `break` in a `switch` that leaves the loop around it
+    ids: ?*Local = null,         // the kernel's `builtin.gpu.Ids`
+    names: std.HashMap(*Local, *str) = .{ },
+    given: std.HashMap(*Expr, *str) = .{ },      // values worked out before (OrElse's payload)
+    taken: std.HashSet(*str) = .{ },
+    pointers: std.HashMap(*Local, Place) = .{ },     // what its pointers point to
+    below: std.HashMap(*Local, u64) = .{ },          // its integers known to be from 0 to below this
+};
+
+W := struct {
+    a: Allocator,
+    c: *mut Checker,
+    ty: *mut types.Types,
+    facts: *mut Facts,
+    kernel: *mut ProcDef,
+    checks: bool,                        // whether this build has run-time checks
+    p: *mut Proc = undefined,
+    size: [3]u32 = [1, 1, 1],            // the workgroup's
+    // the module's text
+    head: List(u8) = .{ },               // structs, bindings, workgroup memory, constants
+    helpers: List(u8) = .{ },            // nox_* functions
+    fns: List(u8) = .{ },                // the procedures, the kernel last
+    f16: bool = false,
+    // what is in it
+    taken: std.HashSet(*str) = .{ },     // module-scope names
+    made: std.HashSet(*str) = .{ },      // helpers written
+    structs: std.HashMap(Type, *str) = .{ },
+    atomic_structs: std.HashMap(*str, *str) = .{ },  // those with atomic members, by the place's shape
+    globals: std.HashSet(*T.Global) = .{ },      // declared
+    groups: List(*T.Global) = .{ },              // those that are workgroup memory
+    procs: std.HashMap(*str, *str) = .{ },       // by procedure and places (W.function)
+    ids: std.HashSet(*str) = .{ },               // the builtin values the kernel reads
+    sites: List(u8) = .{ },              // the checks' places, a line each
+    site_count: u32 = 0,
+    temps: u32 = 0,
+};
+
+// Kernel `def`, compiled (kept: each `builtin.gpu.kernel(k)` asks).
+compile := proc(c: *mut Checker, def: *mut ProcDef) -> Result(CheckError, CompiledKernel) {
+    if c*.kernels&.get(def)? => known: {
+        return known;
+    }
+    a := c*.a;
+    facts := Facts{ };
+    w: W = undefined;
+    while true {
+        w = W{ .a = a, .c = c, .ty = c.types(), .facts = facts mut&, .kernel = def, .checks = c*.mode.eq("debug"&) or c*.mode.eq("safe"&) };
+        // (a global keeps its name: an atomic place is known by it)
+        named := facts.globals&.iterator();
+        while named mut&.next()? => known: {
+            _ = try w.taken mut&.insert(a, known.value*);
+        }
+        facts.grew = false;
+        try w mut&.entry(def);
+        if !facts.grew {
+            break;
+        }
+    }
+    out: List(u8) = .{ };
+    m := decls.scope_module(def*.scope)?;
+    try out mut&.extend(a, try f"// kernel '{def*.name}' ({modules.shown(m*.path)}:{def*.pos.line}), written by the Nox compiler\n".allocate(a));
+    if w.f16 {
+        try out mut&.extend(a, "enable f16;\n"&);
+    }
+    for part: in [w.head.elems, w.helpers.elems, w.fns.elems]& {
+        try out mut&.extend(a, part*);
+    }
+    made := CompiledKernel{ .wgsl = as_text(out.elems), .checks = as_text(w.sites.elems), .size = w.size };
+    try c*.kernels mut&.put(a, def, made);
+    return made;
+};
+
+// ------------------------------------------------------------ texts
+
+// The name of a file of the library in it (`std/math.nox`), `""` for
+// another one.
+W.library_file := proc(this: *Self, path: *str) -> Result(AllocError, *str) {
+    for dir: in this*.c*.d*.program*.lib_dirs {
+        n := dir*.len;
+        if path.len > n and path.starts_with(dir*) and (path[n]* == '/' or path[n]* == '\\') {
+            name := try this*.a.dupe(path[n + 1..]);
+            for b: in name {
+                b* = '/' if b* == '\\' else b*;
+            }
+            return as_text(name);
+        }
+    }
+    return ""&;
+};
+
+// An error in the procedure being written: in its file, saying which
+// kernel calls it. In a procedure of the library: where the program
+// calls into it.
+W.fail := proc(this: *Self, pos: Pos, text: *str) -> CheckError {
+    a := this*.a;
+    notes: List(*str) = .{ };
+    p: *Proc = this*.p;
+    said := text;
+    at := pos;
+    while (this.library_file(p*.file).ok orelse ""&).len > 0 and p*.from? => caller: {
+        inside := f"in the library, at {modules.shown(p*.file)}:{at.line}:{at.col}".allocate(a).ok orelse break;
+        notes mut&.truncate(0);
+        try_append(a, notes mut&, inside);
+        said = f"a kernel can't call '{p*.def*.name}': {text}".allocate(a).ok orelse text;
+        at = p*.from_pos;
+        p = caller;
+    }
+    file := p*.file;
+    while p*.from? => caller: {
+        line := f"kernel code: '{p*.def*.name}' is called at {modules.shown(caller*.file)}:{p*.from_pos.line}:{p*.from_pos.col}".allocate(a).ok orelse break;
+        try_append(a, notes mut&, line);
+        p = caller;
+    }
+    return decls.failing(a, .{ .problem = .{ .text = said }, .pos = at, .notes = notes.elems, .file = file });
+};
+
+// (a note that finds no memory is left out)
+try_append := proc(a: Allocator, notes: *mut List(*str), text: *str) {
+    _ = notes.append(a, text);
+};
+
+W.text := proc(this: *Self, f: Format) -> Result(AllocError, *str) {
+    return try f.allocate(this*.a);
+};
+
+// A line of the procedure being written.
+W.line := proc(this: *mut Self, f: Format) -> Result(AllocError) {
+    p := this*.p;
+    for _ in 0..p*.depth {
+        try p*.out mut&.extend(this*.a, "    "&);
+    }
+    try p*.out mut&.extend(this*.a, try f.allocate(this*.a));
+    try p*.out mut&.append(this*.a, '\n');
+    return .ok;
+};
+
+// A WGSL identifier for a Nox name: its letters, digits and `_`, with a
+// number after it if `taken` or the module has it already, and `_` after
+// a word WGSL keeps (`nox_` is this writer's).
+W.ident := proc(this: *mut Self, taken: *mut std.HashSet(*str), name: *str) -> Result(AllocError, *str) {
+    a := this*.a;
+    out: List(u8) = .{ };
+    for b: in name {
+        c := b*;
+        if (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' {
+            try out mut&.append(a, c);
+        } else if out.elems.len > 0 and out.elems[out.elems.len - 1]* != '_' {
+            try out mut&.append(a, '_');
+        }
+    }
+    while out.elems.len > 1 and out.elems[out.elems.len - 1]* == '_' {
+        _ = out mut&.pop();
+    }
+    base := as_text(out.elems);
+    if base.len == 0 or base.eq("_"&) or (base[0]* >= '0' and base[0]* <= '9') or base.starts_with("nox_"&) or base.starts_with("__"&) {
+        base = try this.text(f"v_{base}");
+    }
+    for word: in RESERVED& {
+        if word*.eq(base) {
+            base = try this.text(f"{base}_");
+            break;
+        }
+    }
+    found := base;
+    n: u32 = 1;
+    while taken.contains(found) or this*.taken&.contains(found) {
+        n += 1;
+        found = try this.text(f"{base}_{n}");
+    }
+    _ = try taken.insert(a, found);
+    return found;
+};
+
+// A member's WGSL name: the field's own, unless WGSL keeps the word.
+W.field_name := proc(this: *Self, name: *str) -> Result(AllocError, *str) {
+    plain := name.len > 0 and !name.starts_with("nox_"&) and !name.starts_with("__"&) and !name.eq("_"&) and !(name[0]* >= '0' and name[0]* <= '9');
+    for b: in name {
+        c := b*;
+        plain = plain and ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_');
+    }
+    if !plain {
+        // (`@"two words"`: its bytes)
+        return this.text(f"f_{std.hash.bytes(name) % 1_000_000_000}");
+    }
+    for word: in RESERVED& {
+        if word*.eq(name) {
+            return this.text(f"{name}_");
+        }
+    }
+    return name;
+};
+
+// A name for a value worked out before the statement that uses it.
+W.temp := proc(this: *mut Self) -> Result(AllocError, *str) {
+    this*.temps += 1;
+    return this.text(f"nox_{this*.temps}");
+};
+
+// `(a + b)` as `a + b`, where nothing is around it.
+bare := proc(x: *str) -> *str {
+    if x.len < 2 or x[0]* != '(' {
+        return x;
+    }
+    depth: usize = 0;
+    for b: in x, k: usize in 0.. {
+        if b* == '(' {
+            depth += 1;
+        } else if b* == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return x.part(1, k) if k + 1 == x.len else x;
+            }
+        }
+    }
+    return x;
+};
+
+// The WGSL of a place: its shape with the indexes in it.
+W.at := proc(this: *Self, p: Place) -> Result(AllocError, *str) {
+    if p.holes.len == 0 {
+        return p.shape;
+    }
+    out: List(u8) = .{ };
+    k: usize = 0;
+    for b: in p.shape {
+        if b* == '#' {
+            try out mut&.extend(this*.a, p.holes[k]*);
+            k += 1;
+        } else {
+            try out mut&.append(this*.a, b*);
+        }
+    }
+    return as_text(out.elems);
+};
+
+W.member_of := proc(this: *Self, p: Place, name: *str) -> Result(AllocError, Place) {
+    out := p;
+    out.shape = try this.text(f"{p.shape}.{name}");
+    out.item_of = null;
+    return out;
+};
+
+W.item_of := proc(this: *Self, p: Place, index: *str) -> Result(AllocError, Place) {
+    holes := try this*.a.alloc(*str, p.holes.len + 1);
+    std.mem.copy(holes[..p.holes.len], p.holes);
+    holes[p.holes.len]* = index;
+    out := p;
+    out.shape = try this.text(f"{p.shape}[#]");
+    out.holes = holes;
+    out.start = null;
+    out.count = null;
+    out.item_of = null;
+    return out;
+};
+
+// A fact for the next pass.
+W.learn := proc(this: *mut Self, new: bool) {
+    this*.facts*.grew = this*.facts*.grew or new;
+};
+
+// ------------------------------------------------------------ run-time checks
+
+// The record of a failed check, and `nox_fail(n)`, which sets it.
+FAULT := builtin.read_file("wgsl_fault.wgsl");
+
+// A check at `pos`, that finds `what`: its number.
+W.site := proc(this: *mut Self, pos: Pos, what: *str) -> Result(AllocError, *str) {
+    this*.site_count += 1;
+    try this*.sites mut&.extend(this*.a, try this.text(f"{modules.shown(this*.p*.file)}:{pos.line}:{pos.col}: {what}\n"));
+    this.learn(!this*.facts*.fails);
+    this*.facts*.fails = true;
+    return this.text(f"{this*.site_count}u");
+};
+
+// A helper function of the module, written once.
+W.helper := proc(this: *mut Self, name: *str, code: Format) -> Result(AllocError) {
+    if try this*.made mut&.insert(this*.a, name) {
+        try this*.helpers mut&.append(this*.a, '\n');
+        try this*.helpers mut&.extend(this*.a, try code.allocate(this*.a));
+        try this*.helpers mut&.append(this*.a, '\n');
+    }
+    return .ok;
+};
+
+// Whether others see what is written there.
+shared := proc(s: Space) -> bool {
+    return s == .storage or s == .workgroup;
+};
+
+// Whether a write to `p` waits for the checks before it: other
+// invocations and the CPU see it.
+W.guarded := proc(this: *Self, p: Place) -> bool {
+    return this*.facts*.fails and shared(p.space);
+};
+
+// Whether an invocation that failed can leave its loops.
+W.leaves := proc(this: *Self) -> bool {
+    return this*.facts*.fails and !this*.facts*.barrier;
+};
+
+is_signed := proc(t: *str) -> bool {
+    return t.ends_with("i32"&) or t.ends_with("i32>"&);
+};
+
+// Whether `a op b` wraps on integers of WGSL type `t` (add, sub, mul),
+// item by item. It says so from `a` and `b`, not from the result: Direct3D's
+// older compiler (FXC) takes `a + b < a` as never true. (`r` is the result.)
+W.overflowed := proc(this: *mut Self, op: *str, t: *str) -> Result(AllocError, *str) {
+    if op.eq("add"&) {
+        return this.text(f"((a ^ r) & (b ^ r)) < {t}()") if is_signed(t) else .{ .ok = "b > ~a"& };
+    }
+    if op.eq("sub"&) {
+        return this.text(f"((a ^ b) & (a ^ r)) < {t}()") if is_signed(t) else .{ .ok = "a < b"& };
+    }
+    // (WGSL divides by 0 giving the dividend: it doesn't stop)
+    u := try unsigned_of(this*.a, t);
+    if is_signed(t) {
+        size := try this.text(f"nox_size_{try plain(this*.a, t)}");
+        try this.helper(size, f"fn {size}(x: {t}) -> {u} \{\n    return select({u}(x), {u}() - {u}(x), x < {t}());\n\}");
+        return this.text(f"(b != {t}()) & ({size}(a) > select({u}(2147483647u), {u}(2147483648u), (a < {t}()) != (b < {t}())) / {size}(b))");
+    }
+    return this.text(f"(b != {t}()) & (a > {u}(4294967295u) / b)");
+};
+
+// What is left of `a / b` on a signed WGSL type `t`, in a helper's text.
+// Not WGSL's `%`: naga makes it SPIR-V's `OpSRem`, which Vulkan leaves
+// open for negative numbers (NVIDIA's gives others).
+SIGNED_REM := "a - a / b * b";
+
+// `x` on integers of WGSL type `t`, checked: the call of a helper made
+// for the operation and the type. A vector's items are checked at once
+// (WGSL's `any` takes a `bool` too).
+W.checked_op := proc(this: *mut Self, op: *str, t: *str, x: *str, y: *str, pos: Pos, said: ?*str = null) -> Result(AllocError, *str) {
+    what := said? orelse "integer overflow"&;
+    signed := is_signed(t);
+    name := try this.text(f"nox_{op}_{try plain(this*.a, t)}");
+    low := try this.text(f"{t}(-2147483647i - 1i)");
+    if op.eq("add"&) or op.eq("sub"&) or op.eq("mul"&) {
+        sym := "+"& if op.eq("add"&) else "-"& if op.eq("sub"&) else "*"&;
+        try this.helper(name, f"fn {name}(a: {t}, b: {t}, n: u32) -> {t} \{\n    let r = a {sym} b;\n    if any({try this.overflowed(op, t)}) \{ nox_fail(n); \}\n    return r;\n\}");
+    } else if op.eq("div"&) or op.eq("rem"&) {
+        // `y` 0, or, dividing the lowest number, -1: told apart by two checks
+        sym := "/"& if op.eq("div"&) else "%"&;
+        if op.eq("div"&) and signed {
+            try this.helper(name, f"fn {name}(a: {t}, b: {t}, n: u32, m: u32) -> {t} \{\n    if any(b == {t}()) \{ nox_fail(n); \}\n    if any((b == {t}(-1i)) & (a == {low})) \{ nox_fail(m); \}\n    return a / b;\n\}");
+            zero := try this.site(pos, "division by zero"&);
+            return this.text(f"{name}({x}, {y}, {zero}, {try this.site(pos, "integer overflow"&)})");
+        }
+        what = "division by zero"&;
+        result := SIGNED_REM& if signed else try this.text(f"a {sym} b");
+        try this.helper(name, f"fn {name}(a: {t}, b: {t}, n: u32) -> {t} \{\n    if any(b == {t}()) \{ nox_fail(n); \}\n    return {result};\n\}");
+    } else if op.eq("neg"&) {
+        try this.helper(name, f"fn {name}(a: {t}, n: u32) -> {t} \{\n    if any(a == {low}) \{ nox_fail(n); \}\n    return -a;\n\}");
+        return this.text(f"{name}({x}, {try this.site(pos, what)})");
+    } else {
+        // a shift: `y` a u32 (or a vector of them)
+        sym := "<<"& if op.eq("shl"&) else ">>"&;
+        u := try unsigned_of(this*.a, t);
+        what = "shift amount too large"&;
+        try this.helper(name, f"fn {name}(a: {t}, b: {u}, n: u32) -> {t} \{\n    if any(b >= {u}(32u)) \{ nox_fail(n); \}\n    return a {sym} b;\n\}");
+    }
+    return this.text(f"{name}({x}, {y}, {try this.site(pos, what)})");
+};
+
+// `vec3<u32>` as `vec3u32`: a type in a helper's name.
+plain := proc(a: Allocator, t: *str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    for b: in t {
+        if b* != '<' and b* != '>' {
+            try out mut&.append(a, b*);
+        }
+    }
+    return as_text(out.elems);
+};
+
+// The unsigned type as large as `t`: `vec3<i32>` gives `vec3<u32>`.
+unsigned_of := proc(a: Allocator, t: *str) -> Result(AllocError, *str) {
+    return replaced(a, t, 'i', "u"&) if t.ends_with("i32"&) or t.ends_with("i32>"&) else .{ .ok = t };
+};
+
+// `text` with each `mark` replaced.
+replaced := proc(a: Allocator, text: *str, mark: u8, with_: *str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    for b: in text {
+        if b* == mark {
+            try out mut&.extend(a, with_);
+        } else {
+            try out mut&.append(a, b*);
+        }
+    }
+    return as_text(out.elems);
+};
+
+// An index into `len` items (`limit`: their number, when known), checked:
+// known in range, or through `nox_index`. `once`: in a name of its own,
+// worked out here, unless nothing changes it.
+W.index := proc(this: *mut Self, e: *Expr, len: *str, limit: ?u64, once: bool) -> Result(CheckError, *str) {
+    known: ?i64 = null;
+    if e*.value? => v: {
+        known = int_of(v);
+    }
+    i := try this.value(e);
+    if known? => n: and n >= 0 {
+        if limit? => most: and u64.from(n) >= most {
+            return this.fail(e*.pos, try this.text(f"index {n} is out of bounds: there are {most} items"));
+        }
+        if limit != null or !this*.p*.safe {
+            return i;
+        }
+    }
+    within := false;
+    if limit? => most: and this.below(e)? => n: {
+        within = n <= most;
+    }
+    if this*.p*.safe and !within {
+        try this.helper("nox_index"&, f"fn nox_index(i: u32, len: u32, n: u32) -> u32 \{\n    if i < len \{ return i; \}\n    nox_fail(n);\n    return 0u;\n\}");
+        i = try this.text(f"nox_index({i}, {len}, {try this.site(e*.pos, "index out of bounds"&)})");
+    } else if this.fixed(e) {
+        return i;
+    }
+    return try this.named(i) if once else i;
+};
+
+// Whether a text is one name or number.
+is_word := proc(text: *str) -> bool {
+    for b: in text {
+        c := b*;
+        if !((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') {
+            return false;
+        }
+    }
+    return true;
+};
+
+has_char := proc(text: *str, c: u8) -> bool {
+    for b: in text {
+        if b* == c {
+            return true;
+        }
+    }
+    return false;
+};
+
+int_of := proc(v: Value) -> ?i64 {
+    if v.int => n: {
+        return n.to(i64);
+    }
+    if v.typed_int => n: {
+        return n.value.to(i64);
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ types
+
+// The WGSL type of a Nox type.
+W.wtype := proc(this: *mut Self, t0: Type, pos: Pos) -> Result(CheckError, *str) {
+    t := settle(t0);
+    switch t*.kind {
+        .bool do { return "bool"& }
+        .int => i: do {
+            // (an address is 32 bits on the GPU)
+            if i.bits == 32 and i.min_bits == i.max_bits or i.name.eq("usize"&) or i.name.eq("isize"&) {
+                return "i32"& if i.signed else "u32"&;
+            }
+            return this.fail(pos, try this.text(f"a kernel has no '{t.name()}': the GPU's integers are `u32` and `i32`"));
+        }
+        .float => f: do {
+            if f.bits == 32 {
+                return "f32"&;
+            }
+            if f.bits == 16 {
+                this*.f16 = true;
+                return "f16"&;
+            }
+            return this.fail(pos, try this.text(f"a kernel has no '{t.name()}': the GPU's floats are `f32` and `f16` (a number without a type, `x := 0.5`, is an `f64`: write `x: f32 = 0.5`)"));
+        }
+        .vec => v: do {
+            if v.len < 2 or v.len > 4 {
+                return this.fail(pos, try this.text(f"a kernel has vectors of 2 to 4 items, not '{t.name()}'"));
+            }
+            return try this.text(f"vec{v.len}<{try this.wtype(v.elem, pos)}>");
+        }
+        .array => arr: do {
+            if arr.len == 0 {
+                return this.fail(pos, "a kernel has no empty arrays"&);
+            }
+            return try this.text(f"array<{try this.wtype(arr.elem, pos)}, {arr.len}>");
+        }
+        .opt => inner: do {
+            if this*.structs&.get(t)? => known: {
+                return known;
+            }
+            item := try this.wtype(inner, pos);
+            name := try this.text(f"nox_optional_{try plain(this*.a, item)}");
+            try this*.structs mut&.put(this*.a, t, name);
+            try this.declare(f"\nstruct {name} \{\n    has: bool,\n    value: {item},\n\}\n");
+            return name;
+        }
+        .tuple => items: do { return this.tuple_type(t, items, pos) }
+        .@"struct" => s: do { return this.struct_type(t, s, null, pos) }
+        .@"union" => u: do {
+            // the tag's number
+            for v: in u*.variants {
+                bare_tag := !u*.raw;
+                if v*.payload? => payload: {
+                    bare_tag = bare_tag and settle(payload)*.kind == .void;
+                }
+                if !bare_tag {
+                    return this.fail(pos, try this.text(f"a kernel has no unions with payloads (yet): '{t.name()}'"));
+                }
+            }
+            return "i32"& if this.signed_tag(u) else "u32"&;
+        }
+        .ptr, .many_ptr, .ended do {
+            return this.fail(pos, try this.text(f"a kernel can't keep a pointer in a value ('{t.name()}'): its pointers are its parameters and locals, and go to its buffers, its variables and workgroup memory"));
+        }
+        .str, .format do { return this.fail(pos, "a kernel has no text"&) }
+        .@"proc" do { return this.fail(pos, NO_PROCEDURE_VALUES) }
+        else { }
+    }
+    return this.fail(pos, try this.text(f"a kernel can't hold a '{t.name()}': it has numbers, `bool`, vectors, arrays, structs, tuples, optionals and unions without payloads"));
+};
+
+NO_PROCEDURE_VALUES := "a kernel has no procedure values: the GPU calls procedures known at compile time"&;
+
+W.signed_tag := proc(this: *mut Self, u: *types.Union) -> bool {
+    tag := u*.tag_type? orelse return false;
+    if settle(tag)*.kind.int => i: {
+        return i.signed;
+    }
+    return false;
+};
+
+// A tag's number in WGSL.
+W.tag_number := proc(this: *mut Self, u: *types.Union, tag: u64) -> Result(AllocError, *str) {
+    low := u32.truncate(tag);
+    if this.signed_tag(u) {
+        return this.number(i64.from(i32.bitcast(low)), true);
+    }
+    return this.text(f"{low}u");
+};
+
+// An integer literal.
+W.number := proc(this: *Self, n: i64, signed: bool) -> Result(AllocError, *str) {
+    if !signed {
+        return this.text(f"{n}u");
+    }
+    return this.text(f"{n}i") if n != -2147483648 else .{ .ok = "(-2147483647i - 1i)"& };
+};
+
+// Text at the start of the module.
+W.declare := proc(this: *mut Self, f: Format) -> Result(AllocError) {
+    try this*.head mut&.extend(this*.a, try f.allocate(this*.a));
+    return .ok;
+};
+
+W.tuple_type := proc(this: *mut Self, t: Type, items: *[]Type, pos: Pos) -> Result(CheckError, *str) {
+    if this*.structs&.get(t)? => known: {
+        return known;
+    }
+    if items.len == 0 {
+        return this.fail(pos, "a kernel has no empty tuples"&);
+    }
+    name := "nox_tuple"&;
+    fields := ""&;
+    for item: in items, k: usize in 0.. {
+        wt := try this.wtype(item*, pos);
+        name = try this.text(f"{name}_{try plain(this*.a, wt)}");
+        fields = try this.text(f"{fields}    i{k}: {wt},\n");
+    }
+    try this*.structs mut&.put(this*.a, t, name);
+    try this.declare(f"\nstruct {name} \{\n{fields}\}\n");
+    return name;
+};
+
+// The size of a WGSL type as WGSL lays it out: Nox's, but for a vector
+// of 3, which WGSL makes 12 bytes.
+W.wsize := proc(this: *mut Self, t0: Type, pos: Pos) -> Result(CheckError, u64) {
+    t := settle(t0);
+    if t*.kind.vec => v: {
+        return v.len * (try this.nox_size(v.elem, pos));
+    }
+    return this.nox_size(t, pos);
+};
+
+W.nox_size := proc(this: *mut Self, t: Type, pos: Pos) -> Result(CheckError, u64) {
+    switch this*.ty.layout(t) {
+        .ok => l: do { return l.size }
+        .err => e: do {
+            if e.alloc => failure: {
+                return CheckError{ .alloc = failure };
+            }
+            return this.fail(pos, try this.text(f"'{t.name()}' has no size"));
+        }
+    }
+};
+
+// A struct as WGSL: its members in the order of their offsets. One that
+// a buffer can hold has the size of each written out where WGSL would
+// put the next one elsewhere (`@size`), so the layout is Nox's. `shape`:
+// the place it is for, when members of it are atomic there.
+W.struct_type := proc(this: *mut Self, t: Type, s: *mut types.Struct, shape: ?*str, pos: Pos) -> Result(CheckError, *str) {
+    a := this*.a;
+    if shape == null and this*.structs&.get(t)? => known: {
+        return known;
+    }
+    if shape? => at: and this*.atomic_structs&.get(at)? => known: {
+        return known;
+    }
+    if s*.packed or s*.opaque {
+        return this.fail(pos, try this.text(f"a kernel can't hold '{t.name()}', {"a packed struct"& if s*.packed else "a type without fields"&}"));
+    }
+    name := try this.ident(this*.taken mut&, s*.name);
+    if shape? => at: {
+        try this*.atomic_structs mut&.put(a, at, name);
+    } else {
+        try this*.structs mut&.put(a, t, name);
+    }
+    order := try this.field_order(t, s, pos);
+    if order.len == 0 {
+        return this.fail(pos, try this.text(f"a kernel can't hold '{t.name()}', a struct without fields"));
+    }
+    laid_out := (try this.unshareable(t)) == null;
+    total := try this.nox_size(t, pos);
+    lines: List(u8) = .{ };
+    for f: in order, k: usize in 0.. {
+        field := s*.fields[f*.index]*;
+        member := try this.field_name(field.name);
+        wt: *str = undefined;
+        if shape? => at: {
+            wt = try this.type_at(field.type_of, try this.text(f"{at}.{member}"), pos);
+        } else {
+            wt = try this.wtype(field.type_of, pos);
+        }
+        size := ""&;
+        if laid_out {
+            next := total if k + 1 == order.len else order[k + 1]*.offset;
+            if next - f*.offset != try this.wsize(field.type_of, pos) {
+                size = try this.text(f"@size({next - f*.offset}) ");
+            }
+        }
+        try lines mut&.extend(a, try this.text(f"    {size}{member}: {wt},\n"));
+    }
+    try this.declare(f"\nstruct {name} \{\n{as_text(lines.elems)}\}\n");
+    return name;
+};
+
+// A field of a struct, and where it starts, in bytes.
+Placed := struct { index: usize, offset: u64 };
+
+// The fields of a struct that take room, by their offsets: the order of
+// its members in WGSL.
+W.field_order := proc(this: *mut Self, t: Type, s: *mut types.Struct, pos: Pos) -> Result(CheckError, *[]Placed) {
+    order: List(Placed) = .{ };
+    for f: in s*.fields, k: usize in 0.. {
+        if settle(f*.type_of)*.kind == .void {
+            continue;
+        }
+        bits := this*.ty.field_bit_offset(s, k).ok orelse return this.fail(pos, try this.text(f"'{t.name()}' has no layout"));
+        at := order.elems.len;
+        while at > 0 and order.elems[at - 1]*.offset > bits / 8 {
+            at -= 1;
+        }
+        try order mut&.insert(this*.a, at, .{ .index = k, .offset = bits / 8 });
+    }
+    return order.elems;
+};
+
+// Whether some place in (or at) `shape` is atomic.
+W.has_atomics := proc(this: *Self, shape: *str) -> bool {
+    all := this*.facts*.atomics&.iterator();
+    while all mut&.next()? => known: {
+        at := known*;
+        if at.starts_with(shape) and (at.len == shape.len or at[shape.len]* == '.' or at[shape.len]* == '[') {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The WGSL type of the place `shape` names, its atomic parts `atomic<T>`.
+W.type_at := proc(this: *mut Self, t0: Type, shape: *str, pos: Pos) -> Result(CheckError, *str) {
+    if !this.has_atomics(shape) {
+        return this.wtype(t0, pos);
+    }
+    t := settle(t0);
+    if this*.facts*.atomics&.contains(shape) {
+        return try this.text(f"atomic<{try this.wtype(t, pos)}>");
+    }
+    if t*.kind.array => arr: {
+        return try this.text(f"array<{try this.type_at(arr.elem, try this.text(f"{shape}[#]"), pos)}, {arr.len}>");
+    }
+    if t*.kind.@"struct" => s: {
+        return this.struct_type(t, s, shape, pos);
+    }
+    return this.fail(pos, try this.text(f"a part of a '{t.name()}' can't be atomic on the GPU: only a `u32` or `i32` of its own"));
+};
+
+// Why a buffer can't hold a type (WGSL has no layout for it, or not the
+// CPU's), or null.
+W.unshareable := proc(this: *mut Self, t0: Type) -> Result(AllocError, ?*str) {
+    t := settle(t0);
+    switch t*.kind {
+        .bool do { return "a `bool` (WGSL has no layout for one): use a `u32`"& }
+        .int => i: do {
+            if i.name.eq("usize"&) or i.name.eq("isize"&) {
+                return try this.text(f"a '{t.name()}', which is 32 bits on the GPU, {i.bits} here: use a `u32` or `i32`");
+            }
+            return null;
+        }
+        .vec => v: do { return this.unshareable(v.elem) }
+        .array => arr: do { return this.unshareable(arr.elem) }
+        .@"struct" => s: do {
+            for f: in s*.fields {
+                if (try this.unshareable(f*.type_of))? => why: {
+                    return why;
+                }
+            }
+            return null;
+        }
+        .@"union" => u: do {
+            tag := settle(try this*.ty.tag_type(u));
+            if tag*.kind.int => i: and i.bits != 32 {
+                return try this.text(f"a '{t.name()}', whose tag is a '{tag.name()}': declare it `union.tag(u32)`");
+            }
+            return null;
+        }
+        .opt, .tuple do { return try this.text(f"a '{t.name()}': the GPU doesn't lay one out as the CPU does") }
+        else { return null }
+    }
+};
+
+// ------------------------------------------------------------ the kernel
+
+W.entry := proc(this: *mut Self, def: *mut ProcDef) -> Result(CheckError) {
+    a := this*.a;
+    m := decls.scope_module(def*.scope)?;
+    p := try a.create(Proc);
+    p* = Proc{ .def = def, .file = m*.path, .at = def*.pos, .safe = this.safe_in(m*.path), .ret = this*.ty*.void_type };
+    this*.p = p;
+    lit := def*.lit;
+    body := try this.body_of(def);
+    sizes: List(*str) = .{ };
+    for n: in lit*.kernel? {
+        size := int_of(try this*.c*.d.eval_value(n*, def*.scope))? orelse return this.fail(n*.pos, "a workgroup size is a number known at compile time"&);
+        if size < 1 or size > 1024 {
+            return this.fail(n*.pos, try this.text(f"a workgroup size is 1 to 1024, not {size}"));
+        }
+        this*.size[sizes.elems.len] = u32.from(size);
+        try sizes mut&.append(a, try this.text(f"{size}"));
+    }
+    if lit*.ret? => r: and settle((try this*.c.signature(def)).ret)*.kind != .void {
+        return this.fail(r.pos, "a kernel returns nothing: it writes its results to its buffers"&);
+    }
+    // its parameters: the bindings, and the ids
+    bindings: u32 = 0;
+    for local: in body.params, k: usize in 0.. {
+        l := local*;
+        t := settle(l*.type_of);
+        pos := lit*.params[k]*.pos;
+        if t == settle(try this*.c.builtin_type("GpuIds"&, pos)) {
+            if p*.ids != null {
+                return this.fail(pos, "a kernel takes its ids once"&);
+            }
+            p*.ids = l;
+            continue;
+        }
+        ptr := t*.kind.ptr orelse return this.fail(pos, try this.text(f"a kernel's parameter is a buffer (`*[]T`, `*mut []T`, `*T`, `*mut T`) or its ids (`builtin.gpu.Ids`), not a '{t.name()}'"));
+        elem := settle(ptr.elem);
+        many := false;
+        if elem*.kind.unsized => item: {
+            elem = settle(item);
+            many = true;
+        }
+        if (try this.unshareable(elem))? => why: {
+            return this.fail(pos, try this.text(f"a buffer can't hold {why}"));
+        }
+        name := try this.ident(this*.taken mut&, l*.name);
+        wt := try this.type_at(elem, try this.text(f"{name}[#]") if many else name, pos);
+        if many {
+            wt = try this.text(f"array<{wt}>");
+        }
+        if !ptr.is_mut and this.has_atomics(name) {
+            return this.fail(pos, try this.text(f"'{l*.name}' is read with atomic operations, which the GPU does on a writable buffer only: make it a `*mut`"));
+        }
+        try this.declare(f"@group(0) @binding({bindings}) var<storage, {"read_write"& if ptr.is_mut else "read"&}> {name}: {wt};\n");
+        try p*.pointers mut&.put(a, l, .{ .space = .storage, .shape = name });
+        bindings += 1;
+    }
+    try this.stmts(body.stmts);
+    if this*.site_count > 0 {
+        _ = try this.id("global"&);
+    }
+    cleared := try this.clear_groups();
+    inputs: List(*str) = .{ };
+    for id: in IDS& {
+        if this*.ids&.contains(id*.name) {
+            try inputs mut&.append(a, try this.text(f"@builtin({id*.value}) nox_{id*.name}: {"u32"& if id*.name.eq("local_index"&) else "vec3<u32>"&}"));
+        }
+    }
+    try this*.fns mut&.extend(a, try this.text(f"\n@compute @workgroup_size({try sizes.elems.join(a, ", "&)})\nfn main({try inputs.elems.join(a, ", "&)}) \{\n"));
+    if this*.site_count > 0 {
+        try this*.fns mut&.extend(a, "    nox_id = nox_global;\n"&);
+        try this.declare(f"\n// Set by the first failed check (compiler/wgsl.nox).\n@group(0) @binding({bindings}) var<storage, read_write> nox_fault: NoxFault;\n{FAULT}");
+    }
+    try this*.fns mut&.extend(a, cleared);
+    try this*.fns mut&.extend(a, p*.far.elems);
+    try this*.fns mut&.extend(a, p*.out.elems);
+    try this*.fns mut&.extend(a, "}\n"&);
+    return .ok;
+};
+
+// Zeros in the workgroup memory the kernel uses, before it starts: WGSL
+// says it starts as zeros, and a page's WebGPU sees to it, but
+// wgpu-native leaves there what the last workgroup did.
+W.clear_groups := proc(this: *mut Self) -> Result(CheckError, *[]u8) {
+    a := this*.a;
+    out: List(u8) = .{ };
+    if this*.groups.elems.len == 0 or this*.ty*.target.name.starts_with("wasm32-freestanding"&) {
+        return out.elems;
+    }
+    _ = try this.id("local_index"&);
+    for g: in this*.groups.elems {
+        name := this*.facts*.globals&.get(g*)?;
+        t := settle(g**.type_of);
+        if t*.kind.array => _ {
+            try this.clear(out mut&, t, name, name, 0, g**.pos);     // each invocation its share
+        } else {
+            try out mut&.extend(a, "    if nox_local_index == 0u {\n"&);
+            try this.clear(out mut&, t, name, name, 1, g**.pos);
+            try out mut&.extend(a, "    }\n"&);
+        }
+    }
+    try out mut&.extend(a, "    workgroupBarrier();\n"&);
+    return out.elems;
+};
+
+W.clear := proc(this: *mut Self, out: *mut List(u8), t: Type, place: *str, shape: *str, depth: usize, pos: Pos) -> Result(CheckError) {
+    a := this*.a;
+    indent := "                                "&.part(0, std.math.min(4 * depth + 4, 32));
+    if t*.kind.array => arr: and (depth == 0 or this.has_atomics(shape)) {
+        k := try this.text(f"nox_k{depth}");
+        try out.extend(a, try this.text(f"{indent}for (var {k} = {"nox_local_index"& if depth == 0 else "0u"&}; {k} < {arr.len}u; {k} += {this.invocations() if depth == 0 else 1}u) \{\n"));
+        try this.clear(out, settle(arr.elem), try this.text(f"{place}[{k}]"), try this.text(f"{shape}[#]"), depth + 1, pos);
+        try out.extend(a, try this.text(f"{indent}\}\n"));
+    } else if this*.facts*.atomics&.contains(shape) {
+        try out.extend(a, try this.text(f"{indent}atomicStore(&{place}, {try this.wtype(t, pos)}());\n"));
+    } else if t*.kind.@"struct" => s: and this.has_atomics(shape) {
+        for f: in s*.fields {
+            member := try this.field_name(f*.name);
+            try this.clear(out, settle(f*.type_of), try this.text(f"{place}.{member}"), try this.text(f"{shape}.{member}"), depth, pos);
+        }
+    } else {
+        try out.extend(a, try this.text(f"{indent}{place} = {try this.wtype(t, pos)}();\n"));
+    }
+    return .ok;
+};
+
+// The fields of `builtin.gpu.Ids`, in its order, and WGSL's builtin
+// values they are.
+Id := struct { name: *str, value: *str };
+IDS: [5]Id = [
+    .{ .name = "global"&, .value = "global_invocation_id"& },
+    .{ .name = "local"&, .value = "local_invocation_id"& },
+    .{ .name = "group"&, .value = "workgroup_id"& },
+    .{ .name = "groups"&, .value = "num_workgroups"& },
+    .{ .name = "local_index"&, .value = "local_invocation_index"& },
+];
+
+// The kernel's id `name`.
+W.id := proc(this: *mut Self, name: *str) -> Result(AllocError, *str) {
+    _ = try this*.ids mut&.insert(this*.a, name);
+    return this.text(f"nox_{name}");
+};
+
+// All of them, as the struct.
+W.whole_ids := proc(this: *mut Self, e: *Expr) -> Result(CheckError, *str) {
+    wt := try this.wtype(e*.type_of, e*.pos);
+    parts: List(*str) = .{ };
+    for id: in IDS& {
+        try parts mut&.append(this*.a, try this.id(id*.name));
+    }
+    return try this.text(f"{wt}({try parts.elems.join(this*.a, ", "&)})");
+};
+
+// A procedure's checked body: the same one each time (what the passes
+// find out is known by its locals).
+W.body_of := proc(this: *mut Self, def: *mut ProcDef) -> Result(CheckError, T.Body) {
+    if this*.facts*.bodies&.get(def)? => known: {
+        return known;
+    }
+    body := try this*.c.quiet_body(def);
+    _ = try this*.c*.kernel_code mut&.insert(this*.a, def);
+    try this*.facts*.bodies mut&.put(this*.a, def, body);
+    return body;
+};
+
+// Whether the procedures of `file` have run-time checks.
+W.safe_in := proc(this: *Self, file: *str) -> bool {
+    return this*.checks and (this*.c*.file_safety&.get(file)? orelse true);
+};
+
+// ------------------------------------------------------------ names and lines
+
+// A local's WGSL name, made on its first use.
+W.local_name := proc(this: *mut Self, l: *Local) -> Result(AllocError, *str) {
+    p := this*.p;
+    if p*.names&.get(l)? => known: {
+        return known;
+    }
+    name := try this.ident(p*.taken mut&, l*.name);
+    try p*.names mut&.put(this*.a, l, name);
+    return name;
+};
+
+// Whether `l` is written after its declaration (so it is a `var`).
+W.is_changed := proc(this: *Self, l: *Local) -> bool {
+    return this*.facts*.changed&.contains(l);
+};
+
+W.changes := proc(this: *mut Self, root: ?*Local) -> Result(AllocError) {
+    if root? => l: {
+        this.learn(try this*.facts*.changed mut&.insert(this*.a, l));
+    }
+    return .ok;
+};
+
+// Declares `l` as `value`: a constant when nothing changes it. (An array
+// is a variable: not every WGSL compiler indexes one that isn't.)
+W.bind := proc(this: *mut Self, l: *Local, value: *str) -> Result(CheckError) {
+    _ = try this.wtype(l*.type_of, l*.pos);
+    keyword := "var"& if this.is_changed(l) or settle(l*.type_of)*.kind.array => _ else "let"&;
+    _ = this*.p*.names mut&.remove(l);
+    try this.line(f"{keyword} {try this.local_name(l)} = {bare(value)};");
+    return .ok;
+};
+
+// `value` with a name, worked out here once.
+W.named := proc(this: *mut Self, value: *str) -> Result(AllocError, *str) {
+    t := try this.temp();
+    try this.line(f"let {t} = {bare(value)};");
+    return t;
+};
+
+// The same, for a value read after the block being written ends (the
+// second term of an `and` that needs lines of its own): in a variable
+// at the start of the procedure.
+W.kept := proc(this: *mut Self, value: *str, wt: *str) -> Result(AllocError, *str) {
+    if this*.p*.held == 0 {
+        return this.named(value);
+    }
+    t := try this.far_var(wt);
+    try this.line(f"{t} = {value};");
+    return t;
+};
+
+W.far_var := proc(this: *mut Self, wt: *str) -> Result(AllocError, *str) {
+    t := try this.temp();
+    try this*.p*.far mut&.extend(this*.a, try this.text(f"    var {t}: {wt};\n"));
+    return t;
+};
+
+// Starts writing lines apart; gives those written so far, for `apart_end`.
+W.apart := proc(this: *mut Self) -> List(u8) {
+    before := this*.p*.out;
+    this*.p*.out = .{ };
+    return before;
+};
+
+// The lines written since; writing goes on after `before`.
+W.apart_end := proc(this: *mut Self, before: List(u8)) -> *[]u8 {
+    lines := this*.p*.out.elems;
+    this*.p*.out = before;
+    return lines;
+};
+
+W.add := proc(this: *mut Self, lines: *[]u8) -> Result(AllocError) {
+    return this*.p*.out mut&.extend(this*.a, lines);
+};
+
+// Whether nothing between now and its use changes what `e` gives: a
+// constant, a local nothing writes, and what is made of those.
+W.fixed := proc(this: *Self, e: *Expr) -> bool {
+    if e*.value != null {
+        return true;
+    }
+    switch e*.kind {
+        .local => l: do { return !this.is_changed(l) }
+        .member => m: do { return this.fixed(m.value) }
+        .unary => u: do { return this.fixed(u.operand) }
+        .binary => b: do { return this.fixed(b.left) and this.fixed(b.right) and !this.may_fail(b) }
+        .convert => cv: do { return cv.how == .number and this.fixed(cv.value) }
+        else { return false }
+    }
+};
+
+// Whether `b` is arithmetic with a run-time check.
+W.may_fail := proc(this: *Self, b: T.Binary) -> bool {
+    if !this*.p*.safe or !is_int(operands(b)) {
+        return false;
+    }
+    for op: in ["+"&, "-"&, "*"&, "/"&, "%"&, "<<"&, ">>"&] {
+        if b.op.eq(op) {
+            return !this.fits(b);
+        }
+    }
+    return false;
+};
+
+// Whether arithmetic on integers can't fail, from what is known of its
+// operands: it is written without a check.
+W.fits := proc(this: *Self, b: T.Binary) -> bool {
+    if b.op.eq("<<"&) or b.op.eq(">>"&) {
+        return b.right*.value != null;       // (an amount too large is an error by now)
+    }
+    if b.op.eq("/"&) or b.op.eq("%"&) {
+        return this.divides(b.right);
+    }
+    most: u64 = 1 << (31 if is_signed_int(operands(b)) else 32);
+    if this.below(b.left)? => x: and this.below(b.right)? => y: and x > 0 and y > 0 {
+        // (each fits in 32 bits, so neither of these overflows)
+        return b.op.eq("+"&) and x + y - 1 <= most or b.op.eq("*"&) and (x - 1) * (y - 1) < most;
+    }
+    return false;
+};
+
+// How many values the integer `e` can have from 0 up (one more than its
+// largest), when it is never negative and that is known: an index of a
+// loop, of an invocation in its workgroup, what `% n` leaves. An index
+// that stays below a length needs no check.
+W.below := proc(this: *Self, e: *Expr) -> ?u64 {
+    if e*.value? => v: {
+        n := int_of(v)? orelse return null;
+        return u64.from(n) + 1 if n >= 0 and n <= 0xffff_ffff else null;
+    }
+    switch e*.kind {
+        .local => l: do { return this*.p*.below&.get(l) }
+        .member => m: do {
+            if m.name.eq("local_index"&) and m.value*.kind.local => l: and this*.p*.ids? => ids: and ids == l {
+                return this.invocations();
+            }
+        }
+        .convert => cv: do {
+            if is_int(cv.value*.type_of) and is_int(e*.type_of) and (cv.how == .number or cv.how == .explicit) {
+                return this.below(cv.value);
+            }
+        }
+        .binary => b: do {
+            unsigned := !is_signed_int(operands(b));
+            left := this.below(b.left);
+            right := this.below(b.right);
+            if b.op.eq("&"&) and is_int(e*.type_of) {
+                // (what either leaves out, the result does)
+                if left? => x: and right? => y: {
+                    return std.math.min(x, y);
+                }
+                return left if left != null else right;
+            }
+            if b.op.eq("%"&) and (unsigned or left != null) and right? => n: and n > 1 {
+                return std.math.min(n - 1, left? orelse n - 1);
+            }
+            x := left? orelse return null;
+            n := int_of(b.right*.value? orelse return this.below_sum(b, x, right))? orelse return null;
+            if x == 0 or n < 0 {
+                return null;
+            }
+            if b.op.eq("/"&) and n > 0 {
+                return (x - 1) / u64.from(n) + 1;
+            }
+            if b.op.eq(">>"&) and n < 32 {
+                return ((x - 1) >> u32.from(n)) + 1;
+            }
+            return this.below_sum(b, x, right);
+        }
+        .call => c: do {
+            // `math.clamp(i, 0, n - 1)`, `math.min(i, 63)`, `math.max(i, 0)`
+            def := c*.callee.@"proc" orelse return null;
+            m := decls.scope_module(def*.scope)? orelse return null;
+            if !(this.library_file(m*.path).ok orelse ""&).eq("std/math.nox"&) {
+                return null;
+            }
+            if def*.name.eq("clamp"&) and this.below(c*.args[1]*) != null {
+                return this.below(c*.args[2]*);
+            }
+            if def*.name.eq("min"&) or def*.name.eq("max"&) {
+                x := this.below(c*.args[0]*);
+                y := this.below(c*.args[1]*);
+                if x != null and y != null {
+                    return std.math.min(x?, y?) if def*.name.eq("min"&) else std.math.max(x?, y?);
+                }
+                if def*.name.eq("min"&) and !is_signed_int(e*.type_of) {
+                    return x if x != null else y;
+                }
+            }
+        }
+        else { }
+    }
+    return null;
+};
+
+W.below_sum := proc(this: *Self, b: T.Binary, x: u64, right: ?u64) -> ?u64 {
+    y := right? orelse return null;
+    if x == 0 or y == 0 or !this.fits(b) {
+        return null;
+    }
+    if b.op.eq("+"&) {
+        return x + y - 1;
+    }
+    return (x - 1) * (y - 1) + 1 if b.op.eq("*"&) else null;
+};
+
+// How many invocations a workgroup has.
+W.invocations := proc(this: *Self) -> u64 {
+    return u64.from(this*.size[0]) * this*.size[1] * this*.size[2];
+};
+
+// Whether working `e` out when it isn't needed changes nothing and costs
+// little (`select` and `&&` may do it): no calls, no checks.
+W.is_pure := proc(this: *Self, e: *Expr) -> bool {
+    if e*.value != null {
+        return true;
+    }
+    switch e*.kind {
+        .local => l: do { return this*.p*.pointers&.get(l) == null }
+        .member => m: do { return this.is_pure(m.value) }
+        .is_variant => m: do { return this.is_pure(m.value) }
+        .unary => u: do { return this.is_pure(u.operand) and !(u.op.eq("-"&) and this*.p*.safe and is_int(e*.type_of)) }
+        .binary => b: do { return this.is_pure(b.left) and this.is_pure(b.right) and !this.may_fail(b) }
+        .convert => cv: do { return (cv.how == .number or cv.how == .splat or cv.how == .wrap or cv.how == .@"null" or cv.how == .@"bitcast" or cv.how == .explicit and !this*.p*.safe) and this.is_pure(cv.value) }
+        .index => ix: do { return ix.index*.value != null and settle(ix.target*.type_of)*.kind.vec => _ and this.is_pure(ix.target) }
+        else { return false }
+    }
+};
+
+// ------------------------------------------------------------ statements
+
+W.stmts := proc(this: *mut Self, list: *[]Stmt) -> Result(CheckError) {
+    // (`builtin.set_runtime_safety` in a block holds to its end)
+    safe := this*.p*.safe;
+    for s: in list {
+        try this.stmt(s*);
+    }
+    this*.p*.safe = safe;
+    return .ok;
+};
+
+W.block := proc(this: *mut Self, list: *[]Stmt) -> Result(CheckError) {
+    if list.len == 1 and list[0]*.block => inner: {
+        return this.block(inner);
+    }
+    this*.p*.depth += 1;
+    try this.stmts(list);
+    this*.p*.depth -= 1;
+    return .ok;
+};
+
+W.stmt := proc(this: *mut Self, s: Stmt) -> Result(CheckError) {
+    switch s {
+        .local => d: do { try this.local(d) }
+        .assign => asg: do { try this.assign(asg) }
+        .expr => e: do { try this.expr_stmt(e) }
+        .block => list: do {
+            try this.line(f"\{");
+            try this.block(list);
+            try this.line(f"\}");
+        }
+        .@"if" => i: do { try this.if_stmt(i, "if"&) }
+        .@"while" => w: do { try this.while_stmt(w) }
+        .loop => l: do { try this.for_loop(l) }
+        .unrolled => u: do {
+            outer := this*.p*.inside;
+            this*.p*.inside = .unrolled;
+            for step: in u*.steps {
+                try this.line(f"\{");
+                try this.block(step*);
+                try this.line(f"\}");
+            }
+            this*.p*.inside = outer;
+        }
+        .@"switch" => sw: do { try this.switch_stmt(sw) }
+        .@"return" => r: do {
+            if r.pos.line > 0 {
+                this*.p*.at = r.pos;
+            }
+            text := ""&;
+            if r.value? => v: {
+                if settle(v*.type_of)*.kind == .void {
+                    try this.expr_stmt(v);
+                } else {
+                    text = try this.text(f" {bare(try this.value(v))}");
+                }
+            }
+            try this.line(f"return{text};");
+        }
+        .@"break" => label: do { try this.leave(label, "break"&) }
+        .@"continue" => label: do { try this.leave(label, "continue"&) }
+        .destructure => d: do { try this.destructure(d) }
+        .labeled do { return this.not_yet("a labeled block (`@label { }`)"&) }
+        .@"defer" do { return this.not_yet("`defer`"&) }
+        .again do { return this.not_yet("`continue @label value`"&) }
+        .cancel do { return this.not_yet("`break @label` of a `defer`"&) }
+    }
+    return .ok;
+};
+
+W.not_yet := proc(this: *mut Self, what: *str) -> CheckError {
+    text := this.text(f"a kernel can't have {what} yet");
+    return this.fail(this*.p*.at, text.ok orelse what);
+};
+
+// `break` and `continue`. WGSL's `break` leaves a `switch` too: one for
+// the loop around it says so, for a second `break` after the `switch`.
+W.leave := proc(this: *mut Self, label: ?*str, word: *str) -> Result(CheckError) {
+    p := this*.p;
+    if label != null {
+        return this.not_yet("labels on its loops"&);
+    }
+    if p*.inside == .unrolled {
+        return this.not_yet(try this.text(f"`{word}` in a loop over the fields of a type"));
+    }
+    if p*.inside == .@"switch" and word.eq("break"&) {
+        flag := p*.left? orelse try this.far_var("bool"&);
+        p*.left = flag;
+        try this.line(f"{flag} = true;");
+    }
+    try this.line(f"{word};");
+    return .ok;
+};
+
+W.local := proc(this: *mut Self, d: T.LocalDecl) -> Result(CheckError) {
+    l := d.local;
+    t := settle(l*.type_of);
+    this*.p*.at = l*.pos;
+    if t*.kind == .void or t*.kind == .never {
+        if d.value? => v: {
+            try this.expr_stmt(v);
+        }
+        return .ok;
+    }
+    if t*.kind.ptr => ptr: {
+        if settle(ptr.elem)*.kind.@"proc" => _ {
+            return this.fail(l*.pos, NO_PROCEDURE_VALUES);
+        }
+        // a pointer is the place it points to, its indexes worked out here
+        v := d.value? orelse return this.fail(l*.pos, "a pointer in a kernel starts with what it points to"&);
+        target := try this.pointer(v, true);
+        try this*.p*.pointers mut&.put(this*.a, l, target);
+        return .ok;
+    }
+    wt := try this.wtype(t, l*.pos);
+    if l*.known != null and is_scalar(t) {
+        return .ok;                      // (each read gives its value)
+    }
+    if d.value? => v: and v*.kind != .@"undefined" {
+        try this.bind(l, try this.value_as(v, t));
+        if !this.is_changed(l) {
+            try this.stays_below(l, this.below(v));
+        }
+    } else {
+        _ = this*.p*.names mut&.remove(l);
+        try this.line(f"var {try this.local_name(l)}: {wt};");
+    }
+    return .ok;
+};
+
+// `l`, which nothing changes, is an integer below `n`.
+W.stays_below := proc(this: *mut Self, l: *Local, n: ?u64) -> Result(AllocError) {
+    if n? => most: and is_int(l*.type_of) {
+        try this*.p*.below mut&.put(this*.a, l, most);
+    }
+    return .ok;
+};
+
+is_scalar := proc(t: Type) -> bool {
+    kind := settle(t)*.kind;
+    return kind == .bool or (kind.int => _) or (kind.float => _) or (kind.@"union" => _);
+};
+
+// `(a:, b, _) = value;`
+W.destructure := proc(this: *mut Self, d: *T.Destructure) -> Result(CheckError) {
+    this*.p*.at = d*.value*.pos;
+    from := try this.value(d*.value);
+    if !this.fixed(d*.value) {
+        from = try this.named(from);
+    }
+    if !(settle(d*.value*.type_of)*.kind.tuple => _) {
+        return this.not_yet("this value taken apart"&);
+    }
+    for target: in d*.targets, k: usize in 0.. {
+        part := try this.text(f"{from}.i{k}");
+        switch target* {
+            .ignore do { }
+            .local => l: do { try this.bind(l, part) }
+            .place => e: do {
+                try this.write(try this.place(e, true), part, true);
+            }
+        }
+    }
+    return .ok;
+};
+
+// A statement of an expression: a call, or what WGSL drops (`_ = x`).
+W.expr_stmt := proc(this: *mut Self, e: *Expr) -> Result(CheckError) {
+    this*.p*.at = e*.pos;
+    if e*.kind.call => c: {
+        text := try this.call(c, e);
+        if text.len == 0 {
+            return .ok;
+        }
+        kind := settle(e*.type_of)*.kind;
+        if kind == .void or kind == .never {
+            try this.line(f"{text};");
+        } else {
+            try this.line(f"_ = {text};");
+        }
+        return .ok;
+    }
+    if e*.kind.exit => s: {
+        return this.stmt(s*);
+    }
+    if e*.value != null or settle(e*.type_of)*.kind == .void {
+        return .ok;                      // (a constant, dropped)
+    }
+    try this.line(f"_ = {try this.value(e)};");
+    return .ok;
+};
+
+// Ends the procedure where it can't go on (`unreachable()`), so that
+// WGSL sees every path of it return.
+W.dead_end := proc(this: *mut Self) -> Result(CheckError) {
+    if settle(this*.p*.ret)*.kind != .void {
+        try this.line(f"return {try this.wtype(this*.p*.ret, this*.p*.def*.pos)}();");
+    }
+    return .ok;
+};
+
+// Whether a body always ends in a `return`, as far as WGSL sees.
+returns := proc(list: *[]Stmt) -> bool {
+    if list.len == 0 {
+        return false;
+    }
+    switch list[list.len - 1]* {
+        .@"return" do { return true }
+        .block => inner: do { return returns(inner) }
+        .@"if" => i: do { return i*.else_.len > 0 and returns(i*.then) and returns(i*.else_) }
+        .@"switch" => sw: do {
+            for arm: in sw*.arms {
+                if !returns(arm*.body) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        .expr => e: do { return settle(e*.type_of)*.kind == .never }     // (W.dead_end)
+        else { return false }
+    }
+};
+
+// ------------------------------------------------------------ conditions
+
+// The conditions of an `if` or `while`, all of which must hold, as one
+// `bool`; the names they give values go to `bounds`.
+W.conds := proc(this: *mut Self, conds: *[]T.Cond, bounds: *mut List(Bound)) -> Result(CheckError, *str) {
+    all := ""&;
+    for c: in conds {
+        switch c* {
+            .expr => e: do {
+                all = try this.value(e) if all.len == 0 else try this.short(all, true, e);
+            }
+            .bind => f: do {
+                // (`f` worked out only when the terms before it hold)
+                p := this*.p;
+                before := this.apart();
+                if all.len > 0 {
+                    p*.held += 1;
+                    p*.depth += 1;
+                }
+                tried := this.look(f);
+                if all.len > 0 {
+                    p*.held -= 1;
+                    p*.depth -= 1;
+                }
+                lines := this.apart_end(before);
+                found := try tried;
+                if all.len == 0 {
+                    try this.add(lines);
+                    all = found.ok;
+                } else {
+                    all = try this.only_if(all, true, lines, found.ok);
+                }
+                try this.capture(f, found);
+                try bounds.append(this*.a, .{ .what = f, .found = found });
+            }
+        }
+    }
+    return all;
+};
+
+// `x and y`, or `x or y`: WGSL's `&&` and `||`, which work `y` out only
+// when it decides; the `lines` `y` needs run only then too.
+W.only_if := proc(this: *mut Self, x: *str, is_and: bool, lines: *[]u8, y: *str) -> Result(AllocError, *str) {
+    if lines.len == 0 {
+        return this.text(f"({x} {"&&"& if is_and else "||"&} {y})");
+    }
+    t := try this.temp();
+    try this.line(f"var {t} = {x};");
+    try this.line(f"if {""& if is_and else "!"&}{t} \{");
+    try this.add(lines);
+    this*.p*.depth += 1;
+    try this.line(f"{t} = {y};");
+    this*.p*.depth -= 1;
+    try this.line(f"\}");
+    return t;
+};
+
+W.short := proc(this: *mut Self, x: *str, is_and: bool, right: *Expr) -> Result(CheckError, *str) {
+    p := this*.p;
+    before := this.apart();
+    p*.depth += 1;
+    p*.held += 1;
+    tried := this.value(right);
+    p*.depth -= 1;
+    p*.held -= 1;
+    lines := this.apart_end(before);
+    return try this.only_if(x, is_and, lines, try tried);
+};
+
+// What `x? =>`, `a[i] =>`, `u.name =>` and `orelse` look for.
+W.look := proc(this: *mut Self, f: *T.Fallible) -> Result(CheckError, Found) {
+    t := settle(f*.subject*.type_of);
+    switch f*.how {
+        .optional do {
+            wt := try this.wtype(t, f*.subject*.pos);
+            if f*.by_ref {
+                at := try this.place(f*.subject, true);
+                return Found{ .ok = try this.text(f"{try this.at(at)}.has"), .place = try this.member_of(at, "value"&) };
+            }
+            x := try this.value(f*.subject);
+            if !this.fixed(f*.subject) or f*.subject*.value != null {
+                x = try this.kept(x, wt);
+            }
+            return Found{ .ok = try this.text(f"{x}.has"), .value = try this.text(f"{x}.value") };
+        }
+        .item do {
+            base: Place = undefined;
+            if t*.kind.ptr => _ {
+                base = try this.pointer(f*.subject, true);
+            } else {
+                base = try this.place(f*.subject, true);
+            }
+            array := settle(t*.kind.ptr.elem if t*.kind.ptr => _ else t);
+            count := try this.text(f"{array*.kind.array.len}u") if array*.kind.array => _ else try this.count_of(base);
+            index := f*.index?;
+            i := try this.value(index);
+            if !this.fixed(index) {
+                i = try this.kept(i, "u32"&);
+            }
+            item := try this.item_of(base, try this.from_start(base, i));
+            found := Found{ .ok = try this.text(f"({i} < {count})"), .place = item };
+            if !(settle(f*.value_type)*.kind.ptr => _) {
+                found.value = try this.read(item, f*.value_type, f*.subject*.pos);
+                found.place = null;
+            }
+            return found;
+        }
+        .variant => name: do {
+            _ = try this.wtype(t, f*.subject*.pos);
+            tag := try this.variant_number(t, name, f*.subject*.pos);
+            return Found{ .ok = try this.text(f"({try this.value(f*.subject)} == {tag})") };
+        }
+    }
+};
+
+// Gives a capture what was found, for what comes after in the condition.
+W.capture := proc(this: *mut Self, f: *T.Fallible, found: Found) -> Result(CheckError) {
+    l := f*.capture? orelse return .ok;
+    if found.place? => at: {
+        try this*.p*.pointers mut&.put(this*.a, l, at);
+    } else if found.value.len > 0 {
+        try this*.p*.names mut&.put(this*.a, l, found.value);
+    }
+    return .ok;
+};
+
+// The names a condition gave values, declared at the start of its body.
+W.captures := proc(this: *mut Self, bounds: *[]Bound) -> Result(CheckError) {
+    for b: in bounds {
+        f := b*.what;
+        l := f*.capture? orelse continue;
+        if b*.found.place == null and b*.found.value.len > 0 {
+            try this.bind(l, b*.found.value);
+        }
+        if f*.assign? => asg: {
+            try this.assign(asg*);
+        }
+        if f*.unpack? => d: {
+            try this.destructure(d);
+        }
+    }
+    return .ok;
+};
+
+W.if_stmt := proc(this: *mut Self, i: *T.If, word: *str) -> Result(CheckError) {
+    bounds: List(Bound) = .{ };
+    cond := try this.conds(i*.conds, bounds mut&);
+    try this.line(f"{word} {bare(cond)} \{");
+    this*.p*.depth += 1;
+    try this.captures(bounds.elems);
+    this*.p*.depth -= 1;
+    try this.block(i*.then);
+    if i*.else_.len == 1 and i*.else_[0]*.@"if" => next: {
+        // `else if`, unless its condition needs lines of its own
+        before := this.apart();
+        tried := this.if_stmt(next, "} else if"&);
+        lines := as_text(this.apart_end(before));
+        try tried;
+        if lines.trim_start(" "&).starts_with("} else if"&) {
+            try this.add(lines);
+            return .ok;
+        }
+    }
+    if i*.else_.len > 0 {
+        try this.line(f"\} else \{");
+        try this.block(i*.else_);
+    }
+    try this.line(f"\}");
+    return .ok;
+};
+
+// A loop's body: `break` and `continue` in it are this loop's.
+W.loop_body := proc(this: *mut Self, body: *[]Stmt) -> Result(CheckError) {
+    outer := this*.p*.inside;
+    this*.p*.inside = .loop;
+    try this.block(body);
+    this*.p*.inside = outer;
+    return .ok;
+};
+
+W.while_stmt := proc(this: *mut Self, w: *T.While) -> Result(CheckError) {
+    p := this*.p;
+    if w*.label != null {
+        return this.not_yet("labels on its loops"&);
+    }
+    bounds: List(Bound) = .{ };
+    before := this.apart();
+    p*.depth += 1;
+    tried := this.conds(w*.conds, bounds mut&);
+    p*.depth -= 1;
+    lines := this.apart_end(before);
+    cond := try tried;
+    if lines.len == 0 {
+        // (a failed check may be what would have ended it)
+        stop := "!nox_faulted"&;
+        if cond.eq("true"&) {
+            try this.line(f"while {stop} \{" if this.leaves() else f"loop \{");
+        } else {
+            try this.line(f"while {stop} && {cond} \{" if this.leaves() else f"while {bare(cond)} \{");
+        }
+    } else {
+        try this.line(f"loop \{");
+        try this.add(lines);
+        try this.line(f"    if {"nox_faulted || "& if this.leaves() else ""&}!({cond}) \{ break; \}");
+    }
+    p*.depth += 1;
+    try this.captures(bounds.elems);
+    p*.depth -= 1;
+    try this.loop_body(w*.body);
+    try this.line(f"\}");
+    return .ok;
+};
+
+// ------------------------------------------------------------ `for`
+
+// An item of a `for`: a range from `from`, or the items of `base`.
+// `count`: how many steps it allows (null: no end).
+Step := struct { item: *T.LoopItem, count: ?*str, from: *str = ""&, base: ?Place = null };
+
+// `for x: in a, i: in 0.. { }`. One range going up is WGSL's `for`;
+// otherwise a counter goes up to the fewest steps an item allows, and
+// each item's value is worked out from it.
+W.for_loop := proc(this: *mut Self, l: *T.Loop) -> Result(CheckError) {
+    a := this*.a;
+    p := this*.p;
+    if l*.label != null {
+        return this.not_yet("labels on its loops"&);
+    }
+    p*.at = l*.items[0]*.over*.pos;
+    stop := " && !nox_faulted"& if this.leaves() else ""&;
+    first := l*.items[0]*;
+    if l*.items.len == 1 and first.is_range and first.step == 1 and first.end? => end: {
+        beyond := try this.range_end(end, first.inclusive);
+        if beyond? => limit: {
+            ends := [first.over, end];
+            texts := try this.values(ends&);
+            hi := texts[1]* if limit.len == 0 else limit;
+            if !this.fixed(end) {
+                hi = try this.named(hi);
+            }
+            i := try this.temp();
+            own := first.local? => _ and !this.is_changed(first.local?);
+            if own {
+                _ = p*.names mut&.remove(first.local?);
+                i = try this.local_name(first.local?);
+            }
+            _ = try this.wtype(first.over*.type_of, first.over*.pos);
+            try this.line(f"for (var {i} = {texts[0]*}; {i} < {hi}{stop}; {i}++) \{");
+            if first.local? => local: and !this.is_changed(local) and this.below(first.over) != null and this.below(end)? => past: {
+                try this.stays_below(local, past if first.inclusive else past - 1);
+            }
+            if first.local? => local: and !own {
+                p*.depth += 1;
+                try this.bind(local, i);
+                p*.depth -= 1;
+            }
+            try this.loop_body(l*.body);
+            try this.line(f"\}");
+            return .ok;
+        }
+    }
+    steps: List(Step) = .{ };
+    for item: in l*.items {
+        try steps mut&.append(a, try this.step_of(item));
+    }
+    n := ""&;
+    for s: in steps.elems {
+        if s*.count? => count: {
+            n = count if n.len == 0 else try this.text(f"min({n}, {count})");
+        }
+    }
+    // the counter: a range from 0 itself, if there is one
+    k := ""&;
+    counted: ?*Local = null;
+    for s: in steps.elems {
+        if s*.item*.local? => local: and k.len == 0 and s*.item*.is_range and s*.item*.step == 1 and s*.from.eq("0u"&) and !this.is_changed(local) {
+            _ = p*.names mut&.remove(local);
+            k = try this.local_name(local);
+            counted = local;
+        }
+    }
+    if k.len == 0 {
+        k = try this.temp();
+    }
+    if !is_plain(n) or !(is_word(n) or n.starts_with("arrayLength("&)) {
+        n = try this.named(n);
+    }
+    try this.line(f"for (var {k} = 0u; {k} < {n}{stop}; {k}++) \{");
+    p*.depth += 1;
+    for s: in steps.elems {
+        if s*.item*.local? => local: and settle(local*.type_of)*.kind != .void {
+            if counted? => c: and c == local {
+                continue;
+            }
+            try this.step_value(s*, local, k);
+        }
+    }
+    p*.depth -= 1;
+    try this.loop_body(l*.body);
+    try this.line(f"\}");
+    return .ok;
+};
+
+// The end of a range that WGSL's `for` can stop before: "" for the
+// range's own, one more than an inclusive one known at compile time;
+// null when there is none.
+W.range_end := proc(this: *mut Self, end: *Expr, inclusive: bool) -> Result(CheckError, ?*str) {
+    if !inclusive {
+        return ""&;
+    }
+    n := int_of(end*.value? orelse return null)? orelse return null;
+    wt := try this.wtype(end*.type_of, end*.pos);
+    if n >= (0x7fff_ffff if is_signed(wt) else 0xffff_ffff) {
+        return null;
+    }
+    return try this.number(n + 1, is_signed(wt));
+};
+
+// What an item of a `for` needs before the loop.
+W.step_of := proc(this: *mut Self, item: *T.LoopItem) -> Result(CheckError, Step) {
+    pos := item*.over*.pos;
+    stride: i64 = item*.step if item*.step > 0 else -item*.step;
+    if item*.is_range {
+        wt := try this.wtype(item*.over*.type_of, pos);
+        one := "1i"& if is_signed(wt) else "1u"&;
+        up := item*.step > 0;
+        if item*.end == null {
+            from := try this.named(try this.value(item*.over)) if item*.over*.value == null else try this.value(item*.over);
+            if !up and !item*.inclusive {
+                from = try this.text(f"({from} - {one})");
+            }
+            return Step{ .item = item, .count = null, .from = from };
+        }
+        ends := [item*.over, item*.end?];
+        texts := try this.values(ends&);
+        start := texts[0]* if this.fixed(ends[0]) else try this.named(texts[0]*);
+        end := texts[1]* if this.fixed(ends[1]) else try this.named(texts[1]*);
+        lo := start if up else end;
+        hi := end if up else start;
+        count := hi;
+        if item*.inclusive or !lo.eq("0u"&) {
+            // (every number of the type, 2^32 steps, counts as none)
+            name := try this.text(f"nox_{"through"& if item*.inclusive else "between"&}_{wt}");
+            try this.helper(name, f"fn {name}(lo: {wt}, hi: {wt}) -> u32 \{\n    if lo {"<="& if item*.inclusive else "<"&} hi \{ return u32(hi - lo){" + 1u"& if item*.inclusive else ""&}; \}\n    return 0u;\n\}");
+            count = try this.text(f"{name}({lo}, {hi})");
+        }
+        from := lo;
+        if !up {
+            from = hi if item*.inclusive else try this.text(f"({hi} - {one})");
+        }
+        return Step{ .item = item, .count = try this.every(count, stride), .from = from };
+    }
+    // an array, or a slice's items
+    t := settle(item*.over*.type_of);
+    base := try this.pointer(item*.over, true) if t*.kind.ptr => _ else try this.place(item*.over, true);
+    array := settle(t*.kind.ptr.elem if t*.kind.ptr => _ else t);
+    if !(array*.kind.array => _) and !(array*.kind.unsized => _) {
+        return this.fail(pos, try this.text(f"a kernel's loop goes over ranges, arrays and slices, not a '{t.name()}'"));
+    }
+    count := try this.text(f"{array*.kind.array.len}u") if array*.kind.array => _ else try this.count_of(base);
+    return Step{ .item = item, .count = try this.every(count, item*.step), .base = base };
+};
+
+// How many of `n` items a step of `stride` visits.
+W.every := proc(this: *mut Self, n: *str, stride: i64) -> Result(AllocError, *str) {
+    if stride == 1 {
+        return n;
+    }
+    try this.helper("nox_every"&, f"fn nox_every(n: u32, by: u32) -> u32 \{\n    if n == 0u \{ return 0u; \}\n    return (n - 1u) / by + 1u;\n\}");
+    return this.text(f"nox_every({n}, {stride}u)");
+};
+
+// Gives `local` its value in the pass `k` of a loop.
+W.step_value := proc(this: *mut Self, s: Step, local: *mut Local, k: *str) -> Result(CheckError) {
+    a := this*.a;
+    item := s.item;
+    stride: i64 = item*.step if item*.step > 0 else -item*.step;
+    way := k if stride == 1 else try this.text(f"{k} * {stride}u");
+    if s.base? => base: {
+        i := try this.from_start(base, way);
+        if !i.eq(k) {
+            i = try this.named(i);
+        }
+        at := try this.item_of(base, i);
+        if settle(local*.type_of)*.kind.ptr => _ {
+            try this*.p*.pointers mut&.put(a, local, at);
+            return .ok;
+        }
+        return this.bind(local, try this.read(at, local*.type_of, item*.over*.pos));
+    }
+    wt := try this.wtype(local*.type_of, local*.pos);
+    if is_signed(wt) {
+        way = try this.text(f"i32({k})") if stride == 1 else try this.text(f"i32({k}) * {stride}i");
+    }
+    sym := "+"& if item*.step > 0 else "-"&;
+    // (from a known start by 1, a range can't pass its type's last number
+    // before the items beside it end)
+    if s.count == null and this*.p*.safe and !(item*.over*.value != null and stride == 1 and item*.step > 0) {
+        said := "open range ran past its type's last value"&;
+        if stride != 1 {
+            way = try this.checked_op("mul"&, wt, try this.text(f"{wt}({k})"), try this.number(stride, is_signed(wt)), item*.over*.pos, said);
+        }
+        return this.bind(local, try this.checked_op("add"& if item*.step > 0 else "sub"&, wt, s.from, way, item*.over*.pos, said));
+    }
+    return this.bind(local, way if s.from.eq("0u"&) or s.from.eq("0i"&) and item*.step > 0 else try this.text(f"{s.from} {sym} {way}"));
+};
+
+// ------------------------------------------------------------ `switch`
+
+// On integers and unions without payloads: WGSL's `switch`, or an `if`
+// for each arm when one matches a range.
+W.switch_stmt := proc(this: *mut Self, sw: *T.Switch) -> Result(CheckError) {
+    a := this*.a;
+    p := this*.p;
+    t := settle(sw*.subject*.type_of);
+    pos := sw*.subject*.pos;
+    p*.at = pos;
+    if sw*.label != null {
+        return this.not_yet("a label on a `switch`"&);
+    }
+    wt := try this.wtype(t, pos);
+    ranges := !wt.eq("u32"&) and !wt.eq("i32"&);
+    exhaustive := true;
+    for arm: in sw*.arms {
+        exhaustive = exhaustive and arm*.patterns.len > 0;
+        if arm*.capture? => c: {
+            return this.fail(c*.pos, "a kernel's `switch` captures nothing (yet)"&);
+        }
+        for pat: in arm*.patterns {
+            ranges = ranges or (pat*.range => _);
+        }
+    }
+    x := try this.value(sw*.subject);
+    if ranges {
+        if !this.fixed(sw*.subject) {
+            x = try this.named(x);
+        }
+        for arm: in sw*.arms, k: usize in 0.. {
+            tests: List(*str) = .{ };
+            for pat: in arm*.patterns {
+                try tests mut&.append(a, try this.pattern_test(pat*, x, t, pos));
+            }
+            start := ""& if k == 0 else "} else "&;
+            if tests.elems.len == 0 or k + 1 == sw*.arms.len and exhaustive {
+                try this.line(f"\} else \{" if k > 0 else f"\{");
+            } else {
+                try this.line(f"{start}if {try tests.elems.join(a, " || "&)} \{");
+            }
+            try this.block(arm*.body);
+        }
+        try this.line(f"\}");
+        return .ok;
+    }
+    outer := p*.inside;
+    outer_left := p*.left;
+    // (only a `break` for a loop needs the flag: outside one there is none)
+    p*.inside = .@"switch";
+    p*.left = null;
+    before := this.apart();
+    try this.line(f"switch {bare(x)} \{");
+    p*.depth += 1;
+    for arm: in sw*.arms, k: usize in 0.. {
+        cases: List(*str) = .{ };
+        for pat: in arm*.patterns {
+            switch pat* {
+                .value => v: do { try cases mut&.append(a, try this.value(v)) }
+                .variant => name: do { try cases mut&.append(a, try this.variant_number(t, name, pos)) }
+                .range do { }
+            }
+        }
+        // (Nox checked that every value has an arm, WGSL wants a default)
+        if arm*.patterns.len == 0 or k + 1 == sw*.arms.len and exhaustive {
+            try cases mut&.append(a, "default"&);
+        }
+        try this.line(f"default: \{" if arm*.patterns.len == 0 else f"case {try cases.elems.join(a, ", "&)}: \{");
+        try this.block(arm*.body);
+        try this.line(f"\}");
+    }
+    p*.depth -= 1;
+    try this.line(f"\}");
+    lines := this.apart_end(before);
+    flag := p*.left;
+    p*.inside = outer;
+    p*.left = outer_left;
+    if flag? => name: {
+        try this.line(f"{name} = false;");
+        try this.add(lines);
+        try this.line(f"if {name} \{");
+        p*.depth += 1;
+        try this.leave(null, "break"&);
+        p*.depth -= 1;
+        try this.line(f"\}");
+        return .ok;
+    }
+    try this.add(lines);
+    return .ok;
+};
+
+W.pattern_test := proc(this: *mut Self, pat: T.Pattern, x: *str, t: Type, pos: Pos) -> Result(CheckError, *str) {
+    switch pat {
+        .value => v: do { return try this.text(f"{x} == {try this.value(v)}") }
+        .variant => name: do { return try this.text(f"{x} == {try this.variant_number(t, name, pos)}") }
+        .range => r: do {
+            lo := try this.value(r.lo?) if r.lo != null else ""&;
+            hi := try this.value(r.hi?) if r.hi != null else ""&;
+            top := try this.text(f"{x} {"<="& if r.inclusive else "<"&} {hi}");
+            if lo.len == 0 {
+                return top;
+            }
+            return try this.text(f"{x} >= {lo}" if hi.len == 0 else f"({x} >= {lo} && {top})");
+        }
+    }
+};
+
+// The number of variant `name` of `t`.
+W.variant_number := proc(this: *mut Self, t: Type, name: *str, pos: Pos) -> Result(CheckError, *str) {
+    if settle(t)*.kind.@"union" => u: {
+        for v: in u*.variants {
+            if v*.name.eq(name) {
+                return try this.tag_number(u, v*.tag);
+            }
+        }
+    }
+    return this.fail(pos, try this.text(f"'{t.name()}' has no variant '{name}'"));
+};
+
+// ------------------------------------------------------------ writes
+
+// `x = v`, `x += v`.
+W.assign := proc(this: *mut Self, asg: T.Assign) -> Result(CheckError) {
+    this*.p*.at = asg.target*.pos;
+    if asg.target == asg.value {
+        return this.expr_stmt(asg.value);        // `_ = f();`
+    }
+    if settle(asg.target*.type_of)*.kind.ptr => _ {
+        return this.fail(asg.target*.pos, "a pointer in a kernel keeps the place it starts with"&);
+    }
+    outside := shared(this.space_of(asg.target));
+    plain := asg.op.eq("="&);
+    to := try this.place(asg.target, outside or !plain or !this.is_pure(asg.value));
+    if plain {
+        return this.write(to, try this.value(asg.value), this.fixed(asg.value));
+    }
+    now := try this.read(to, asg.target*.type_of, asg.target*.pos);
+    op := asg.op.part(0, asg.op.len - 1);
+    return this.write(to, try this.operate(.{ .op = op, .left = asg.target, .right = asg.value }, now, try this.value(asg.value), asg.target*.pos), false);
+};
+
+// Writes to a place in a variable that Direct3D's older compiler (FXC)
+// can't write to in a loop, and says whether `to` is one: an item, by an
+// index only the GPU knows, of a vector (the whole vector is written) or
+// of an array in a struct (it goes through a copy of the array).
+W.write_around := proc(this: *mut Self, to: Place, value: *str) -> Result(CheckError, bool) {
+    if to.item_of? => t: {
+        last := to.holes.len - 1;
+        whole := to;
+        whole.item_of = null;
+        whole.shape = to.shape.part(0, to.shape.len - "[#]".len);
+        whole.holes = to.holes[..last];
+        v := t*.kind.vec;
+        lanes := "0u, 1u, 2u, 3u"&.part(0, usize.from(v.len) * 4 - 2);
+        try this.write(whole, try this.text(f"select({try this.at(whole)}, {try this.wtype(t, this*.p*.at)}({bare(value)}), vec{v.len}<u32>({lanes}) == vec{v.len}<u32>({to.holes[last]*}))"), false);
+        return .{ .ok = true };
+    }
+    first := to.shape.index_of("["&)? orelse return .{ .ok = false };
+    if !has_char(to.shape.part(0, first), '.') {
+        return .{ .ok = false };         // (an array of its own)
+    }
+    known := true;
+    for hole: in to.holes {
+        for b: in hole* {
+            known = known and (b* >= '0' and b* <= '9' or b* == 'u');
+        }
+    }
+    if known {
+        return .{ .ok = false };
+    }
+    copy := try this.temp();
+    inside := to;
+    inside.shape = try this.text(f"{copy}{to.shape.part(first, to.shape.len)}");
+    try this.line(f"var {copy} = {to.shape.part(0, first)};");
+    try this.line(f"{try this.at(inside)} = {bare(value)};");
+    try this.line(f"{to.shape.part(0, first)} = {copy};");
+    return .{ .ok = true };
+};
+
+// Writes `value` there. `fixed`: a constant, or a name.
+W.write := proc(this: *mut Self, to: Place, value: *str, fixed: bool) -> Result(CheckError) {
+    if to.space == .value or to.space == .constant {
+        return this.fail(this*.p*.at, "a kernel can't write here: it is a value, not a variable"&);
+    }
+    try this.changes(to.root);
+    if to.space == .function and try this.write_around(to, value) {
+        return .ok;
+    }
+    at := try this.at(to);
+    atomic := this*.facts*.atomics&.contains(to.shape);
+    if !this.guarded(to) {
+        try this.line(f"atomicStore(&{at}, {value});" if atomic else f"{at} = {bare(value)};");
+        return .ok;
+    }
+    v := value if fixed else try this.named(value);
+    try this.line(f"if !nox_faulted \{ {try this.text(f"atomicStore(&{at}, {v});" if atomic else f"{at} = {v};")} \}");
+    return .ok;
+};
+
+// What is at a place, as a value.
+W.read := proc(this: *mut Self, at: Place, t: Type, pos: Pos) -> Result(CheckError, *str) {
+    _ = try this.wtype(t, pos);
+    text := try this.at(at);
+    if !shared(at.space) {
+        return text;
+    }
+    if this*.facts*.atomics&.contains(at.shape) {
+        return try this.text(f"atomicLoad(&{text})");
+    }
+    if this.has_atomics(at.shape) {
+        return this.fail(pos, try this.text(f"a '{t.name()}' with an atomic part can't be read whole on the GPU: read its parts"));
+    }
+    return text;
+};
+
+// ------------------------------------------------------------ places
+
+// The space the place `e` is in (without working its indexes out).
+W.space_of := proc(this: *Self, e: *Expr) -> Space {
+    at := e;
+    while true {
+        switch at*.kind {
+            .local => l: do {
+                if this*.p*.pointers&.get(l)? => target: {
+                    return target.space;
+                }
+                return .function;
+            }
+            .global => g: do { return Space{ .workgroup } if g*.is_group else .constant }
+            .deref => x: do { at = x }
+            .address => x: do { at = x }
+            .member => m: do { at = m.value }
+            .index => ix: do { at = ix.target }
+            .slice => sl: do { at = sl*.target }
+            .convert => cv: do { at = cv.value }
+            .or_else => o: do { at = o*.value*.subject }
+            else { return .value }
+        }
+    }
+};
+
+// The place `e` names, or its value in a name of its own. `once`: its
+// indexes worked out here (into names), once.
+W.place := proc(this: *mut Self, e: *Expr, once: bool) -> Result(CheckError, Place) {
+    switch e*.kind {
+        .local => l: do {
+            if this*.p*.pointers&.get(l) != null {
+                return this.fail(e*.pos, "a pointer in a kernel isn't a value: use what it points to"&);
+            }
+            if this*.p*.ids? => ids: and ids == l {
+                return Place{ .space = .value, .shape = try this.named(try this.whole_ids(e)) };
+            }
+            if l*.known != null and is_scalar(l*.type_of) {
+                return Place{ .space = .value, .shape = try this.value(e) };
+            }
+            return Place{ .space = .function, .shape = try this.local_name(l), .root = l };
+        }
+        .global => g: do { return this.global(g, e) }
+        .deref => x: do { return this.pointer(x, once) }
+        .member => m: do {
+            if m.value*.kind.local => l: and this*.p*.ids? => ids: and ids == l {
+                return Place{ .space = .value, .shape = try this.id(m.name) };
+            }
+            if e*.place {
+                base := try this.place(m.value, once);
+                return try this.member_of(base, try this.member_name(m));
+            }
+        }
+        .index => ix: do {
+            if e*.place {
+                t := settle(ix.target*.type_of);
+                base := try this.place(ix.target, once);
+                if t*.kind.vec => v: {
+                    if (try this.letter(ix.index, v.len))? => name: {
+                        return try this.member_of(base, name);
+                    }
+                    item := try this.item_of(base, try this.index(ix.index, try this.text(f"{v.len}u"), v.len, once));
+                    item.item_of = t;
+                    return item;
+                }
+                if t*.kind.array => arr: {
+                    return try this.item_of(base, try this.index(ix.index, try this.text(f"{arr.len}u"), arr.len, once));
+                }
+            }
+        }
+        .slice => sl: do { return this.slice(sl, e, once) }
+        else { }
+    }
+    // a value: an array in a variable, since it may be indexed
+    _ = try this.wtype(e*.type_of, e*.pos);
+    x := try this.value(e);
+    if settle(e*.type_of)*.kind.array => _ {
+        t := try this.temp();
+        try this.line(f"var {t} = {x};");
+        return Place{ .space = .value, .shape = t };
+    }
+    return Place{ .space = .value, .shape = try this.named(x) };
+};
+
+// The letter of a vector's item, when it is known.
+W.letter := proc(this: *Self, index: *Expr, len: u64) -> Result(CheckError, ?*str) {
+    n := int_of(index*.value? orelse return null)? orelse return null;
+    if n < 0 or u64.from(n) >= len {
+        return this.fail(index*.pos, try this.text(f"index {n} is out of bounds: there are {len} items"));
+    }
+    return "xyzw"&.part(usize.from(n), usize.from(n) + 1);
+};
+
+W.member_name := proc(this: *Self, m: T.Member) -> Result(AllocError, *str) {
+    if settle(m.value*.type_of)*.kind.tuple => _ {
+        return this.text(f"i{m.name}");
+    }
+    return this.field_name(m.name);
+};
+
+// What a pointer expression points to; for a slice, the array's place
+// and which part of it.
+W.pointer := proc(this: *mut Self, e: *Expr, once: bool) -> Result(CheckError, Place) {
+    switch e*.kind {
+        .local => l: do {
+            if this*.p*.pointers&.get(l)? => known: {
+                return known;
+            }
+            if is_text(settle(l*.type_of)) {
+                return this.fail(e*.pos, "a kernel has no text"&);
+            }
+        }
+        .address => x: do { return this.place(x, once) }
+        .convert => cv: do {
+            if cv.how == .ptr or cv.how == .unconst {
+                return this.pointer(cv.value, once);
+            }
+            if cv.how.slice => n: {
+                base := try this.pointer(cv.value, once);
+                base.array = settle(cv.value*.type_of)*.kind.ptr.elem;
+                base.start = null;
+                base.count = try this.text(f"{n}u");
+                return base;
+            }
+        }
+        .index => ix: do {
+            // `data[i]` of a slice or a `*[N]T`: a pointer to an item
+            t := settle(ix.target*.type_of);
+            if t*.kind.ptr => ptr: {
+                base := try this.pointer(ix.target, once);
+                len := try this.count_of(base) if types.is_slice(t) else ""&;
+                limit: ?u64 = null;
+                if settle(ptr.elem)*.kind.array => arr: {
+                    len = try this.text(f"{arr.len}u");
+                    limit = arr.len;
+                }
+                if len.len > 0 {
+                    i := try this.index(ix.index, len, limit, once);
+                    return try this.item_of(base, try this.from_start(base, i));
+                }
+            }
+        }
+        .slice => sl: do { return this.slice(sl, e, once) }
+        .or_else => o: do {
+            // `a[i] orelse return`: past it, the item
+            if o*.default*.kind.exit => out: {
+                found := try this.look(o*.value);
+                try this.exit_unless(found.ok, out);
+                if found.place? => at: {
+                    return at;
+                }
+            }
+            return this.fail(e*.pos, "a kernel's pointer goes to one place: after its `orelse` comes `return`, `break` or `continue`"&);
+        }
+        .if_expr do { return this.fail(e*.pos, "a kernel's pointer goes to one place, not to one of two: write the `if` as a statement"&) }
+        .call do { return this.fail(e*.pos, "a procedure a kernel calls can't give back a pointer (yet)"&) }
+        else { }
+    }
+    return this.fail(e*.pos, try this.text(f"a kernel's pointers go to its buffers, its variables and workgroup memory, not where this '{e*.type_of.name()}' does"));
+};
+
+W.exit_unless := proc(this: *mut Self, ok: *str, out: *Stmt) -> Result(CheckError) {
+    try this.line(f"if !{ok} \{");
+    this*.p*.depth += 1;
+    try this.stmt(out*);
+    this*.p*.depth -= 1;
+    try this.line(f"\}");
+    return .ok;
+};
+
+// How many items the slice `p` has.
+W.count_of := proc(this: *Self, p: Place) -> Result(AllocError, *str) {
+    return this.text(f"arrayLength(&{try this.at(p)})") if p.count == null else .{ .ok = p.count? };
+};
+
+// Item `i` of the slice `p`, in its array.
+W.from_start := proc(this: *Self, p: Place, i: *str) -> Result(AllocError, *str) {
+    start := p.start? orelse return i;
+    return start if i.eq("0u"&) else try this.text(f"{start} + {i}");
+};
+
+// `x[lo..hi]`: the same array, from another start.
+W.slice := proc(this: *mut Self, sl: *T.Slice, e: *Expr, once: bool) -> Result(CheckError, Place) {
+    _ = once;
+    t := settle(sl*.target*.type_of);
+    base: Place = undefined;
+    len := ""&;
+    if types.is_slice(t) {
+        base = try this.pointer(sl*.target, true);
+        len = try this.count_of(base);
+    } else {
+        array := t;
+        if t*.kind.ptr => ptr: {
+            base = try this.pointer(sl*.target, true);
+            array = settle(ptr.elem);
+        } else {
+            base = try this.place(sl*.target, true);
+        }
+        if !(array*.kind.array => _) {
+            return this.fail(e*.pos, try this.text(f"a kernel takes a part of an array or a slice, not of a '{t.name()}'"));
+        }
+        base.array = array;
+        base.start = null;
+        len = try this.text(f"{array*.kind.array.len}u");
+    }
+    lo := ""&;
+    if sl*.lo? => from: and !is_zero(from) {
+        lo = try this.value(from);
+        if !this.fixed(from) {
+            lo = try this.named(lo);
+        }
+    }
+    hi := ""&;
+    if sl*.hi? => to: {
+        hi = try this.value(to);
+        if sl*.inclusive {
+            hi = try this.checked_op("add"&, "u32"&, hi, "1u"&, e*.pos, "slice out of bounds"&) if this*.p*.safe else try this.text(f"{hi} + 1u");
+        }
+        if !this.fixed(to) or sl*.inclusive {
+            hi = try this.named(hi);
+        }
+    }
+    if lo.len == 0 and hi.len == 0 {
+        base.count = len if types.is_slice(t) == false else base.count;
+        return base;
+    }
+    count := ""&;
+    from := lo if lo.len > 0 else "0u"&;
+    to := hi if hi.len > 0 else len;
+    if this*.p*.safe {
+        try this.helper("nox_slice"&, f"fn nox_slice(lo: u32, hi: u32, len: u32, n: u32) -> u32 \{\n    if lo <= hi && hi <= len \{ return hi - lo; \}\n    nox_fail(n);\n    return 0u;\n\}");
+        count = try this.text(f"nox_slice({from}, {to}, {len}, {try this.site(e*.pos, "slice out of bounds"&)})");
+    } else {
+        count = to if lo.len == 0 else try this.text(f"{to} - {lo}");
+    }
+    base.count = count if is_word(count) else try this.named(count);
+    if lo.len > 0 {
+        base.start = lo if base.start == null else try this.named(try this.text(f"{base.start?} + {lo}"));
+    }
+    return base;
+};
+
+is_zero := proc(e: *Expr) -> bool {
+    n := int_of(e*.value? orelse return false)? orelse return false;
+    return n == 0;
+};
+
+// A global: workgroup memory, or a constant of the program.
+W.global := proc(this: *mut Self, g: *T.Global, e: *Expr) -> Result(CheckError, Place) {
+    if g*.is_static and !g*.is_group or g*.is_extern or g*.is_thread {
+        return this.fail(e*.pos, try this.text(f"a kernel can't use '{g*.name}', a variable of the CPU: its memory is its buffers and workgroup memory (`static.group`)"));
+    }
+    name := ""&;
+    if this*.facts*.globals&.get(g)? => known: {
+        name = known;
+    } else {
+        name = try this.ident(this*.taken mut&, g*.name);
+        try this*.facts*.globals mut&.put(this*.a, g, name);
+        this.learn(true);
+    }
+    space: Space = .workgroup if g*.is_group else .constant;
+    if try this*.globals mut&.insert(this*.a, g) {
+        if g*.is_group {
+            try this*.groups mut&.append(this*.a, g);
+            try this.declare(f"var<workgroup> {name}: {try this.type_at(g*.type_of, name, e*.pos)};\n");
+        } else {
+            v := (try this*.c.run_data(e))? orelse return this.fail(e*.pos, try this.text(f"a kernel can't use '{g*.name}': its value isn't known at compile time"));
+            text := (try this.constant(v, g*.type_of, e*.pos))? orelse return this.fail(e*.pos, try this.text(f"a kernel can't use '{g*.name}': WGSL has no such constant"));
+            try this.declare(f"const {name} = {text};\n");
+        }
+    }
+    return Place{ .space = space, .shape = name };
+};
+
+// ------------------------------------------------------------ values
+
+// An operand worked out apart: its WGSL, the lines it needs first, and
+// whether it stays the same when they have run.
+Work := struct { text: *str = ""&, lines: *[]u8 = []&, fixed: bool = false };
+
+W.work := proc(this: *mut Self, e: *Expr) -> Result(CheckError, Work) {
+    before := this.apart();
+    tried := this.value(e);
+    lines := this.apart_end(before);
+    return Work{ .text = try tried, .lines = lines, .fixed = this.fixed(e) };
+};
+
+// Puts the lines of operands in order. What comes before an operand that
+// needs lines is worked out before them, in a name of its own.
+W.in_order := proc(this: *mut Self, works: *mut []Work) -> Result(AllocError) {
+    last: usize = 0;
+    for w: in works, k: usize in 0.. {
+        if w*.lines.len > 0 {
+            last = k;
+        }
+    }
+    for w: in works, k: usize in 0.. {
+        try this.add(w*.lines);
+        if k < last and !w*.fixed and w*.text.len > 0 {
+            w*.text = try this.named(w*.text);
+        }
+    }
+    return .ok;
+};
+
+// The operands of an expression, worked out from left to right.
+W.values := proc(this: *mut Self, list: *[]*Expr) -> Result(CheckError, *[]*str) {
+    works := try this*.a.alloc(Work, list.len);
+    for e: in list, w: in works {
+        w* = try this.work(e*);
+    }
+    try this.in_order(works);
+    texts := try this*.a.alloc(*str, list.len);
+    for w: in works, t: in texts {
+        t* = w*.text;
+    }
+    return texts;
+};
+
+// The WGSL of an expression's value, of type `t`: a number without a type
+// (`low := 3;`) as one of `t`.
+W.value_as := proc(this: *mut Self, e: *Expr, t: Type) -> Result(CheckError, *str) {
+    if is_untyped(e) and e*.value? => v: {
+        if (try this.constant(v, t, e*.pos))? => text: {
+            return text;
+        }
+    }
+    return this.value(e);
+};
+
+is_untyped := proc(e: *Expr) -> bool {
+    kind := settle(e*.type_of)*.kind;
+    return kind == .untyped_int or kind == .untyped_float;
+};
+
+// The type of `x op y`'s operands.
+operands := proc(b: T.Binary) -> Type {
+    return settle(b.right*.type_of if is_untyped(b.left) else b.left*.type_of);
+};
+
+W.value := proc(this: *mut Self, e: *Expr) -> Result(CheckError, *str) {
+    this*.p*.at = e*.pos;
+    if this*.p*.given&.get(e)? => known: {
+        return known;
+    }
+    if e*.value? => v: and (!e*.place or is_scalar(e*.type_of)) {
+        if (try this.constant(v, e*.type_of, e*.pos))? => text: {
+            return text;
+        }
+    }
+    if settle(e*.type_of)*.kind.ptr => _ {
+        return this.fail(e*.pos, "a pointer in a kernel isn't a value: use what it points to"&);
+    }
+    switch e*.kind {
+        .local => l: do {
+            if this*.p*.ids? => ids: and ids == l {
+                return this.whole_ids(e);
+            }
+            return this.read(try this.place(e, false), e*.type_of, e*.pos);
+        }
+        .member => m: do {
+            if e*.place {
+                return this.read(try this.place(e, false), e*.type_of, e*.pos);
+            }
+            return try this.text(f"{try this.value(m.value)}.{try this.member_name(m)}");
+        }
+        .index => ix: do {
+            if e*.place {
+                return this.read(try this.place(e, false), e*.type_of, e*.pos);
+            }
+            t := settle(ix.target*.type_of);
+            if t*.kind.vec => v: {
+                if (try this.letter(ix.index, v.len))? => name: {
+                    return try this.text(f"{try this.value(ix.target)}.{name}");
+                }
+            }
+            base := try this.place(ix.target, true);
+            len := t*.kind.vec.len if t*.kind.vec => _ else t*.kind.array.len;
+            return this.read(try this.item_of(base, try this.index(ix.index, try this.text(f"{len}u"), len, false)), e*.type_of, e*.pos);
+        }
+        .global, .deref do { return this.read(try this.place(e, false), e*.type_of, e*.pos) }
+        .unwrap => x: do {
+            wt := try this.wtype(e*.type_of, e*.pos);
+            if !this*.p*.safe {
+                return try this.text(f"{try this.value(x)}.value");
+            }
+            opt := try this.wtype(x*.type_of, e*.pos);
+            name := try this.text(f"nox_unwrap_{try plain(this*.a, wt)}");
+            try this.helper(name, f"fn {name}(x: {opt}, n: u32) -> {wt} \{\n    if !x.has \{ nox_fail(n); \}\n    return x.value;\n\}");
+            return try this.text(f"{name}({try this.value(x)}, {try this.site(e*.pos, "attempt to unwrap null"&)})");
+        }
+        .is_variant => m: do {
+            _ = try this.wtype(m.value*.type_of, e*.pos);
+            return try this.text(f"({try this.value(m.value)} == {try this.variant_number(m.value*.type_of, m.name, e*.pos)})");
+        }
+        .@"tag" => x: do { return this.value(x) }
+        .len => target: do {
+            if types.is_slice(settle(target*.type_of)) {
+                return try this.count_of(try this.pointer(target, false));
+            }
+        }
+        .unary => u: do { return this.unary(u, e) }
+        .binary => b: do { return this.binary(b, e) }
+        .convert => cv: do { return this.convert(cv, e) }
+        .call => c: do { return this.call(c, e) }
+        .literal => items: do { return this.literal(items, e) }
+        .@"undefined" do { return try this.text(f"{try this.wtype(e*.type_of, e*.pos)}()") }
+        .if_expr => x: do { return this.if_expr(x, e) }
+        .or_else => o: do { return this.or_else(o, e) }
+        .matches => f: do {
+            found := try this.look(f);
+            try this.capture(f, found);
+            return found.ok;
+        }
+        .format do { return this.fail(e*.pos, "a kernel has no text"&) }
+        .@"try" do { return this.fail(e*.pos, "a kernel has no `Result`s (yet), so nothing to `try`"&) }
+        else { }
+    }
+    _ = try this.wtype(e*.type_of, e*.pos);
+    return this.fail(e*.pos, try this.text(f"a kernel can't have this expression ({kind_name(e)}) yet"));
+};
+
+kind_name := proc(e: *Expr) -> *str {
+    for v: in T.Kind.variants {
+        if v.active(e*.kind) {
+            return v.name&;
+        }
+    }
+    return "?"&;
+};
+
+// What WGSL's `select` chooses between: numbers, `bool`s and vectors.
+selects := proc(t: Type) -> bool {
+    return is_scalar(t) or (settle(t)*.kind.vec => _);
+};
+
+// `a if c else b`: WGSL's `select` works both out, so only for what
+// costs and changes nothing.
+W.if_expr := proc(this: *mut Self, x: *T.IfExpr, e: *Expr) -> Result(CheckError, *str) {
+    cond := try this.value(x*.cond);
+    if this.is_pure(x*.then) and this.is_pure(x*.else_) and selects(e*.type_of) {
+        then := try this.value(x*.then);
+        return try this.text(f"select({try this.value(x*.else_)}, {then}, {cond})");
+    }
+    t := try this.far_var(try this.wtype(e*.type_of, e*.pos));
+    try this.line(f"if {bare(cond)} \{");
+    try this.arm(t, x*.then);
+    try this.line(f"\} else \{");
+    try this.arm(t, x*.else_);
+    try this.line(f"\}");
+    return t;
+};
+
+// `t = e;`, or what leaves instead (`x if ok else return`).
+W.arm := proc(this: *mut Self, t: *str, e: *Expr) -> Result(CheckError) {
+    this*.p*.depth += 1;
+    if e*.kind.exit => out: {
+        try this.stmt(out*);
+    } else if settle(e*.type_of)*.kind == .never {
+        try this.expr_stmt(e);
+    } else {
+        try this.line(f"{t} = {bare(try this.value(e))};");
+    }
+    this*.p*.depth -= 1;
+    return .ok;
+};
+
+// `x? orelse y`, `a[i] orelse y`.
+W.or_else := proc(this: *mut Self, o: *T.OrElse, e: *Expr) -> Result(CheckError, *str) {
+    f := o*.value;
+    found := try this.look(f);
+    value := found.value;
+    if f*.converted? => converted: {
+        try this*.p*.given mut&.put(this*.a, f*.payload?, value);
+        value = try this.value(converted);
+    }
+    if o*.default*.kind.exit => out: {
+        try this.exit_unless(found.ok, out);
+        return value;
+    }
+    if this.is_pure(o*.default) and f*.how != .item and selects(e*.type_of) {
+        return try this.text(f"select({try this.value(o*.default)}, {value}, {found.ok})");
+    }
+    t := try this.far_var(try this.wtype(e*.type_of, e*.pos));
+    try this.line(f"if {bare(found.ok)} \{");
+    try this.line(f"    {t} = {value};");
+    try this.line(f"\} else \{");
+    try this.arm(t, o*.default);
+    try this.line(f"\}");
+    return t;
+};
+
+// ------------------------------------------------------------ constants
+
+// A value known at compile time; null when WGSL can't say it.
+W.constant := proc(this: *mut Self, v: Value, t0: Type, pos: Pos) -> Result(CheckError, ?*str) {
+    a := this*.a;
+    t := settle(t0);
+    switch t*.kind {
+        .bool do {
+            b := v.bool orelse return null;
+            return "true"& if b else "false"&;
+        }
+        .int do {
+            wt := try this.wtype(t, pos);
+            n := int_of(v)? orelse return null;
+            if n < (-2147483648 if is_signed(wt) else 0) or n > (2147483647 if is_signed(wt) else 0xffff_ffff) {
+                return this.fail(pos, try this.text(f"{n} doesn't fit in the GPU's 32-bit '{t.name()}'"));
+            }
+            return try this.number(n, is_signed(wt));
+        }
+        .untyped_int do {
+            // (`low * 2` of a local whose type its uses decide: WGSL's own such number)
+            return try this.text(f"{int_of(v)? orelse return null}");
+        }
+        .untyped_float do {
+            n := try (v.float orelse return null).to_f64(a);
+            text := try this.text(f"{n}");
+            return try this.text(f"{text}{""& if has_char(text, '.') or has_char(text, 'e') else ".0"&}");
+        }
+        .float => f: do {
+            wt := try this.wtype(t, pos);
+            x := v.float orelse return null;
+            rounded := try x.to(a, ctfloat.F32 if f.bits == 32 else ctfloat.F16);
+            fin := rounded.finite orelse return this.fail(pos, "a kernel can't hold an infinite or NaN constant: WGSL has none"&);
+            suffix := "f"& if f.bits == 32 else "h"&;
+            // as a decimal when that is the same number and short
+            n := try rounded.to_f64(a);
+            decimal := try this.text(f"{n}");
+            if f.bits == 32 {
+                decimal = try this.text(f"{f32.from(n)}");
+            }
+            if decimal.len <= 16 and f64.parse(decimal).ok => back: {
+                if (try (try ctfloat.parse(a, decimal))?.to(a, ctfloat.F32 if f.bits == 32 else ctfloat.F16)).to_f64(a).ok => same: and same == n and back == back {
+                    dot := "."& if !has_char(decimal, '.') and !has_char(decimal, 'e') else ""&;
+                    return try this.text(f"{decimal}{dot}{"0"& if dot.len > 0 else ""&}{suffix}");
+                }
+            }
+            return try this.text(f"{"-"& if fin.neg else ""&}0x{(try fin.m.to_string(a, 16))#s}p{fin.e}{suffix}");
+        }
+        .@"union" => u: do {
+            wt := try this.wtype(t, pos);
+            name := v.enum_lit orelse (v.@"tag" orelse return null).name;
+            _ = wt;
+            for known: in u*.variants {
+                if known*.name.eq(name) {
+                    return try this.tag_number(u, known*.tag);
+                }
+            }
+            return null;
+        }
+        .opt => inner: do {
+            wt := try this.wtype(t, pos);
+            if v == .@"null" {
+                return try this.text(f"{wt}()");
+            }
+            item := (try this.constant(v, inner, pos))? orelse return null;
+            return try this.text(f"{wt}(true, {item})");
+        }
+        .vec => vt: do {
+            return this.constant_items(t, v.aggregate orelse return null, vt.elem, pos);
+        }
+        .array => arr: do {
+            return this.constant_items(t, v.aggregate orelse return null, arr.elem, pos);
+        }
+        .tuple => ts: do {
+            items := v.aggregate orelse return null;
+            parts: List(*str) = .{ };
+            for item: in items, it: in ts {
+                try parts mut&.append(a, (try this.constant(item*, it*, pos))? orelse return null);
+            }
+            return try this.text(f"{try this.wtype(t, pos)}({try parts.elems.join(a, ", "&)})");
+        }
+        .@"struct" => s: do {
+            items := v.aggregate orelse return null;
+            wt := try this.wtype(t, pos);
+            parts: List(*str) = .{ };
+            for f: in try this.field_order(t, s, pos) {
+                try parts mut&.append(a, (try this.constant(items[f*.index]*, s*.fields[f*.index]*.type_of, pos))? orelse return null);
+            }
+            return try this.text(f"{wt}({try parts.elems.join(a, ", "&)})");
+        }
+        else { return null }
+    }
+};
+
+// The items of a vector or an array: one that repeats said once.
+W.constant_items := proc(this: *mut Self, t: Type, items: *[]Value, elem: Type, pos: Pos) -> Result(CheckError, ?*str) {
+    wt := try this.wtype(t, pos);
+    parts: List(*str) = .{ };
+    same := true;
+    for item: in items {
+        part := (try this.constant(item*, elem, pos))? orelse return null;
+        same = same and (parts.elems.len == 0 or part.eq(parts.elems[0]*));
+        try parts mut&.append(this*.a, part);
+    }
+    if same and parts.elems.len > 0 {
+        one := parts.elems[0]*;
+        if t*.kind.vec => _ {
+            return try this.text(f"{wt}({one})");
+        }
+        if one.eq("0u"&) or one.eq("0i"&) or one.eq("0.0f"&) or one.eq("false"&) {
+            return try this.text(f"{wt}()");
+        }
+    }
+    return try this.text(f"{wt}({try parts.elems.join(this*.a, ", "&)})");
+};
+
+// A struct, tuple, array or vector: WGSL's constructor, a struct's
+// members in WGSL's order (their offsets').
+W.literal := proc(this: *mut Self, items: *[]T.Item, e: *Expr) -> Result(CheckError, *str) {
+    a := this*.a;
+    t := settle(e*.type_of);
+    wt := try this.wtype(t, e*.pos);
+    if t*.kind.@"struct" => s: {
+        // worked out in the order written, then put in WGSL's
+        values := try a.alloc(?*Expr, s*.fields.len);
+        for v: in values {
+            v* = null;
+        }
+        written: List(*Expr) = .{ };
+        spots: List(usize) = .{ };
+        for item: in items, k: usize in 0.. {
+            spot := k;
+            if item*.name? => name: {
+                for f: in s*.fields, j: usize in 0.. {
+                    if f*.name.eq(name) {
+                        spot = j;
+                    }
+                }
+            }
+            values[spot]* = item*.value;
+            try written mut&.append(a, item*.value);
+            try spots mut&.append(a, spot);
+        }
+        for f: in s*.fields, k: usize in 0.. {
+            if values[k]* == null and settle(f*.type_of)*.kind != .void {
+                try written mut&.append(a, try this*.c.field_default(t, k, f*.type_of, e*.pos));
+                try spots mut&.append(a, k);
+            }
+        }
+        texts := try this.values(written.elems);
+        parts: List(*str) = .{ };
+        for f: in try this.field_order(t, s, e*.pos) {
+            for spot: in spots.elems, text: in texts {
+                if spot* == f*.index {
+                    try parts mut&.append(a, text*);
+                }
+            }
+        }
+        return try this.text(f"{wt}({try parts.elems.join(a, ", "&)})");
+    }
+    list := try a.alloc(*Expr, items.len);
+    for item: in items, slot: in list {
+        slot* = item*.value;
+    }
+    return try this.text(f"{wt}({try (try this.values(list)).join(a, ", "&)})");
+};
+
+// ------------------------------------------------------------ operators
+
+is_signed_int := proc(t0: Type) -> bool {
+    t := settle(t0);
+    if t*.kind.vec => v: {
+        t = settle(v.elem);
+    }
+    if t*.kind.int => i: {
+        return i.signed;
+    }
+    return false;
+};
+
+is_int := proc(t0: Type) -> bool {
+    t := settle(t0);
+    if t*.kind.vec => v: {
+        t = settle(v.elem);
+    }
+    return t*.kind.int => _;
+};
+
+W.unary := proc(this: *mut Self, u: T.Unary, e: *Expr) -> Result(CheckError, *str) {
+    x := try this.value(u.operand);
+    if u.op.eq("-"&) and this*.p*.safe and is_int(e*.type_of) {
+        return try this.checked_op("neg"&, try this.wtype(e*.type_of, e*.pos), x, ""&, e*.pos);
+    }
+    if u.op.eq("!"&) or u.op.eq("-"&) or u.op.eq("~"&) {
+        return try this.text(f"{u.op}{x}" if is_plain(x) else f"{u.op}({x})");
+    }
+    return this.fail(e*.pos, try this.text(f"a kernel has no '{u.op}'"));
+};
+
+// Whether a text is a name, a call or in parentheses: an operand as it is.
+is_plain := proc(x: *str) -> bool {
+    depth := 0;
+    for b: in x, k: usize in 0.. {
+        c := b*;
+        if c == '(' or c == '[' {
+            depth += 1;
+        } else if c == ')' or c == ']' {
+            depth -= 1;
+        } else if depth == 0 and (c == ' ' or c == '-' or c == '!' or c == '~' or c == '&' and k == 0) {
+            return false;
+        }
+    }
+    return true;
+};
+
+is_null := proc(e: *Expr) -> bool {
+    v := e*.value? orelse return settle(e*.type_of)*.kind == .@"null";
+    return v == .@"null";
+};
+
+W.binary := proc(this: *mut Self, b: T.Binary, e: *Expr) -> Result(CheckError, *str) {
+    t := operands(b);
+    if (b.op.eq("and"&) or b.op.eq("or"&)) and !(t*.kind.vec => _) {
+        return this.short(try this.value(b.left), b.op.eq("and"&), b.right);
+    }
+    equal := b.op.eq("=="&);
+    if equal or b.op.eq("!="&) {
+        if (try this.equal_optional(b, e*.pos))? => same: {
+            return same if equal else try this.text(f"!{same}");
+        }
+        kind := t*.kind;
+        if !(is_scalar(t) or (kind.vec => _)) {
+            return this.fail(e*.pos, try this.text(f"a kernel can't compare a '{t.name()}': compare its parts"));
+        }
+    }
+    sides := [b.left, b.right];
+    texts := try this.values(sides&);
+    return this.operate(b, texts[0]*, texts[1]*, e*.pos);
+};
+
+// `x == y` where one of them is an optional: whether both are there, and
+// hold the same. Null when neither is.
+W.equal_optional := proc(this: *mut Self, b: T.Binary, pos: Pos) -> Result(CheckError, ?*str) {
+    if is_null(b.right) or is_null(b.left) {
+        x := b.left if is_null(b.right) else b.right;
+        if !(settle(x*.type_of)*.kind.opt => _) {
+            return null;
+        }
+        return try this.text(f"!{try this.value(x)}.has");
+    }
+    sides := [b.left, b.right];
+    maybe := [false, false];
+    for x: in sides mut&, m: in maybe mut& {
+        if x**.kind.convert => cv: and cv.how == .wrap {
+            x* = cv.value;               // `o == 2`: `2` made an optional
+        }
+        if settle(x**.type_of)*.kind.opt => held: {
+            m* = true;
+            if !is_scalar(held) {
+                return this.fail(pos, try this.text(f"a kernel can't compare a '{settle(x**.type_of).name()}': compare what it holds"));
+            }
+        }
+    }
+    if !maybe[0] and !maybe[1] {
+        return null;
+    }
+    texts := try this.values(sides&);
+    (l:, r:) = (texts[0]*, texts[1]*);
+    if maybe[0] and !this.fixed(sides[0]) {
+        l = try this.named(l);
+    }
+    if maybe[1] and !this.fixed(sides[1]) {
+        r = try this.named(r);
+    }
+    if maybe[0] and maybe[1] {
+        return try this.text(f"({l}.has == {r}.has && (!{l}.has || {l}.value == {r}.value))");
+    }
+    return try this.text(f"({l}.has && {l}.value == {r})" if maybe[0] else f"({r}.has && {r}.value == {l})");
+};
+
+// `x op y` of the operands' texts: arithmetic on integers checked (where
+// checks are on), the rest as WGSL has it.
+W.operate := proc(this: *mut Self, b: T.Binary, x: *str, y: *str, pos: Pos) -> Result(CheckError, *str) {
+    op := b.op;
+    t := operands(b);
+    wt := try this.wtype(t, pos);
+    if op.eq("<<"&) or op.eq(">>"&) {
+        // the amount as a u32 (a negative one is too large)
+        n := y;
+        st := settle(b.right*.type_of);
+        if t*.kind.vec => v: {
+            if !(st*.kind.vec => _) {
+                n = try this.text(f"vec{v.len}<{try this.wtype(st, pos)}>({y})");
+            }
+        }
+        if b.right*.value? => v: and int_of(v)? => known: {
+            n = try this.text(f"{known}u");
+        } else if is_signed_int(st) {
+            n = try this.text(f"bitcast<{try unsigned_of(this*.a, wt)}>({n})");
+        }
+        if this*.p*.safe and b.right*.value == null {
+            return try this.checked_op("shl"& if op.eq("<<"&) else "shr"&, wt, x, n, pos);
+        }
+        return try this.text(f"({x} {op} {n})");
+    }
+    sym := op;
+    for word: in ["and"&, "or"&], same: in ["&"&, "|"&] {
+        if op.eq(word) {
+            sym = same;                  // (masks, item by item)
+        }
+    }
+    for known: in ["+"&, "-"&, "*"&, "/"&, "%"&], name: in ["add"&, "sub"&, "mul"&, "div"&, "rem"&] {
+        if op.eq(known) and is_int(t) and this*.p*.safe and !this.fits(b) {
+            if op.eq("*"&) and b.left*.value != null {
+                return try this.checked_op(name, wt, y, x, pos);   // (it divides by the second)
+            }
+            return try this.checked_op(name, wt, x, y, pos);
+        }
+    }
+    if op.eq("%"&) and is_signed(wt) and (this.below(b.left) == null or this.below(b.right) == null) {
+        name := try this.text(f"nox_left_{try plain(this*.a, wt)}");
+        try this.helper(name, f"fn {name}(a: {wt}, b: {wt}) -> {wt} \{\n    return {SIGNED_REM&};\n\}");
+        return try this.text(f"{name}({x}, {y})");
+    }
+    for known: in ["+"&, "-"&, "*"&, "/"&, "%"&, "&"&, "|"&, "^"&, "=="&, "!="&, "<"&, "<="&, ">"&, ">="&] {
+        if sym.eq(known) {
+            return try this.text(f"({x} {sym} {y})");
+        }
+    }
+    return this.fail(pos, try this.text(f"a kernel has no '{op}'"));
+};
+
+// Whether dividing by `e` can't fail: it is known, and neither 0 nor -1.
+W.divides := proc(this: *Self, e: *Expr) -> bool {
+    _ = this;
+    at := e;
+    if e*.kind.convert => cv: and cv.how == .splat {
+        at = cv.value;
+    }
+    n := int_of(at*.value? orelse return false)? orelse return false;
+    return n != 0 and n != -1;
+};
+
+// ------------------------------------------------------------ conversions
+
+W.convert := proc(this: *mut Self, cv: T.Convert, e: *Expr) -> Result(CheckError, *str) {
+    from := settle(cv.value*.type_of);
+    to := settle(e*.type_of);
+    pos := e*.pos;
+    if cv.value*.kind.@"tag" => x: and (to*.kind.int => _) {
+        // `u32.from(E.tag_of(e))`: the number a tag is already
+        return try this.text(f"{try this.wtype(to, pos)}({try this.value(x)})");
+    }
+    wt := try this.wtype(to, pos);
+    switch cv.how {
+        .number, .explicit do {
+            if cv.value*.value? => v: {
+                if (try this.constant(v, to, pos))? => text: {
+                    return text;
+                }
+            }
+            x := try this.value(cv.value);
+            ft := try this.wtype(from, pos);
+            if ft.eq(wt) {
+                return x;
+            }
+            small := false;              // (fits in a `u32` and an `i32`)
+            if this.below(cv.value)? => n: {
+                small = n <= 1 << 31;
+            }
+            if cv.how == .explicit and this*.p*.safe and !small {
+                if (try this.range_check(ft, wt, to, x, pos))? => checked: {
+                    return checked;
+                }
+            }
+            return try this.text(f"{wt}({x})");
+        }
+        .truncate, .@"bitcast", .from_tag do {
+            x := try this.value(cv.value);
+            if (try this.wtype(from, pos)).eq(wt) {
+                return x;
+            }
+            if try this.wsize(from, pos) != try this.wsize(to, pos) {
+                return this.fail(pos, try this.text(f"a kernel can't make a '{to.name()}' of a '{from.name()}': on the GPU they aren't the same size"));
+            }
+            return try this.text(f"bitcast<{wt}>({x})");
+        }
+        .splat do { return try this.text(f"{wt}({try this.value(cv.value)})") }
+        .wrap do { return try this.text(f"{wt}(true, {try this.value(cv.value)})") }
+        .@"null" do { return try this.text(f"{wt}()") }
+        .variant => name: do { return this.variant_number(to, name, pos) }
+        .items => parts: do {
+            whole := try this.value(cv.value);
+            if !this.fixed(cv.value) {
+                whole = try this.named(whole);
+            }
+            try this*.p*.given mut&.put(this*.a, cv.value, whole);
+            return try this.text(f"{wt}({try (try this.values(parts)).join(this*.a, ", "&)})");
+        }
+        else { }
+    }
+    return this.fail(pos, try this.text(f"a kernel can't make a '{to.name()}' of a '{from.name()}'"));
+};
+
+// `T.from(x)` that may not fit, checked: null when it always does.
+W.range_check := proc(this: *mut Self, ft: *str, wt: *str, to: Type, x: *str, pos: Pos) -> Result(AllocError, ?*str) {
+    test := ""&;
+    if ft.ends_with(">"&) and !wt.ends_with(">"&) {
+        return null;
+    }
+    signed := is_signed(wt);
+    if is_signed(ft) and (wt.starts_with("u32"&) or wt.ends_with("<u32>"&)) {
+        test = try this.text(f"x < {ft}()");
+    } else if (ft.eq("u32"&) or ft.ends_with("<u32>"&)) and signed {
+        test = try this.text(f"x > {ft}(2147483647u)");
+    } else if ft.eq("f32"&) or ft.ends_with("<f32>"&) or ft.eq("f16"&) or ft.ends_with("<f16>"&) {
+        if !signed and !wt.eq("u32"&) and !wt.ends_with("<u32>"&) {
+            return null;
+        }
+        // (written so that a NaN fails)
+        wide := try this.text(f"vec{ft.part(3, 4)}<f32>") if ft.starts_with("vec"&) else "f32"&;
+        lo := ">= "& if signed else "> "&;
+        test = try this.text(f"!(({wide}(x) {lo}{wide}({"-2147483648.0f"& if signed else "-1.0f"&})) & ({wide}(x) < {wide}({"2147483648.0f"& if signed else "4294967296.0f"&})))");
+    } else {
+        return null;
+    }
+    name := try this.text(f"nox_{try plain(this*.a, wt)}_from_{try plain(this*.a, ft)}");
+    try this.helper(name, f"fn {name}(x: {ft}, n: u32) -> {wt} \{\n    if any({test}) \{ nox_fail(n); \}\n    return {wt}(x);\n\}");
+    return try this.text(f"{name}({x}, {try this.site(pos, try this.text(f"value does not fit in '{to.name()}'"))})");
+};
+
+// ------------------------------------------------------------ calls
+
+// A call: of what the compiler or WGSL provides, or of a procedure,
+// written as a WGSL function. "" when it is done (its lines written) and
+// gives nothing.
+W.call := proc(this: *mut Self, c: *T.Call, e: *Expr) -> Result(CheckError, *str) {
+    pos := e*.pos;
+    switch c*.callee {
+        .@"proc" => def: do {
+            if (try this.library(def, c, e))? => text: {
+                return text;
+            }
+            return this.call_proc(def, c, e);
+        }
+        .intrinsic => name: do { return this.intrinsic(name, c, e) }
+        .arith => ar: do { return this.arith(ar, c, e) }
+        .pointer do { return this.fail(pos, "a kernel can't call through a procedure value: the GPU calls procedures known at compile time"&) }
+        .extern_proc => sym: do { return this.fail(pos, try this.text(f"a kernel can't call '{sym*.name}', which isn't Nox code")) }
+    }
+};
+
+W.intrinsic := proc(this: *mut Self, name: *str, c: *T.Call, e: *Expr) -> Result(CheckError, *str) {
+    pos := e*.pos;
+    if name.eq("gpu_barrier"&) or name.eq("gpu_storage_barrier"&) {
+        this.learn(!this*.facts*.barrier);
+        this*.facts*.barrier = true;
+        return "workgroupBarrier()"& if name.eq("gpu_barrier"&) else "storageBarrier()"&;
+    }
+    if name.eq("unreachable"&) or name.eq("trap"&) {
+        if this*.p*.safe {
+            try this.line(f"nox_fail({try this.site(pos, "reached unreachable code"&)});");
+        }
+        try this.dead_end();
+        return ""&;
+    }
+    if name.eq("set_runtime_safety"&) {
+        if c*.args[0]**.value? => v: and v.bool => on: {
+            this*.p*.safe = on and this*.checks;
+        }
+        return ""&;
+    }
+    if name.eq("branch_hint"&) or name.eq("spin_hint"&) {
+        return ""&;
+    }
+    if name.eq("sqrt"&) {
+        return try this.text(f"sqrt({try this.value(c*.args[0]*)})");
+    }
+    if name.eq("shuffle"&) {
+        letters := ""&;
+        for item: in c*.args[1..] {
+            letters = try this.text(f"{letters}{(try this.letter(item*, 4))?}");
+        }
+        if letters.len > 4 {
+            return this.fail(pos, "a kernel has vectors of 2 to 4 items"&);
+        }
+        v := try this.value(c*.args[0]*);
+        return try this.text(f"{v}.{letters}" if is_plain(v) else f"({v}).{letters}");
+    }
+    if name.starts_with("atomic_"&) {
+        return this.atomic(name, c, e);
+    }
+    return this.fail(pos, try this.text(f"a kernel can't use 'builtin.{name}': the GPU has no such thing"));
+};
+
+// `u32.wrapping.add(a, b)` and the like.
+W.arith := proc(this: *mut Self, ar: T.Arith, c: *T.Call, e: *Expr) -> Result(CheckError, *str) {
+    first := c*.args[0]*;
+    t := settle(first*.type_of);
+    wt := try this.wtype(t, e*.pos);
+    signed := is_signed(wt);
+    x := try this.values(c*.args);
+    name := try this.text(f"nox_{ar.mode}_{ar.op}_{wt}");
+    sym := "+"& if ar.op.eq("add"&) else "-"& if ar.op.eq("sub"&) else "*"&;
+    if ar.mode.eq("wrapping"&) {
+        if ar.op.eq("neg"&) {
+            // (WGSL has no `-` on a u32)
+            return try this.text(f"({try this.number(0, signed)} - {x[0]*})");
+        }
+        return try this.text(f"({x[0]*} {sym} {x[1]*})");
+    }
+    if ar.op.eq("shl"&) {
+        return this.fail(e*.pos, try this.text(f"a kernel can't use '{t.name()}.{ar.mode}.shl' (yet)"));
+    }
+    if ar.mode.eq("checked"&) {
+        opt := try this.wtype(e*.type_of, e*.pos);
+        op := "sub"& if ar.op.eq("neg"&) else ar.op;
+        try this.helper(name, f"fn {name}(a: {wt}, b: {wt}) -> {opt} \{\n    let r = a {"-"& if op.eq("sub"&) else sym} b;\n    if any({try this.overflowed(op, wt)}) \{ return {opt}(); \}\n    return {opt}(true, r);\n\}");
+        if ar.op.eq("neg"&) {
+            return try this.text(f"{name}({try this.number(0, signed)}, {x[0]*})");
+        }
+        return try this.text(f"{name}({x[0]*}, {x[1]*})");
+    }
+    // saturating: past an end, that end
+    ends := "0u"& if ar.op.eq("sub"&) else "0xffffffffu"&;
+    if signed {
+        high := "b > 0i"& if ar.op.eq("add"&) else "b < 0i"& if ar.op.eq("sub"&) else "(a < 0i) == (b < 0i)"&;
+        ends = try this.text(f"select(-2147483647i - 1i, 2147483647i, {high})");
+    }
+    try this.helper(name, f"fn {name}(a: {wt}, b: {wt}) -> {wt} \{\n    let r = a {sym} b;\n    if any({try this.overflowed(ar.op, wt)}) \{ return {ends}; \}\n    return r;\n\}");
+    return try this.text(f"{name}({x[0]*}, {x[1]*})");
+};
+
+// `builtin.atomic_*` on a `u32` or `i32` in a buffer or in workgroup
+// memory: WGSL's, which order nothing around them.
+W.atomic := proc(this: *mut Self, name: *str, c: *T.Call, e: *Expr) -> Result(CheckError, *str) {
+    pos := e*.pos;
+    args := c*.args;
+    at := try this.pointer(args[0]*, true);
+    t := settle(settle(args[0]**.type_of)*.kind.ptr.elem);
+    wt := try this.wtype(t, pos);
+    if !(t*.kind.int => _) {
+        return this.fail(args[0]**.pos, try this.text(f"the GPU's atomics are on a `u32` or an `i32`, not on a '{t.name()}'"));
+    }
+    if !shared(at.space) {
+        return this.fail(args[0]**.pos, "an atomic operation in a kernel is on a buffer or on workgroup memory: no one else sees its locals"&);
+    }
+    for arg: in args[1..] {
+        relaxed := true;
+        if settle(arg**.type_of)*.kind.@"union" => u: and u*.name.eq("AtomicOrder"&) and arg**.value? => v: and v.enum_lit => o: {
+            relaxed = o.eq("relaxed"&);
+        }
+        if !relaxed {
+            return this.fail(arg**.pos, "the GPU's atomics are `.relaxed`: what else an invocation wrote is seen after a `builtin.gpu.barrier()`"&);
+        }
+    }
+    this.learn(try this*.facts*.atomics mut&.insert(this*.a, at.shape));
+    place := try this.at(at);
+    if name.eq("atomic_load"&) {
+        return try this.text(f"atomicLoad(&{place})");
+    }
+    if name.eq("atomic_store"&) {
+        try this.write(at, try this.value(args[1]*), this.fixed(args[1]*));
+        return ""&;
+    }
+    guard := "if !nox_faulted "& if this.guarded(at) else ""&;
+    if name.eq("atomic_rmw"&) {
+        op := (args[1]**.value? orelse return this.fail(pos, "the operation is known at compile time"&)).enum_lit orelse ""&;
+        call := ""&;
+        for known: in ["xchg"&, "add"&, "sub"&, "bit_and"&, "bit_or"&, "bit_xor"&, "max"&, "min"&], f: in ["Exchange"&, "Add"&, "Sub"&, "And"&, "Or"&, "Xor"&, "Max"&, "Min"&] {
+            if op.eq(known) {
+                call = f;
+            }
+        }
+        if call.len == 0 {
+            return this.fail(pos, try this.text(f"the GPU has no atomic `.{op}`"));
+        }
+        done := try this.text(f"atomic{call}(&{place}, {try this.value(args[2]*)})");
+        if guard.len == 0 {
+            return done;
+        }
+        old := try this.far_var(wt);
+        try this.line(f"{guard}\{ {old} = {done}; \}");
+        return old;
+    }
+    // compare and exchange: null when it did, what was there otherwise
+    want := try this.named(try this.value(args[1]*));
+    new := try this.named(try this.value(args[2]*));
+    opt := try this.wtype(e*.type_of, pos);
+    old := try this.temp();
+    if name.eq("atomic_cmpxchg_weak"&) {
+        out := try this.far_var(opt);
+        try this.line(f"{out} = {opt}(true, {want});");
+        try this.line(f"{guard}\{");
+        try this.line(f"    let {old} = atomicCompareExchangeWeak(&{place}, {want}, {new});");
+        try this.line(f"    {out} = {opt}(!{old}.exchanged, {old}.old_value);");
+        try this.line(f"\}");
+        return out;
+    }
+    // (WGSL's may fail for no reason: tried again until the value is another)
+    out := try this.far_var(opt);
+    try this.line(f"{out} = {opt}();");
+    try this.line(f"loop \{");
+    if guard.len > 0 {
+        try this.line(f"    if nox_faulted \{ break; \}");
+    }
+    try this.line(f"    let {old} = atomicCompareExchangeWeak(&{place}, {want}, {new});");
+    try this.line(f"    if {old}.exchanged \{ break; \}");
+    try this.line(f"    if {old}.old_value != {want} \{ {out} = {opt}(true, {old}.old_value); break; \}");
+    try this.line(f"\}");
+    return out;
+};
+
+// ------------------------------------------------------------ std on the GPU
+
+// A procedure of std or builtin.nox that WGSL has itself, or whose body
+// isn't for the GPU: `std.math.sin` goes through `f64`, `assert` prints.
+// Null for the others, written from their Nox bodies like any procedure.
+W.library := proc(this: *mut Self, def: *mut ProcDef, c: *T.Call, e: *Expr) -> Result(CheckError, ?*str) {
+    file := try this.library_file(decls.scope_module(def*.scope)?*.path);
+    name := def*.name;
+    pos := e*.pos;
+    if file.eq("std/io.nox"&) {
+        return this.fail(pos, try this.text(f"a kernel can't call '{name}': the GPU has no output but the kernel's buffers"));
+    }
+    if file.eq("std.nox"&) {
+        if name.eq("panic"&) {
+            // its text, when it is all known (an f-string without values)
+            said := "panic"&;
+            if c*.args[0]**.kind.convert => cv: and cv.value*.value? => v: and v.str => s: {
+                said = as_text(s);
+            } else if c*.args[0]**.value? => v: and v.str => s: {
+                said = as_text(s);
+            }
+            if this*.p*.safe {
+                try this.line(f"nox_fail({try this.site(pos, said)});");
+            }
+            try this.dead_end();
+            return ""&;
+        }
+        if name.eq("unreachable"&) {
+            return try this.intrinsic(name, c, e);
+        }
+        if name.eq("assert"&) {
+            cond := try this.value(c*.args[0]*);
+            if this*.p*.safe {
+                try this.line(f"if !({bare(cond)}) \{ nox_fail({try this.site(pos, "assertion failed"&)}); \}");
+            }
+            return ""&;
+        }
+    }
+    vectors := file.eq("std/math/vec.nox"&);
+    if (file.eq("std/math.nox"&) or vectors) and c*.args.len > 0 {
+        t := settle(c*.args[0]**.type_of);
+        float := !is_int(t);
+        call := ""&;
+        for known: in SAME& {
+            if known*.nox.eq(name) and (float or known*.ints) and (!vectors or known*.vectors) {
+                call = known*.wgsl;
+            }
+        }
+        if call.len > 0 {
+            return try this.text(f"{call}({try (try this.values(c*.args)).join(this*.a, ", "&)})");
+        }
+        if !vectors and float {
+            if name.eq("log10"&) {
+                return try this.text(f"(log({try this.value(c*.args[0]*)}) * 0.4342944819f)");
+            }
+            if name.eq("hypot"&) {
+                x := try this.values(c*.args);
+                return try this.text(f"length(vec2<f32>({x[0]*}, {x[1]*}))");
+            }
+            if name.eq("cbrt"&) {
+                try this.helper("nox_cbrt"&, f"fn nox_cbrt(x: f32) -> f32 \{\n    return sign(x) * pow(abs(x), 0.3333333333f);\n\}");
+                return try this.text(f"nox_cbrt({try this.value(c*.args[0]*)})");
+            }
+            if name.eq("round"&) {
+                // (halves away from zero, where WGSL's goes to the even one)
+                try this.helper("nox_round"&, f"fn nox_round(x: f32) -> f32 \{\n    let t = trunc(x);\n    return select(t, t + sign(x), abs(x - t) >= 0.5f);\n\}");
+                return try this.text(f"nox_round({try this.value(c*.args[0]*)})");
+            }
+        }
+        if !vectors and !float {
+            wt := try this.wtype(t, pos);
+            for known: in ["pop_count"&, "clz"&, "ctz"&, "bit_reverse"&], f: in ["countOneBits"&, "countLeadingZeros"&, "countTrailingZeros"&, "reverseBits"&] {
+                if name.eq(known) {
+                    text := try this.text(f"{f}({try this.value(c*.args[0]*)})");
+                    return text if wt.eq("u32"&) or name.eq("bit_reverse"&) else try this.text(f"u32({text})");
+                }
+            }
+            if name.eq("byte_swap"&) {
+                return try this.text(f"{wt}(pack4xU8(unpack4xU8(u32({try this.value(c*.args[0]*)})).wzyx))");
+            }
+        }
+    }
+    if file.eq("builtin.nox"&) and (name.ends_with(").any"&) or name.ends_with(").all"&)) {
+        // (of a vector of `bool`s)
+        return try this.text(f"{name.part(name.len - 3, name.len)}({bare(try this.value(c*.args[0]*))})");
+    }
+    return null;
+};
+
+// What std.math and WGSL have alike: `ints`, also on integers;
+// `vectors`, in std.math.vec too.
+Same := struct { nox: *str, wgsl: *str, ints: bool = false, vectors: bool = false };
+SAME: [.]Same = [
+    .{ .nox = "sqrt"&, .wgsl = "sqrt"&, .vectors = true },
+    .{ .nox = "sin"&, .wgsl = "sin"& },
+    .{ .nox = "cos"&, .wgsl = "cos"& },
+    .{ .nox = "tan"&, .wgsl = "tan"& },
+    .{ .nox = "asin"&, .wgsl = "asin"& },
+    .{ .nox = "acos"&, .wgsl = "acos"& },
+    .{ .nox = "atan"&, .wgsl = "atan"& },
+    .{ .nox = "atan2"&, .wgsl = "atan2"& },
+    .{ .nox = "sinh"&, .wgsl = "sinh"& },
+    .{ .nox = "cosh"&, .wgsl = "cosh"& },
+    .{ .nox = "tanh"&, .wgsl = "tanh"& },
+    .{ .nox = "exp"&, .wgsl = "exp"& },
+    .{ .nox = "exp2"&, .wgsl = "exp2"& },
+    .{ .nox = "log"&, .wgsl = "log"& },
+    .{ .nox = "log2"&, .wgsl = "log2"& },
+    .{ .nox = "pow"&, .wgsl = "pow"& },
+    .{ .nox = "fabs"&, .wgsl = "abs"& },
+    .{ .nox = "abs"&, .wgsl = "abs"&, .vectors = true },
+    .{ .nox = "floor"&, .wgsl = "floor"&, .vectors = true },
+    .{ .nox = "ceil"&, .wgsl = "ceil"&, .vectors = true },
+    .{ .nox = "round_even"&, .wgsl = "round"& },
+    .{ .nox = "min"&, .wgsl = "min"&, .ints = true, .vectors = true },
+    .{ .nox = "max"&, .wgsl = "max"&, .ints = true, .vectors = true },
+    .{ .nox = "clamp"&, .wgsl = "clamp"&, .ints = true, .vectors = true },
+    .{ .nox = "dot"&, .wgsl = "dot"&, .vectors = true },
+    .{ .nox = "length"&, .wgsl = "length"&, .vectors = true },
+    .{ .nox = "distance"&, .wgsl = "distance"&, .vectors = true },
+    .{ .nox = "cross"&, .wgsl = "cross"&, .vectors = true },
+    .{ .nox = "reflect"&, .wgsl = "reflect"&, .vectors = true },
+];
+
+// ------------------------------------------------------------ procedures
+
+// The arguments of a call: what of them makes the procedure another one
+// (`key`), and the variables that stand for places WGSL can't point to,
+// copied back after it.
+Given := struct {
+    key: List(u8) = .{ },
+    works: List(Work) = .{ },
+    back: List(Copied) = .{ },
+};
+Copied := struct { to: Place, from: *str };
+
+W.call_proc := proc(this: *mut Self, def: *mut ProcDef, c: *T.Call, e: *Expr) -> Result(CheckError, *str) {
+    a := this*.a;
+    pos := e*.pos;
+    lit := def*.lit;
+    if lit*.kernel != null {
+        return this.fail(pos, try this.text(f"'{def*.name}' is a kernel: a kernel calls procedures, not kernels"));
+    }
+    if lit*.callconv != null or !lit.has_body() {
+        return this.fail(pos, try this.text(f"a kernel can't call '{def*.name}', which isn't Nox code"));
+    }
+    if this*.c*.homes&.get(def) != null {
+        return this.fail(pos, try this.text(f"a kernel can't call '{def*.name}', which uses the locals around it (yet): give it them as arguments"));
+    }
+    at: ?*Proc = this*.p;
+    while at? => one: {
+        if one*.def == def {
+            return this.fail(pos, try this.text(f"'{def*.name}' calls itself{""& if one*.from == this*.p*.from else " (through others)"&}: the GPU has no recursion"));
+        }
+        at = one*.from;
+    }
+    sig := try this*.c.signature(def);
+    g := Given{ };
+    try g.key mut&.extend(a, try this.text(f"{usize.from(def)}"));
+    places := try a.alloc(?Place, c*.args.len);
+    for arg: in c*.args, k: usize in 0.. {
+        places[k]* = null;
+        t := settle(sig.params[k]*);
+        if is_text(t) {
+            continue;
+        }
+        if t*.kind.ptr => _ {
+            texts: List(Work) = .{ };
+            before := this.apart();
+            tried := this.give_pointer(g mut&, arg*, t, texts mut&);
+            lines := this.apart_end(before);
+            places[k]* = try tried;
+            try g.works mut&.append(a, .{ .lines = lines, .fixed = true });
+            for text: in texts.elems {
+                try g.works mut&.append(a, text*);
+            }
+        } else if t*.kind != .void {
+            _ = try this.wtype(t, arg**.pos);
+            try g.works mut&.append(a, try this.work(arg*));
+        }
+    }
+    try this.in_order(g.works.elems);
+    name := try this.function(def, sig, places, as_text(g.key.elems), pos);
+    texts: List(*str) = .{ };
+    for w: in g.works.elems {
+        if w*.text.len > 0 {
+            try texts mut&.append(a, w*.text);
+        }
+    }
+    call := try this.text(f"{name}({try texts.elems.join(a, ", "&)})");
+    if g.back.elems.len == 0 {
+        return call;
+    }
+    if settle(sig.ret)*.kind == .void {
+        try this.line(f"{call};");
+        call = ""&;
+    } else {
+        call = try this.named(call);
+    }
+    for b: in g.back.elems {
+        try this.write(b*.to, b*.from, true);
+    }
+    return call;
+};
+
+// A `*str` parameter is left out (`location: *str = caller_location()&`):
+// it is an error only where a kernel would use it.
+is_text := proc(t: Type) -> bool {
+    if t*.kind.ptr => ptr: {
+        return settle(ptr.elem)*.kind == .str;
+    }
+    return false;
+};
+
+// Whether a procedure is written for the place a pointer goes to: WGSL
+// has pointers to a procedure's variables only.
+by_shape := proc(p: Place) -> bool {
+    return shared(p.space) or p.space == .constant;
+};
+
+// A pointer as an argument for a parameter of type `t`: the texts to
+// pass, in the order W.function declares them.
+W.give_pointer := proc(this: *mut Self, g: *mut Given, arg: *Expr, t: Type, texts: *mut List(Work)) -> Result(CheckError, Place) {
+    a := this*.a;
+    ptr := t*.kind.ptr;
+    p := try this.pointer(arg, true);
+    if by_shape(p) {
+        try g*.key mut&.extend(a, try this.text(f"|{p.shape}"));
+        for hole: in p.holes {
+            try texts.append(a, .{ .text = hole*, .fixed = true });
+        }
+    } else {
+        what := settle(ptr.elem);
+        if types.is_slice(t) {
+            what = settle(p.array?);
+        }
+        wt := try this.wtype(what, arg*.pos);
+        try g*.key mut&.extend(a, try this.text(f"|{"mut "& if ptr.is_mut else ""&}{wt}"));
+        at := try this.at(p);
+        if !ptr.is_mut {
+            try texts.append(a, .{ .text = at });
+        } else {
+            try this.changes(p.root);
+            if p.space == .function and at.starts_with("(*"&) and at.ends_with(")"&) {
+                at = at.part(2, at.len - 1);         // (a pointer the procedure got)
+            } else if p.space == .function and p.holes.len == 0 and !has_char(at, '.') {
+                at = try this.text(f"&{at}");
+            } else {
+                // a part of a variable: in one of its own meanwhile
+                copy := try this.temp();
+                try this.line(f"var {copy} = {at};");
+                at = try this.text(f"&{copy}");
+                if p.space == .function {
+                    try g*.back mut&.append(a, .{ .to = p, .from = copy });
+                }
+            }
+            try texts.append(a, .{ .text = at, .fixed = true });
+        }
+    }
+    for part: in [p.start, p.count], mark: in ["+start"&, "+count"&] {
+        if part? => text: and types.is_slice(t) {
+            try g*.key mut&.extend(a, mark);
+            try texts.append(a, .{ .text = text, .fixed = true });
+        }
+    }
+    return p;
+};
+
+// The WGSL function of a procedure a kernel calls, for pointers to these
+// `places`, written on its first call.
+W.function := proc(this: *mut Self, def: *mut ProcDef, sig: check.Sig, places: *[]?Place, key: *str, pos: Pos) -> Result(CheckError, *str) {
+    a := this*.a;
+    if this*.procs&.get(key)? => known: {
+        return known;
+    }
+    m := decls.scope_module(def*.scope)?;
+    body := try this.body_of(def);
+    name := try this.ident(this*.taken mut&, def*.name);
+    outer := this*.p;
+    p := try a.create(Proc);
+    p* = Proc{ .def = def, .file = m*.path, .from = outer, .from_pos = pos, .at = def*.pos, .safe = this.safe_in(m*.path), .ret = sig.ret };
+    this*.p = p;
+    params: List(*str) = .{ };
+    for local: in body.params, k: usize in 0.. {
+        l := local*;
+        t := settle(l*.type_of);
+        if t*.kind == .void or is_text(t) {
+            continue;
+        }
+        if !(t*.kind.ptr => _) {
+            wt := try this.wtype(t, l*.pos);
+            if this.is_changed(l) {
+                given := try this.ident(p*.taken mut&, try this.text(f"{l*.name}_in"));
+                try params mut&.append(a, try this.text(f"{given}: {wt}"));
+                try this.bind(l, given);
+            } else {
+                try params mut&.append(a, try this.text(f"{try this.local_name(l)}: {wt}"));
+            }
+            continue;
+        }
+        from := places[k]*?;
+        ptr := t*.kind.ptr;
+        to := from;
+        if by_shape(from) {
+            holes := try a.alloc(*str, from.holes.len);
+            for hole: in holes {
+                hole* = try this.ident(p*.taken mut&, try this.text(f"{l*.name}_at"));
+                try params mut&.append(a, try this.text(f"{hole*}: u32"));
+            }
+            to.holes = holes;
+        } else {
+            wt := try this.wtype(from.array? if types.is_slice(t) else ptr.elem, l*.pos);
+            it := try this.local_name(l);
+            to = .{ .space = .value, .shape = it, .array = from.array };
+            if ptr.is_mut {
+                to.space = .function;
+                to.shape = try this.text(f"(*{it})");
+                wt = try this.text(f"ptr<function, {wt}>");
+            }
+            try params mut&.append(a, try this.text(f"{it}: {wt}"));
+        }
+        to.root = null;
+        to.start = null;
+        to.count = null;
+        if types.is_slice(t) {
+            if from.start != null {
+                to.start = try this.ident(p*.taken mut&, try this.text(f"{l*.name}_start"));
+                try params mut&.append(a, try this.text(f"{to.start?}: u32"));
+            }
+            if from.count != null {
+                to.count = try this.ident(p*.taken mut&, try this.text(f"{l*.name}_len"));
+                try params mut&.append(a, try this.text(f"{to.count?}: u32"));
+            }
+        }
+        try p*.pointers mut&.put(a, l, to);
+    }
+    ret := ""&;
+    if settle(sig.ret)*.kind != .void and settle(sig.ret)*.kind != .never {
+        ret = try this.text(f" -> {try this.wtype(sig.ret, def*.pos)}");
+    }
+    try this.stmts(body.stmts);
+    if ret.len > 0 and !returns(body.stmts) {
+        try this.dead_end();
+    }
+    try this*.fns mut&.extend(a, try this.text(f"\n// {def*.name} ({modules.shown(m*.path)}:{def*.pos.line})\nfn {name}({try params.elems.join(a, ", "&)}){ret} \{\n"));
+    try this*.fns mut&.extend(a, p*.far.elems);
+    try this*.fns mut&.extend(a, p*.out.elems);
+    try this*.fns mut&.extend(a, "}\n"&);
+    try this*.procs mut&.put(a, key, name);
+    this*.p = outer;
+    return name;
+};
+
+// Words WGSL keeps for itself: keywords, reserved words and the names
+// of its types and functions this writer uses.
+RESERVED: [.]*str = [
+    "alias"&,
+    "break"&,
+    "case"&,
+    "const"&,
+    "const_assert"&,
+    "continue"&,
+    "continuing"&,
+    "default"&,
+    "diagnostic"&,
+    "discard"&,
+    "else"&,
+    "enable"&,
+    "false"&,
+    "fn"&,
+    "for"&,
+    "if"&,
+    "let"&,
+    "loop"&,
+    "override"&,
+    "requires"&,
+    "return"&,
+    "struct"&,
+    "switch"&,
+    "true"&,
+    "var"&,
+    "while"&,
+    "NULL"&,
+    "Self"&,
+    "abstract"&,
+    "active"&,
+    "alignas"&,
+    "alignof"&,
+    "as"&,
+    "asm"&,
+    "asm_fragment"&,
+    "async"&,
+    "attribute"&,
+    "auto"&,
+    "await"&,
+    "become"&,
+    "cast"&,
+    "catch"&,
+    "class"&,
+    "co_await"&,
+    "co_return"&,
+    "co_yield"&,
+    "coherent"&,
+    "column_major"&,
+    "common"&,
+    "compile"&,
+    "compile_fragment"&,
+    "concept"&,
+    "const_cast"&,
+    "consteval"&,
+    "constexpr"&,
+    "constinit"&,
+    "crate"&,
+    "debugger"&,
+    "decltype"&,
+    "delete"&,
+    "demote"&,
+    "demote_to_helper"&,
+    "do"&,
+    "dynamic_cast"&,
+    "enum"&,
+    "explicit"&,
+    "export"&,
+    "extends"&,
+    "extern"&,
+    "external"&,
+    "fallthrough"&,
+    "filter"&,
+    "final"&,
+    "finally"&,
+    "friend"&,
+    "from"&,
+    "fxgroup"&,
+    "get"&,
+    "goto"&,
+    "groupshared"&,
+    "highp"&,
+    "impl"&,
+    "implements"&,
+    "import"&,
+    "inline"&,
+    "instanceof"&,
+    "interface"&,
+    "layout"&,
+    "lowp"&,
+    "macro"&,
+    "macro_rules"&,
+    "match"&,
+    "mediump"&,
+    "meta"&,
+    "mod"&,
+    "module"&,
+    "move"&,
+    "mut"&,
+    "noexcept"&,
+    "noinline"&,
+    "nointerpolation"&,
+    "noperspective"&,
+    "null"&,
+    "nullptr"&,
+    "of"&,
+    "operator"&,
+    "package"&,
+    "packoffset"&,
+    "partition"&,
+    "pass"&,
+    "patch"&,
+    "pixelfragment"&,
+    "precise"&,
+    "precision"&,
+    "premerge"&,
+    "priv"&,
+    "protected"&,
+    "pub"&,
+    "public"&,
+    "readonly"&,
+    "ref"&,
+    "regardless"&,
+    "register"&,
+    "reinterpret_cast"&,
+    "require"&,
+    "resource"&,
+    "restrict"&,
+    "self"&,
+    "set"&,
+    "shared"&,
+    "sizeof"&,
+    "smooth"&,
+    "snorm"&,
+    "static"&,
+    "static_assert"&,
+    "static_cast"&,
+    "std"&,
+    "subroutine"&,
+    "super"&,
+    "target"&,
+    "template"&,
+    "this"&,
+    "thread_local"&,
+    "throw"&,
+    "trait"&,
+    "try"&,
+    "type"&,
+    "typedef"&,
+    "typeid"&,
+    "typename"&,
+    "typeof"&,
+    "union"&,
+    "unless"&,
+    "unorm"&,
+    "unsafe"&,
+    "unsized"&,
+    "use"&,
+    "using"&,
+    "varying"&,
+    "virtual"&,
+    "volatile"&,
+    "wgsl"&,
+    "where"&,
+    "with"&,
+    "writeonly"&,
+    "yield"&,
+    // its types and functions, those this writer uses
+    "bool"&,
+    "f16"&,
+    "f32"&,
+    "i32"&,
+    "u32"&,
+    "vec2"&,
+    "vec3"&,
+    "vec4"&,
+    "array"&,
+    "atomic"&,
+    "ptr"&,
+    "main"&,
+    "function"&,
+    "abs"&,
+    "acos"&,
+    "all"&,
+    "any"&,
+    "asin"&,
+    "atan"&,
+    "atan2"&,
+    "ceil"&,
+    "clamp"&,
+    "cos"&,
+    "cosh"&,
+    "cross"&,
+    "distance"&,
+    "dot"&,
+    "exp"&,
+    "exp2"&,
+    "floor"&,
+    "length"&,
+    "log"&,
+    "log2"&,
+    "max"&,
+    "min"&,
+    "pow"&,
+    "reflect"&,
+    "round"&,
+    "select"&,
+    "sign"&,
+    "sin"&,
+    "sinh"&,
+    "sqrt"&,
+    "tan"&,
+    "tanh"&,
+    "trunc"&,
+];

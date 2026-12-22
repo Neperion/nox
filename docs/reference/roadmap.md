@@ -719,10 +719,14 @@ The redesigned middle: the larger part of the work.
      `size_t`, ... as Nox's own types (decided 2026-12-12, as in Zig).
   4. After the x86-64 backend: a direct Wasm emitter on its IR (no clang
      or wasi-sdk needed), and a WASI system layer without libc.
-  5. Compute kernels in Nox (no graphics shaders): a kernel entry,
-     address spaces on pointers, no recursion or procedure values in what
-     a kernel reaches, group memory and barriers; PTX through C first, or
-     a SPIR-V emitter for Vulkan compute. The syntax is still to be asked.
+  5. Compute kernels in Nox. The first part is done (2026-12-21):
+     `proc.kernel(64)`, `static.group` and `builtin.gpu`, written as WGSL
+     by `compiler/wgsl.nox`, so the same kernel runs in a page and on
+     Vulkan, Metal and Direct3D 12 (decided: WGSL and not PTX or SPIR-V,
+     a kernel's parameters as its bindings, checks that report to the
+     program in debug and safe builds). Still to do: unions with payloads
+     and `try` in kernels, textures, subgroups, and then vertex and
+     fragment shaders.
 - Incremental compilation, a project of its own (decided 2026-12-13,
   when a per-procedure cache of machine code would have saved at most
   0.6 s of the compiler's 1.7 s native build): an edit redoes only what

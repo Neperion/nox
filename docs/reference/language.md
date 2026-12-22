@@ -118,6 +118,7 @@ name: Type;             // undefined until assigned (locals only); also `= undef
 name:;                  // type taken from the first assignment
 static name: T = v;     // mutable global / persistent local
 static.thread n: T = v; // one per thread (C's _Thread_local)
+static.group n: T;      // a GPU kernel's workgroup memory (see GPU kernels)
 extern name: Type;      // C symbol (extern "lib" name: T; links -llib if used, imports from the module "lib" on wasm32-freestanding)
 extern name := proc...; // a procedure exported as the C symbol `name`
 x: align(16) T = v;     // a variable aligned to 16 bytes (also statics, fields)
@@ -1297,6 +1298,79 @@ procedure of the file (closures and generic instances included), so
 build; a block inside can still change it. A file sets it once (both
 ways is an error), and `nox audit` lists a top-level `false`. Code of
 other files that the file calls keeps its own setting.
+
+## GPU kernels
+
+A kernel is a procedure the GPU runs, once for each item of a grid.
+`proc.kernel(64)` marks one, with the size of its workgroup: 1 to 3
+numbers known at compile time.
+
+```nox
+builtin := import("builtin");
+gpu := builtin.gpu;
+
+Particle := struct { at: Vec(2, f32), speed: Vec(2, f32) };
+
+move := proc.kernel(64)(particles: *mut []Particle, time: *f32, id: gpu.Ids) {
+    p := particles[id.global.x] orelse return;
+    p*.at += p*.speed * Vec(2, f32).splat(time*);
+};
+```
+
+The compiler writes the kernel and the procedures it calls as a WGSL
+module, a constant of the program: `builtin.gpu.kernel(move)` is a
+`builtin.gpu.Kernel` with its `name`, `wgsl`, workgroup `size` and
+`checks`. A GPU library gives it to the GPU (the gpu library's
+`device.kernel(move)`); WebGPU takes WGSL in a page and, through
+wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
+
+- **Parameters** are the kernel's bindings, in order: `*[]T` a buffer it
+  reads, `*mut []T` one it writes too, `*T` and `*mut T` a buffer of one
+  value. A struct in a buffer has the layout it has on the CPU, so both
+  use the same type. A buffer can't hold a `bool`, a `usize` (32 bits on
+  the GPU) or a union whose tag isn't a `u32` (`union.tag(u32)`).
+- **Ids**: a parameter of type `builtin.gpu.Ids` takes no binding. It has
+  the invocation's `global` id in the grid, its `local` one in the
+  workgroup and that as a number (`local_index`), the workgroup's
+  (`group`) and how many workgroups there are (`groups`).
+- **Workgroup memory** is a global `static.group tile: [64]u32;`, shared
+  by the invocations of a workgroup and zeros when it starts. It has no
+  initial value, and code the CPU runs can't use it.
+- **Barriers**: `builtin.gpu.barrier()` waits for the whole workgroup, and
+  shows each invocation what the others wrote to workgroup memory;
+  `builtin.gpu.storage_barrier()` does it for the buffers.
+- **Atomics** are `builtin.atomic_*` and `std.atomic.Value`, on a `u32` or
+  an `i32` in a buffer or in workgroup memory, always `.relaxed`.
+
+**What a kernel can use.** Most of the language, in the kernel and in any
+procedure it calls, the library's included (`std.math`, `std.math.vec`):
+`u32`, `i32`, `f32`, `f16`, `bool`, `usize`, vectors of 2 to 4 items,
+arrays, structs, tuples, optionals, unions without payloads, generic
+procedures, pointers and slices given to procedures, `if`, `switch`,
+loops, constants. What it can't is an error where it is written, with the
+calls that lead there, and every kernel of the program's files is checked,
+used or not:
+
+- the GPU has none: integers and floats of 8, 16 (but `f16`) and 64 bits,
+  text, the heap, `static` variables, recursion, procedure values. A
+  number without a type is a `f64` if it has a point (`x := 0.5;`): write
+  `x: f32 = 0.5`;
+- not yet: unions with payloads (so `Result` and `try`), `defer`, labels,
+  pointers in structs, a pointer as a result, a pointer to one of two
+  places (`p := a if x else b;`), a procedure that uses the locals around
+  it.
+
+**Checks.** In debug and safe builds a kernel has the CPU's checks: an
+index out of bounds, an integer overflow, a division by zero, a shift too
+large, a null unwrapped, `assert`, `panic`. An invocation that fails one
+writes nothing more to buffers and workgroup memory, and the first to fail
+leaves its kernel, its id and which check it was in a buffer that the
+library reads (the gpu library's `device.kernel_fault(s)`), with the
+check's file and line. The others go on. It also leaves its loops, but
+not in a kernel with a barrier, which all of a workgroup must reach: there
+an endless loop stays endless. `-O fast` and `-O small` leave the checks
+out, and so does `builtin.set_runtime_safety(false)` at the top of a file
+for its procedures.
 
 ## Builtins (`builtin.nox`)
 
