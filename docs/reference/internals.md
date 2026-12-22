@@ -126,7 +126,7 @@ open document.
 | `opt_graph.nox` | a procedure's blocks as a graph: what comes before each, dominators, loops, how often each runs (`Graph.guess`) |
 | `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
-| `opt_blocks.nox`, `opt_loops.nox`, `opt_memory.nox`, `opt_wide.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loads and stores side by side as one; 128-bit integers as two of 64 |
+| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_memory.nox`, `opt_wide.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loads and stores side by side as one; 128-bit integers as two of 64 |
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory), the registers, the instructions |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
@@ -771,8 +771,8 @@ its own linker.
   assembly on each CPU that has one (C's `sqrt` would set `errno` through
   the C library), and the checker folds it with `ctfloat`'s exact
   `Float.sqrt`.
-- **Optimized builds.** `--backend native` with `-O safe`, `-O fast` or
-  `-O small` keeps every procedure's intermediate form until the last is
+- **Optimized builds.** `-O safe` on x86-64 Linux, and `--backend native`
+  with `-O safe`, `-O fast` or `-O small`, keeps every procedure's intermediate form until the last is
   lowered (`Native.make_later`), then optimizes them together, each after
   those it calls (`opt_program.nox`), so that what is inlined is what is
   left of the callee; those that call each other in a circle never take
@@ -786,7 +786,12 @@ its own linker.
   values compared: that is what removes the checks of `-O safe`. (What is
   known of a value is known where it is: in a loop, not of what it was
   the last time around, `Values.into_phi`.)
-  On x86-64 the registers are then given out by what each saves
+  A small procedure that calls itself takes itself in, a few times over
+  (`inline_itself`). On x86-64 Linux, a loop over arrays gets another in
+  front of it that does several turns at once on vectors of 16 bytes
+  (`opt_vector.nox`), as many as are sure to come before any of its ways
+  out, a failed bounds check too; the loop as it was does the rest.
+  The registers are then given out by what each saves
   (`opt_regs.nox`): a value that lives across a call gets a register
   calls keep, or is saved around it if the call rarely runs. A procedure
   that calls nothing and needs no place in memory has no frame, and a

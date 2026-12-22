@@ -32,7 +32,7 @@ Options: `-O MODE` (`debug`, the default, `safe`, `fast` or `small`, Zig's
 four build modes), `--target ARCH-OS` (`x86_64-windows`,
 `aarch64-linux`, `arm-freestanding`, ...; default: what the C compiler builds for), `--cc NAME`
 (another C compiler), `--cpu NAME` (the processor: the C compiler's
-`-mcpu`), `--cflag FLAG` (any other C compiler flag, for every C file,
+`-mcpu`, for x86 its `-march`), `--cflag FLAG` (any other C compiler flag, for every C file,
 the link and the C headers the program imports: `--cflag -I/opt/x/include`), `-T FILE` (a linker script), `--keep-c`, `--warnings-as-errors` (or `-Werror`: any
 warning stops the build, and makes `check` fail), `--sanitize` (`build`,
 `run`, `test`: see Building), `--backend c` or `--backend native` (`build`,
@@ -73,8 +73,8 @@ cache, an entry not used for five days is removed: once a day, a build
 that writes to the cache looks for them. Deleting the cache costs only
 time.
 
-A program built through C is written as several C files, which the C
-compiler compiles side by side, one per core; the cache keeps each
+A program built through C (see Building) is written as several C files,
+which the C compiler compiles side by side, one per core; the cache keeps each
 file's object, so a file whose C didn't change isn't compiled again.
 There are 6 to 12 of them, fewer in a program of less than about 1,000
 lines and more in one past 50,000, whose files have about a megabyte of
@@ -85,9 +85,9 @@ when it adds a string or a global). In an optimized build, a procedure
 that was edited and those around it move to a small C file of their own:
 the first edit there compiles the file they were in again, the next ones
 only the small one. On four cores a terminal editor of 3,000 lines
-builds with `-O safe` in 1.6 s instead of the 4.2 s one file takes, and
-in 0.7 s after an edit. The compiler (109,000 lines) builds with `-O
-safe` in 43 s, in 3 to 9 s after a first edit in a procedure, and in
+builds with `-O safe --backend c` in 1.6 s instead of the 4.2 s one file takes, and
+in 0.7 s after an edit. The compiler (109,000 lines) builds
+so in 43 s, in 3 to 9 s after a first edit in a procedure, and in
 2.7 s after the next ones; a 350,000-line program's
 debug build through C takes 15 s instead of 51 s, and 4.4 s after a
 one-line edit. A procedure that no other file names stays `static` in
@@ -282,7 +282,8 @@ Flash is code, constants and the first values of the data; RAM is the
 data and the zeroed data. The stack comes on top: `nox stack` tells how
 much. Off a chip (a kernel for `x86_64-freestanding`, or a Linux program
 given to `nox size`) the line names the parts instead: `kernel.elf: code
-and constants 3.6 KiB, data 4 KiB + stack`. `nox size file.nox` makes the same build and says what takes the
+and constants 3.6 KiB, data 4 KiB + stack`. `nox size file.nox` makes the
+same program as `nox build` with the same options, and says what takes the
 room, the ten biggest of each kind (`--all`: every one), with the
 procedure or global and where it is declared:
 
@@ -307,7 +308,7 @@ tests/freestanding/chip_irq.nox: flash 3 KiB of 4 MiB (0.1%), RAM 8 B of 4 MiB (
 
 `(runtime)` is the C prelude's (start-up, panic and exit), `(C)` a C
 library's (here libgcc's 64-bit division) or a C file's given to the
-build. It reads the ELF file the C compiler writes, so it works for
+build. It reads the ELF file the build writes, so it works for
 targets without an OS and for Linux, not for Windows or macOS programs.
 A constant the program computes is a constant here too, kept in flash:
 only what it changes takes RAM.
@@ -480,16 +481,20 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   it with the C library itself. It builds `-O debug` programs for x86-64
   Linux, x86-64 Windows, AArch64 Linux and macOS on Apple silicon by default (`build`, `run`,
   `test` and `stack`; not with `--sanitize`, whose checks are compiled
-  into the C), and `--backend c` builds them through C instead. The
-  other modes and targets go through C; `--backend native` asks for it
-  in any mode on those four. In an optimized mode Nox's own optimizer
-  then works on the program (internals.md, "Optimized builds"): for
-  x86-64, programs run about as fast as through gcc at `-O3` (text
-  formatting a quarter slower, some of the rest faster) and are built
-  seven to ten times faster; for AArch64 and Windows it does less so far.
-  On macOS the C compiler still
-  links the program, from one object per module. The machine code is made on
-  every core once the procedures are lowered. A debug build of the
+  into the C), and `-O safe` programs for x86-64 Linux (not with `--cpu`,
+  nor with a `--cflag` that tells the C compiler how to optimize, `-m…`,
+  `-f…` or `-O…`); `--backend c` builds them through C
+  instead. The other modes and targets go through C; `--backend native`
+  asks for it in any mode on those four. In an optimized mode Nox's own
+  optimizer then works on the program (internals.md, "Optimized
+  builds"): for x86-64, programs run about as fast as through gcc at
+  `-O3` (text formatting a quarter slower, some of the rest faster) and
+  are built seven to ten times faster; for AArch64 and Windows it does
+  less so far. Arithmetic on several numbers at once is SSE2's, as every
+  x86-64 processor has it: for AVX, `--cpu x86-64-v3` (or `native`),
+  through C. On macOS the C compiler still links the program, from one
+  object per module. The machine code is made on every core once the
+  procedures are lowered. A debug build of the
   compiler (80,000 lines) takes 2.7 s this way on four cores, and 14 s
   through C.
   `NOX_NATIVE_REPORT=1` prints how many procedures it made, and why any
