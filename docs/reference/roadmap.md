@@ -507,7 +507,6 @@ The redesigned middle: the larger part of the work.
       which keep gcc from it.
     - [x] Windows and AArch64 with the same passes and registers
       (2026-12-22), and `-O safe`'s default on x86-64 Windows, as decided.
-      Loops on vectors are x86-64's alone so far.
     - [x] An optimized build that keeps the procedures an edit didn't
       change, as debug builds do (2026-12-22).
     - [x] `-O small` and `-O fast` on x86-64 as good as through C

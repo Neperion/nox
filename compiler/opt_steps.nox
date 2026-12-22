@@ -1,0 +1,639 @@
+// Addresses that go up by the same each turn of a loop: part of the
+// optimizer (opt.nox), once the loops are what they stay.
+//
+// `base + (row + i) * 4`, where `i` counts the turns, takes a few additions
+// and a shift, unless the machine has them in its loads. As a variable of
+// the loop it takes one addition:
+//
+//     before:  p0 = base + row * 4 + start * 4;  end = base + row * 4 + last * 4
+//     loop:    p = phi(p0, next);  ...;  next = p + 4;  until next == end
+//
+// Those that are only a constant from each other share one. Or, if there
+// are several left, `i * 4` is the one variable and what each adds to it is
+// made before the loop. All this is done where nothing but such addresses
+// and the way out asks for `i`, which goes then, and where it takes fewer
+// instructions.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { step }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// The most variables a loop gets: each takes a register.
+MOST: usize = 6;
+
+// A number of the loop: each of `list` times how often, `stride` times the
+// counter, and `off`. (`n` past the list: it's something else.)
+Term := struct { v: Val = NONE, times: i64 = 0 };
+Sum := struct { list: [6]Term = [Term{ }].repeat(6), n: usize = 0, stride: i64 = 0, off: i64 = 0 };
+
+// Such an address: what of it doesn't change, and the variable of the loop
+// it is.
+Pointer := struct { sum: Sum, base: Val = NONE, p: Val = NONE };
+
+// Instruction `k` of block `b`, whose address is `sum`: `off` from pointer
+// `which`.
+Access := struct { b: u32, k: usize, y: Val, sum: Sum, off: i64 = 0, which: usize = 0 };
+
+Steps := struct {
+    a: Allocator,
+    g: *mut Graph,
+    f: *mut ir.Func,
+    arm: bool,
+    defs: *mut []?ir.Inst,           // what makes each value (null: a parameter or a phi)
+    block: *mut []u32,               // and where (NONE: a parameter)
+    uses: *mut []u32,                // how often it is asked for,
+    here: *mut []u32,                // and how often in the loop, if it is made from the counter
+    to: *mut []Val,                  // what it is by now (NONE: itself)
+    from: *mut []bool,               // those of the loop that are made from its counter
+    h: u32 = 0,                      // the loop: its head,
+    before: u32 = 0,                 // the block before it,
+    last: u32 = 0,                   // the one that goes back,
+    blocks: List(u32) = .{ },        // and all of them
+    i: Val = NONE,                   // its counter,
+    next: Val = NONE,                // what that is at the next turn,
+    much: i64 = 0,                   // and how much more
+    asks: ?ir.Inst = null,           // what asks whether it is some number, for the way out,
+    ends: bool = false,              // which is the only one, taken then
+    accesses: List(Access) = .{ },
+    pointers: List(Pointer) = .{ },
+    one: bool = false,               // the counter times a number is the variable, for all of them
+};
+
+step := proc(a: Allocator, g: *mut Graph, arm: bool) -> Result(AllocError) {
+    if !g.has_loops() {
+        return .ok;
+    }
+    f := g*.f;
+    n := f*.vals.elems.len;
+    s := Steps{ .a = a, .g = g, .f = f, .arm = arm, .defs = try filled(?ir.Inst, a, n, null), .block = try filled(u32, a, n, NONE), .uses = try filled(u32, a, n, 0), .here = try filled(u32, a, n, 0), .to = try filled(Val, a, n, NONE), .from = try filled(bool, a, n, false) };
+    this := s mut&;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for phi: in blk*.phis.elems {
+            this*.block[ix(phi*.dst)]* = b*;
+            for v: in phi*.ins {
+                used(this, v);
+            }
+        }
+        for i: in blk*.insts.elems {
+            if i*.dst != NONE {
+                this*.defs[ix(i*.dst)]* = i*;
+                this*.block[ix(i*.dst)]* = b*;
+            }
+            opt_graph.each_use(i, used, this);
+        }
+        opt_graph.each_end_use(blk, used, this);
+    }
+    any := false;
+    for h: in g*.order.elems {
+        if g*.inner[ix(h*)]* != h* or h* == 0 or g*.preds.elems[ix(h*)]*.elems.len != 2 or !try this.innermost(h*) {
+            continue;
+        }
+        back := usize.from(this*.last == g*.preds.elems[ix(h*)]*.elems[1]*);
+        for k: usize in 0..f*.blocks.elems[ix(h*)]*.phis.elems.len {
+            phi := f*.blocks.elems[ix(h*)]*.phis.elems[k]*;
+            if f.ty(phi.dst) == .i64 and this.is_counter(phi.dst, phi.ins[back]*) and try this.look() {
+                try this.change(phi.ins[1 - back]*, back);
+                any = true;
+                break;
+            }
+        }
+    }
+    if any {
+        for b: in g*.order.elems {
+            blk := f*.blocks.elems[ix(b*)];
+            for phi: in blk*.phis.elems {
+                for v: in phi*.ins {
+                    v* = this.now(v*);
+                }
+            }
+            for i: in blk*.insts.elems {
+                opt_graph.each_use(i, renamed, this);
+            }
+            opt_graph.each_end_use(blk, renamed, this);
+        }
+    }
+    return .ok;
+};
+
+used := proc(this: *mut Steps, v: *mut Val) {
+    this*.uses[ix(v*)]* += 1;
+};
+
+renamed := proc(this: *mut Steps, v: *mut Val) {
+    v* = this.now(v*);
+};
+
+// What value `v` is by now.
+Steps.now := proc(this: *Self, v0: Val) -> Val {
+    v := v0;
+    while ix(v) < this*.to.len and this*.to[ix(v)]* != NONE {
+        v = this*.to[ix(v)]*;
+    }
+    return v;
+};
+
+// Notes the loop of head `h`; whether there is none in it.
+Steps.innermost := proc(this: *mut Self, h: u32) -> Result(AllocError, bool) {
+    g := this*.g;
+    this*.h = h;
+    before := g*.preds.elems[ix(h)]*.elems[0]*;
+    last := g*.preds.elems[ix(h)]*.elems[1]*;
+    if g.within(before, h) {
+        (before, last) = (last, before);
+    }
+    if g.within(before, h) or !g.within(last, h) {
+        return false;
+    }
+    this*.before = before;
+    this*.last = last;
+    this*.blocks mut&.truncate(0);
+    for b: in g*.order.elems {
+        if g.within(b*, h) {
+            if g*.inner[ix(b*)]* != h {
+                return false;
+            }
+            try this*.blocks mut&.append(this*.a, b*);
+        }
+    }
+    return true;
+};
+
+Steps.constant := proc(this: *Self, v: Val) -> ?i64 {
+    d := this*.defs[ix(v)]*? orelse return null;
+    return d.imm if d.op == .iconst else null;
+};
+
+Steps.inside := proc(this: *Self, v: Val) -> bool {
+    b := this*.block[ix(v)]*;
+    return b != NONE and this*.g.within(b, this*.h);
+};
+
+// Whether `i` changes by a constant to `next`.
+Steps.is_counter := proc(this: *mut Self, i: Val, next: Val) -> bool {
+    d := this*.defs[ix(next)]*? orelse return false;
+    if d.op != .add or d.a != i {
+        return false;
+    }
+    this*.i = i;
+    this*.next = next;
+    this*.much = this.constant(d.b)? orelse return false;
+    return true;
+};
+
+// Adds `v` times `times` to `s`.
+Steps.sum := proc(this: *Self, s: *mut Sum, v: Val, times: i64, deep: u32) {
+    if this.constant(v)? => n: {
+        s*.off = i64.wrapping.add(s*.off, i64.wrapping.mul(n, times));
+        return;
+    }
+    if v == this*.i or v == this*.next {
+        s*.stride = i64.wrapping.add(s*.stride, times);
+        if v == this*.next {
+            s*.off = i64.wrapping.add(s*.off, i64.wrapping.mul(this*.much, times));
+        }
+        return;
+    }
+    if !this.inside(v) {
+        for t: in s*.list mut&[..std.math.min(s*.n, s*.list.len)] {
+            if t*.v == v {
+                t*.times = i64.wrapping.add(t*.times, times);
+                return;
+            }
+        }
+        if s*.n < s*.list.len {
+            s*.list[s*.n] = .{ .v = v, .times = times };
+        }
+        s*.n += 1;
+        return;
+    }
+    if this*.defs[ix(v)]*? => d: and deep > 0 {
+        ty := this*.f.ty(v);
+        if ty == .i64 or ty == .ptr {
+            switch d.op {
+                .add, .sub do {
+                    this.sum(s, d.a, times, deep - 1);
+                    this.sum(s, d.b, times if d.op == .add else i64.wrapping.sub(0, times), deep - 1);
+                    return;
+                }
+                .shl do {
+                    if this.constant(d.b)? => n: and n >= 0 and n < 64 {
+                        this.sum(s, d.a, times << u6.truncate(u64.bitcast(n)), deep - 1);
+                        return;
+                    }
+                }
+                .mul do {
+                    if this.constant(d.b)? => n: {
+                        this.sum(s, d.a, i64.wrapping.mul(times, n), deep - 1);
+                        return;
+                    }
+                }
+                .bits do {
+                    if ir.ty_size(this*.f.ty(d.a), 8) == 8 and !ir.is_float(this*.f.ty(d.a)) {
+                        this.sum(s, d.a, times, deep - 1);
+                        return;
+                    }
+                }
+                else { }
+            }
+        }
+    }
+    s*.n = s*.list.len + 1;
+};
+
+// Whether both are sums of the same, but for a constant.
+alike := proc(x: *Sum, y: *Sum) -> bool {
+    if x*.n != y*.n or x*.stride != y*.stride {
+        return false;
+    }
+    for t: in x*.list&[..x*.n] {
+        found := false;
+        for u: in y*.list&[..y*.n] {
+            found = found or u*.v == t*.v and u*.times == t*.times;
+        }
+        if !found {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Finds the addresses made from the counter and what asks for it to leave
+// the loop; whether that is all, and worth it.
+Steps.look := proc(this: *mut Self) -> Result(AllocError, bool) {
+    f := this*.f;
+    this*.asks = null;
+    this*.accesses mut&.truncate(0);
+    this*.pointers mut&.truncate(0);
+    for b: in this*.blocks.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems, k: in 0.. {
+            if i*.op == .eq or i*.op == .ne {
+                x := i*.a == this*.i or i*.a == this*.next;
+                y := i*.b == this*.i or i*.b == this*.next;
+                if x or y {
+                    if this*.asks != null or x and y or this.inside(i*.b if x else i*.a) {
+                        return false;
+                    }
+                    this*.asks = i*;
+                    this*.ends = this.ends_with(b*, i);
+                }
+            } else if (i*.op == .load or i*.op == .store) and this.inside(i*.a) {
+                s: Sum = .{ };
+                this.sum(s mut&, i*.a, 1, 8);
+                if s.n <= s.list.len and s.stride != 0 {
+                    try this*.accesses mut&.append(this*.a, .{ .b = b*, .k = k, .y = i*.a, .sum = s });
+                }
+            }
+        }
+    }
+    asks := this*.asks? orelse return false;
+    if this*.accesses.elems.len == 0 {
+        return false;
+    }
+    if (asks.a == this*.next or asks.b == this*.next) and !this*.g.dominates(this*.block[ix(asks.dst)]*, this*.last) {
+        return false;
+    }
+    if !this.alone() {
+        return false;
+    }
+    for x: in this*.accesses.elems {
+        i := f*.blocks.elems[ix(x*.b)]*.insts.elems[x*.k];
+        size := i64.from(ir.ty_size(f.ty(i*.dst) if i*.op == .load else f.ty(i*.b), 8));
+        found := false;
+        for p: in this*.pointers.elems, k: in 0.. {
+            off := i64.wrapping.sub(x*.sum.off, p*.sum.off);
+            all := i64.wrapping.add(off, i*.imm);
+            if !found and alike(p*.sum&, x*.sum&) and (all >= -256 and all < 256 or all > 0 and all < 4096 and all % size == 0) {
+                x*.off = off;
+                x*.which = k;
+                found = true;
+            }
+        }
+        if !found {
+            if this*.pointers.elems.len == MOST {
+                return false;
+            }
+            x*.which = this*.pointers.elems.len;
+            try this*.pointers mut&.append(this*.a, .{ .sum = x*.sum });
+        }
+    }
+    this*.one = this*.pointers.elems.len > 1;
+    for p: in this*.pointers.elems {
+        this*.one = this*.one and p*.sum.stride == this*.pointers.elems[0]*.sum.stride;
+    }
+    for x: in this*.accesses.elems {
+        // (AArch64 has a base with an index or with a number)
+        this*.one = this*.one and (!this*.arm or x*.off + f*.blocks.elems[ix(x*.b)]*.insts.elems[x*.k]*.imm == 0);
+    }
+    return (1 if this*.one else this*.pointers.elems.len) < this.takes();
+};
+
+// Whether the way out of block `b` is the loop's only one, and taken once
+// the two of `asks` are equal.
+Steps.ends_with := proc(this: *Self, b: u32, asks: *ir.Inst) -> bool {
+    f := this*.f;
+    br := f*.blocks.elems[ix(b)]*.term.branch orelse return false;
+    if br.cond != asks*.dst or this*.g.within(br.yes if asks*.op == .eq else br.no, this*.h) {
+        return false;
+    }
+    outs: usize = 0;
+    for c: in this*.blocks.elems {
+        pair: [2]u32 = undefined;
+        for t: in opt_graph.targets(f*.blocks.elems[ix(c*)]*.term, pair mut&) {
+            outs += usize.from(!this*.g.within(t*, this*.h));
+        }
+    }
+    return outs == 1;
+};
+
+Seen := struct { this: *mut Steps, any: bool = false };
+
+seen := proc(s: *mut Seen, v: *mut Val) {
+    if s*.this*.from[ix(v*)]* {
+        s*.any = true;
+        s*.this*.here[ix(v*)]* += 1;
+    }
+};
+
+// Whether nothing asks for the counter, or for what is made from it, but
+// the addresses and the way out.
+Steps.alone := proc(this: *mut Self) -> bool {
+    f := this*.f;
+    asks := this*.asks?;
+    all := true;
+    s := Seen{ .this = this };
+    this*.from[ix(this*.i)]* = true;
+    this*.from[ix(this*.next)]* = true;
+    n: usize = 0;
+    for b: in this*.blocks.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems, k: in 0.. {
+            s.any = false;
+            opt_graph.each_use(i, seen, s mut&);
+            is_access := n < this*.accesses.elems.len and this*.accesses.elems[n]*.b == b* and this*.accesses.elems[n]*.k == k;
+            n += usize.from(is_access);
+            if !s.any or i*.dst != NONE and i*.dst == asks.dst {
+                continue;
+            }
+            if is_access {
+                all = all and (i*.op == .load or !this*.from[ix(i*.b)]*);
+            } else if opt_graph.pure(i) and i*.dst2 == NONE {
+                this*.from[ix(i*.dst)]* = true;
+            } else {
+                all = false;
+            }
+        }
+        for phi: in blk*.phis.elems {
+            for v: in phi*.ins {
+                s.any = false;
+                seen(s mut&, v);
+                all = all and (!s.any or phi*.dst == this*.i);
+            }
+        }
+        s.any = false;
+        opt_graph.each_end_use(blk, seen, s mut&);
+        all = all and !s.any;
+    }
+    // (after the loop, what asked is the number it asked for)
+    asked := this*.next if asks.a == this*.next or asks.b == this*.next else this*.i;
+    for b: in this*.blocks.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for phi: in blk*.phis.elems {
+            all = this.gone(phi*.dst, asked) and all;
+        }
+        for i: in blk*.insts.elems {
+            if i*.dst != NONE {
+                all = this.gone(i*.dst, asked) and all;
+            }
+        }
+    }
+    return all;
+};
+
+// Whether nothing outside of the loop asks for `v`, one made from the
+// counter; it's noted as one no more.
+Steps.gone := proc(this: *mut Self, v: Val, asked: Val) -> bool {
+    if !this*.from[ix(v)]* {
+        return true;
+    }
+    here := this*.here[ix(v)]*;
+    this*.from[ix(v)]* = false;
+    this*.here[ix(v)]* = 0;
+    return this*.uses[ix(v)]* == here or v == asked and this*.ends;
+};
+
+// How many instructions the addresses and the counter take each turn.
+Steps.takes := proc(this: *mut Self) -> usize {
+    n: usize = 1;
+    for x: in this*.accesses.elems {
+        n += this.made(x*.y, x, 8);
+    }
+    for x: in this*.accesses.elems {
+        this.forget(x*.y, 8);
+    }
+    return n;
+};
+
+// The same for `v`, the address of `x` or part of it (null), but for what
+// is counted already.
+Steps.made := proc(this: *mut Self, v: Val, x: ?*Access, deep: u32) -> usize {
+    if !this.inside(v) or v == this*.i or v == this*.next or this*.from[ix(v)]* or deep == 0 {
+        return 0;
+    }
+    this*.from[ix(v)]* = true;
+    d := this*.defs[ix(v)]*? orelse return 0;
+    if d.op == .bits {
+        return this.made(d.a, x, deep - 1);
+    }
+    n: usize = 1;
+    if x? => access: and d.op == .add {
+        // (a base and an index, which may be shifted)
+        i := this*.f*.blocks.elems[ix(access*.b)]*.insts.elems[access*.k];
+        size := i64.from(ir.ty_size(this*.f.ty(i*.dst) if i*.op == .load else this*.f.ty(i*.b), 8));
+        if this*.arm and i*.imm != 0 {
+            return 1 + this.made(d.a, null, deep - 1) + this.shifted(d.b, 0, deep - 1);
+        }
+        if this.constant(d.b) != null {
+            return usize.from(this*.arm) + this.made(d.a, x, deep - 1);
+        }
+        return this.made(d.a, null, deep - 1) + this.shifted(d.b, size if this*.arm else 8, deep - 1);
+    }
+    if !this*.arm and d.op == .add and this.constant(d.b) != null {
+        n = 0;
+    }
+    return n + this.made(d.a, null, deep - 1) + (0 if d.b == NONE else this.made(d.b, null, deep - 1));
+};
+
+// The same for an index: a shift that makes `v` up to 8 (x86-64), or
+// `size` times as much, comes with the address (`size` 0: any does).
+Steps.shifted := proc(this: *mut Self, v: Val, size: i64, deep: u32) -> usize {
+    n := this.made(v, null, deep);
+    d := this*.defs[ix(v)]*? orelse return n;
+    if n == 0 or d.op != .shl {
+        return n;
+    }
+    much := i64.from(1) << u6.truncate(u64.bitcast(this.constant(d.b)? orelse 0));
+    return n - usize.from(size == 0 or much == size or !this*.arm and much < size);
+};
+
+Steps.forget := proc(this: *mut Self, v: Val, deep: u32) {
+    if deep == 0 or !this*.from[ix(v)]* {
+        return;
+    }
+    this*.from[ix(v)]* = false;
+    if this*.defs[ix(v)]*? => d: {
+        for w: in [d.a, d.b] {
+            if w != NONE {
+                this.forget(w, deep - 1);
+            }
+        }
+    }
+};
+
+// `n` in the first block.
+Steps.number := proc(this: *mut Self, n: i64) -> Result(AllocError, Val) {
+    v := try this*.f.val(.i64);
+    try this*.f*.blocks.elems[0]*.insts mut&.insert(this*.f*.a, 0, .{ .op = .iconst, .dst = v, .imm = n });
+    return v;
+};
+
+// `x op y` in the block before the loop.
+Steps.put := proc(this: *mut Self, op: ir.Op, x: Val, y: Val = NONE, ty: ir.Ty = .i64) -> Result(AllocError, Val) {
+    v := try this*.f.val(ty);
+    try this*.f*.blocks.elems[ix(this*.before)]*.insts mut&.append(this*.f*.a, .{ .op = op, .dst = v, .a = x, .b = y });
+    return v;
+};
+
+// `x` + `v` times `n` there (`x` NONE: 0).
+Steps.plus := proc(this: *mut Self, x: Val, v: Val, n: i64) -> Result(AllocError, Val) {
+    y := v;
+    if n != 1 {
+        shift: i64 = 0;
+        while shift < 62 and i64.from(1) << u6.truncate(u64.bitcast(shift)) < n {
+            shift += 1;
+        }
+        is_shift := i64.from(1) << u6.truncate(u64.bitcast(shift)) == n;
+        y = try this.put(.shl if is_shift else .mul, y, try this.number(shift if is_shift else n));
+    }
+    return y if x == NONE else try this.put(.add, x, y);
+};
+
+// What of pointer `x` doesn't change, in the block before the loop.
+Steps.base := proc(this: *mut Self, x: *Pointer) -> Result(AllocError, Val) {
+    list := x*.sum.list&[..x*.sum.n];
+    base := NONE;
+    pointer := NONE;
+    for t: in list {
+        if pointer == NONE and t*.times == 1 and this*.f.ty(t*.v) == .ptr {
+            pointer = t*.v;
+            base = this.now(t*.v);
+        }
+    }
+    for t: in list {
+        if t*.v != pointer {
+            base = try this.plus(base, this.now(t*.v), t*.times);
+        }
+    }
+    if x*.sum.off != 0 or base == NONE {
+        n := try this.number(x*.sum.off);
+        base = n if base == NONE else try this.put(.add, base, n);
+    }
+    return this.put(.bits, base, NONE, .ptr);
+};
+
+// A variable of the loop that starts with `first` and goes up by `much`,
+// and what it is at the next turn, made by the last of `more`.
+Steps.variable := proc(this: *mut Self, ty: ir.Ty, first: Val, much: i64, back: usize, more: *mut List(ir.Inst)) -> Result(AllocError, (Val, Val)) {
+    f := this*.f;
+    p := try f.val(ty);
+    next := try f.val(ty);
+    ins := try f*.a.alloc(Val, 2);
+    ins[back]* = next;
+    ins[1 - back]* = first;
+    try f*.blocks.elems[ix(this*.h)]*.phis mut&.append(f*.a, .{ .dst = p, .ins = ins });
+    try more.append(this*.a, .{ .op = .add, .dst = next, .a = p, .b = try this.number(much) });
+    return (p, next);
+};
+
+// The addresses as variables of the loop, or as one more than what is made
+// before it, instead of the counter, which starts with `start`.
+Steps.change := proc(this: *mut Self, start: Val, back: usize) -> Result(AllocError) {
+    f := this*.f;
+    asks := this*.asks?;
+    counted := this.now(asks.b if asks.a == this*.i or asks.a == this*.next else asks.a);
+    after := asks.a == this*.next or asks.b == this*.next;
+    more: List(ir.Inst) = .{ };
+    end := NONE;
+    now := NONE;
+    zero := this.is_zero(start);
+    for x: in this*.pointers.elems {
+        x*.base = try this.base(x);
+        if this*.one {
+            continue;
+        }
+        first := x*.base if zero else try this.put(.bits, try this.plus(x*.base, this.now(start), x*.sum.stride), NONE, .ptr);
+        (p:, next:) = try this.variable(.ptr, first, i64.wrapping.mul(x*.sum.stride, this*.much), back, more mut&);
+        x*.p = p;
+        if end == NONE {
+            end = try this.put(.bits, try this.plus(x*.base, counted, x*.sum.stride), NONE, .ptr);
+            now = next if after else p;
+        }
+    }
+    index := NONE;
+    if this*.one {
+        stride := this*.pointers.elems[0]*.sum.stride;
+        first := try this.number(0) if zero else try this.plus(NONE, this.now(start), stride);
+        (p:, next:) = try this.variable(.i64, first, i64.wrapping.mul(stride, this*.much), back, more mut&);
+        index = p;
+        end = try this.plus(NONE, counted, stride);
+        now = next if after else p;
+    }
+    // (the last first: each puts one before it)
+    n := this*.accesses.elems.len;
+    while n > 0 {
+        n -= 1;
+        x := this*.accesses.elems[n];
+        list := f*.blocks.elems[ix(x*.b)]*.insts mut&;
+        i := list*.elems[x*.k];
+        i*.imm = i64.wrapping.add(i*.imm, x*.off);
+        i*.a = this*.pointers.elems[x*.which]*.p;
+        if this*.one {
+            y := try f.val(.ptr);
+            i*.a = y;
+            try list.insert(f*.a, x*.k, .{ .op = .add, .dst = y, .a = this*.pointers.elems[x*.which]*.base, .b = index });
+        }
+    }
+    // (the next ones right before what asks for one, so that no two of them
+    // are needed at once)
+    blk := f*.blocks.elems[ix(this*.block[ix(asks.dst)]*)];
+    k: usize = 0;
+    while blk*.insts.elems[k]*.dst != asks.dst {
+        k += 1;
+    }
+    blk*.insts.elems[k]*.a = now;
+    blk*.insts.elems[k]*.b = end;
+    if after {
+        for m: in more.elems {
+            try blk*.insts mut&.insert(f*.a, k, m*);
+            k += 1;
+        }
+    } else {
+        try f*.blocks.elems[ix(this*.last)]*.insts mut&.extend(f*.a, more.elems);
+    }
+    if this*.ends {
+        this*.to[ix(this*.next if after else this*.i)]* = counted;
+    }
+    return .ok;
+};
+
+Steps.is_zero := proc(this: *Self, start: Val) -> bool {
+    return ix(start) < this*.defs.len and this.constant(start) == 0;
+};
