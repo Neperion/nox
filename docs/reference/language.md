@@ -1889,7 +1889,9 @@ a variant, then a builtin property (`size`, `align`, `name`, `min`, ...).
   as large, the one with the most niche values) when the niche has a
   value for every other variant and each other payload fits beside the
   niche (right after it, or else before it, and aligned no more than the
-  largest payload). It is then the largest payload's size:
+  largest payload), but not where a `struct.ordered` in the largest
+  payload has padding, which C code needn't copy. It is then the largest
+  payload's size:
   `union { some: bool, none: }` and `Result(E)` for a payload-less error
   union `E` are 1 byte, `Result(E, struct { n: u32, on: bool })` is 8.
   `Result(E, bool)` stays 2 bytes, as in Rust: the error's byte can't

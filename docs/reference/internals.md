@@ -409,6 +409,10 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   `struct.ordered` and `struct.packed` in declaration order; optionals
   and unions use a niche (a bit pattern their payload never has) when
   there is one. Literals and reflection always use declaration order.
+  In an optimized build the C code names the padding of a plain struct,
+  a tuple and an optional (`uint8_t nox_pad2[6];`, `Gen.gaps`): a union
+  may keep another payload there, and gcc before 15.2 loses some of its
+  bytes otherwise (gcc bug 117423).
 
 ## The native code generator
 
