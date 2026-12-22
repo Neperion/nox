@@ -5,3 +5,9 @@
   read another value there, or crashed. The C code now names that padding.
   A union whose largest payload is a `struct.ordered` no longer uses its
   padding, and can be a few bytes larger.
+- **Release builds for Windows keep thread-local data right with gcc 16.**
+  A write to a `static.thread` array or struct could go to the program's
+  first copy of it instead of the thread's, in a program compiled as
+  several C files: gcc 16 mixes the two up when it optimizes. The gpu
+  library then reported an empty error for every shader. The C code now
+  takes the variable's address in a way that gcc gets right.
