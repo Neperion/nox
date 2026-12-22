@@ -6,3 +6,6 @@
   401 KB instead of 682 KB, its `-O safe` build 248 KB instead of 367 KB
   and a third faster to build. It works for your own structs of
   procedures too, and changes nothing a program does.
+- **A constant pointer to another type compiles with gcc 14.** A global
+  such as `Context{ .data = (*Handle).from(hidden&) }` was written
+  without its cast in C, which gcc 14 and later refuse.

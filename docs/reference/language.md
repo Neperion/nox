@@ -1306,6 +1306,8 @@ A kernel is a procedure the GPU runs, once for each item of a grid.
 numbers known at compile time.
 
 ```nox
+std := import("std.nox");
+using std.prelude;
 builtin := import("builtin");
 gpu := builtin.gpu;
 
@@ -1330,6 +1332,8 @@ wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
   use the same type. A buffer can't hold a `bool`, a `usize` (32 bits on
   the GPU), a union whose tag isn't a `u32` (`union.tag(u32)`) or one with
   payloads.
+- **Textures and samplers** are parameters too, behind a pointer (see
+  below).
 - **Ids**: a parameter of type `builtin.gpu.Ids` takes no binding. It has
   the invocation's `global` id in the grid, its `local` one in the
   workgroup and that as a number (`local_index`), the workgroup's
@@ -1339,9 +1343,66 @@ wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
   initial value, and code the CPU runs can't use it.
 - **Barriers**: `builtin.gpu.barrier()` waits for the whole workgroup, and
   shows each invocation what the others wrote to workgroup memory;
-  `builtin.gpu.storage_barrier()` does it for the buffers.
+  `builtin.gpu.storage_barrier()` does it for the buffers, and
+  `builtin.gpu.texture_barrier()` for storage textures.
 - **Atomics** are `builtin.atomic_*` and `std.atomic.Value`, on a `u32` or
   an `i32` in a buffer or in workgroup memory, always `.relaxed`.
+
+**Textures.** `builtin.gpu` has WGSL's texture types. A kernel takes a
+pointer to one: `*` reads it, `*mut` writes a storage texture.
+
+```nox
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := builtin.gpu;
+
+// Each pixel, the average of itself and the 4 to its right.
+smear := proc.kernel(8, 8)(
+    photo: *gpu.Texture2d(f32),
+    out: *mut gpu.StorageTexture2d(.rgba8unorm),
+    id: gpu.Ids,
+) {
+    at: Vec(2, u32) = [id.global.x, id.global.y];
+    if !(at < photo.size()).all() {
+        return;
+    }
+    sum := Vec(4, f32).splat(0);
+    count: f32 = 0;
+    for dx: u32 in 0..5 {
+        sum += photo.load(at + [dx, 0])? orelse break;    // past the edge
+        count += 1;
+    }
+    out.store(at, sum / Vec(4, f32).splat(count));
+};
+```
+
+- `Texture1d(T)`, `Texture2d(T)`, `Texture2dArray(T)`, `Texture3d(T)`,
+  `TextureCube(T)`, `TextureCubeArray(T)` and `TextureMultisampled2d(T)`
+  give `Vec(4, T)`s, where `T` is `f32`, `u32` or `i32`; an `rgba8unorm`
+  texture is one of `f32`s, from 0 to 1. `DepthTexture2d` and its
+  `Array`, `Cube`, `CubeArray` and `Multisampled2d` kinds give one `f32`.
+- `StorageTexture1d(format)`, `StorageTexture2d(format)`,
+  `StorageTexture2dArray(format)` and `StorageTexture3d(format)` are read
+  and written a pixel at a time. `format` is a `builtin.gpu.TexelFormat`.
+  Every GPU can read and write the same one in `.r32float`, `.r32uint` and
+  `.r32sint`; other formats, only some.
+- `photo.load(at)` is a `?Vec(4, T)`, null outside the texture; it also
+  takes the mipmap level, and the layer or sample of a texture that has
+  them. `out.store(at, color)` writes a pixel; one outside the texture is a
+  failed check. `size()`, `levels()`, `layers()` and `samples()` tell its
+  sizes.
+- `photo.sample(sampler, at, level)` blends the pixels around `at`, which
+  goes from 0 to 1 across the texture, as a `*builtin.gpu.Sampler` says.
+  `sample_grad` takes how `at` changes from a pixel to the next instead of
+  a level, `gather` gives one component of the four pixels it would blend,
+  and `compare` and `gather_compare` compare a depth texture's with a
+  number. Only textures of `f32`s and depths are blended.
+
+A procedure takes textures and samplers the same way. The compiler finds
+what a kernel does with each and declares it so; a library reads it from
+`builtin.gpu.Kernel.uses`, and the texture type's kind from
+`Texture2d(f32).layout()`. A sampler either compares or samples, not both.
 
 **What a kernel can use.** Most of the language, in the kernel and in any
 procedure it calls, the library's included (`std.math`, `std.math.vec`):
@@ -1366,15 +1427,14 @@ each type its variants hold (variants that hold the same type share one).
 
 **Checks.** In debug and safe builds a kernel has the CPU's checks: an
 index out of bounds, an integer overflow, a division by zero, a shift too
-large, a null unwrapped, a union read as another variant, `assert`,
-`panic`. An invocation that fails one writes nothing more to buffers and
-workgroup memory. As it ends, it adds itself to a buffer that the library
+large, a null unwrapped, a union read as another variant, a pixel stored
+outside its texture, `assert`, `panic`. An invocation that fails one writes
+nothing more to buffers, textures and workgroup memory. As it ends, it adds itself to a buffer that the library
 reads (the gpu library's `device.kernel_fault(s)`): how many failed, and of
 the first the kernel, its id, and which check it was, with file and line.
 The others go on. It also leaves its loops, but not in a kernel with a
 barrier, which all of a workgroup must reach: there an endless loop stays
-endless. `-O fast`
-and `-O small` leave the checks out, and so does
+endless. `-O fast` and `-O small` leave the checks out, and so does
 `builtin.set_runtime_safety(false)` at the top of a file for its
 procedures.
 

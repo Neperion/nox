@@ -9,7 +9,7 @@
   of bounds or an overflow stops that invocation and tells the program
   which check failed, where. What a GPU can't run is a compile error where
   it is written; `Result`, `try`, `defer` and labels are fine. Not there
-  yet: textures, vertex and fragment shaders.
+  yet: vertex and fragment shaders.
 - **Loops over a procedure's parameters.** `for P: in f.type.params { }`
   is compiled once for each parameter's type, like a loop over `T.fields`;
   it was "not supported yet".
