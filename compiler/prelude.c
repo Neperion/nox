@@ -583,6 +583,16 @@ static long double nox_fmodl(long double x, long double y) {
 #define NOX_SHARED static
 #endif
 
+/* Thread-local `x`, an array or a struct that another C file may define:
+   gcc 16 for Windows writes parts of one into the program's initial copy
+   (`.refptr.x`) rather than the thread's when it optimizes. With an
+   address it doesn't see through it is right. */
+#if defined(NOX_UNITS) && defined(_WIN32) && defined(__GNUC__) && !defined(__clang__)
+#define NOX_THREAD_AT(x) (*({ __typeof__(&(x)) at_ = &(x); __asm__("" : "+r"(at_)); at_; }))
+#else
+#define NOX_THREAD_AT(x) (x)
+#endif
+
 /* std.libc.environment on Windows: the C runtime's `_environ`, which
    <stdlib.h> spells for the runtime the C compiler links with (the
    Universal C Runtime's `__p__environ()`, msvcrt's `_environ` variable:
@@ -1732,7 +1742,7 @@ NOX_SHARED NOX_THREAD_LOCAL size_t nox_trace_len;
 
 /* (a call: written out at each `try`, it was a tenth of what gcc compiled) */
 static NOX_UNUSED NOX_COLD void nox_trace_push(const char *loc) {
-    if (nox_trace_len < NOX_TRACE_MAX) nox_trace[nox_trace_len] = loc;
+    if (nox_trace_len < NOX_TRACE_MAX) NOX_THREAD_AT(nox_trace)[nox_trace_len] = loc;
     nox_trace_len++;
 }
 
@@ -1741,7 +1751,8 @@ static NOX_UNUSED void nox_trace_print(void) {
     if (nox_trace_len == 0) return;
     fprintf(stderr, "error return trace:\n");
     size_t n = nox_trace_len < NOX_TRACE_MAX ? nox_trace_len : NOX_TRACE_MAX;
-    for (size_t i = 0; i < n; i++) fprintf(stderr, "    at %s\n", nox_trace[i] ? nox_trace[i] : "?");
+    const char **at = NOX_THREAD_AT(nox_trace);
+    for (size_t i = 0; i < n; i++) fprintf(stderr, "    at %s\n", at[i] ? at[i] : "?");
     if (nox_trace_len > n) fprintf(stderr, "    ... and %zu more\n", nox_trace_len - n);
 #endif
 }
