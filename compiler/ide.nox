@@ -25,6 +25,8 @@ diagnose := import("diagnose.nox");
 modules := import("modules.nox");
 target := import("target.nox");
 packages := import("packages.nox");
+inputs := import("inputs.nox");
+memory := import("memory.nox");
 
 export {
     Ide,
@@ -99,7 +101,7 @@ Ide := struct {
     source: *str,
     lines: *[]*str,
     builtins: ?*[]BuiltinDecl = null,
-    checked: ?*Compiled = null,
+    checked: ?*mut Compiled = null,
 };
 
 Ide.new := proc(a: Allocator, source: *str, path: *str) -> Result(AllocError, *mut Self) {
@@ -251,10 +253,11 @@ Ide.builtin_decl := proc(this: *mut Self, name: *str, property: bool) -> Result(
 Compiled := struct {
     errors: *[]diagnose.Shown,
     warnings: *[]diagnose.Shown,
-    notes: *[]check.NameNote,             // of this file
+    notes: *mut List(check.NameNote),     // of this file
     checker: ?*mut check.Checker = null,  // null: the file didn't load
     program: ?*modules.Program = null,
     home: ?*modules.Module = null,
+    skipped: List(diagnose.Skipped) = .{ },         // the bodies of other files it didn't check (Ide.notes_on)
 };
 
 static native: ?target.Resolved = null;
@@ -284,21 +287,47 @@ with_includes := proc(a: Allocator, cc: ?*[]*str, path: *str, target_name: *str)
     return out.elems;
 };
 
-// The check of the file, made on first use.
-Ide.compiled := proc(this: *mut Self) -> Result(AllocError, *Compiled) {
+// The threads of the checks (Options.pool), kept from one to the next;
+// none on one core.
+static threads: ?*mut std.jobs.Pool = null;
+static threads_asked: bool = false;
+
+pool := proc() -> ?*mut std.jobs.Pool {
+    if !threads_asked {
+        threads_asked = true;
+        count := std.thread.cpu_count();
+        if count > 1 {
+            threads = std.jobs.Pool.start(memory.allocator, .{ .threads = count - 1 }).ok;
+        }
+    }
+    return threads;
+};
+
+// The check of the file, made on first use: of its own procedures, and
+// of those of the files it imports that changed since an earlier one
+// (unchanged.nox; `notes_on` checks the others when it matters).
+Ide.compiled := proc(this: *mut Self) -> Result(AllocError, *mut Compiled) {
     if this*.checked? => known: {
         return known;
     }
     a := this*.a;
     out := try a.create(Compiled);
-    out* = Compiled{ .errors = std.mem.empty(diagnose.Shown), .warnings = std.mem.empty(diagnose.Shown), .notes = std.mem.empty(check.NameNote) };
+    notes := try a.create(List(check.NameNote));
+    notes* = .{ };
+    out* = Compiled{ .errors = std.mem.empty(diagnose.Shown), .warnings = std.mem.empty(diagnose.Shown), .notes = notes };
     this*.checked = out;
-    noted := try a.create(List(check.NameNote));
-    noted* = .{ };
     machine := try native_target();
-    o := diagnose.Options{ .target = machine.target, .cc = try with_includes(a, machine.cc, this*.an*.path, machine.target.name), .names = noted };
+    o := diagnose.Options{ .target = machine.target, .cc = try with_includes(a, machine.cc, this*.an*.path, machine.target.name), .names = notes, .pool = pool(), .skip_checks = true };
+    // (what a check reads, for the next one to tell what changed)
+    try inputs.start(a);
+    defer inputs.stop();
     switch diagnose.check_text(a, o, this*.an*.path, this*.source) {
         .ok => found: do {
+            found.program*.ahead = null;
+            if found.errors.len == 0 and found.checker? => c: and found.plan? => p: {
+                try p.keep(found.program, c);
+            }
+            out*.skipped = found.skipped;
             out*.errors = found.errors;
             out*.warnings = found.warnings;
             out*.checker = found.checker;
@@ -309,15 +338,7 @@ Ide.compiled := proc(this: *mut Self) -> Result(AllocError, *Compiled) {
                 out*.errors = one;
             }
             if found.program*.modules.elems.len > 0 {
-                home := found.program*.modules.elems[0]*;
-                out*.home = home;
-                kept: List(check.NameNote) = .{ };
-                for n: in noted*.elems {
-                    if n*.module? => m: and m == home {
-                        try kept mut&.append(a, n*);
-                    }
-                }
-                out*.notes = kept.elems;
+                out*.home = found.program*.modules.elems[0]*;
             }
         }
         .err => e: do {
@@ -330,10 +351,51 @@ Ide.compiled := proc(this: *mut Self) -> Result(AllocError, *Compiled) {
     return out;
 };
 
+// The checker's notes of this file, for a name on `line` (from 1). In a
+// generic procedure they are those of its instances, which any file's
+// bodies may make: then the bodies skipped are checked after all.
+Ide.notes_on := proc(this: *mut Self, line: u32) -> Result(AllocError, *[]check.NameNote) {
+    found := try this.compiled();
+    if found*.skipped.elems.len > 0 and made_per_instance(found, line) {
+        switch diagnose.check_rest(this*.a, found*.checker?, found*.skipped mut&) {
+            .ok do { }
+            .err => e: do {
+                if e.alloc => failure: {
+                    return failure;
+                }
+            }
+        }
+    }
+    return found*.notes*.elems;
+};
+
+// Whether `line` is in a declaration checked only where it is used: a
+// generic procedure, a type function, a `with` block.
+made_per_instance := proc(found: *Compiled, line: u32) -> bool {
+    home := found*.home? orelse return false;
+    here: ?A.Node = null;
+    for s: in home*.tree {
+        if s*.pos.line <= line {
+            here = s*;
+        }
+    }
+    s := here? orelse return false;
+    decl := s.kind.decl orelse return true;
+    value := decl*.value? orelse return false;
+    lit := value.kind.proc_lit orelse return false;
+    c := found*.checker? orelse return false;
+    for def: in c*.own_procs.elems {
+        if def**.lit == lit {
+            return false;
+        }
+    }
+    return true;
+};
+
 // The checker's note of the name at a 0-based (line, UTF-16 column).
 Ide.note_at := proc(this: *mut Self, line0: u32, col16: u32) -> Result(AllocError, ?*check.NameNote) {
     col := this.to_col(line0, col16);
-    for n: in (try this.compiled())*.notes {
+    for n: in try this.notes_on(line0 + 1) {
         if n*.pos.line == line0 + 1 and n*.pos.col <= col and col < n*.pos.col + u32.truncate(n*.name.len) {
             return n;
         }
@@ -344,7 +406,7 @@ Ide.note_at := proc(this: *mut Self, line0: u32, col16: u32) -> Result(AllocErro
 // A note of a local declared by the token under the cursor (`q` of `q
 // := ...`, a parameter, a capture): one of its uses.
 Ide.declared_at := proc(this: *mut Self, t: *Tok) -> Result(AllocError, ?*check.NameNote) {
-    for n: in (try this.compiled())*.notes {
+    for n: in try this.notes_on(t*.line) {
         if n*.value*.kind.local => l: and l*.name.eq(t*.text) and l*.pos.line == t*.line and l*.pos.col >= t*.col and l*.pos.col <= t*.col + u32.truncate(t*.text.len) + 3 {
             return n;
         }
@@ -374,7 +436,7 @@ Ide.top_level := proc(this: *mut Self, e: *mut Entity, t: *Tok) -> Result(AllocE
         switch c.sym(sym, pos) {
             .ok => value: do {
                 n := try a.create(check.NameNote);
-                n* = check.NameNote{ .pos = pos, .name = e*.name, .value = value, .sym = sym, .module = m* };
+                n* = check.NameNote{ .pos = pos, .name = e*.name, .value = value, .sym = sym };
                 return n;
             }
             .err => err: do {
@@ -571,7 +633,7 @@ Ide.member_origin := proc(this: *mut Self, owner: check.Type, name: *str) -> Res
 // a generic procedure, once per instance).
 Ide.varies := proc(this: *mut Self, n: *check.NameNote) -> Result(AllocError, bool) {
     mine := try this.value_text(n*.value*.value? orelse return false, n*.value*.type_of);
-    for other: in (try this.compiled())*.notes {
+    for other: in try this.notes_on(n*.pos.line) {
         if other*.pos == n*.pos and other*.value != n*.value {
             v := other*.value*.value? orelse return true;
             if !(try this.value_text(v, other*.value*.type_of)).eq(mine) {
