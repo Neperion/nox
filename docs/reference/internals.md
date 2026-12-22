@@ -300,44 +300,54 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   temporary (`Gen.checked_op`, `Gen.read_twice`): gcc compiles
   arithmetic-heavy code a quarter faster, other code 5 to 15% faster.
   Optimizing builds keep the C as it was: there it gains nothing.
-- **Several C files.** A large program's C is also written as several
-  files the C compiler compiles side by side (`cgen_units.nox`,
-  `Gen.units`, from the one file's parts, which the generator marks as it
-  writes them: `Gen.note`). The first file (`NOX_UNIT_MAIN`) has the data,
-  the string literals, the helpers that keep tables, `main` and what the
-  prelude defines once (`NOX_ONCE`, `NOX_SHARED`); each of the others the
-  procedures of some modules, about a megabyte of C. A module stays in
-  the file it was in at the last build (the cache keeps where each went,
-  `c-units/`; a module larger than a file goes procedure by procedure),
-  so an edit doesn't move the others, and the files are made afresh only
-  when they grow too uneven. Every file starts with the prelude and then
-  declares only what its C names (found by scanning it for names): the
-  types, the prototypes of other files' procedures (`NOX_LOCAL` is then a
-  hidden symbol rather than `static`, prelude.c's `NOX_UNITS`), the
-  string literals and data it reads. A procedure no other file names is
-  `static`; the helpers (f-strings, equality) and, in an optimized build,
-  the small procedures that are only called (never their address taken)
-  are copied, `static`, into each file that calls them, and a larger one
-  (up to 8 KB of C) into the one other file that calls it inside a `for`
-  loop, so gcc can still inline them. The driver's `compile_units` runs
-  one C compiler per core, the largest file first, and keeps each object
-  in the cache, so a file whose C is unchanged isn't compiled again.
-- **Small files after an edit.** gcc takes about 10 s to optimize one of
-  those files, so in an optimized build an edit should change as little
-  C as possible. A procedure whose C isn't what it was at the last build
-  (`c-units/` has a hash of each one's) moves to a file of edited ones,
-  with those around it in its module (`move_edited`, 128 KB at most, and
-  only when no more than that changed): the first edit compiles the file
-  it leaves again, too, the next ones only the small file. When that is
-  full (256 KB) it stays as it is, and another starts. A line added
-  moves everything below it, so the places that checks, `try` and
+- **Several C files.** A program's C is also written as several files
+  the C compiler compiles side by side (`cgen_units.nox`, `Gen.units`,
+  from the one file's parts, which the generator marks as it writes
+  them: `Gen.note`). The first file (`NOX_UNIT_MAIN`) has the data, the
+  string literals, the helpers that keep tables, `main` and what the
+  prelude defines once (`NOX_ONCE`, `NOX_SHARED`); each of the others
+  the procedures of some modules. In a large program a file has about a
+  megabyte of C; in a smaller one a half, a quarter... of that, down to
+  32 KB, so that there are 6 to 12 files (hello world has two; a program
+  with less C, or with `-O small` one that isn't large, is one file). A
+  module stays in the file it was in at the last build (the cache keeps
+  where each went, `c-units/`; a module larger than a file goes
+  procedure by procedure), so an edit doesn't move the others, and the
+  files are made afresh only when they grow too uneven. Every file
+  starts with the prelude and then declares only what its C names (found
+  by scanning it for names): the types, the prototypes of other files'
+  procedures (`NOX_LOCAL` is then a hidden symbol rather than `static`,
+  prelude.c's `NOX_UNITS`), the string literals and data it reads. A
+  procedure no other file names is `static`; the helpers (f-strings,
+  equality) and, in an optimized build, the small procedures that are
+  only called (never their address taken) are copied, `static`, into
+  each file that calls them, and a larger one (up to 8 KB of C) into the
+  one other file that calls it inside a `for` loop, so gcc can still
+  inline them. The driver's `compile_units` runs one C compiler per
+  core, the largest file first, and keeps each object in the cache, so a
+  file whose C is unchanged isn't compiled again.
+- **Small files after an edit.** gcc takes about 10 s to optimize a
+  megabyte of C, so in an optimized build an edit should change as
+  little C as possible. A procedure whose C isn't what it was at the
+  last build (`c-units/` has a hash of each one's) moves to a file of
+  edited ones, with those around it in its module (`move_edited`, an
+  eighth of a file at most, 32 KB in a smaller program, and only when no
+  more than that changed): the first edit compiles the file it leaves
+  again, too, the next ones only the small file. When that is full
+  (twice that) it stays as it is, and another starts. A line added moves
+  everything below it, so the places that checks, `try` and
   `builtin.caller_location()` name (`"src/main.nox:3:7"`) aren't in the
   procedures' C but in one more C file, a table for each declaration
-  (`place_tables`: `nox_at_N[2]`, all rows as wide): only that file, which
-  has no code, changes. `-O small` keeps them where they are, as a
-  table holds the places of checks gcc removes, too. And everything a
-  file declares or defines is written in the order of the names, so
-  what the generator comes to in another order is the same C.
+  (`place_tables`: `nox_at_N[2]`, all rows as wide): only that file,
+  which has no code, changes. A table holds the places of the checks gcc
+  removes, too, which made programs of a few thousand lines 20 to 60%
+  larger. So below two megabytes of C, a module keeps its places in its
+  C until it is edited (`moved_tables`; `c-units/` has the first place
+  of each declaration): a program built from nothing, a release, is 10
+  to 20% larger than from one file, for the small procedures that
+  several files have a copy of. And everything a file declares or
+  defines is written in the order of the names, so what the generator
+  comes to in another order is the same C.
 - **Numbers C may lack.** An integer stored in 128 bits (`u128`, `i128`,
   `u100`...) never meets a C operator: the generated C calls the
   prelude's `nox_u128_add`, `nox_i128_lt`, `nox_u128_from_f64`...
