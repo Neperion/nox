@@ -1,0 +1,960 @@
+// Numbers side by side in memory that are each made just as the next one:
+// on vectors of 16 bytes, part of the optimizer (opt.nox), once the loops
+// are what they stay.
+//
+// `p.at += p.speed * dt`, where those are four f32s, is four loads, four
+// products, four sums and four stores, one number at a time. From the
+// stores back, whatever does the same to the four of them is one
+// instruction instead (`Pack`): loads of what lies side by side one load,
+// four products one product. What isn't alike is put together from the
+// numbers as they are, which costs something, so all this is only done
+// where it takes fewer instructions in the end (`Lanes.worth`).
+//
+// The same from where numbers are put together to a vector: two f32s to be
+// passed in one register, say. And numbers that were taken out of one are
+// that vector, or its numbers in another order (`Lanes.out_of`).
+//
+// The one store is where the last of them was, and a load of several where
+// the last of those was: nothing between may write there, nor read what is
+// stored later now (`clash`).
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+opt_values := import("opt_values.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { gather }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// How far apart the stores (or the loads) may be, in instructions.
+FAR: u32 = 400;
+// The most packs for one store.
+PACKS: usize = 24;
+
+// What a block reads or writes with instruction `k`: `size` bytes, `off`
+// from `root` and `c` times a power of two. (`size` 0: anywhere.)
+Access := struct { k: u32, write: bool, size: u32 = 0, root: Val = NONE, c: Val = NONE, scale: i64 = 0, off: i64 = 0 };
+
+// Stores side by side: which of `Lanes.memory`, and where the last is. Or
+// numbers put together to a vector (`vals`), by instruction `last`.
+Group := struct { list: [4]usize = [0].repeat(4), n: usize, vals: ?[4]Val = null, last: u32, done: bool = false };
+
+// Values that become one vector: how it is made, from what other packs, and
+// `v` once it is, before instruction `at`. (`flip`: floats, those of a bit
+// that is set with their sign turned.)
+How := union {
+    load:,
+    splat:,          // one number, over and over
+    single:,         // each from somewhere else
+    op:,             // `op` of `a` and `b`
+    turn:,           // those of `a` in another order (`much`, as VecOp.turn's)
+    signs:,          // those of `a`, some with their sign turned
+    taken: Val,      // each out of this vector, in order (`much` < 0) or in another one
+};
+Pack := struct { vals: [4]Val, n: usize, how: How, flip: u8 = 0, op: ir.VecOp = .add, size: u32 = 0, much: i64 = 0, a: usize = 0, b: ?usize = null, v: Val = NONE, at: u32 = 0 };
+
+// A new instruction, before `at`.
+New := struct { at: u32, i: ir.Inst };
+
+Lanes := struct {
+    a: Allocator,
+    g: *mut Graph,
+    f: *mut ir.Func,
+    arm: bool,
+    defs: *mut []?ir.Inst,               // what makes each value (null: a parameter or a phi)
+    block: *mut []u32,                   // and where,
+    at: *mut []u32,                      // as which instruction,
+    uses: *mut []u32,                    // and how often it is asked for
+    b: u32 = 0,                          // the block looked at,
+    memory: List(Access) = .{ },         // what it reads and writes, in order,
+    packs: List(Pack) = .{ },
+    out: List(New) = .{ },               // what it gets,
+    gone: *mut []bool = std.mem.empty(bool),     // and the stores it loses
+    before: List((Val, u32)) = .{ },     // `uses` as they were
+    saved: f32 = 0,
+};
+
+// Whether any were found.
+gather := proc(a: Allocator, g: *mut Graph, arm: bool) -> Result(AllocError, bool) {
+    f := g*.f;
+    some := false;
+    for b: in g*.order.elems {
+        n: usize = 0;
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            n += usize.from(i*.op == .store and lanes_of(f.ty(i*.b)) > 0);
+            n += 2 if i*.op == .vec and (ir.vec_op(i) == .low or ir.vec_op(i) == .pair) else 0;
+        }
+        some = some or n >= 2;
+    }
+    if !some {
+        return false;
+    }
+    n := f*.vals.elems.len;
+    s := Lanes{ .a = a, .g = g, .f = f, .arm = arm, .defs = try filled(?ir.Inst, a, n, null), .block = try filled(u32, a, n, NONE), .at = try filled(u32, a, n, 0), .uses = try filled(u32, a, n, 0) };
+    this := s mut&;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for phi: in blk*.phis.elems {
+            this*.block[ix(phi*.dst)]* = b*;
+            for v: in phi*.ins {
+                used(this, v);
+            }
+        }
+        for i: in blk*.insts.elems, k: u32 in 0.. {
+            opt_graph.each_def(i, noted, (this, b*)&);
+            if i*.dst != NONE {
+                this*.defs[ix(i*.dst)]* = i*;
+                this*.at[ix(i*.dst)]* = k;
+            }
+            opt_graph.each_use(i, used, this);
+        }
+        opt_graph.each_end_use(blk, used, this);
+    }
+    any := false;
+    for b: in g*.order.elems {
+        any = (try this.look(b*)) or any;
+    }
+    return any;
+};
+
+used := proc(this: *mut Lanes, v: *mut Val) {
+    this*.uses[ix(v*)]* += 1;
+};
+
+noted := proc(cx: *(*mut Lanes, u32), v: Val) {
+    cx*.0*.block[ix(v)]* = cx*.1;
+};
+
+// How many numbers of type `t` a vector has, or 0.
+lanes_of := proc(t: ir.Ty) -> usize {
+    return 4 if t == .f32 or t == .i32 else 2 if t == .f64 or t == .i64 or t == .ptr else 0;
+};
+
+real := proc(t: ir.Ty) -> bool {
+    return t == .f32 or t == .f64;
+};
+
+// (What was made since has no entry.)
+Lanes.def := proc(this: *Self, v: Val) -> ir.Inst {
+    return this*.defs[ix(v)]*? orelse ir.Inst{ .op = .line } if ix(v) < this*.defs.len else ir.Inst{ .op = .line };
+};
+
+Lanes.konst := proc(this: *Self, v: Val) -> ?i64 {
+    d := this.def(v);
+    return d.imm if d.op == .iconst or d.op == .fconst else null;
+};
+
+// ------------------------------------------------------------ memory
+
+// Where `i`, a load or store, reads or writes.
+Lanes.access := proc(this: *Self, i: *ir.Inst, k: u32) -> Access {
+    write := i*.op == .store;
+    if i*.op != .load and !write or i*.flags != 0 {
+        return .{ .k = k, .write = true };
+    }
+    root := i*.a;
+    off := i*.imm;
+    while off > -0x4000_0000 and off < 0x4000_0000 {
+        d := this.def(root);
+        if d.op != .add or this*.f.ty(root) != .ptr or this*.f.ty(d.a) != .ptr {
+            break;
+        }
+        n := this.konst(d.b)? orelse break;
+        if n < -0x4000_0000 or n > 0x4000_0000 {
+            break;
+        }
+        off += n;
+        root = d.a;
+    }
+    ty := this*.f.ty(i*.b if write else i*.dst);
+    return .{ .k = k, .write = write, .size = ir.ty_size(ty, 8), .root = root, .c = i*.c, .scale = i*.imm2 if i*.c != NONE else 0, .off = off };
+};
+
+// Whether two accesses may have a byte in common.
+Lanes.clash := proc(this: *Self, x: *Access, y: *Access) -> bool {
+    if x*.size == 0 or y*.size == 0 {
+        return true;
+    }
+    if x*.root == y*.root and x*.c == y*.c and x*.scale == y*.scale {
+        return x*.off < y*.off + i64.from(y*.size) and y*.off < x*.off + i64.from(x*.size);
+    }
+    p := this.def(x*.root);
+    q := this.def(y*.root);
+    if p.op == .slot and q.op == .slot or p.op == .sym and q.op == .sym {
+        return p.imm == q.imm;
+    }
+    return !(p.op == .slot and q.op == .sym or p.op == .sym and q.op == .slot);
+};
+
+// Whether access `x` could as well be where instruction `to` is, past what
+// is between (but for `group`).
+Lanes.moves := proc(this: *Self, x: usize, to: u32, group: *Group) -> bool {
+    one := this*.memory.elems[x];
+    for y: usize in x + 1..this*.memory.elems.len {
+        other := this*.memory.elems[y];
+        if other*.k >= to {
+            break;
+        }
+        if (one*.write or other*.write) and this.clash(one, other) and !is_in(group, y) {
+            return false;
+        }
+    }
+    return true;
+};
+
+is_in := proc(group: *Group, y: usize) -> bool {
+    if group*.vals != null {
+        return false;
+    }
+    for x: in group*.list[0..group*.n] {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Which access instruction `k` is.
+Lanes.which := proc(this: *Self, k: u32) -> usize {
+    low: usize = 0;
+    high := this*.memory.elems.len;
+    while low + 1 < high {
+        mid := (low + high) / 2;
+        if this*.memory.elems[mid]*.k <= k {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    return low;
+};
+
+// ------------------------------------------------------------ a block
+
+Lanes.look := proc(this: *mut Self, b: u32) -> Result(AllocError, bool) {
+    a := this*.a;
+    f := this*.f;
+    insts := f*.blocks.elems[ix(b)]*.insts.elems;
+    this*.b = b;
+    this*.memory mut&.truncate(0);
+    this*.packs mut&.truncate(0);
+    this*.out mut&.truncate(0);
+    stores: List(usize) = .{ };
+    for i: in insts, k: u32 in 0.. {
+        if opt_graph.pure(i) or i*.op == .line {
+            continue;
+        }
+        x := this.access(i, k);
+        if x.write and x.size > 0 and lanes_of(f.ty(i*.b)) > 0 {
+            try stores mut&.append(a, this*.memory.elems.len);
+        }
+        try this*.memory mut&.append(a, x);
+    }
+    groups := try this.find(stores.elems, insts);
+    if groups.len == 0 {
+        return false;
+    }
+    this*.gone = try filled(bool, a, insts.len, false);
+    any := false;
+    again := true;
+    while again {
+        // (one more may be worth it once another has made what it takes)
+        again = false;
+        for g: in groups {
+            if !g*.done and try this.worth(g, insts) {
+                g*.done = true;
+                again = true;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return false;
+    }
+    // (in order; what belongs to the same place as it was made)
+    try std.sort.stable_sort_by(a, this*.out.elems, proc(x: New, y: New) -> bool {
+        return x.at < y.at;
+    });
+    list: List(ir.Inst) = .{ };
+    try list mut&.reserve(f*.a, insts.len + this*.out.elems.len);
+    next: usize = 0;
+    for i: in f*.blocks.elems[ix(b)]*.insts.elems, k: usize in 0.. {
+        while next < this*.out.elems.len and ix(this*.out.elems[next]*.at) == k {
+            try list mut&.append(f*.a, this*.out.elems[next]*.i);
+            next += 1;
+        }
+        if !this*.gone[k]* {
+            try list mut&.append(f*.a, i*);
+        }
+    }
+    f*.blocks.elems[ix(b)]*.insts = list;
+    return true;
+};
+
+// The stores side by side that could be one, in the order of the last of
+// each.
+Lanes.find := proc(this: *mut Self, stores: *mut []usize, insts: *[]ir.Inst) -> Result(AllocError, *mut []Group) {
+    Named := struct { x: usize, of: Access, ty: ir.Ty };
+    all: List(Named) = .{ };
+    for x: in stores {
+        of := this*.memory.elems[x*]*;
+        try all mut&.append(this*.a, .{ .x = x*, .of = of, .ty = this*.f.ty(insts[ix(of.k)]*.b) });
+    }
+    std.sort.sort_by(all.elems, proc(x: Named, y: Named) -> bool {
+        if x.of.root != y.of.root {
+            return x.of.root < y.of.root;
+        }
+        if x.of.c != y.of.c {
+            return x.of.c < y.of.c;
+        }
+        if x.of.scale != y.of.scale {
+            return x.of.scale < y.of.scale;
+        }
+        return x.of.off < y.of.off or x.of.off == y.of.off and x.of.k < y.of.k;
+    });
+    groups: List(Group) = .{ };
+    k: usize = 0;
+    while k < all.elems.len {
+        first := all.elems[k];
+        n := lanes_of(first*.ty);
+        found := false;
+        while n > 1 and !found {
+            // (or two of 4 bytes)
+            g := Group{ .n = n, .last = 0 };
+            early: u32 = NONE;
+            fine := k + n <= all.elems.len;
+            if fine {
+                for j: usize in 0..n {
+                    x := all.elems[k + j];
+                    fine = fine and (x*.ty == first*.ty or !real(x*.ty) and x*.of.size == first*.of.size and !real(first*.ty)) and x*.of.root == first*.of.root and x*.of.c == first*.of.c and x*.of.scale == first*.of.scale and x*.of.off == first*.of.off + i64.from(first*.of.size) * i64.from(u32.truncate(j));
+                    g.list[j] = x*.x;
+                    g.last = std.math.max(g.last, x*.of.k);
+                    early = std.math.min(early, x*.of.k);
+                }
+            }
+            fine = fine and g.last - early <= FAR;
+            if fine {
+                for x: in g.list[0..n] {
+                    fine = fine and this.moves(x, g.last, g&);
+                }
+            }
+            if fine {
+                try groups mut&.append(this*.a, g);
+                found = true;
+                k += n;
+            }
+            n /= 2;
+        }
+        if !found {
+            k += 1;
+        }
+    }
+    for i: in insts, at: u32 in 0.. {
+        if i*.op != .vec {
+            continue;
+        }
+        if ir.vec_op(i) == .pair and !real(this*.f.ty(i*.a)) != real(this*.f.ty(i*.b)) {
+            try groups mut&.append(this*.a, .{ .n = 2, .vals = [i*.a, i*.b, NONE, NONE], .last = at });
+        } else if ir.vec_op(i) == .low and ir.vec_size(i) == 4 {
+            if this.two(i)? => p: {
+                try groups mut&.append(this*.a, .{ .n = 2, .vals = [p[0], p[1], NONE, NONE], .last = at });
+            }
+        } else if ir.vec_op(i) == .low and ir.vec_size(i) == 8 {
+            x := this.def(i*.a);
+            y := this.def(i*.b);
+            if this.two(x&)? => p: and this.two(y&)? => q: and this*.f.ty(p[0]) == this*.f.ty(q[0]) {
+                try groups mut&.append(this*.a, .{ .n = 4, .vals = [p[0], p[1], q[0], q[1]], .last = at });
+            }
+        }
+    }
+    // (four before two of them)
+    std.sort.sort_by(groups.elems, proc(x: Group, y: Group) -> bool {
+        if (x.vals != null) != (y.vals != null) {
+            return x.vals == null;
+        }
+        return x.last < y.last if x.vals == null or x.n == y.n else x.n > y.n;
+    });
+    return groups.elems;
+};
+
+// The two numbers of 4 bytes that `i` puts side by side.
+Lanes.two := proc(this: *Self, i: *ir.Inst) -> ?[2]Val {
+    if i*.op != .vec or ir.vec_op(i) != .low or ir.vec_size(i) != 4 {
+        return null;
+    }
+    x := this.def(i*.a);
+    y := this.def(i*.b);
+    if x.op != .bits or y.op != .bits or lanes_of(this*.f.ty(x.a)) != 4 or this*.f.ty(x.a) != this*.f.ty(y.a) {
+        return null;
+    }
+    return [x.a, y.a];
+};
+
+// ------------------------------------------------------------ what it takes
+
+// Makes `group` one store if that takes fewer instructions, all in all.
+Lanes.worth := proc(this: *mut Self, group: *Group, insts: *[]ir.Inst) -> Result(AllocError, bool) {
+    had := this*.packs.elems.len;
+    this*.before mut&.truncate(0);
+    this*.saved = 0;
+    vals := group*.vals? orelse [NONE].repeat(4);
+    if group*.vals != null and this*.gone[ix(group*.last)]* {
+        return false;                        // (part of a longer one)
+    }
+    if group*.vals == null {
+        for x: in group*.list[0..group*.n], v: in vals mut& {
+            v* = insts[ix(this*.memory.elems[x]*.k)]*.b;
+        }
+    }
+    root := try this.pack(vals, group*.n, group, 0);
+    cost: f32 = 1;
+    if root == null or this*.packs.elems.len > had + PACKS {
+        this*.packs mut&.truncate(had);
+        return false;
+    }
+    for p: in this*.packs.elems[had..] {
+        cost += this.price(p);
+        if p*.how == .splat or p*.how == .single {
+            // (these are asked for as they are)
+            for v: in p*.vals[0..p*.n] {
+                try this.count(v, 1);
+            }
+        }
+    }
+    if group*.vals != null {
+        try this.count(insts[ix(group*.last)]*.dst, 1);
+        try this.drop(insts[ix(group*.last)]*.dst, false, 0, true);
+    } else {
+        for v: in vals[0..group*.n] {
+            this*.saved += 0.5 if this*.arm else 1;
+            try this.drop(v, true, 0);
+        }
+    }
+    if this*.saved < cost + 0.5 {
+        k := this*.before.elems.len;
+        while k > 0 {
+            k -= 1;
+            (v:, n:) = this*.before.elems[k]*;
+            this*.uses[ix(v)]* = n;
+        }
+        this*.packs mut&.truncate(had);
+        return false;
+    }
+    v := try this.make(root?, group*.last);
+    if group*.vals != null {
+        try this*.out mut&.append(this*.a, .{ .at = group*.last, .i = .{ .op = .mov, .dst = insts[ix(group*.last)]*.dst, .a = v } });
+        this*.gone[ix(group*.last)]* = true;
+        return true;
+    }
+    first := insts[ix(this*.memory.elems[group*.list[0]]*.k)]*;
+    if group*.n * usize.from(ir.ty_size(this*.f.ty(first.b), 8)) == 8 {
+        v = try this.put(group*.last, .f64, .{ .op = .bits, .a = v });
+    }
+    first.b = v;
+    try this*.out mut&.append(this*.a, .{ .at = group*.last, .i = first });
+    for x: in group*.list[0..group*.n] {
+        this*.gone[ix(this*.memory.elems[x]*.k)]* = true;
+    }
+    return true;
+};
+
+// Notes that `v` is asked for `by` times more.
+Lanes.count := proc(this: *mut Self, v: Val, more: i32) -> Result(AllocError) {
+    had := this*.uses[ix(v)]*;
+    try this*.before mut&.append(this*.a, (v, had));
+    this*.uses[ix(v)]* = u32.bitcast(i32.bitcast(had) + more);
+    return .ok;
+};
+
+Dropping := struct { this: *mut Lanes, deep: u32, failed: Result(AllocError) = .ok };
+
+// One less asks for `v`: what is saved if none is left (`stored`: it was
+// written as it is; `made`: whatever asks for it, something else makes it).
+Lanes.drop := proc(this: *mut Self, v: Val, stored: bool, deep: u32, made: bool = false) -> Result(AllocError) {
+    try this.count(v, -1);
+    if this*.uses[ix(v)]* > 0 and !made or this*.block[ix(v)]* != this*.b or deep > 24 {
+        return .ok;
+    }
+    d := this.def(v);
+    switch d.op {
+        .line, .iconst, .fconst, .sym, .slot do { return .ok }
+        .bits do {
+            // (in the same register, if it can)
+            at_once := (this*.f.ty(v) == .v128 or real(this*.f.ty(v))) == (this*.f.ty(d.a) == .v128 or real(this*.f.ty(d.a)));
+            this*.saved += 0.25 if at_once else 1;
+        }
+        .load do {
+            if d.flags != 0 {
+                return .ok;
+            }
+            // (else it is part of what asks for it, or one of a pair)
+            this*.saved += 1 if stored and !this*.arm else 0.5;
+        }
+        else {
+            if !opt_graph.pure(d&) {
+                return .ok;
+            }
+            this*.saved += 1;
+        }
+    }
+    cx := Dropping{ .this = this, .deep = deep + 1 };
+    opt_graph.each_use(d mut&, dropped, cx mut&);
+    return cx.failed;
+};
+
+dropped := proc(cx: *mut Dropping, v: *mut Val) {
+    if cx*.failed == .ok {
+        cx*.failed = cx*.this.drop(v*, false, cx*.deep);
+    }
+};
+
+// What `p` costs, about: one for each instruction.
+Lanes.price := proc(this: *Self, p: *Pack) -> f32 {
+    switch p*.how {
+        .load do { return 1 }
+        .op do { return this.price_of_signs() if p*.op == .fneg and !this*.arm else 1 }
+        .turn do { return 1.5 if this*.arm else 1 }
+        .taken do { return 0 if p*.much < 0 else 1.5 if this*.arm else 1 }
+        .signs do { return this.price_of_signs() }
+        .splat do {
+            if this.place(p*.vals&[0..1]) != this*.b {
+                return 0.25 if p*.flip == 0 else 0.5;        // (once, before the loop)
+            }
+            return 0.5 if this.konst(p*.vals[0]) == 0 else 1 if p*.flip == 0 else 1 + this.price_of_signs();
+        }
+        .single do {
+            sum: f32 = f32.from(p*.n - 1);
+            for v: in p*.vals[0..p*.n] {
+                sum += 1 if !real(this*.f.ty(v)) or this.konst(v) != null else 0;
+            }
+            return sum / 2 if this.place(p*.vals&[0..p*.n]) != this*.b else sum;
+        }
+    }
+};
+
+// Turning some signs of a vector: the constant that does is made once,
+// before a loop.
+Lanes.price_of_signs := proc(this: *Self) -> f32 {
+    return 1 if this*.g*.loops[ix(this*.b)]* == 0 else 0.25 + 1;
+};
+
+// The block to put `vals` together in: this one, or one before the loop it
+// is in if they are known there.
+Lanes.place := proc(this: *Self, vals: *[]Val) -> u32 {
+    g := this*.g;
+    best := this*.b;
+    at := this*.b;
+    while true {
+        for v: in vals {
+            if this*.block[ix(v*)]* == at or this*.block[ix(v*)]* == NONE and at == 0 {
+                return best;
+            }
+        }
+        up := g*.idom[ix(at)]*;
+        if up == at {
+            return best;
+        }
+        at = up;
+        if g*.loops[ix(at)]* < g*.loops[ix(best)]* {
+            best = at;
+        }
+    }
+};
+
+// ------------------------------------------------------------ the packs
+
+// The pack of `vals`, those of `flip` with their sign turned, as far back
+// as they are made alike.
+Lanes.pack := proc(this: *mut Self, vals: [4]Val, n: usize, group: *Group, deep: u32, flip: u8 = 0) -> Result(AllocError, ?usize) {
+    f := this*.f;
+    known := false;                          // (without a sign turned)
+    for p: in this*.packs.elems, k: usize in 0.. {
+        if p*.n == n and p*.vals == vals and (p*.v == NONE or p*.at <= group*.last) {
+            if p*.flip == flip {
+                return k;
+            }
+            known = known or p*.flip == 0;
+        }
+    }
+    p := Pack{ .vals = vals, .n = n, .how = .single, .flip = flip };
+    ty := f.ty(vals[0]);
+    p.size = ir.ty_size(ty, 8);
+    same := true;
+    d := this.def(vals[0]);
+    // (one that adds where another subtracts adds what has its sign turned)
+    sums := d.op == .fadd or d.op == .fsub;
+    alike := deep < 16 and d.op != .line;        // (a parameter, a phi)
+    for v: in vals[0..n] {
+        e := this.def(v);
+        same = same and v == vals[0];
+        alike = alike and (e.op == d.op or sums and (e.op == .fadd or e.op == .fsub)) and this*.block[ix(v)]* == this*.b and (d.a == NONE or e.a != NONE and f.ty(e.a) == f.ty(d.a));
+    }
+    if this.out_of(p&)? => from: {
+        if flip == 0 {
+            p.how = .{ .taken = from.0 };
+            p.much = from.1;
+        } else {
+            p.how = .signs;
+            p.a = (try this.pack(vals, n, group, deep + 1))? orelse return null;
+        }
+    } else if same {
+        p.how = .splat;
+    } else if flip != 0 and (known or !(alike and (d.op == .fmul or d.op == .fdiv))) {
+        p.how = .signs;
+        p.a = (try this.pack(vals, n, group, deep + 1))? orelse return null;
+    } else if flip == 0 and try this.order_of(p mut&, group) {
+        p.how = .turn;
+    } else if alike and d.op == .load and this.side_by_side(vals&[0..n], group) {
+        p.how = .load;
+    } else if alike and d.op == .load and this.sorted(p&)? => all: and this.side_by_side(all&[0..n], group) {
+        p.a = (try this.pack(all, n, group, deep + 1))? orelse return null;
+        _ = try this.order_of(p mut&, group);
+        p.how = .turn;
+    } else if alike and try this.operation(p mut&, d&, group, deep) {
+        p.how = .op;
+    }
+    try this*.packs mut&.append(this*.a, p);
+    return this*.packs.elems.len - 1;
+};
+
+// The vector the values of `p` are all taken out of, and in what order (-1:
+// as they are there).
+Lanes.out_of := proc(this: *Self, p: *Pack) -> ?(Val, i64) {
+    from := NONE;
+    order: i64 = 0;
+    asis: i64 = 0;
+    for v: in p*.vals[0..p*.n], k: u32 in 0.. {
+        d := this.def(v);
+        if d.op != .bits or this*.f.ty(d.a) != .v128 {
+            return null;
+        }
+        x := d.a;
+        off: u32 = 0;
+        e := this.def(x);
+        if e.op == .vec and ir.vec_op_in(e.imm) == .down {
+            x = e.a;
+            off = u32.truncate(u64.bitcast(e.imm2));
+        }
+        if from != NONE and x != from or off % p*.size != 0 {
+            return null;
+        }
+        from = x;
+        for j: u32 in 0..p*.size / 4 {
+            order |= i64.from(off / 4 + j) << u6.truncate(2 * (k * p*.size / 4 + j));
+            asis |= i64.from(k * p*.size / 4 + j) << u6.truncate(2 * (k * p*.size / 4 + j));
+        }
+    }
+    if order == asis {
+        return (from, -1);
+    }
+    return (from, order | (0b11_10_00_00 if usize.from(p*.size) * p*.n == 8 else 0));
+};
+
+// Whether the values of `p` are all in a pack there is: which, and in what
+// order.
+Lanes.order_of := proc(this: *mut Self, p: *mut Pack, group: *Group) -> Result(AllocError, bool) {
+    if this.place(p*.vals&[0..p*.n]) != this*.b {
+        return false;                        // (before the loop: once)
+    }
+    for q: in this*.packs.elems, k: usize in 0.. {
+        if q*.n != p*.n or q*.size != p*.size or q*.flip != 0 or q*.how == .splat or q*.how == .turn or q*.v != NONE and q*.at > group*.last {
+            continue;
+        }
+        order: i64 = 0;
+        all := true;
+        for v: in p*.vals[0..p*.n], i: u32 in 0.. {
+            at: ?u32 = null;
+            for w: in q*.vals[0..q*.n], j: u32 in 0.. {
+                if w == v {
+                    at = j;
+                    break;
+                }
+            }
+            all = all and at != null;
+            from := at? orelse 0;
+            if p*.size == 8 {
+                order |= i64.from(2 * from | (2 * from + 1) << 2) << u6.truncate(4 * i);
+            } else {
+                order |= i64.from(from) << u6.truncate(2 * i);
+            }
+        }
+        if all {
+            p*.a = k;
+            p*.much = order;
+            return true;
+        }
+    }
+    return false;
+};
+
+// The values of `p`, loads, in the order they are in memory; null if two
+// read the same.
+Lanes.sorted := proc(this: *Self, p: *Pack) -> ?[4]Val {
+    all := p*.vals;
+    off: [4]i64 = [0].repeat(4);
+    for v: in all[0..p*.n], x: in off mut& {
+        x* = this*.memory.elems[this.which(this*.at[ix(v)]*)]*.off;
+    }
+    for i: usize in 1..p*.n {
+        j := i;
+        while j > 0 and off[j - 1] >= off[j] {
+            if off[j - 1] == off[j] {
+                return null;
+            }
+            (off[j - 1], off[j]) = (off[j], off[j - 1]);
+            (all[j - 1], all[j]) = (all[j], all[j - 1]);
+            j -= 1;
+        }
+    }
+    return all;
+};
+
+// How much `x` and `y` are alike.
+Lanes.likeness := proc(this: *Self, x: Val, y: Val) -> u32 {
+    if x == y {
+        return 3;
+    }
+    d := this.def(x);
+    e := this.def(y);
+    if d.op != e.op or d.op == .line {
+        return 0;
+    }
+    return 2 if d.op == .load and d.a == e.a or d.op != .load and d.a == e.a or d.b != NONE and d.b == e.b else 1;
+};
+
+// Whether `vals`, all of them loads, are one after the other in memory, and
+// may all be read where the last is.
+Lanes.side_by_side := proc(this: *Self, vals: *[]Val, group: *Group) -> bool {
+    first := this*.memory.elems[this.which(this*.at[ix(vals[0]*)]*)];
+    early: u32 = NONE;
+    last: u32 = 0;
+    for v: in vals, k: i64 in 0.. {
+        at := this*.at[ix(v*)]*;
+        x := this*.memory.elems[this.which(at)];
+        if x*.size == 0 or x*.root != first*.root or x*.c != first*.c or x*.scale != first*.scale or x*.off != first*.off + k * i64.from(first*.size) {
+            return false;
+        }
+        last = std.math.max(last, at);
+        early = std.math.min(early, at);
+    }
+    if last - early > FAR {
+        return false;
+    }
+    for v: in vals {
+        if !this.moves(this.which(this*.at[ix(v*)]*), last, group) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Fills in `p`, whose first value `d` makes, if one instruction does what
+// makes each of them.
+Lanes.operation := proc(this: *mut Self, p: *mut Pack, d: *ir.Inst, group: *Group, deep: u32) -> Result(AllocError, bool) {
+    f := this*.f;
+    ty := f.ty(d*.dst);
+    if lanes_of(ty) == 0 {
+        return false;
+    }
+    two := true;
+    shifts := false;
+    switch d*.op {
+        .fadd do { p*.op = .fadd }
+        .fsub do { p*.op = .fsub }
+        .fmul do { p*.op = .fmul }
+        .fdiv do { p*.op = .fdiv }
+        .fsqrt do {
+            p*.op = .fsqrt;
+            two = false;
+        }
+        .fneg do {
+            p*.op = .fneg;
+            two = false;
+        }
+        .add do { p*.op = .add }
+        .sub do { p*.op = .sub }
+        .band do { p*.op = .band }
+        .bor do { p*.op = .bor }
+        .bxor do { p*.op = .bxor }
+        .mul do {
+            if !this*.arm or ty != .i32 {
+                return false;
+            }
+            p*.op = .mul;
+        }
+        .shl, .shr, .sar do {
+            if d*.op == .sar and ty != .i32 and !this*.arm {
+                return false;
+            }
+            p*.op = .shl if d*.op == .shl else .shr if d*.op == .shr else .sar;
+            two = false;
+            shifts = true;
+            p*.much = this.konst(d*.b)? orelse return false;
+            if p*.much <= 0 or p*.much >= 8 * i64.from(p*.size) {
+                return false;
+            }
+        }
+        .s2f do {
+            if ty != .f32 or f.ty(d*.a) != .i32 {
+                return false;
+            }
+            p*.op = .s2f;
+            two = false;
+        }
+        else { return false }
+    }
+    x: [4]Val = [NONE].repeat(4);
+    y: [4]Val = [NONE].repeat(4);
+    less: u8 = 0;                            // those that subtract, among others that add
+    for v: in p*.vals[0..p*.n], k: usize in 0.. {
+        e := this.def(v);
+        if shifts and this.konst(e.b) != p*.much {
+            return false;
+        }
+        x[k] = e.a;
+        y[k] = e.b;
+        less |= u8.from(e.op == .fsub) << u3.truncate(k);
+        if k > 0 and opt_values.commutes(e.op) and this.likeness(x[0], y[k]) + this.likeness(y[0], x[k]) > this.likeness(x[0], x[k]) + this.likeness(y[0], y[k]) {
+            (x[k], y[k]) = (y[k], x[k]);
+        }
+    }
+    first: u8 = 0;
+    second: u8 = 0;
+    if p*.op == .fadd or p*.op == .fsub {
+        all := (u8.from(1) << u3.truncate(p*.n)) - 1;
+        p*.op = .fsub if less == all else .fadd;
+        second = less if less != all else 0;
+    } else if this.place(x&[0..p*.n]) != this*.b {
+        first = p*.flip;                     // (of the one that is made once)
+    } else {
+        second = p*.flip;
+    }
+    p*.a = (try this.pack(x, p*.n, group, deep + 1, first))? orelse return false;
+    if two {
+        p*.b = (try this.pack(y, p*.n, group, deep + 1, second))? orelse return false;
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ made
+
+// Appends `i`, a vector, before instruction `at`.
+Lanes.put := proc(this: *mut Self, at: u32, ty: ir.Ty, i: ir.Inst) -> Result(AllocError, Val) {
+    made := i;
+    made.dst = try this*.f.val(ty);
+    try this*.out mut&.append(this*.a, .{ .at = at, .i = made });
+    return made.dst;
+};
+
+Lanes.vector := proc(this: *mut Self, at: u32, op: ir.VecOp, size: u32, x: Val, y: Val = NONE, much: i64 = 0) -> Result(AllocError, Val) {
+    return this.put(at, .v128, .{ .op = .vec, .imm = ir.vec_code(op, size), .imm2 = much, .a = x, .b = y });
+};
+
+// The vector pack `k` is, before instruction `at`.
+Lanes.make := proc(this: *mut Self, k: usize, at: u32) -> Result(AllocError, Val) {
+    p := this*.packs.elems[k]*;
+    if p.v != NONE {
+        return p.v;
+    }
+    v := NONE;
+    p.at = at;
+    switch p.how {
+        .load do {
+            p.at = 0;
+            for x: in p.vals[0..p.n] {
+                p.at = std.math.max(p.at, this*.at[ix(x)]*);
+            }
+            i := this.def(p.vals[0]);
+            if usize.from(p.size) * p.n == 8 {
+                v = try this.put(p.at, .v128, .{ .op = .bits, .a = try this.put(p.at, .f64, i) });
+            } else {
+                v = try this.put(p.at, .v128, i);
+            }
+        }
+        .turn do { v = try this.vector(at, .turn, 4, try this.make(p.a, at), NONE, p.much | (0b11_10_00_00 if usize.from(p.size) * p.n == 8 else 0)) }
+        .taken => from: do { v = from if p.much < 0 else try this.vector(at, .turn, 4, from, NONE, p.much) }
+        .signs do { v = try this.vector(at, .bxor if this*.arm else .fxor, p.size, try this.make(p.a, at), try this.signs(at, p.size, p.flip)) }
+        .op do {
+            x := try this.make(p.a, at);
+            y := NONE;
+            if p.b? => b: {
+                y = try this.make(b, at);
+            } else if p.op == .fneg and !this*.arm {
+                y = try this.signs(at, p.size, 0b1111);
+                p.op = .fxor;
+            }
+            v = try this.vector(at, p.op, p.size, x, y, p.much);
+        }
+        .splat, .single do {
+            n: usize = 1 if p.how == .splat else p.n;
+            b := this.place(p.vals&[0..n]);
+            from := this*.out.elems.len;
+            v = try this.together(p&, at);
+            if p.flip != 0 {
+                v = try this.vector(at, .bxor if this*.arm else .fxor, p.size, v, try this.signs(at, p.size, p.flip));
+            }
+            if b != this*.b {
+                try this.earlier(b, from);
+                p.at = 0;
+            }
+        }
+    }
+    p.v = v;
+    this*.packs.elems[k]* = p;
+    return v;
+};
+
+// The instructions made since there were `from`, at the end of block `b`
+// instead.
+Lanes.earlier := proc(this: *mut Self, b: u32, from: usize) -> Result(AllocError) {
+    blk := this*.f*.blocks.elems[ix(b)];
+    for x: in this*.out.elems[from..] {
+        try blk*.insts mut&.append(this*.f*.a, x*.i);
+    }
+    this*.out mut&.truncate(from);
+    return .ok;
+};
+
+// The signs of the numbers of `size` bytes `flip` has a bit for.
+Lanes.signs := proc(this: *mut Self, at: u32, size: u32, flip: u8) -> Result(AllocError, Val) {
+    half: [2]u64 = [0, 0];
+    for k: u32 in 0..16 / size {
+        if flip >> u3.truncate(k) & 1 != 0 {
+            half[usize.from(k * size / 8)] |= u64.from(1) << u6.truncate(8 * size * (k % (8 / size) + 1) - 1);
+        }
+    }
+    from := this*.out.elems.len;
+    low := try this.put(at, .i64, .{ .op = .iconst, .imm = i64.bitcast(half[0]) });
+    high := try this.put(at, .i64, .{ .op = .iconst, .imm = i64.bitcast(half[1]) });
+    v := try this.vector(at, .pair, 8, low, high);
+    b := this.place([]&);
+    if b != this*.b {
+        try this.earlier(b, from);
+    }
+    return v;
+};
+
+// The vector of numbers that are each somewhere else.
+Lanes.together := proc(this: *mut Self, p: *Pack, at: u32) -> Result(AllocError, Val) {
+    if p*.how == .splat {
+        return this.put(at, .v128, .{ .op = .splat, .a = p*.vals[0] });
+    }
+    if p*.n == 2 and p*.size == 8 {
+        return this.vector(at, .pair, 8, p*.vals[0], p*.vals[1]);
+    }
+    one: [4]Val = [NONE].repeat(4);
+    for v: in p*.vals[0..p*.n], x: in one mut& {
+        x* = try this.put(at, .v128, .{ .op = .bits, .a = v });
+    }
+    x := try this.vector(at, .low, 4, one[0], one[1]);
+    if p*.n == 2 {
+        return x;
+    }
+    y := try this.vector(at, .low, 4, one[2], one[3]);
+    return this.vector(at, .low, 8, x, y);
+};
