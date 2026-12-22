@@ -837,10 +837,15 @@ its own linker.
   in front of it that does several turns at once on vectors of 16 bytes
   (`opt_vector.nox`; what it does with them has a name in the intermediate
   form, `ir.VecOp`, and each processor's instructions for it), as many as
-  are sure to come before any of its ways out, a failed bounds check too; the loop as it was does the rest, if
-  there is any. Such a loop may choose between two values, add up what it
-  reads or look for the largest, and have items of several sizes: it does
-  as many turns at once as its smallest items fit in a vector. That
+  are sure to come before any of its ways out, a failed bounds check too;
+  the loop as it was does the rest, if there is any. Such a loop may
+  choose between values (`and`, `or` and `else if` become one mask), add
+  up what it reads or look for the largest, and have items of several
+  sizes: it does as many turns at once as its smallest items fit in a
+  vector. Over structs, it works on their numbers as they lie if all are
+  treated alike (`p.at += p.speed * dt`), and otherwise sorts those of
+  several structs by field and puts what it writes back in their order
+  (`Vectors.part` and `between`; `ld2` to `ld4` on AArch64). That
   nothing is written where another array is read is made sure of before it
   starts (`Vectors.build`), unless they are different variables; the
   memory a procedure's result goes to is its own until the procedure gives
