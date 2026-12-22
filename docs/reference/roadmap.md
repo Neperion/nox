@@ -738,8 +738,8 @@ The redesigned middle: the larger part of the work.
      pointer, `photo: *gpu.Texture2d(f32)` (2026-12-22), and vertex and
      fragment shaders, `proc.vertex(...)` and `proc.fragment(...)`
      (2026-12-22; decided: a field of type `gpu.Position` says where the
-     corner lands, and each has its own bindings). Still to do:
-     subgroups and a video's frames as a texture.
+     corner lands, and each has its own bindings), and subgroups and the
+     frames of a page's video (2026-12-22).
 - Incremental compilation, a project of its own (decided 2026-12-13,
   when a per-procedure cache of machine code would have saved at most
   0.6 s of the compiler's 1.7 s native build): an edit redoes only what

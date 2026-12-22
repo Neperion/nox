@@ -697,8 +697,9 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   program.main();
   ```
 
-  `print` goes to `console.log` a line at a time, and so does a panic's
-  message, before the program stops on a trap (a `WebAssembly.RuntimeError`);
+  `print` goes to `console.log` a line at a time, and so does the error
+  `main` returned, and a panic's message, before the program stops on a trap
+  (a `WebAssembly.RuntimeError`);
   `Stream.now` reads the page's clock and `std.random` its
   `crypto.getRandomValues`. A program waits (`s.sleep`, `s.wait_while`,
   a library's wait for a promise, such as a GPU's answer) by suspending,
