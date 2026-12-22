@@ -128,6 +128,7 @@ open document.
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
 | `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_memory.nox`, `opt_wide.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loads and stores side by side as one; 128-bit integers as two of 64 |
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
+| `opt_keep.nox` | what the optimizer made of each procedure of a program, and its machine code, kept in the cache's `optimized/` and found there by what they were made of (`Keep.find`) |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory), the registers, the instructions |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
@@ -781,7 +782,11 @@ its own linker.
   and what comes out is the same whichever does what. For one procedure
   (`opt.simplify`), its locals become values (each made once, `ir.Phi`
   where paths meet), and the passes over the values, the blocks and the
-  loops go round until nothing changes, at most four times. A branch
+  loops go round while that may find more, at most four times. (What is
+  known of a value is known before the blocks that use it are looked at,
+  so once is enough but in a loop, or after a branch of known outcome is
+  skipped, or once a branch is gone and what it asked for isn't needed:
+  what `opt.pass` returns.) A branch
   tells the blocks behind it what its condition was, as bounds of the
   values compared: that is what removes the checks of `-O safe`. (What is
   known of a value is known where it is: in a loop, not of what it was
@@ -800,8 +805,31 @@ its own linker.
   AArch64 the passes that are x86-64's own are left out (`opt_wide.nox`,
   `opt_memory.nox`, the registers): the phis go back to slots, and
   `regalloc.nox` and the target's file go on as in a debug build.
-  The object of an optimized build is made anew each time: it isn't kept
-  by module.
+  What making a procedure's machine code takes in memory the next one on
+  that thread uses again (`make_some`), so the compiler builds itself in
+  1.5 GB.
+- **Optimized builds after an edit.** An optimized build reuses lowered
+  procedures as a debug build does (above), but takes only their
+  intermediate form: what becomes of it depends on what is inlined into
+  it. That is kept apart, in a file for each program and mode in the
+  cache's `optimized/` (`opt_keep.nox`): for each procedure its optimized
+  form, if a call may be replaced by it, and its machine code with its
+  relocations, unless every call was. It is found by a hash (`Keep.find`)
+  of its form before it was optimized, and of the optimized form of each
+  procedure it calls that could take the place of the call, with what
+  decides whether it does (its size, whether it is called once). Both
+  name symbols and the places of failed checks by numbers, which move
+  with every edit, so in what is hashed and what is kept they are
+  numbered in the order the procedure first names them (`Refs`), with
+  what the machine code depends on beside them: whether a symbol is
+  reached directly, a function or data. So an edit makes again the
+  procedure it is in, and a caller only if it could take in what changed.
+  Of the 19,267 procedures of the compiler, one edited in `opt_values.nox`
+  leaves 19,200 as they were, and the build after it takes 1.1 s instead
+  of 4.6 s. The program is the same, byte for byte, as one built without
+  a cache (`tests/run.nox`, `Case.edited_again`). `NOX_REUSE_REPORT=1`
+  says how many were as they were. A program built with `-O safe` is one
+  object, not one for each module.
 - **Seeing what it does.** `NOX_NATIVE_REPORT=1` prints how many
   procedures became machine code and why any others didn't;
   `NOX_DUMP_IR=1` prints the intermediate form of each one that did,

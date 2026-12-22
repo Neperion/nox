@@ -489,8 +489,11 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   optimizer then works on the program (internals.md, "Optimized
   builds"): for x86-64, programs run about as fast as through gcc at
   `-O3` (text formatting a quarter slower, some of the rest faster) and
-  are built seven to ten times faster; for AArch64 and Windows it does
-  less so far. Arithmetic on several numbers at once is SSE2's, as every
+  are built eight to eleven times faster (the compiler, 109,000 lines, in
+  4.6 s); for AArch64 and Windows it does less so far. The cache keeps
+  what became of each procedure, so after an edit only that procedure is
+  optimized again, and those it could be inlined into: the compiler is
+  then built in 1.1 s. Arithmetic on several numbers at once is SSE2's, as every
   x86-64 processor has it: for AVX, `--cpu x86-64-v3` (or `native`),
   through C. On macOS the C compiler still links the program, from one
   object per module. The machine code is made on every core once the
