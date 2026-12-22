@@ -128,6 +128,7 @@ open document.
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
 | `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
+| `opt_choose.nox` | branches that only choose a value as that choice, without a jump; two branches that ask whether a number is in a range as one |
 | `opt_unread.nox`, `opt_tails.nox` | writes to locals that nothing reads left out, copies cut down to what is read of them, a local copied into another as that one; with `-O small`, blocks that end alike made to share their end |
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
 | `opt_keep.nox` | what the optimizer made of each procedure of a program, and its machine code, kept in the cache's `optimized/` and found there by what they were made of (`Keep.find`) |
@@ -846,6 +847,24 @@ its own linker.
   put in this one, where that makes them alike; the rest is put together
   from the numbers, and all of it is only done where it takes fewer
   instructions than before (`Lanes.worth`).
+  A branch that only chooses a value (`if x > most { most = x }`) becomes
+  that choice (`opt_choose.nox`, `ir.Op.select`), as a processor that
+  guesses wrong which way it goes loses fifteen turns or more: where up to
+  four cheap instructions are done on either way, nothing that could fail
+  or be seen. Not where a load, or arithmetic on floats, waits for the
+  answer the next time around (a search that goes on where it is told to),
+  which a right guess doesn't; nor where the largest number so far is kept
+  with where it was, as few are larger than all before them.
+  Two branches that ask whether a number lies between two others
+  (`c >= '0' and c <= '9'`) are one comparison, of the number less the
+  lower one, without a sign; that happens before the loops are looked at,
+  so a loop that counts such numbers can be on vectors. What is chosen
+  between is made simple (`Values.of_three`): `n + 1` or `n` is a sum with
+  whether something is so, and the processors have instructions for that
+  (`Shape.carries` in `opt_x64.nox`, `Shape.picks` in `opt_a64.nox`). A
+  mask of what was chosen looks through the choice where both have the
+  same bits there (`Values.under`), so the steps of a checksum don't wait
+  for each other.
   A `Vec` of 16 bytes is one value from the start (`Lower.by_vectors`),
   and a local that holds one stays in a vector register, though its
   numbers are read, or written one by one (`opt_slots.nox`, `Wide`).
