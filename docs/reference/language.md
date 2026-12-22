@@ -669,7 +669,9 @@ matters in one case only:
   arrays `[1, 2]`, tuples `(1, "x")`. Missing struct fields take their
   default; a missing field without a default is an error (as in Zig).
   `.{ .n = 1, .s = "x"& }` without context makes an anonymous struct.
-- `[x].repeat(n)` and `a.cat(b)` build arrays (and strings) at compile time.
+- `[x].repeat(n)` and `a.cat(b)` build arrays (and strings) of a length
+  known at compile time. The items are evaluated once, then copied:
+  `[next()].repeat(4)` calls `next` once.
 - `x.type` is the type of an expression; its properties are listed under
   Reflection below.
 
