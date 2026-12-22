@@ -85,7 +85,7 @@ open document.
 | `cheader.nox` | `import("x.h")`: a preprocessed C header translated into Nox source |
 | `cache.nox` | the compiler's cache in the user's cache folder: preprocessed C headers, and the objects of the C that stays with `--backend native` (`driver.compiled_c`), each with the files the C compiler read (`-MD`) and where it looked (`-v`), used only while those are unchanged; an entry is a file named by the hash of what made it, written whole, then renamed; using one sets its time (`used`), and once a day the first write removes those unused for five days (`trim`) |
 | `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used, the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
-| `uptodate.nox` | skipping a build that would make what it made before: `find` names the build (command line, folder, compiler, target, variables) and looks at what its entry in `builds/` says it depended on; `keep` writes the entry once the build succeeds, with the program of `nox run` and `nox test` beside it |
+| `uptodate.nox` | skipping a build that would make what it made before, or a `nox check` that would say what it said: `find` names the build (command line, folder, compiler, target, variables) and looks at what its entry in `builds/` says it depended on; `keep` writes the entry once the build succeeds, with the program of `nox run` and `nox test` beside it |
 | **Checking** | |
 | `typed.nox` | the typed form: `Expr` (type, kind, known value, whether it is a place), `Stmt`, `Body`, `Local`, `Global` |
 | `check.nox` | `Checker`: signatures, procedure bodies, globals and constants, blocks and scopes, placeholders for untyped locals, compile-time runs, recovery for `nox check`, notes for editors |
@@ -112,7 +112,7 @@ open document.
 | `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), or by the procedure whose body declares it (`Checker.local_type_home`), an instance by its generic procedure and arguments; each description is read back once to check it finds what it describes |
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`); the units such a program is made of, kept whole (`Store.keep_unit`), and the parts of `whole.nox`'s graph: what a procedure is (`who_of`, `who_is`) and what it asked of the build (`scan_step`, `ask`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
-| `unchanged.nox` | what a native build's check found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next build parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
+| `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
@@ -171,9 +171,9 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   the others in the same order as before. Once the checker is done, the
   atomic-order lint finds the calls in each body on the pool too
   (`orders.find_apart`), and only the bodies that may call an atomic
-  operation are looked at closely on one thread. The editor's checks
-  (`nox lsp`) don't use a pool. On the 350,000-line benchmark the check takes
-  0.44 s instead of 1.2 s.
+  operation are looked at closely on one thread. The language server
+  keeps one pool for all its checks. On the 350,000-line benchmark the
+  check takes 0.44 s instead of 1.2 s.
 - **Lazy declarations.** A top-level declaration is evaluated on first
   use (`Decls.resolve`), so declaration order doesn't matter; its state
   (`decls.State`) is `resolving` while that runs, which is how "depends on
@@ -251,10 +251,19 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   line that doesn't parse is set aside and the file parsed again, one
   syntax error per line (`diagnose.repair`).
 - **Notes for editors.** With `Checker.names` set, the checker records
-  what each name of the file stands for (`check.NameNote`: the
-  declaration, past aliases, inside generic instances, with its value).
-  Hover and definition use these notes (`ide.nox`), and fall back on
-  `names.nox` where the checker didn't go.
+  what each name of the file open there (`Checker.noted`) stands for
+  (`check.NameNote`: the declaration, past aliases, inside generic
+  instances, with its value). Hover and definition use these notes
+  (`ide.nox`), and fall back on `names.nox` where the checker didn't go.
+- **What the language server keeps.** A check in the editor skips the
+  bodies of the files that didn't change, as `nox check` does (*Checked
+  only when changed*, below). An instance of the open file's generic
+  procedure may be made by one of those: asked for a name inside such a
+  procedure, the server checks the bodies skipped after all
+  (`Ide.notes_on`). `names.nox` reads the files a document imports
+  itself; each is split into tokens and parsed once, without the bodies
+  of its procedures, for every version of every document (`Kept`), until
+  its text changes and no open document uses it (`sweep`).
 - **The C file.** In order: `prelude.c`, the types (forward typedefs,
   then definitions in dependency order, each followed by a
   `_Static_assert` of the size and alignment `types.nox` computed), the C
@@ -581,14 +590,15 @@ its own linker.
   it, as a build that reuses nothing would. The intermediate form is
   written with the code too, on the thread that makes it (`keep_form`),
   not on the one lowering every procedure.
-- **Checked only when changed.** Such a build keeps, in the cache's
-  `checked/`, what its check found of each of the program's own
+- **Checked only when changed.** Such a build, `nox check` and the
+  language server keep, in the cache's
+  `checked/`, what the check found of each of the program's own
   modules (`unchanged.nox`): a key made as the lowered procedures' are,
   whether checking its bodies or linting its text said anything, whether
   it uses C, what the lints that read bodies across the program found in
   it (below); and the imports the
   check met, the procedures it ran while compiling (by name), the files
-  it read. The next build of the same program for the same target and
+  it read. The next check of the same program for the same target and
   options doesn't lint a file whose text is the same and found nothing
   then, and doesn't check the bodies of a module whose key is the same
   and whose check said nothing: a body is checked when lowering needs it
@@ -596,10 +606,15 @@ its own linker.
   a skipped body would have met is taken from the record: its imports
   (edges of the keys), the procedures it ran (read, so their bodies
   count in what their modules show), the files it read (each must be as
-  it was, and is noted as this build's, `inputs.nox`). A build whose
-  check says anything (an error, a warning) checks the bodies it skipped
-  after all, so that it says what a whole check says; one whose files
-  start or stop using C skips nothing. Lines that are only a comment, or
+  it was, and is noted as this build's, `inputs.nox`). A check that finds
+  an error must still say what a whole check says, which leaves out the
+  errors of procedures only pruned code names (`diagnose.held_errors`).
+  So whatever it has something to say about must be used by a body it
+  did check, or be named in one place of the program at most
+  (`diagnose.sure_of_errors`); otherwise it checks the bodies it skipped
+  after all. A check whose files
+  start or stop using C skips nothing, and one with an error keeps
+  nothing: the next compares with the last that had none. Lines that are only a comment, or
   blank, don't count in what a module shows, but where they move a
   declaration whose expressions another module may lower. A type a type
   function makes is named without the last arguments that are their
@@ -607,6 +622,7 @@ its own linker.
   it is declared for, so that what is made is the same whichever body
   makes it first. The edit rebuild of the 350,000-line program checks
   one module of 102 (0.42 s instead of 0.72); the compiler's, 1 of 73.
+  `nox check` of the compiler after an edit takes 80 ms instead of 560.
 - **Lints across the program.** `purple.nox` follows the calls of a
   procedure taking a `Stream`, into other modules and the library;
   `orders.nox` compares the atomic operations of every body. When they
