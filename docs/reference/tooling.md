@@ -493,7 +493,7 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   `-O small` the compiler is 3% larger than through gcc and small
   programs up to 22%, and they run in 20% less time. On AArch64 they are
   built six times faster and more, and run about as many instructions as
-  gcc's (loops over arrays aren't made of vectors there yet). The cache
+  gcc's. The cache
   keeps what became of each procedure, so after an edit only that
   procedure is optimized again, and those it could be inlined into: the
   compiler is then built in 1.1 s. On x86-64, arithmetic on several

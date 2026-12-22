@@ -126,7 +126,7 @@ open document.
 | `opt_graph.nox` | a procedure's blocks as a graph: what comes before each, dominators, loops, how often each runs (`Graph.guess`) |
 | `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
-| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
+| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
 | `opt_unread.nox`, `opt_tails.nox` | writes to locals that nothing reads left out, copies cut down to what is read of them, a local copied into another as that one; with `-O small`, blocks that end alike made to share their end |
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
 | `opt_keep.nox` | what the optimizer made of each procedure of a program, and its machine code, kept in the cache's `optimized/` and found there by what they were made of (`Keep.find`) |
@@ -822,10 +822,11 @@ its own linker.
   another turn of a loop (`opt_turns.nox`); in a build without checks also
   one whose result is added to something or multiplied with it, if it
   makes no other. A small procedure that still calls itself takes itself
-  in, a few times over (`inline_itself`). On x86-64, a loop over arrays gets another in
-  front of it that does several turns at once on vectors of 16 bytes
-  (`opt_vector.nox`), as many as are sure to come before any of its ways
-  out, a failed bounds check too; the loop as it was does the rest, if
+  in, a few times over (`inline_itself`). A loop over arrays gets another
+  in front of it that does several turns at once on vectors of 16 bytes
+  (`opt_vector.nox`; what it does with them has a name in the intermediate
+  form, `ir.VecOp`, and each processor's instructions for it), as many as
+  are sure to come before any of its ways out, a failed bounds check too; the loop as it was does the rest, if
   there is any. Such a loop may choose between two values, add up what it
   reads or look for the largest, and have items of several sizes: it does
   as many turns at once as its smallest items fit in a vector. That
@@ -835,6 +836,10 @@ its own linker.
   its address away. A loop that always does the same few turns becomes
   those turns, one after the other (`opt_unroll.nox`). The inner loops go
   first, as the ones around them may be on vectors then (`opt.loops`).
+  Where nothing but addresses asks for the counter of a loop, those that
+  the processor hasn't got in its loads and stores (an array of structs,
+  the rows of a table) are variables of the loop instead, which go up by a
+  constant (`opt_steps.nox`).
   The registers are then given out by what each saves
   (`opt_regs.nox`): a value that lives across a call gets a register
   calls keep, or is saved around it if the call rarely runs. A procedure
@@ -859,8 +864,7 @@ its own linker.
   procedure's own slot is filled from at the start, so that one split into
   its parts loads only those it uses, and one still whole in the end is
   used where it came (`in_place`).
-  For AArch64 all of this is the same but the loops on vectors, which are
-  x86-64's alone so far. `opt_a64.nox` gives the intermediate form its
+  For AArch64 all of this is the same. `opt_a64.nox` gives the intermediate form its
   last shape and `a64_opt.nox` makes the instructions, with what that
   processor has: an operand shifted, turned or extended in the
   instruction that uses it, a product added or subtracted in one,
