@@ -118,13 +118,15 @@ open document.
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
 | `a64.nox` | the intermediate form to AArch64 machine code, with the AAPCS64 calling convention (Linux) and Apple's variant of it (macOS) |
 | `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
+| `a64_text.nox` | the assembler of inline assembly in AArch64 machine code: GNU as's syntax to its words |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
 | `units.nox` | an x86-64 program all in machine code (Linux, with or without the C library, or Windows) as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
-| `link.nox` | the linker of Linux programs on x86-64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
+| `link.nox` | the linker of Linux programs on x86-64 and AArch64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
+| `link_a64.nox` | AArch64 for `link.nox`: its relocations' values in its instructions, PLT entries, the instructions a Cortex-A53 may run wrongly |
 | `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too |
 | `link_pe.nox` | the linker of Windows programs on x86-64 (`program`): the COFF objects of the program, of MinGW's start-up code and of its libraries (import libraries among them) into one PE file, laid out as GNU ld lays it out, with its imports, base relocations, unwinding table, thread-local data, debug information and symbols |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
@@ -437,8 +439,13 @@ its own linker.
   reach (a conditional one goes 1 MB) makes the procedure again with the
   long forms (`a64.compile`). `elf.nox` writes the object for AArch64
   (its relocations, the call frame rules of `x29` and `x30`); a thread's
-  global is reached through C (`ir.Module.tls_via_c`), as on Windows,
-  and inline assembly stays C. A debug build runs under
+  global is reached through C (`ir.Module.tls_via_c`), as on Windows.
+  Inline assembly becomes machine code too (`a64.Gen.assembly`): its text
+  through `a64_text.nox`, a small assembler of the instructions such text
+  has; a procedure whose text has another, or names a symbol, stays C.
+  `link.nox` links the program (`link_a64.nox`: AArch64's relocations,
+  its PLT entries, and the Cortex-A53's fault, whose instructions it
+  moves away as GNU ld does). A debug build runs under
   `qemu-aarch64` in the suite (`tests/run.nox`, case "aarch64-linux"),
   and the compiler built this way writes the same C for itself as the
   x86-64 one.
@@ -818,7 +825,7 @@ its own linker.
   the C of its value). `NOX_LOWER_LAST_FIRST=1`
   lowers in another order, to check that; `NOX_UNITS=0` makes one
   object. The units are laid out on every core. A program with the C
-  library (x86-64 Linux, `ir.Module.libc`) is made of units too: a C
+  library (`ir.Module.libc`) is made of units too: a C
   function or variable (`ir.Sym.outside`) is reached through the GOT,
   since a shared library may define it (the linker relaxes that when
   it doesn't), each unit is written as an object of its own
@@ -888,8 +895,8 @@ its own linker.
   error and keeps what it lowered before. `NOX_APART=n` makes n copies
   whatever the size (0: none). The 350,000-line benchmark's first build
   takes 0.91 s instead of 1.17 s.
-- **Linking with the C library itself.** A native build of an x86-64
-  Linux program with the C library (an executable or a test runner, no
+- **Linking with the C library itself.** A native build of a Linux
+  program with the C library (an executable or a test runner, no
   `--lib`, sanitizers, fuzzer or linker script) links
   it with `link.nox` too (`driver.own_dynamic`). The C compiler still
   compiles the program's small C file (kept by its hash as before), and
@@ -898,7 +905,8 @@ its own linker.
   directories, libraries and options the build follows. It understands
   the options GCC and Clang pass on Linux (`-pie`, `-dynamic-linker`,
   `-z now`/`relro`, `--hash-style`, `--build-id`, `--as-needed`,
-  `--push-state`, `-Bstatic`, `-s`, `-L`, `-l`...); any other option, a
+  `--push-state`, `-Bstatic`, `-s`, `-L`, `-l`, `-rpath`,
+  `--fix-cortex-a53-843419`...); any other option, a
   linker that isn't `ld`, an input it can't read or a symbol nothing
   defines sends the build to the C compiler's link as before
   (`NOX_LINK_REPORT=1` says why). `link_inputs.gather` reads the inputs
