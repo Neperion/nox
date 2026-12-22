@@ -555,28 +555,31 @@ its own linker.
   and the compiler built this way writes the same C for itself as the
   x86-64 one.
 - **macOS.** On Apple's AArch64 (`ir.Module.macos`) the calls follow
-  Apple's variant of AAPCS64 (`a64.lay_out`, checked against clang): an
-  `i128` or an aggregate aligned to 16 takes the next two integer
-  registers, not an even pair; a scalar past the registers takes its own
-  size on the stack (an `i8` or `i16`, widened to 32 bits as C's caller
-  does, its 1 or 2 bytes: `ir.Arg.bytes`), a float aggregate its own
-  size; each `...` argument of a C variadic function goes on the stack
-  in 8 bytes; an `f128` is passed as the 16-byte struct C has for it
-  there (no 128-bit float). The callee-saved registers sit in pairs
-  right below the frame record (as in all AArch64 frames but those of
-  optimized Linux programs), so Apple's compact unwinding encoding
-  describes every frame (`UNWIND_ARM64_MODE_FRAME` and the pairs,
-  `Compiled.unwind`). `macho.nox` writes the object: one
+  Apple's variant of AAPCS64 (`ir.Module.apple`, `a64.lay_out`, checked
+  against clang): an `i128` or an aggregate aligned to 16 takes the next
+  two integer registers, not an even pair; a scalar past the registers
+  takes its own size on the stack (an `i8` or `i16`, widened to 32 bits
+  as C's caller does, its 1 or 2 bytes: `ir.Arg.bytes`), a float
+  aggregate its own size; each `...` argument of a C variadic function
+  goes on the stack in 8 bytes; an `f128` is passed as the 16-byte
+  struct C has for it there (no 128-bit float). The callee-saved
+  registers sit in pairs right below the frame record (as in all AArch64
+  frames but those of optimized Linux programs), so Apple's compact
+  unwinding encoding describes every frame (`UNWIND_ARM64_MODE_FRAME`
+  and the pairs, `Compiled.unwind`). `macho.nox` writes the object: one
   segment, `__text`, `__TEXT,__const` (read-only data without
   addresses), `__DATA,__const` (with them: the dynamic linker moves
   them), `__data`, `__bss`, `__LD,__compact_unwind` (`object`, in
-  `link.nox`'s terms, as units are kept, and `file_of`, its file); symbols get C's
-  `_`; an instruction's relocation keeps its addend in an `ADDEND`
-  entry (24 bits: `a64.Gen.sym_ptr` adds a bigger offset itself). No
-  debug information yet, and a procedure or global in a section of its
-  own stays C (Mach-O names a segment too). `tests/lang/c_abi.nox`
-  checks each kind of argument and result against the C compiler, both
-  ways, on every system.
+  `link.nox`'s terms, as units are kept, and `file_of`, its file);
+  symbols get C's `_`; an instruction's relocation keeps its addend in
+  an `ADDEND` entry (24 bits: `a64.Gen.sym_ptr` adds a bigger offset
+  itself). No debug information yet, and a procedure or global in a
+  section of its own stays C (Mach-O names a segment too).
+  `tests/lang/c_abi.nox` checks each kind of argument and result against
+  the C compiler, both ways, on every system. `NOX_APPLE_CALLS=1` gives
+  a program for AArch64 Linux macOS's calls: the suite runs those that
+  need no C under QEMU, optimized, so most of this is tested without a
+  Mac.
 - **Registers.** `regalloc.nox` decides where each value lives. A
   constant, or the address of a slot or a symbol plus a constant
   offset, is kept nowhere: it is made where it is used, and folded into
