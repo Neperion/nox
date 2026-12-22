@@ -1,0 +1,538 @@
+// The last shape of an optimized procedure (opt.nox) before its AArch64
+// machine code (a64_opt.nox), besides opt_shape.nox's:
+//
+//   an address made of a base and an index moves into the loads and stores
+//   that use it, `[base, index, lsl #3]` (ir.INDEXED), when none of them
+//   needs it by itself;
+//   a shift by a constant, a multiplication, a `not` or a widening moves to
+//   the operation that uses it, which does it too: `add x0, x1, x2, lsl #3`
+//   (ir.FOLDED);
+//   a constant or an address that takes instructions of its own is made
+//   once before the loop that uses it (ir.HELD).
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+e := import("a64_asm.nox");
+opt_graph := import("opt_graph.nox");
+opt_loops := import("opt_loops.nox");
+opt_shape := import("opt_shape.nox");
+opt_values := import("opt_values.nox");
+Graph := opt_graph.Graph;
+Shape := opt_shape.Shape;
+moved := opt_shape.moved;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { prepare, odd_factor, float_cost }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+prepare := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError) {
+    f := g*.f;
+    s := try opt_shape.branches(a, g);
+    this := s mut&;
+    for b: in f*.blocks.elems {
+        opt_shape.one_division(b);
+        try this.multiplied(b);
+        for i: in b*.insts.elems {
+            if is_access(f, i) {
+                this.near(i);
+            }
+            opt_shape.amounts(this, i);
+        }
+    }
+    s = try opt_shape.scanned(a, g);
+    try this.indexed();
+    try opt_values.drop_dead(a, m, g);
+    if g.has_loops() {
+        try hold(a, m, g);
+    }
+    s = try opt_shape.scanned(a, g);
+    for b: in f*.blocks.elems {
+        this.compare_before_select(b);
+        this.compare_last(b);
+        this.join(b);
+    }
+    return .ok;
+};
+
+// Whether `i` is a load or store a64_opt.nox makes.
+is_access := proc(f: *ir.Func, i: *ir.Inst) -> bool {
+    return (i*.op == .load or i*.op == .store) and i*.flags & ir.ATOMIC == 0 and moved(f.ty(i*.dst if i*.op == .load else i*.b));
+};
+
+size_of := proc(f: *ir.Func, i: *ir.Inst) -> u8 {
+    return u8.truncate(ir.ty_size(f.ty(i*.dst if i*.op == .load else i*.b), 8));
+};
+
+// ------------------------------------------------------------ addresses
+
+// A constant added to the address of load or store `i`, in one piece with
+// it where the instruction has room for it.
+Shape.near := proc(this: *Self, i: *mut ir.Inst) {
+    f := this*.f;
+    size := size_of(f, i);
+    at := i*.a;
+    off := i*.imm;
+    while true {
+        d := this*.defs[ix(at)]*? orelse return;
+        if d.op != .add or f.ty(d.b) == .ptr {
+            return;
+        }
+        n := this.konst(d.b)? orelse return;
+        off = i64.wrapping.add(off, n);
+        at = d.a;
+        if off < -0x100_0000 or off > 0x100_0000 {
+            return;
+        }
+        if e.holds(size, off) or this.is_place(at) {
+            i*.a = at;
+            i*.imm = off;
+        }
+    }
+};
+
+// Whether `v` is the address of a slot or symbol.
+Shape.is_place := proc(this: *Self, v: Val) -> bool {
+    d := this*.defs[ix(v)]*? orelse return false;
+    return d.op == .slot or d.op == .sym;
+};
+
+// The addresses that are only a base and an index of loads and stores, as
+// part of those.
+Shape.indexed := proc(this: *Self) -> Result(AllocError) {
+    f := this*.f;
+    count := try filled(u32, this*.a, this*.uses.len, 0);
+    for step: usize in 0..2 {
+        for b: in f*.blocks.elems {
+            for i: in b*.insts.elems {
+                if !is_access(f, i) or i*.imm != 0 {
+                    continue;
+                }
+                d := this*.defs[ix(i*.a)]*? orelse continue;
+                if d.op != .add or f.ty(d.b) != .i64 or this.konst(d.b) != null or this.is_place(d.a) and this*.uses[ix(i*.a)]* > 1 {
+                    continue;
+                }
+                scale: i64 = 0;
+                index := d.b;
+                if this*.defs[ix(d.b)]*? => s: and s.op == .shl and s.b == NONE {
+                    if s.imm == i64.from(e.log2(size_of(f, i))) {
+                        scale = s.imm;
+                        index = s.a;
+                    } else if this*.uses[ix(d.b)]* == 1 {
+                        continue;                    // (part of the sum: Shape.join)
+                    }
+                }
+                if step == 0 {
+                    count[ix(i*.a)]* += 1;
+                } else if count[ix(i*.a)]* == this*.uses[ix(i*.a)]* {
+                    i*.flags |= ir.INDEXED;
+                    i*.a = d.a;
+                    i*.c = index;
+                    i*.imm2 = scale;
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ multiplication
+
+// How `n` is 2^k + 1 (`up`) or 2^k - 1: an addition or subtraction with a
+// shift.
+OddFactor := struct { k: u8, up: bool };
+
+odd_factor := proc(n: i64) -> ?OddFactor {
+    for k: u8 in 1..63 {
+        p := i64.from(1) << u6.truncate(k);
+        if n == p + 1 {
+            return OddFactor{ .k = k, .up = true };
+        }
+        if n == p - 1 and k > 1 {
+            return OddFactor{ .k = k, .up = false };
+        }
+        if p > n {
+            break;
+        }
+    }
+    return null;
+};
+
+// `a * 24` as `(a * 3) << 3`.
+Shape.multiplied := proc(this: *Self, b: *mut ir.Block) -> Result(AllocError) {
+    f := this*.f;
+    some := false;
+    for i: in b*.insts.elems {
+        some = some or this.has_shift(i) != 0;
+    }
+    if !some {
+        return .ok;
+    }
+    out: List(ir.Inst) = .{ };
+    for i: in b*.insts.elems {
+        k := this.has_shift(i);
+        if k != 0 {
+            ty := f.ty(i*.dst);
+            factor := try f.val(ty);
+            odd := try f.val(ty);
+            try out mut&.append(f*.a, .{ .op = .iconst, .dst = factor, .imm = this.konst_of(i*.b)? >> u6.truncate(k) });
+            try out mut&.append(f*.a, .{ .op = .mul, .dst = odd, .a = i*.a, .b = factor });
+            try out mut&.append(f*.a, .{ .op = .shl, .dst = i*.dst, .a = odd, .imm = i64.from(k) });
+        } else {
+            try out mut&.append(f*.a, i*);
+        }
+    }
+    b*.insts = out;
+    return .ok;
+};
+
+// The shift `i` has after a multiplication by an odd number that is one
+// instruction (0: it isn't one).
+Shape.has_shift := proc(this: *Self, i: *ir.Inst) -> u32 {
+    if i*.op != .mul or i*.b == NONE or ix(i*.b) >= this*.defs.len or ir.ty_size(this*.f.ty(i*.dst), 8) < 4 {
+        return 0;
+    }
+    n := this.konst_of(i*.b)? orelse return 0;
+    k: u32 = 0;
+    while n > 1 and n & 1 == 0 {
+        n = n >> 1;
+        k += 1;
+    }
+    if k > 0 and odd_factor(n)? => o: and o.up {
+        return k;
+    }
+    return 0;
+};
+
+// ------------------------------------------------------------ constants before loops
+
+// How many instructions the f64 (`double`) or f32 of `bits` takes in a
+// vector register.
+float_cost := proc(bits: u64, double: bool) -> u32 {
+    if bits == 0 or e.float_imm(bits, double) != null {
+        return 1;
+    }
+    return e.mov_cost(bits) + 1;
+};
+
+Hold := struct {
+    a: Allocator,
+    m: *ir.Module,
+    f: *mut ir.Func,
+    loops: *mut opt_loops.Loops,
+    cost: *[]u32,                    // the instructions each constant or address takes (0: another value)
+    slot: *[]bool,                   // the address of a slot, or a place in one
+    number: *[]?i64,
+    held: *mut []u32,                // the last of `list` that stands for each
+    list: List(Holder) = .{ },
+    now: ?*ir.Inst = null,           // the instruction whose operands are looked at
+    head: u32 = NONE,                // the loop it is in
+    failed: bool = false,
+};
+
+// The value that stands for a constant in the loop of head `head`.
+Holder := struct { v: Val, head: u32, next: u32 };
+
+hold := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError) {
+    f := g*.f;
+    n := f*.vals.elems.len;
+    cost := try filled(u32, a, n, 0);
+    slot := try filled(bool, a, n, false);
+    number := try filled(?i64, a, n, null);
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            switch i*.op {
+                .iconst do {
+                    number[ix(i*.dst)]* = i*.imm;
+                    if ir.ty_size(f.ty(i*.dst), 8) <= 8 {
+                        cost[ix(i*.dst)]* = e.mov_cost(low(i*.imm, u8.truncate(ir.ty_size(f.ty(i*.dst), 8))));
+                    }
+                }
+                .fconst do {
+                    ty := f.ty(i*.dst);
+                    if ty == .f32 or ty == .f64 {
+                        number[ix(i*.dst)]* = i*.imm;
+                        cost[ix(i*.dst)]* = float_cost(low(i*.imm, u8.truncate(ir.ty_size(ty, 8))), ty == .f64);
+                    }
+                }
+                .slot do {
+                    cost[ix(i*.dst)]* = 1;
+                    slot[ix(i*.dst)]* = true;
+                }
+                .sym do { cost[ix(i*.dst)]* = 2 }
+                .add do {
+                    // (some way into one, made as one: opt_regs.nox)
+                    if number[ix(i*.b)]*? => k: and k >= -0x100_0000 and k <= 0x100_0000 and number[ix(i*.a)]* == null and cost[ix(i*.a)]* > 0 {
+                        cost[ix(i*.dst)]* = cost[ix(i*.a)]*;
+                        slot[ix(i*.dst)]* = slot[ix(i*.a)]*;
+                    }
+                }
+                else { }
+            }
+        }
+    }
+    loops := try opt_loops.loops_of(a, m, g);
+    h := Hold{ .a = a, .m = m, .f = f, .loops = loops mut&, .cost = cost, .slot = slot, .number = number, .held = try filled(u32, a, n, NONE) };
+    this := h mut&;
+    order := try a.dupe(g*.order.elems);
+    for b: in order {
+        head := g*.inner[ix(b*)]*;
+        if loops.cold[ix(b*)]* {
+            continue;
+        }
+        while head != NONE and g*.outer[ix(head)]* != NONE {
+            head = g*.outer[ix(head)]*;
+        }
+        if head == NONE or head == 0 {
+            continue;
+        }
+        this*.head = head;
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.dst != NONE and ix(i*.dst) < n and cost[ix(i*.dst)]* > 0 {
+                continue;                            // (made where it is used itself)
+            }
+            this*.now = i;
+            opt_graph.each_use(i, held_instead, this);
+        }
+    }
+    if this*.failed {
+        return .out_of_memory;
+    }
+    return .ok if this*.list.elems.len == 0 else g.arrange();
+};
+
+low := proc(n: i64, w: u8) -> u64 {
+    return u64.bitcast(n) if w >= 8 else u64.bitcast(n) & ((u64.from(1) << u6.truncate(w * 8)) - 1);
+};
+
+held_instead := proc(this: *mut Hold, v: *mut Val) {
+    if ix(v*) >= this*.cost.len or this*.cost[ix(v*)]* == 0 {
+        return;
+    }
+    gain := this.gain(this*.now?, v);
+    if gain == 0 {
+        return;
+    }
+    switch this.holder(v*, gain) {
+        .ok => o: do { v* = o }
+        .err do { this*.failed = true }
+    }
+};
+
+// How many instructions `i` saves with the constant `v`, one of its
+// operands, in a register.
+Hold.gain := proc(this: *Self, i: *ir.Inst, v: *Val) -> u32 {
+    cost := this*.cost[ix(v*)]*;
+    f := this*.f;
+    n := this*.number[ix(v*)]*;
+    switch i*.op {
+        .load, .store do {
+            if i*.op == .store and v == i*.b& {
+                return 0 if n == 0 else cost;
+            }
+            return cost if i*.flags & ir.INDEXED != 0 or !this*.slot[ix(v*)]* else 0;
+        }
+        .copy, .fill do { return 0 if this*.slot[ix(v*)]* else cost }
+        .call do {
+            c := i*.call?;
+            for arg: in c*.args {
+                if arg*.agg != null and v == arg*.val& {
+                    return 0 if this*.slot[ix(v*)]* else cost;
+                }
+            }
+            return 0 if v == c*.callee& else cost - 1;
+        }
+        .add, .sub, .add_ovf_s, .add_ovf_u, .sub_ovf_s, .sub_ovf_u, .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge do {
+            if n? => k: and v == i*.b& and e.is_add_imm(k) {
+                return 0;
+            }
+            return cost;
+        }
+        .band, .bor, .bxor do {
+            w := u8.truncate(ir.ty_size(f.ty(i*.dst), 8));
+            if n? => k: and v == i*.b& and e.logic_imm(low(k, w), w == 8) != null {
+                return 0;
+            }
+            return cost;
+        }
+        .mul do {
+            return 0 if n != null and odd_factor(n?) != null else cost;
+        }
+        .select, .adc, .sbb do { return 0 if n == 0 else cost }
+        .feq, .fne, .flt, .fle, .fgt, .fge do { return 0 if n == 0 and v == i*.b& else cost }
+        .mov, .bits do { return cost - 1 }
+        .assembly do { return 0 }
+        else { return cost }
+    }
+};
+
+// The value that stands for `v` in the loop the instruction is in, made
+// before it.
+Hold.holder := proc(this: *mut Self, v: Val, gain: u32) -> Result(AllocError, Val) {
+    at := this*.held[ix(v)]*;
+    while at != NONE {
+        h := this*.list.elems[ix(at)]*;
+        if h.head == this*.head {
+            return h.v;
+        }
+        at = h.next;
+    }
+    f := this*.f;
+    new := try f.val(f.ty(v));
+    p := try this*.loops.before(this*.a, this*.head);
+    try f*.blocks.elems[ix(p)]*.insts mut&.append(f*.a, .{ .op = .mov, .dst = new, .a = v, .imm = i64.from(gain), .flags = ir.HELD });
+    try this*.list mut&.append(this*.a, .{ .v = new, .head = this*.head, .next = this*.held[ix(v)]* });
+    this*.held[ix(v)]* = u32.truncate(this*.list.elems.len - 1);
+    return new;
+};
+
+// ------------------------------------------------------------ two operations in one
+
+// How far back an instruction moves down to what uses it.
+FAR: usize = 24;
+
+// Moves what the instructions of `b` can do for one of their operands
+// right before them.
+Shape.join := proc(this: *Self, b: *mut ir.Block) {
+    list := b*.insts.elems;
+    for k: usize in 1..list.len {
+        v := this.foldable(list[k]);
+        if v == NONE {
+            continue;
+        }
+        j := k;
+        found := false;
+        while j > 0 and k - j < FAR {
+            j -= 1;
+            if list[j]*.dst == v {
+                found = true;
+                break;
+            }
+            if this*.defs[ix(v)]*?.op == .load and !opt_graph.pure(list[j]) and list[j]*.op != .load and list[j]*.op != .line {
+                break;
+            }
+        }
+        if !found or j > 0 and list[j - 1]*.flags & ir.FOLDED != 0 or list[j]*.flags & (ir.VOLATILE | ir.ATOMIC) != 0 {
+            continue;
+        }
+        one := list[j]*;
+        one.flags |= ir.FOLDED;
+        while j + 1 < k {
+            list[j]* = list[j + 1]*;
+            j += 1;
+        }
+        list[j]* = one;
+    }
+};
+
+// What makes `v`, if this is its only use, in block order before it.
+Shape.once := proc(this: *Self, v: Val) -> ?ir.Inst {
+    if v == NONE or ix(v) >= this*.uses.len or this*.uses[ix(v)]* != 1 {
+        return null;
+    }
+    return this*.defs[ix(v)]*;
+};
+
+// The operand of `i` whose operation it does too (NONE: none): the second,
+// which may be the first after a turn.
+Shape.foldable := proc(this: *Self, i: *mut ir.Inst) -> Val {
+    f := this*.f;
+    switch i*.op {
+        .sext do {
+            if this.once(i*.a)? => d: and d.op == .load and moved(f.ty(i*.a)) and !ir.is_float(f.ty(i*.a)) {
+                return i*.a;
+            }
+            return NONE;
+        }
+        .trunc do {
+            if this.once(i*.a)? => d: and (d.op == .shr or d.op == .sar) and d.b == NONE {
+                bits := i64.from(ir.ty_size(f.ty(i*.a), 8)) * 8;
+                if d.op == .shr or d.imm + i64.from(ir.ty_size(f.ty(i*.dst), 8)) * 8 <= bits {
+                    return i*.a;
+                }
+            }
+            return NONE;
+        }
+        else { }
+    }
+    turns := false;
+    op := i*.op;
+    switch i*.op {
+        .add, .band, .bor, .bxor, .add_ovf_s, .add_ovf_u, .eq, .ne do { turns = true }
+        .sub, .sub_ovf_s, .sub_ovf_u do { }
+        .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge do {
+            turns = true;
+            op = turned(op);
+        }
+        else { return NONE }
+    }
+    if i*.a == i*.b or i*.b == NONE or ir.is_float(f.ty(i*.a)) {
+        return NONE;
+    }
+    if i*.op == .band and this.low_bits(i) {
+        return i*.a;
+    }
+    if this.konst_of(i*.b) != null {
+        return NONE;
+    }
+    if this.joins(i*.op, i*.b) {
+        return i*.b;
+    }
+    if turns and this.joins(i*.op, i*.a) {
+        (i*.a, i*.b) = (i*.b, i*.a);
+        i*.op = op;
+        return i*.b;
+    }
+    return NONE;
+};
+
+// The comparison with its operands the other way around.
+turned := proc(op: ir.Op) -> ir.Op {
+    switch op {
+        .slt do { return .sgt }
+        .sle do { return .sge }
+        .sgt do { return .slt }
+        .sge do { return .sle }
+        .ult do { return .ugt }
+        .ule do { return .uge }
+        .ugt do { return .ult }
+        else { return .ule }
+    }
+};
+
+// Whether `i` takes some bits in the middle of a number: a shift, then a
+// mask of its lowest bits.
+Shape.low_bits := proc(this: *Self, i: *ir.Inst) -> bool {
+    n := this.konst_of(i*.b)? orelse return false;
+    d := this.once(i*.a)? orelse return false;
+    w := ir.ty_size(this*.f.ty(i*.dst), 8);
+    mask := low(n, u8.truncate(w));
+    return d.op == .shr and d.b == NONE and w >= 4 and w <= 8 and mask != 0 and mask & u64.wrapping.add(mask, 1) == 0;
+};
+
+// Whether operation `op` does what makes its second operand `v` too.
+Shape.joins := proc(this: *Self, op: ir.Op, v: Val) -> bool {
+    f := this*.f;
+    d := this.once(v)? orelse return false;
+    size := ir.ty_size(f.ty(v), 8);
+    if size != 4 and size != 8 {
+        return false;
+    }
+    sums := op == .add or op == .sub;
+    logic := op == .band or op == .bor or op == .bxor;
+    switch d.op {
+        .shl, .shr, .sar do { return d.b == NONE and d.imm > 0 and d.imm < i64.from(size * 8) }
+        .mul do {
+            if !sums {
+                return false;
+            }
+            n := this.konst_of(d.b)? orelse return true;
+            return odd_factor(n) == null;
+        }
+        .bnot do { return logic }
+        .sext do { return !logic and size == 8 }
+        else { return false }
+    }
+};

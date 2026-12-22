@@ -17,13 +17,14 @@ std := import("std.nox");
 using std.prelude;
 ir := import("ir.nox");
 x64 := import("x64.nox");
+a64 := import("a64.nox");
 opt_graph := import("opt_graph.nox");
 opt_vars := import("opt_vars.nox");
 Graph := opt_graph.Graph;
 ix := opt_graph.ix;
 filled := opt_graph.filled;
 
-export { split, stored_result }
+export { split, stored_result, in_memory }
 
 Val := ir.Val;
 NONE := ir.NONE;
@@ -67,9 +68,8 @@ Split := struct {
     out: List(ir.Inst) = .{ },       // the block being written again
 };
 
-// Splits the slots of `g`'s procedure and turns their parts into values;
-// whether that changed anything.
-split := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError, bool) {
+// Splits the slots of `g`'s procedure and turns their parts into values.
+split := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError) {
     f := g*.f;
     s := Split{
         .a = a,
@@ -100,24 +100,27 @@ split := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError, 
             }
         }
     }
-    split := try this.settle();
-    if !split and m*.aarch64 {
-        return false;
-    }
+    try this.settle();
     for b: in g*.order.elems {
         try this.rewrite(b*);
     }
     try opt_vars.promote(a, g, s.vars.elems);
-    return true;
+    return .ok;
+};
+
+// Whether an aggregate as an argument is in memory, not in registers (or
+// on the stack as they would have it), and a result where the caller says.
+in_memory := proc(m: *ir.Module, agg: *ir.Agg) -> bool {
+    return a64.returned_in_memory(agg, m*.macos) if m*.aarch64 else x64.passing(agg, m*.windows).memory;
 };
 
 // A result that goes in the caller's memory, written there by the procedure
 // itself: its address is a parameter like others, and each `ret` a copy to
 // it. (So a result made in a slot, then copied, is written there at once.)
-stored_result := proc(a: Allocator, g: *mut Graph, win: bool) -> Result(AllocError) {
+stored_result := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError) {
     f := g*.f;
     agg := f*.ret_agg? orelse return .ok;
-    if !x64.passing(agg, win).memory {
+    if !in_memory(m, agg) {
         return .ok;
     }
     to := try f.val(.ptr);
@@ -127,13 +130,13 @@ stored_result := proc(a: Allocator, g: *mut Graph, win: bool) -> Result(AllocErr
     f*.params = params;
     f*.result = agg;
     f*.ret_agg = null;
-    f*.ret = .ptr;
+    f*.ret = .none if m*.aarch64 else .ptr;      // (x86-64 gives it back)
     for b: in f*.blocks.elems {
         if b*.term.ret => v: {
             if v != NONE {
                 try b*.insts mut&.append(a, .{ .op = .copy, .a = to, .b = v, .imm = i64.bitcast(agg*.size) });
             }
-            b*.term = .{ .ret = to };
+            b*.term = .{ .ret = NONE if m*.aarch64 else to };
         }
     }
     return .ok;
@@ -298,9 +301,8 @@ Split.piece := proc(this: *mut Self, info: *mut Info, lo: u64, hi: u64, ty: ir.T
     return true;
 };
 
-// The parts of each slot, the same on both sides of a copy; whether any
-// slot is split.
-Split.settle := proc(this: *mut Self) -> Result(AllocError, bool) {
+// The parts of each slot, the same on both sides of a copy.
+Split.settle := proc(this: *mut Self) -> Result(AllocError) {
     f := this*.f;
     filled_gaps := false;
     changed := true;
@@ -354,13 +356,11 @@ Split.settle := proc(this: *mut Self) -> Result(AllocError, bool) {
             }
         }
     }
-    any := false;
     for info: in this*.infos, k: usize in 0.. {
         if info*.keep {
             continue;
         }
         for p: in info*.pieces.elems {
-            any = true;
             if p*.ty == .none and number_of(i64.bitcast(p*.hi - p*.lo)) != null {
                 p*.ty = word(p*.hi - p*.lo);
             }
@@ -375,9 +375,8 @@ Split.settle := proc(this: *mut Self) -> Result(AllocError, bool) {
                 p*.to = try f.slot(p*.hi - p*.lo, whole);
             }
         }
-        any = any or info*.spans.elems.len > 0;
     }
-    return any;
+    return .ok;
 };
 
 // The parts of `x` among the `n` bytes at `at_x` are parts of `y` at
@@ -786,7 +785,7 @@ Split.call := proc(this: *mut Self, i: ir.Inst) -> Result(AllocError) {
             if this.registers(agg, at)? => regs: {
                 arg*.vals = try this.put_together(regs, at);
                 arg*.val = NONE;
-            } else if !this*.m*.aarch64 and x64.passing(agg, this*.m*.windows).memory {
+            } else if in_memory(this*.m, agg) {
                 arg*.parts = try this.parts_of(at, agg*.size);
                 arg*.val = NONE;
             } else {
@@ -957,28 +956,54 @@ Split.between := proc(this: *mut Self, x: Addr, y: Addr, n: u64) -> Result(Alloc
 // ------------------------------------------------------------ aggregates in registers
 
 // The registers an aggregate is passed or returned in: how many, the
-// bytes in each, and whether it is a vector register.
-Regs := struct { count: usize, bytes: [2]u64, float: [2]bool };
+// bytes in each (from one to the next: `step`), and whether it is a vector
+// register.
+Regs := struct { count: usize, bytes: [4]u64, float: [4]bool, step: u64 = 8 };
 
 Regs.ty := proc(self: Self, k: usize) -> ir.Ty {
-    if self.float[k] {
-        return .f32 if self.bytes[k] == 4 else .f64 if self.bytes[k] == 8 else .f128;
+    if !self.float[k] {
+        return .i64;
     }
-    return .i64;
+    switch self.bytes[k] {
+        2 do { return .f16 }
+        4 do { return .f32 }
+        8 do { return .f64 }
+        else { return .f128 }
+    }
+};
+
+// Where what is in register `k` starts.
+Regs.starts := proc(self: Self, k: usize) -> u64 {
+    return self.step * u64.from(k);
 };
 
 // The registers aggregate `agg` goes in, when its parts at `at` can be
 // put together there and taken apart again.
 // (`at` null: its bytes are in memory together).
 Split.registers := proc(this: *Self, agg: *ir.Agg, at: ?Addr) -> ?Regs {
+    out := Regs{ .count = 0, .bytes = [8].repeat(4), .float = [false].repeat(4) };
     if this*.m*.aarch64 {
-        return null;
+        if agg*.size == 0 or in_memory(this*.m, agg) {
+            return null;
+        }
+        if a64.hfa_of(agg, this*.m*.macos)? => h: {
+            out = .{ .count = usize.from(h.count), .bytes = [u64.from(h.size)].repeat(4), .float = [true].repeat(4), .step = u64.from(h.size) };
+        } else {
+            out.count = 1 if agg*.size <= 8 else 2;
+            out.bytes[out.count - 1] = agg*.size - 8 * u64.from(out.count - 1);
+        }
+        for k: usize in 0..out.count {
+            if at? => parts: and !this.held_by(out, k, parts) {
+                return null;
+            }
+        }
+        return out;
     }
     how := x64.passing(agg, this*.m*.windows);
     if how.memory {
         return null;
     }
-    out := Regs{ .count = usize.from(how.count), .bytes = [8, 8], .float = [false, false] };
+    out.count = usize.from(how.count);
     for k: usize in 0..out.count {
         if how.classes[k] == .sseup {
             // (a vector: all of it in the one before)
@@ -992,28 +1017,35 @@ Split.registers := proc(this: *Self, agg: *ir.Agg, at: ?Addr) -> ?Regs {
         out.bytes[k] = std.math.min(agg*.size - 8 * u64.from(k), 8);
         // (a few f16: bytes, that go in a vector register)
         out.float[k] = how.classes[k] == .sse and (out.bytes[k] == 4 or out.bytes[k] == 8);
-        parts := at? orelse continue;
-        lo := u64.bitcast(parts.off) + 8 * u64.from(k);
-        for p: in this.pieces(parts) {
-            if p*.hi <= lo or p*.lo >= lo + out.bytes[k] {
-                continue;
-            }
-            if p*.ty == .none or p*.lo < lo or p*.hi > lo + out.bytes[k] or p*.hi - p*.lo > 8 {
-                return null;
-            }
-            if out.float[k] and (p*.lo != lo or p*.hi - p*.lo != out.bytes[k] or out.bytes[k] < 4) {
-                return null;
-            }
+        if at? => parts: and !this.held_by(out, k, parts) {
+            return null;
         }
     }
     return out;
+};
+
+// Whether register `k` of `regs` can be made of the parts at `at`.
+Split.held_by := proc(this: *Self, regs: Regs, k: usize, at: Addr) -> bool {
+    lo := u64.bitcast(at.off) + regs.starts(k);
+    for p: in this.pieces(at) {
+        if p*.hi <= lo or p*.lo >= lo + regs.bytes[k] {
+            continue;
+        }
+        if p*.ty == .none or p*.lo < lo or p*.hi > lo + regs.bytes[k] or p*.hi - p*.lo > 8 {
+            return false;
+        }
+        if regs.float[k] and (p*.lo != lo or p*.hi - p*.lo != regs.bytes[k] or regs.bytes[k] < 4) {
+            return false;
+        }
+    }
+    return true;
 };
 
 // What goes in each register, from memory, and back.
 Split.from_place := proc(this: *mut Self, regs: Regs, at: Place) -> Result(AllocError, ir.Regs) {
     out := ir.NO_REGS;
     for k: usize in 0..regs.count {
-        there := Place{ .at = at.at, .off = at.off + 8 * i64.bitcast(u64.from(k)) };
+        there := Place{ .at = at.at, .off = at.off + i64.bitcast(regs.starts(k)) };
         out[k] = try this.load(regs.ty(k), there) if regs.float[k] else try this.load_bytes(there, regs.bytes[k]);
     }
     return out;
@@ -1021,7 +1053,7 @@ Split.from_place := proc(this: *mut Self, regs: Regs, at: Place) -> Result(Alloc
 
 Split.to_place := proc(this: *mut Self, regs: Regs, vals: ir.Regs, at: Place) -> Result(AllocError) {
     for k: usize in 0..regs.count {
-        there := Place{ .at = at.at, .off = at.off + 8 * i64.bitcast(u64.from(k)) };
+        there := Place{ .at = at.at, .off = at.off + i64.bitcast(regs.starts(k)) };
         if regs.float[k] {
             try this.store(there, vals[k]);
         } else {
@@ -1074,7 +1106,7 @@ low_part := proc(n: u64) -> u64 {
 Split.put_together := proc(this: *mut Self, regs: Regs, at: Addr) -> Result(AllocError, ir.Regs) {
     out := ir.NO_REGS;
     for k: usize in 0..regs.count {
-        lo := u64.bitcast(at.off) + 8 * u64.from(k);
+        lo := u64.bitcast(at.off) + regs.starts(k);
         all := NONE;
         for p: in this.pieces(at) {
             if p*.hi <= lo or p*.lo >= lo + regs.bytes[k] {
@@ -1104,7 +1136,7 @@ Split.put_together := proc(this: *mut Self, regs: Regs, at: Addr) -> Result(Allo
 // The parts at `at`, from the registers.
 Split.take_apart := proc(this: *mut Self, regs: Regs, vals: ir.Regs, at: Addr) -> Result(AllocError) {
     for k: usize in 0..regs.count {
-        lo := u64.bitcast(at.off) + 8 * u64.from(k);
+        lo := u64.bitcast(at.off) + regs.starts(k);
         for p: in this.pieces(at) {
             if p*.hi <= lo or p*.lo >= lo + regs.bytes[k] {
                 continue;
