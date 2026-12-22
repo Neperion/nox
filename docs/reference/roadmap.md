@@ -725,8 +725,10 @@ The redesigned middle: the larger part of the work.
      Vulkan, Metal and Direct3D 12 (decided: WGSL and not PTX or SPIR-V,
      a kernel's parameters as its bindings, checks that report to the
      program in debug and safe builds), and unions with payloads, `try`,
-     `defer` and labels in them (2026-12-22). Still to do: textures,
-     subgroups, and then vertex and fragment shaders.
+     `defer` and labels in them (2026-12-22), and textures behind a
+     pointer, `photo: *gpu.Texture2d(f32)` (2026-12-22). Still to do:
+     subgroups, a video's frames as a texture, and then vertex and
+     fragment shaders.
 - Incremental compilation, a project of its own (decided 2026-12-13,
   when a per-procedure cache of machine code would have saved at most
   0.6 s of the compiler's 1.7 s native build): an edit redoes only what
