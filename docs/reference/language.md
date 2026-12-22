@@ -1394,7 +1394,8 @@ smear := proc.kernel(8, 8)(
   sizes.
 - `photo.sample(sampler, at, level)` blends the pixels around `at`, which
   goes from 0 to 1 across the texture, as a `*builtin.gpu.Sampler` says.
-  `sample_grad` takes how `at` changes from a pixel to the next instead of
+  Only a fragment shader may leave out `level`: the GPU then picks the one
+  that fits. `sample_grad` takes how `at` changes from a pixel to the next instead of
   a level, `gather` gives one component of the four pixels it would blend,
   and `compare` and `gather_compare` compare a depth texture's with a
   number. Only textures of `f32`s and depths are blended.
@@ -1437,6 +1438,73 @@ barrier, which all of a workgroup must reach: there an endless loop stays
 endless. `-O fast` and `-O small` leave the checks out, and so does
 `builtin.set_runtime_safety(false)` at the top of a file for its
 procedures.
+
+## Vertex and fragment shaders
+
+The other two kinds of procedure the GPU runs draw triangles.
+`proc.vertex` marks the one that runs for each corner and says where on the
+screen it lands, `proc.fragment` the one that runs for each pixel inside
+and gives its color. `builtin.gpu.shader(s)` compiles one: its WGSL
+(`.wgsl`) and what a library needs to draw with it (gpu's
+`device.drawing(place, shade, ...)`).
+
+```nox
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := builtin.gpu;
+
+Camera := struct { size: Vec(2, f32), away: Vec(2, f32) };
+Quad := struct { at: Vec(2, f32), uv: Vec(2, f32) };
+Corner := struct { place: gpu.Position, uv: Vec(2, f32) };
+
+place := proc.vertex(camera: *Camera, quad: Quad) -> Corner {
+    at := (quad.at - camera*.away) / camera*.size;
+    return .{ .place = .{ .x = at.x * 2 - 1, .y = 1 - at.y * 2 }, .uv = quad.uv };
+};
+
+shade := proc.fragment(photo: *gpu.Texture2d(f32), smooth: *gpu.Sampler, corner: Corner) -> Vec(4, f32) {
+    color := photo.sample(smooth, corner.uv);
+    if color.w < 0.5 {
+        gpu.discard();
+    }
+    return color;
+};
+```
+
+- A pointer is a binding, as in a kernel: a buffer, a texture or a
+  sampler. Each of the two has a list of its own (WGSL's group 0 for the
+  vertex shader, group 1 for the fragment shader), so what both read is
+  given twice. A vertex shader only reads.
+- A value of a vertex shader is read from a vertex buffer, one for each
+  such parameter, anew for each corner or each instance as the library is
+  told: `u32`s, `i32`s, `f32`s, `f16`s, vectors of them, and structs and
+  arrays of those. `gpu.VertexIds` has the numbers of the vertex and the
+  instance.
+- A vertex shader returns a `gpu.Position`, or a struct with one field of
+  that type, whatever its name: from -1 to 1 across the screen, `y` up,
+  `z` from 0 to 1 the depth, all divided by `w` (1 unless given).
+  `Position.from(v)` makes one of a `Vec(4, f32)`.
+- The fragment shader takes that struct. In it, numbers with a point are
+  blended between the three corners, whole numbers and `bool`s are the
+  first corner's, and the `Position` is the pixel's: `x` and `y` in
+  pixels from the top left (the middle of the first is 0.5, 0.5). It may
+  take a `gpu.Position` alone, or nothing. `gpu.PixelIds` says whether it
+  is the triangle's front, and which sample of the pixel it is.
+- A fragment shader returns a color (a number or a vector), a struct of
+  several, each for a target in order, or nothing. A field of type
+  `gpu.Depth` is the pixel's depth. `gpu.discard()` leaves the pixel as it
+  was, from any procedure.
+- `gpu.dpdx(v)`, `gpu.dpdy(v)` and `gpu.fwidth(v)` say how much `v` differs
+  in the pixels beside this one, in fragment shaders only.
+
+Else they are as kernels are: the same procedures and types, errors where
+something can't run there, and the CPU's checks in debug and safe builds.
+Barriers and `static.group` are a kernel's. A pixel that fails a check is
+left as it was, and reported. The triangles of a corner that fails one
+aren't drawn, and it is reported where the device lets vertex shaders
+write to buffers, which pages don't: `builtin.gpu.Shader` has the WGSL
+that does (`reporting`) beside the one that doesn't.
 
 ## Builtins (`builtin.nox`)
 
