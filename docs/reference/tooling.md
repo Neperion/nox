@@ -490,7 +490,7 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   builds"): for x86-64, programs run about as fast as through gcc at
   `-O3` (text formatting a quarter slower, some of the rest faster) and
   are built eight to eleven times faster (the compiler, 109,000 lines, in
-  4.6 s); for AArch64 and Windows it does less so far. The cache keeps
+  4.6 s); for AArch64 it does less so far. The cache keeps
   what became of each procedure, so after an edit only that procedure is
   optimized again, and those it could be inlined into: the compiler is
   then built in 1.1 s. Arithmetic on several numbers at once is SSE2's, as every
