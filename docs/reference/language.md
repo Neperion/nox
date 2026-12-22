@@ -1496,7 +1496,11 @@ shade := proc.fragment(photo: *gpu.Texture2d(f32), smooth: *gpu.Sampler, corner:
   `gpu.Depth` is the pixel's depth. `gpu.discard()` leaves the pixel as it
   was, from any procedure.
 - `gpu.dpdx(v)`, `gpu.dpdy(v)` and `gpu.fwidth(v)` say how much `v` differs
-  in the pixels beside this one, in fragment shaders only.
+  in the pixels beside this one, in fragment shaders only. The pixels
+  beside each other all have to get there: after an `if` or in a loop that
+  some of them leave, the GPU gives anything (NVIDIA's gives 0). So it is
+  with a `sample` that isn't given its level: take the color before the
+  `if`, or say the level.
 
 Else they are as kernels are: the same procedures and types, errors where
 something can't run there, and the CPU's checks in debug and safe builds.
