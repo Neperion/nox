@@ -159,7 +159,8 @@ class TuplePrinter:
         self.val = val
 
     def to_string(self):
-        items = [self.val[f.name].format_string() for f in self.val.type.strip_typedefs().fields()]
+        items = [self.val[f.name].format_string() for f in self.val.type.strip_typedefs().fields()
+                 if not f.name.startswith('nox_pad')]       # (an optimized build's: Gen.pad)
         return '(' + ', '.join(items) + ')'
 
 
