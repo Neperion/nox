@@ -815,7 +815,13 @@ its own linker.
   known of a value is known before the blocks that use it are looked at,
   so once is enough but in a loop, or after a branch of known outcome is
   skipped, or once a branch is gone and what it asked for isn't needed:
-  what `opt.pass` returns.) A branch
+  what `opt.pass` returns. For a loop `Values.know_more` asks whether what
+  comes back to its start changed what is known there: rarely, and a pass
+  that finds nothing takes as long as one that does.)
+  Small constants are known by their bytes (`Native.find_known`,
+  `ir.Known`), so `NONE := ir.NONE`, a field of a constant struct or an
+  item of a constant array is a number like one written there; an address
+  in one still has to be read. A branch
   tells the blocks behind it what its condition was, as bounds of the
   values compared: that is what removes the checks of `-O safe`. (What is
   known of a value is known where it is: in a loop, not of what it was
@@ -927,7 +933,7 @@ its own linker.
   with every edit, so in what is hashed and what is kept they are
   numbered in the order the procedure first names them (`Refs`), with
   what the machine code depends on beside them: whether a symbol is
-  reached directly, a function or data. So an edit makes again the
+  reached directly, a function or data, and what a small constant holds. So an edit makes again the
   procedure it is in, and a caller only if it could take in what changed.
   Of the 19,267 procedures of the compiler, one edited in `opt_values.nox`
   leaves 19,200 as they were, and the build after it takes 1.1 s instead
