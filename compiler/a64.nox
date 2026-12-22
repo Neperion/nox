@@ -24,6 +24,8 @@ x := import("x64_asm.nox");
 e := import("a64_asm.nox");
 ra := import("regalloc.nox");
 x64 := import("x64.nox");
+asm_text := import("a64_text.nox");
+as_text := import("text.nox").as_text;
 
 export { compile }
 
@@ -328,13 +330,223 @@ Gen.fill := proc(this: *mut Self, size: u64, byte: u8) -> Result(AllocError) {
     return .ok;
 };
 
+// ------------------------------------------------------------ inline assembly
+
+// The registers an inline assembly takes: `gp` and `float` by number.
+AsmRegs := struct { gp: [32]bool, float: [32]bool };
+
+AsmRegs.take := proc(this: *mut Self, r: asm_text.Reg) {
+    if r.float {
+        this*.float[usize.from(r.num)] = true;
+    } else {
+        this*.gp[usize.from(r.num)] = true;
+    }
+};
+
+// A register no operand has taken yet, of the kind and size wanted:
+// first those calls change, which hold no value between instructions,
+// then those they keep.
+AsmRegs.pick := proc(this: *mut Self, float: bool, bytes: u8) -> ?asm_text.Reg {
+    for k: u8 in 0..32 {
+        if float {
+            if !this*.float[usize.from(k)] and !(k >= 8 and k < 16) {
+                this*.float[usize.from(k)] = true;
+                return asm_text.Reg{ .num = k, .bytes = bytes, .float = true };
+            }
+            continue;
+        }
+        // (x9 to x15, x0 to x8, x19 to x28)
+        r := k + 9;
+        if k >= 7 {
+            r = k - 7 if k < 16 else k + 3;
+        }
+        if r < 29 and !this*.gp[usize.from(r)] {
+            this*.gp[usize.from(r)] = true;
+            return asm_text.Reg{ .num = r, .bytes = 8 if bytes == 8 else 4 };
+        }
+    }
+    return null;
+};
+
+// The register an operand (or a change, `changed`) names.
+asm_named := proc(name: *str, changed: bool = false) -> Result(Fail, asm_text.Reg) {
+    r := asm_text.register(name)? orelse return Fail{ .unsupported = "inline assembly with a register the native code generator doesn't know"& };
+    // (v8 to v15 are the caller's in part; an operand far away in the
+    // frame is reached with x16)
+    if r.num == 31 and !r.float or r.float and r.num >= 8 and r.num < 16 or r.num == 16 and !r.float and !changed {
+        return Fail{ .unsupported = "inline assembly with a register the native code generator keeps"& };
+    }
+    return r;
+};
+
+// Inline assembly (ir.Assembly; lower.nox Lower.assembly), as x64.nox
+// Gen.assembly makes it: the inputs in their registers, the text's words
+// (a64_text.nox), then the outputs stored at the result. The registers
+// calls keep that it takes or changes are saved in its slot meanwhile.
+// Text that isn't understood here leaves the procedure to the C compiler.
+Gen.assembly := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
+    a := this*.a;
+    en := this*.e;
+    rec := this*.f*.assemblies.elems[usize.from(u64.bitcast(i*.imm))];
+    c := i*.call? orelse return Fail{ .unsupported = "inline assembly without its operands"& };
+    taken: AsmRegs = .{ .gp = [false].repeat(32), .float = [false].repeat(32) };
+    // (the scratch registers, the platform's x18, the frame's)
+    for r: in [16, 17, 18, 29, 30, 31]& {
+        taken.gp[usize.from(r*)] = true;
+    }
+    ins := try a.alloc(asm_text.Reg, rec*.ins.len);
+    outs := try a.alloc(asm_text.Reg, rec*.outs.len);
+    for op: in rec*.ins, k: usize in 0.. {
+        if op*.register? => name: {
+            ins[k]* = try asm_named(name);
+            taken mut&.take(ins[k]*);
+        }
+    }
+    for op: in rec*.outs, k: usize in 0.. {
+        if op*.register? => name: {
+            outs[k]* = try asm_named(name);
+            taken mut&.take(outs[k]*);
+        }
+    }
+    for name: in rec*.changes {
+        taken mut&.take(try asm_named(name*, true));
+    }
+    crowded := Fail{ .unsupported = "inline assembly with more operands than registers"& };
+    for op: in rec*.ins, k: usize in 0.. {
+        if op*.register == null {
+            ins[k]* = taken mut&.pick(op*.float, op*.bytes)? orelse return crowded;
+        }
+    }
+    for op: in rec*.outs, k: usize in 0.. {
+        if op*.register == null {
+            if op*.tied? => j: {
+                outs[k]* = ins[j]*;
+            } else {
+                outs[k]* = taken mut&.pick(op*.float, op*.bytes)? orelse return crowded;
+            }
+        }
+    }
+    // the text, each `%[name]` its operand's register
+    text: List(u8) = .{ };
+    k: usize = 0;
+    while k < rec*.text.len {
+        ch := rec*.text[k]*;
+        if ch != '%' {
+            try text mut&.append(a, ch);
+            k += 1;
+            continue;
+        }
+        if k + 1 >= rec*.text.len or rec*.text[k + 1]* != '[' {
+            return Fail{ .unsupported = "inline assembly with a `%` that names no operand"& };
+        }
+        end := (rec*.text[k..].index_of("]"&)? orelse rec*.text.len - k) + k;
+        name := rec*.text[k + 2..end];
+        found: ?asm_text.Reg = null;
+        for op: in rec*.outs, j: usize in 0.. {
+            if found == null and op*.name.eq(name) {
+                found = outs[j]*;
+            }
+        }
+        for op: in rec*.ins, j: usize in 0.. {
+            if found == null and op*.name.eq(name) {
+                found = ins[j]*;
+            }
+        }
+        r := found? orelse return Fail{ .unsupported = "inline assembly naming an operand it doesn't have"& };
+        letter: u8 = 'x' if r.bytes == 8 else 'w';
+        if r.float {
+            switch r.bytes {
+                2 do { letter = 'h' }
+                4 do { letter = 's' }
+                8 do { letter = 'd' }
+                else { letter = 'q' }
+            }
+        }
+        try text mut&.append(a, letter);
+        try text mut&.extend(a, try f"{r.num}".allocate(a));
+        k = end + 1;
+    }
+    words := (try asm_text.assemble(a, as_text(text.elems)))? orelse return Fail{ .unsupported = "inline assembly the assembler here doesn't take"& };
+    // the registers calls keep that it takes, kept meanwhile
+    save := i64.from(this*.slot_at[usize.from(rec*.save)]*);
+    for r: in POOL, n: usize in 0.. {
+        if taken.gp[usize.from(r)] {
+            try en.store(8, this.at(save + i64.from(n) * 8), r);
+        }
+    }
+    for arg: in c*.args, n: usize in 0.. {
+        r := ins[n]*;
+        if this*.locs[usize.from(arg*.val)]*.slot => s: and this*.f*.slots.elems[usize.from(s.slot)]*.alignment > 16 {
+            return Fail{ .unsupported = "inline assembly with the address of an overaligned place"& };
+        }
+        if r.float {
+            try this.fget(r.num, arg*.val);
+        } else {
+            try this.asm_input(r.num, arg*.val, taken&, save);
+        }
+    }
+    for w: in words {
+        try en.word(w*);
+    }
+    if rec*.outs.len > 0 {
+        to := this*.locs[usize.from(c*.ret_to)]*.slot orelse return Fail{ .unsupported = "inline assembly with its result elsewhere"& };
+        if this*.f*.slots.elems[usize.from(to.slot)]*.alignment > 16 {
+            return Fail{ .unsupported = "inline assembly with its result elsewhere"& };
+        }
+        base := i64.from(this*.slot_at[usize.from(to.slot)]*) + to.offset;
+        for op: in rec*.outs, n: usize in 0.. {
+            place := this.at(base + i64.bitcast(op*.offset));
+            if outs[n]*.float {
+                try en.fstore(op*.bytes, place, outs[n]*.num);
+            } else {
+                try en.store(op*.bytes, place, outs[n]*.num);
+            }
+        }
+    }
+    for r: in POOL, n: usize in 0.. {
+        if taken.gp[usize.from(r)] {
+            try en.load(8, r, this.at(save + i64.from(n) * 8));
+        }
+    }
+    return .ok;
+};
+
+// `reg` = input `v` of an inline assembly, read from where it was saved
+// when it is kept in a register the assembly takes (one of POOL, saved at
+// `save`: an input loaded before may be in it now).
+Gen.asm_input := proc(this: *mut Self, reg: u8, v: Val, taken: *AsmRegs, save: i64) -> Result(AllocError) {
+    switch this*.locs[usize.from(v)]* {
+        .reg => r: do {
+            if asm_saved(r, taken, save)? => at: {
+                return this*.e.load(8, reg, this.at(at));
+            }
+        }
+        .disp => d: do {
+            if this*.locs[usize.from(d.val)]*.reg => r: and asm_saved(r, taken, save) != null {
+                try this*.e.load(8, reg, this.at(asm_saved(r, taken, save)?));
+                return this*.e.add_imm(reg, reg, d.offset);
+            }
+        }
+        else { }
+    }
+    return this.get(reg, v);
+};
+
+// Where register `r` is saved during an inline assembly that takes it
+// (one of POOL), or null.
+asm_saved := proc(r: u8, taken: *AsmRegs, save: i64) -> ?i64 {
+    for p: in POOL, n: usize in 0.. {
+        if p == r and taken*.gp[usize.from(r)] {
+            return save + i64.from(n) * 8;
+        }
+    }
+    return null;
+};
+
 // ------------------------------------------------------------ procedures
 
 // Writes `f` (its code in `as`).
 compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut x.Asm) -> Result(Fail, Compiled) {
-    if f*.assemblies.elems.len > 0 {
-        return Fail{ .unsupported = "inline assembly on AArch64"& };
-    }
     en := Enc{ .as = as };
     switch write(a, m, f, en mut&) {
         .ok => done: do { return done }
@@ -1319,7 +1531,7 @@ Gen.inst := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
             try en.yield();
         }
         .assembly do {
-            return Fail{ .unsupported = "inline assembly on AArch64"& };
+            return this.assembly(i);
         }
         .frame do {
             try this.put(i*.dst, e.FP);        // (every procedure keeps one: the prologue)
