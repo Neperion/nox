@@ -121,11 +121,12 @@ open document.
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
-| `units.nox` | an x86-64 Linux program all in machine code (with or without the C library) as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
+| `units.nox` | an x86-64 program all in machine code (Linux, with or without the C library, or Windows) as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
 | `link.nox` | the linker of Linux programs on x86-64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
-| `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`) |
+| `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too |
+| `link_pe.nox` | the linker of Windows programs on x86-64 (`program`): the COFF objects of the program, of MinGW's start-up code and of its libraries (import libraries among them) into one PE file, laid out as GNU ld lays it out, with its imports, base relocations, unwinding table, thread-local data, debug information and symbols |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
 | `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors line by line, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
@@ -794,7 +795,7 @@ its own linker.
   (`reuse.Numbers`). Whether a build is up to date looks at the sizes of
   its files before hashing any (`uptodate.same_sizes`).
 - **One object per module.** A program all in machine code for x86-64
-  Linux without the C library (`ir.Module.whole`) is linked from units
+  (`ir.Module.whole`) is linked from units
   (`units.nox`, Native.unit_for): each module's procedures, its
   instances' (of its generic procedures, of its type functions'
   methods), the f-strings' (in 16 units, by a hash of what each writes:
@@ -927,6 +928,34 @@ its own linker.
   this way takes about 50 ms instead of 200 ms, and no object file is
   written for its machine code: its edit rebuild takes 0.55 s instead
   of 0.71 s. `NOX_LINK=cc` links with the C compiler.
+- **Linking Windows programs itself.** An x86-64 Windows program in
+  machine code (an executable or a test runner), built there or on
+  another system with MinGW's gcc, is made of units and linked by nox
+  too (`driver.own_windows`, `link_pe.nox`). As with the C library on
+  Linux, the C compiler compiles the small C file and says how it would
+  link (`cc -###`; the options MinGW's gcc passes, `--subsystem`,
+  `--stack`); the answer is kept in the cache's `c-links/` by the
+  command, the C compiler's own file and `LIBRARY_PATH`, so an edit
+  that leaves the C file as it was doesn't start the C compiler at all,
+  and asked for again if the link it names is refused. `coff.read` reads the objects and the members of
+  archives that define a symbol still wanted: an import library is an
+  archive too, whose members hold the pieces of the import tables
+  (`.idata$2` to `$7`), so an import needs nothing special but that
+  `__imp_NAME` counts as `NAME`. A bare `.dll` or a `.lib` as an input,
+  or an option it doesn't know, sends the build to the C compiler's link
+  (`NOX_LINK_REPORT=1` says why). `link_pe.program` then follows GNU
+  ld's script for PE: sections by the name before the `$`, sorted by
+  what follows it; one copy of each COMDAT section; `.CRT$XC*` and
+  `.tls$*` between the symbols the start-up code looks for; the lists of
+  constructors; the symbols the script defines (`__ImageBase`,
+  `___crt_xc_start__`, ...). C code that reads a DLL's variable without
+  `dllimport` gets an entry in the list of pseudo relocations that
+  MinGW's start-up code applies. The image can be loaded anywhere
+  (`.reloc` from every 64-bit address). Built from the same objects,
+  the program has the bytes of GNU ld's but for the padding between
+  procedures (`int3`, not `nop`) and the time stamp and check sum of
+  the header (0). Rebuilding the compiler for Windows after an edit,
+  from Linux, takes about 0.19 s instead of 0.76 s.
 
 ## Bootstrapping
 
