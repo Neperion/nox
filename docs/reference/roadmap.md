@@ -497,10 +497,11 @@ The redesigned middle: the larger part of the work.
     (`opt.nox`), then the usual passes (inlining, constants, dead code,
     register hints), until its code comes close to C's at `-O3`.
     - [x] x86-64 (2026-12-22): `--backend native` with an optimized mode.
-      The compiler built so takes 6 s on four cores (45 s through gcc).
-      Of nine programs, five run faster than gcc's (words, json, sort,
-      inflate, matmul), three within 15% (sha256, sums, regex), and text
-      formatting is a quarter slower.
+      The compiler built so takes 7 s on four cores (45 to 75 s through
+      gcc). Of nine programs, two run faster than gcc's (words, matmul),
+      four level (json, inflate, sort, regex), sha256 is 5% slower, text
+      formatting a quarter, and a recursive Fibonacci far slower (gcc
+      folds most of its calls together).
     - [ ] The register allocator and the passes of x86-64 for AArch64 and
       Windows too.
     - [ ] The default for `-O safe` where it is close enough (to decide).

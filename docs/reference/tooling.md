@@ -485,8 +485,8 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   in any mode on those four. In an optimized mode Nox's own optimizer
   then works on the program (internals.md, "Optimized builds"): for
   x86-64, programs run about as fast as through gcc at `-O3` (text
-  formatting a quarter slower, much of the rest faster) and are built
-  about seven times faster; for AArch64 and Windows it does less so far.
+  formatting a quarter slower, some of the rest faster) and are built
+  seven to ten times faster; for AArch64 and Windows it does less so far.
   On macOS the C compiler still
   links the program, from one object per module. The machine code is made on
   every core once the procedures are lowered. A debug build of the
