@@ -104,6 +104,7 @@ open document.
 | `cgen_prog.nox` | constants and their C spelling, procedures (`write_proc`, the queue), globals (C static initializers only: no code runs before `main`), `extern`s, the whole program and its `main` |
 | `cgen_expr.nox` | expressions: checked arithmetic, conversions, calls, builtins (`Gen.intrinsic`), f-strings, `try` and `orelse`; what needs statements is a GNU statement expression `({ ... })` |
 | `cgen_stmt.nox` | statements: blocks, loops and `switch` as C blocks; `break` and `continue` run the `defer`s they leave, then jump; those a `return` leaves are at the procedure's end (`write_exits`) |
+| `entries.nox` | tables of procedures (interfaces) whose entries nothing reads: which fields are entries, what reads one, and the procedures held back until something does (`Gen.hold`, `Gen.entry_read`), for both back ends |
 | `cgen_units.nox` | the C as several files that compile side by side (`Gen.units`): what goes in which, what each declares, the small file of edited procedures, the tables of places |
 | `crew.nox` | many jobs alike shared out between the cores (`side_by_side`), for `cgen_units.nox` |
 | `prelude.c` | the C runtime pasted at the top of every program (`builtin.read_file("prelude.c")` in `cgen_prog.nox`): slices, panics, checks, error return traces, the crash handler |
@@ -278,6 +279,23 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   struct of its values (`struct nox_fenvN`), one for the f-strings whose
   C is alike; the formatting itself is the Nox code of
   `lib/builtin/format.nox`.
+- **What a table names and nothing reads.** A program has the procedures
+  it reaches from `main`, and the constant of an interface (`VTable{
+  .read = file_read&, ... }`) names all of its procedures: a program that
+  reads one file would have std.Stream's sockets, name lookups and
+  processes, too. So a procedure in a global's data, as a field of a
+  struct (one declared at the top level of a module, with no layout
+  promised to C), is held back until some code reads that field
+  (`entries.nox`), and if none does, its place has the address of a
+  procedure that traps (`nox_unread`). What reads a field: a member,
+  destructuring, `==`, and whatever may show the struct's bytes (a
+  pointer to it converted to another type's or to a number, a bitcast, a
+  member of a C union, a C function given it). Machine code replayed from
+  the cache asks for what it read again, as an event of its own
+  (`reuse.nox`). A library, a program that exports procedures to C, and
+  `--coverage` have them all. examples/wordfreq.nox came out 40% smaller
+  in a debug build and 30% in an optimized one, which takes a third less
+  time.
 - **C names that stay put.** No name in the C is numbered in the order
   the compiler met things, so that an edit renames nothing outside what
   it changed: a type's number is a hash of what it is (its kind, name and
