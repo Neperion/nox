@@ -1,0 +1,1180 @@
+// The linker of Windows programs on x86-64: one executable (PE, what
+// Windows loads) from COFF objects (coff.nox): the native code
+// generator's, the C file's, MinGW's start-up objects and what its
+// libraries' members add (link_inputs.nox finds them), laid out as GNU
+// ld's own linker script does it. A function of a DLL is called through
+// the jump its import library has for it; `.idata` holds the tables
+// Windows fills when it loads the program.
+//
+// Sections are put together by name: `.text$x` goes into `.text`, those
+// with a `$` in the order of their names after the rest, which is how
+// MinGW builds its lists (`.CRT$XCA` to `.CRT$XCZ`, `.idata$2` to
+// `.idata$7`, `.tls$AAA`...). The symbols ld's script defines around them
+// (`__CTOR_LIST__`, `___crt_xc_start__`...) are those of one more object,
+// made here (Linker.make_symbols).
+//
+// Whatever isn't understood here is an error (LinkError.bad): the C
+// compiler links the program then (driver.nox).
+std := import("std.nox");
+link := import("link.nox");
+coff := import("coff.nox");
+using std.prelude;
+LinkError := link.LinkError;
+align_up := link.align_up;
+
+export { Options, program }
+
+// What the linker is asked for: whether the program keeps its symbols
+// (`-s`: no) and its debug information (`-S`: no), the kind of program
+// (`--subsystem`: 3 a console's, 2 one with windows), and the stack
+// Windows reserves for it (`--stack`).
+Options := struct {
+    strip: bool = false,
+    strip_debug: bool = false,
+    subsystem: u16 = 3,
+    stack: u64 = 0x20_0000,
+};
+
+NONE := usize.max;
+IMAGE_BASE: u64 = 0x1_4000_0000;
+SECTION_ALIGNMENT: u64 = 0x1000;
+FILE_ALIGNMENT: u64 = 0x200;
+
+// No address: a symbol of a section left out.
+NOWHERE := u64.max;
+
+// Where an input section goes: the program's section, its place among
+// the inputs there (`rank`), and in the same rank the order of `key`.
+Where := struct { out: *str, rank: u32 = 1, key: *str = ""& };
+
+Input := struct { file: usize, section: usize, rank: u32, key: *str, last: bool };
+
+// A section of the program: the input sections it holds, where it is in
+// memory (`addr`: from the image's start) and in the file.
+OutSection := struct {
+    name: *str,
+    order: u32,                  // among the program's sections
+    flags: u32 = 0,
+    bare: bool = true,           // no bytes in the file (zeros)
+    alignment: u64 = 1,
+    inputs: List(Input) = .{ },
+    size: u64 = 0,
+    addr: u64 = 0,
+    offset: u64 = 0,
+    file_size: u64 = 0,
+    bytes: *mut []u8 = std.mem.empty(u8),
+    number: u32 = 0,             // from 1; 0: empty, not in the program
+};
+
+// A symbol's definition: which file, which symbol.
+Def := struct { file: usize, sym: usize };
+
+// An address of a DLL's variable that the start-up code corrects: at
+// `offset` in section `s` of file `file` is the address of the variable's
+// entry in the import table (symbol `sym`), to become the variable's.
+Pseudo := struct { file: usize, section: usize, offset: u64, sym: u32 };
+
+Linker := struct {
+    a: Allocator,
+    files: List(coff.File),
+    opts: Options,
+    outs: List(OutSection) = .{ },
+    globals: std.HashMap(*str, Def) = .{ },
+    weak: std.HashMap(*str, Def) = .{ },         // the weak symbols' own definitions, if nothing else defines them
+    picked: std.HashSet(*str) = .{ },            // the COMDAT sections the program has
+    imported: std.HashSet(*str) = .{ },          // the DLLs' variables named directly (Pseudo)
+    pseudos: List(Pseudo) = .{ },
+    pseudo_section: usize = NONE,                // their list, in the file made here
+    addresses: *[]*[]u64 = []&,                  // each file's symbols' addresses (Linker.find_addresses)
+    commons: std.HashMap(*str, Common) = .{ },   // C's `int x;` with -fcommon: the largest of each
+    common_names: List(*str) = .{ },
+    moves: *[]u8 = []&,                          // `.reloc`'s bytes
+    count: u32 = 0,                              // the program's sections with anything in them
+    image_size: u64 = 0,
+};
+
+Common := struct { size: u64, alignment: u64 };
+
+bad := proc(text: *str) -> LinkError {
+    return LinkError{ .bad = text };
+};
+
+// The program made of `files`, in the order the C compiler links them.
+program := proc(a: Allocator, files: *[]coff.File, opts: Options) -> Result(LinkError, *[]u8) {
+    l := Linker{ .a = a, .files = .{ }, .opts = opts };
+    lk := l mut&;
+    try lk*.files mut&.reserve(a, files.len + 1);
+    try lk*.files mut&.extend(a, files);
+    try lk.resolve();
+    try lk.make_symbols();
+    try lk.check_undefined();
+    try lk.place_inputs();
+    try lk.layout();
+    try lk.find_addresses();
+    try lk.write_pseudos();
+    return lk.write();
+};
+
+// ------------------------------------------------------------ symbols
+
+// Every symbol defined for all, by name, one definition each; of the
+// COMDAT sections with the same name the first alone is kept (the others'
+// `out` stays NONE, and `kind` 0 marks them).
+Linker.resolve := proc(this: *mut Self) -> Result(LinkError) {
+    a := this*.a;
+    for f: in this*.files.elems, k: usize in 0.. {
+        o := f*.object&;
+        for p: in f*.picks, n: usize in 0.. {
+            if p*.key.len > 0 and !try this*.picked mut&.insert(a, p*.key) {
+                o*.sections.elems[n]*.kind = LEFT_OUT;
+            }
+        }
+        for p: in f*.picks, n: usize in 0.. {
+            if p*.with_section != 0 and usize.from(p*.with_section) < o*.sections.elems.len and o*.sections.elems[usize.from(p*.with_section)]*.kind == LEFT_OUT {
+                o*.sections.elems[n]*.kind = LEFT_OUT;
+            }
+        }
+        for s: in o*.syms.elems, n: usize in 0.. {
+            if s*.bind == link.STB_LOCAL or s*.section == link.SHN_UNDEF or s*.name.len == 0 {
+                continue;
+            }
+            if s*.section == link.SHN_COMMON {
+                try this.add_common(f, s);
+                continue;
+            }
+            if s*.section != link.SHN_ABS and o*.sections.elems[usize.from(s*.section)]*.kind == LEFT_OUT {
+                continue;
+            }
+            if this*.globals&.get(s*.name)? => had: {
+                return bad(try f"{s*.name} is defined twice: in {this*.files.elems[had.file]*.object.name} and in {o*.name}".allocate(a));
+            }
+            try this*.globals mut&.put(a, s*.name, .{ .file = k, .sym = n });
+        }
+        for d: in f*.defaults {
+            name := o*.syms.elems[usize.from(d*.sym)]*.name;
+            if usize.from(d*.other) < o*.syms.elems.len and !this*.weak&.contains(name) {
+                try this*.weak mut&.put(a, name, .{ .file = k, .sym = usize.from(d*.other) });
+            }
+        }
+    }
+    return .ok;
+};
+
+LEFT_OUT: u32 = 0;                       // the `kind` of a section not in the program
+
+Linker.add_common := proc(this: *mut Self, f: *coff.File, s: *link.Symbol) -> Result(LinkError) {
+    a := this*.a;
+    alignment: u64 = 16;                 // (as ld aligns one of 16 bytes or more)
+    while alignment > s*.size and alignment > 1 {
+        alignment /= 2;
+    }
+    for c: in f*.commons {
+        if c*.name.eq(s*.name) {
+            alignment = c*.alignment;
+        }
+    }
+    known := try this*.commons mut&.get_or_put(a, s*.name);
+    if !known.found_existing {
+        known.value* = .{ .size = 0, .alignment = 1 };
+        try this*.common_names mut&.append(a, s*.name);
+    }
+    known.value*.size = std.math.max(known.value*.size, s*.size);
+    known.value*.alignment = std.math.max(known.value*.alignment, alignment);
+    return .ok;
+};
+
+// The definition symbol `sym` of file `file` stands for: itself, or the
+// one of that name for all; null: none.
+Linker.lookup := proc(this: *Self, file: usize, sym: usize) -> ?Def {
+    at := Def{ .file = file, .sym = sym };
+    for _ in 0..8 {
+        s := this*.files.elems[at.file]*.object.syms.elems[at.sym];
+        if s*.bind == link.STB_LOCAL {
+            return at if s*.section != link.SHN_UNDEF else null;
+        }
+        if this*.globals&.get(s*.name)? => d: {
+            return d;
+        }
+        at = this*.weak&.get(s*.name)? orelse return null;
+    }
+    return null;                         // (weak symbols that stand for each other)
+};
+
+// Sections and symbols of the file made here (the last of `files`).
+Made := struct {
+    a: Allocator,
+    linker: *mut Linker,
+    file: coff.File = .{ .object = .{ .name = "nox's linker"& } },
+};
+
+// A section of the made file: `bytes` in the program's section `out`, at
+// `rank`; its number.
+Made.section := proc(this: *mut Self, out: *str, rank: u32, bytes: *[]u8, alignment: u64) -> Result(AllocError, usize) {
+    o := this*.file.object mut&;
+    k := o*.sections.elems.len;
+    code := out.eq(".text"&);
+    flags := coff.SCN_CNT_CODE | coff.SCN_MEM_EXECUTE | coff.SCN_MEM_READ if code else coff.SCN_CNT_INITIALIZED_DATA | coff.SCN_MEM_READ;
+    if out.eq(".bss"&) {
+        flags = coff.SCN_CNT_UNINITIALIZED_DATA | coff.SCN_MEM_READ | coff.SCN_MEM_WRITE;
+    }
+    try o*.sections mut&.append(this*.a, .{ .name = ""&, .kind = link.SHT_PROGBITS, .flags = u64.from(flags), .bytes = bytes, .size = u64.from(bytes.len), .alignment = alignment });
+    at := try this*.linker.out_section(out);
+    try this*.linker*.outs.elems[at]*.inputs mut&.append(this*.a, .{ .file = this*.linker*.files.elems.len, .section = k, .rank = rank, .key = ""&, .last = false });
+    o*.sections.elems[k]*.out = at;
+    return k;
+};
+
+// Symbol `name` at `value` in section `section` of the made file (or
+// SHN_ABS: that number; `image`: an address in the image, moved with it).
+// It takes the place of an object's own (libgcc has an empty
+// `__CTOR_LIST__`, for linkers that make none).
+Made.symbol := proc(this: *mut Self, name: *str, section: usize, value: u64, image: bool = false) -> Result(AllocError) {
+    l := this*.linker;
+    o := this*.file.object mut&;
+    try l*.globals mut&.put(this*.a, name, .{ .file = l*.files.elems.len, .sym = o*.syms.elems.len });
+    return o*.syms mut&.append(this*.a, .{ .name = name, .value = value, .size = 0, .section = u32.truncate(section), .bind = link.STB_GLOBAL, .kind = link.STT_OBJECT, .other = 1 if image else 0 });
+};
+
+// `names` where `rank` begins in the program's section `out`.
+Made.label := proc(this: *mut Self, out: *str, rank: u32, names: *[]*str) -> Result(AllocError) {
+    k := try this.section(out, rank, []&, 1);
+    for name: in names {
+        try this.symbol(name*, k, 0);
+    }
+    return .ok;
+};
+
+// The symbols GNU ld's script defines, with the ends of the lists it
+// writes, the common symbols and the list of pseudo-relocations.
+Linker.make_symbols := proc(this: *mut Self) -> Result(LinkError) {
+    a := this*.a;
+    mk := Made{ .a = a, .linker = this };
+    m := mk mut&;
+    try m*.file.object.sections mut&.append(a, .{ .name = ""&, .kind = LEFT_OUT, .flags = 0, .bytes = []&, .size = 0, .alignment = 1 });
+    try m*.file.object.syms mut&.append(a, .{ .name = ""&, .value = 0, .size = 0, .section = link.SHN_UNDEF, .bind = link.STB_LOCAL, .kind = 0, .other = 0 });
+    abs := usize.from(link.SHN_ABS);
+    for name: in ["__image_base__"&, "__ImageBase"&] {
+        try m.symbol(name, abs, IMAGE_BASE, true);
+    }
+    try m.symbol("__dll__"&, abs, 0);
+    try m.symbol("__section_alignment__"&, abs, SECTION_ALIGNMENT);
+    try m.symbol("__file_alignment__"&, abs, FILE_ALIGNMENT);
+    try m.symbol("__subsystem__"&, abs, u64.from(this*.opts.subsystem));
+    try m.symbol("__size_of_stack_reserve__"&, abs, this*.opts.stack);
+    // the C++ constructors' and destructors' lists: -1, them, 0
+    ctors := try m.section(".text"&, CTORS, MINUS_ONE&, 8);
+    try m.symbol("__CTOR_LIST__"&, ctors, 0);
+    try m.symbol("___CTOR_LIST__"&, ctors, 0);
+    _ = try m.section(".text"&, CTORS + 4, ZEROS&[0..8], 1);
+    dtors := try m.section(".text"&, DTORS, MINUS_ONE&, 1);
+    try m.symbol("__DTOR_LIST__"&, dtors, 0);
+    try m.symbol("___DTOR_LIST__"&, dtors, 0);
+    _ = try m.section(".text"&, DTORS + 4, ZEROS&[0..8], 1);
+    try m.label(".data"&, 0, ["__data_start__"&]&);
+    try m.label(".data"&, 9, ["__data_end__"&]&);
+    try m.label(".bss"&, 0, ["__bss_start__"&]&);
+    try m.label(".bss"&, 9, ["__bss_end__"&]&);
+    // the end of the import table
+    _ = try m.section(".idata"&, 31, ZEROS&, 1);
+    _ = try m.section(".idata"&, 32, []&, 8);
+    try m.label(".idata"&, 49, ["__IAT_start__"&]&);
+    try m.label(".idata"&, 51, ["__IAT_end__"&]&);
+    // the C start-up code's lists
+    try m.label(".CRT"&, 0, ["___crt_xc_start__"&]&);
+    try m.label(".CRT"&, 2, ["___crt_xc_end__"&, "___crt_xi_start__"&]&);
+    try m.label(".CRT"&, 4, ["___crt_xi_end__"&, "___crt_xl_start__"&]&);
+    try m.label(".CRT"&, 6, ["___crt_xp_start__"&]&);
+    try m.label(".CRT"&, 8, ["___crt_xp_end__"&, "___crt_xt_start__"&]&);
+    try m.label(".CRT"&, 10, ["___crt_xt_end__"&]&);
+    try m.label(".tls"&, 0, ["___tls_start__"&]&);
+    try m.label(".tls"&, 9, ["___tls_end__"&]&);
+    // the common symbols nothing defines
+    for name: in this*.common_names.elems {
+        c := this*.commons&.get(name*)?;
+        if this*.globals&.contains(name*) {
+            continue;
+        }
+        k := try m.section(".bss"&, 2, []&, c.alignment);
+        s := m*.file.object.sections.elems[k];
+        s*.kind = link.SHT_NOBITS;
+        s*.size = c.size;
+        try m.symbol(name*, k, 0);
+    }
+    // the DLLs' variables the program names directly, now that everything
+    // that defines anything has
+    try this.find_imported();
+    list: List(u8) = .{ };
+    if this*.pseudos.elems.len > 0 {
+        try list mut&.append_n(a, 0, 12 + 12 * this*.pseudos.elems.len);
+        u32.from(1).write(list.elems[8..], .little);           // (the list's version, after two zeros)
+    }
+    this*.pseudo_section = try m.section(".rdata"&, 3, list.elems, 4);
+    for name: in ["__RUNTIME_PSEUDO_RELOC_LIST__"&, "___RUNTIME_PSEUDO_RELOC_LIST__"&] {
+        try m.symbol(name, this*.pseudo_section, 0);
+    }
+    for name: in ["__RUNTIME_PSEUDO_RELOC_LIST_END__"&, "___RUNTIME_PSEUDO_RELOC_LIST_END__"&] {
+        try m.symbol(name, this*.pseudo_section, u64.from(list.elems.len));
+    }
+    try this*.files mut&.append(a, mk.file);
+    return .ok;
+};
+
+MINUS_ONE: [8]u8 = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+ZEROS: [20]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+CTORS: u32 = 20;                         // (ranks in `.text`: where)
+DTORS: u32 = 30;
+
+// The symbols of a file nothing defines, by their number: true for each.
+Linker.undefined_in := proc(this: *Self, file: usize, out: *mut List(bool)) -> Result(AllocError, bool) {
+    any := false;
+    o := this*.files.elems[file]*.object&;
+    out.truncate(0);
+    try out.append_n(this*.a, false, o*.syms.elems.len);
+    for s: in o*.syms.elems, n: usize in 0.. {
+        if s*.section == link.SHN_UNDEF and s*.bind != link.STB_LOCAL and s*.name.len > 0 and this.lookup(file, n) == null {
+            out*.elems[n]* = true;
+            any = true;
+        }
+    }
+    return any;
+};
+
+// The variables of DLLs named without `dllimport` (`stdin`-like, or
+// through a pointer the compiler wrote): the address in the import table
+// (`__imp_NAME`) stands for each, and the start-up code puts in what it
+// holds (Pseudo).
+Linker.find_imported := proc(this: *mut Self) -> Result(LinkError) {
+    a := this*.a;
+    unknown: List(bool) = .{ };
+    defer unknown mut&.drop(a);
+    for f: in this*.files.elems, k: usize in 0.. {
+        if !try this.undefined_in(k, unknown mut&) {
+            continue;
+        }
+        for s: in f*.object.sections.elems, n: usize in 0.. {
+            if s*.kind == LEFT_OUT or place(s) == null {
+                continue;
+            }
+            for r: in s*.relocs.elems {
+                if !unknown.elems[usize.from(r*.sym)]* {
+                    continue;
+                }
+                name := f*.object.syms.elems[usize.from(r*.sym)]*.name;
+                if !this*.globals&.contains(try f"__imp_{name}".allocate(a)) or s*.flags & u64.from(coff.SCN_MEM_DISCARDABLE) != 0 {
+                    continue;            // (debug information: nothing to correct)
+                }
+                if r*.kind != u32.from(coff.REL_ADDR64) {
+                    return bad(try f"{f*.object.name}: {name}, a DLL's variable, named without a pointer to it".allocate(a));
+                }
+                _ = try this*.imported mut&.insert(a, name);
+                try this*.pseudos mut&.append(a, .{ .file = k, .section = n, .offset = r*.offset, .sym = r*.sym });
+            }
+        }
+    }
+    with it := this*.imported&.iterator() while it mut&.next()? => name: {
+        try this*.globals mut&.put(a, name*, this*.globals&.get(try f"__imp_{name*}".allocate(a))?);
+    }
+    return .ok;
+};
+
+// Every symbol a relocation names has a definition (or is weak).
+Linker.check_undefined := proc(this: *mut Self) -> Result(LinkError) {
+    a := this*.a;
+    missing: List(*str) = .{ };
+    listed: std.HashSet(*str) = .{ };
+    unknown: List(bool) = .{ };
+    defer unknown mut&.drop(a);
+    for f: in this*.files.elems, k: usize in 0.. {
+        if !try this.undefined_in(k, unknown mut&) {
+            continue;
+        }
+        for s: in f*.object.sections.elems {
+            if s*.kind == LEFT_OUT or place(s) == null {
+                continue;
+            }
+            for r: in s*.relocs.elems {
+                sym := f*.object.syms.elems[usize.from(r*.sym)];
+                if unknown.elems[usize.from(r*.sym)]* and sym*.bind != link.STB_WEAK and try listed mut&.insert(a, sym*.name) {
+                    try missing mut&.append(a, sym*.name);
+                }
+            }
+        }
+    }
+    if missing.elems.len == 0 {
+        return .ok;
+    }
+    text: List(u8) = .{ };
+    for m: in missing.elems, k: usize in 0.. {
+        if k > 0 {
+            try text mut&.extend(a, ", "&);
+        }
+        try text mut&.extend(a, m*);
+    }
+    return LinkError{ .missing = try f"no definition of {text.elems#s} to link with".allocate(a) };
+};
+
+// ------------------------------------------------------------ sections
+
+// Where input section `s` goes; null: nowhere (words for the linker, the
+// notes of other tools).
+place := proc(s: *link.Section) -> ?Where {
+    name := s*.name;
+    if s*.flags & u64.from(coff.SCN_LNK_REMOVE | coff.SCN_LNK_INFO) != 0 or name.eq(".note.GNU-stack"&) or name.eq(".comment"&) or name.starts_with(".debug$"&) or name.starts_with(".gnu.lto_"&) {
+        return null;
+    }
+    if name.starts_with(".text"&) or name.starts_with(".gnu.linkonce.t."&) {
+        if name.eq(".text"&) {
+            return .{ .out = ".text"& };
+        }
+        if name.starts_with(".text$"&) {
+            return .{ .out = ".text"&, .rank = 2, .key = name };
+        }
+        return .{ .out = ".text"&, .rank = 3 if name.starts_with(".text."&) else 4 };
+    }
+    for list: in [(".ctors"&, ".ctor"&, CTORS), (".dtors"&, ".dtor"&, DTORS)] {
+        if name.eq(list.0) or name.eq(list.1) {
+            return .{ .out = ".text"&, .rank = list.2 + (1 if name.eq(list.0) else 2) };
+        }
+        if name.starts_with(list.0) and name[list.0.len]* == '.' {
+            return .{ .out = ".text"&, .rank = list.2 + 3, .key = name };
+        }
+    }
+    if name.eq(".init"&) {
+        return .{ .out = ".text"&, .rank = 0 };
+    }
+    if name.eq(".fini"&) {
+        return .{ .out = ".text"&, .rank = 40 };
+    }
+    if name.starts_with(".idata$"&) and name.len == 8 {
+        return .{ .out = ".idata"&, .rank = u32.from(name[7]* & 0xF) * 10 };     // (key: the file, place_inputs)
+    }
+    if name.starts_with(".CRT$X"&) and name.len > 6 {
+        lists := "CILPT"&;
+        k := lists.index_of_scalar(name[6]*)? orelse return .{ .out = ".CRT"&, .rank = 11, .key = name };
+        return .{ .out = ".CRT"&, .rank = 2 * u32.truncate(k) + 1, .key = name };
+    }
+    if name.starts_with(".tls"&) {
+        if name.eq(".tls$AAA"&) or name.eq(".tls"&) {
+            return .{ .out = ".tls"&, .rank = 2 if name.eq(".tls"&) else 1 };
+        }
+        if name.eq(".tls$"&) or name.eq(".tls$ZZZ"&) {
+            return .{ .out = ".tls"&, .rank = 3 if name.eq(".tls$"&) else 5 };
+        }
+        return .{ .out = ".tls"&, .rank = 4, .key = name };
+    }
+    for whole: in [".eh_frame"&, ".pdata"&, ".xdata"&, ".debug_frame"&] {
+        if name.starts_with(whole) {
+            return .{ .out = whole };
+        }
+    }
+    if name.index_of_scalar('$')? => at: and at > 0 {
+        return .{ .out = name.part(0, at), .rank = 2, .key = name };
+    }
+    return .{ .out = name };
+};
+
+// The order of the program's sections: GNU ld's (others before `.reloc`,
+// the debug information after it).
+order_of := proc(name: *str) -> u32 {
+    known := [".text"&, ".data"&, ".rdata"&, ".eh_frame"&, ".pdata"&, ".xdata"&, ".bss"&, ".edata"&, ".idata"&, ".CRT"&, ".tls"&, ".rsrc"&];
+    for k: in known, n: u32 in 0.. {
+        if name.eq(k) {
+            return n;
+        }
+    }
+    if name.eq(".reloc"&) {
+        return RELOC;
+    }
+    return RELOC + 1 if is_debug(name) else RELOC - 1;
+};
+
+RELOC: u32 = 50;
+
+is_debug := proc(name: *str) -> bool {
+    return name.starts_with(".debug_"&) or name.starts_with(".zdebug_"&);
+};
+
+// The program's section `name` (made if new): its number.
+Linker.out_section := proc(this: *mut Self, name: *str) -> Result(AllocError, usize) {
+    for o: in this*.outs.elems, k: usize in 0.. {
+        if o*.name.eq(name) {
+            return k;
+        }
+    }
+    try this*.outs mut&.append(this*.a, .{ .name = name, .order = order_of(name) });
+    return this*.outs.elems.len - 1;
+};
+
+// Each input section in its section of the program, in the order ld's
+// script gives them; the program's sections in theirs.
+Linker.place_inputs := proc(this: *mut Self) -> Result(LinkError) {
+    a := this*.a;
+    resources: usize = 0;
+    for f: in this*.files.elems[0..this*.files.elems.len - 1], k: usize in 0.. { // (the made one's are placed)
+        for s: in f*.object.sections.elems, n: usize in 0.. {
+            if s*.kind == LEFT_OUT {
+                continue;
+            }
+            where := place(s)? orelse continue;
+            if is_debug(where.out) and (this*.opts.strip or this*.opts.strip_debug) {
+                continue;
+            }
+            if where.out.eq(".rsrc"&) and s*.name.eq(".rsrc"&) {
+                resources += 1;
+                if resources > 1 {
+                    return bad("resources in several objects"&);
+                }
+            }
+            if where.out.eq(".edata"&) or where.out.eq(".reloc"&) or where.out.len > 8 and this*.opts.strip {
+                return bad(try f"{f*.object.name}: a section {s*.name}, which this linker doesn't make".allocate(a));
+            }
+            at := try this.out_section(where.out);
+            s*.out = at;
+            key := where.key;
+            if where.out.eq(".idata"&) {
+                // (each library's members in the order of their names; the
+                // tables' ends, which name nothing, last)
+                key = f*.object.name;
+            }
+            try this*.outs.elems[at]*.inputs mut&.append(a, .{ .file = k, .section = n, .rank = where.rank, .key = key, .last = where.out.eq(".idata"&) and s*.relocs.elems.len == 0 });
+        }
+    }
+    reloc := try this.out_section(".reloc"&);
+    this*.outs.elems[reloc]*.flags = coff.SCN_CNT_INITIALIZED_DATA | coff.SCN_MEM_DISCARDABLE | coff.SCN_MEM_READ;
+    this*.outs.elems[reloc]*.bare = false;
+    this*.outs.elems[reloc]*.alignment = 4;
+    // the sections in order (those new here in order of appearance)
+    from := try a.alloc(usize, this*.outs.elems.len);
+    for x: in from, k: usize in 0.. {
+        x* = k;
+    }
+    outs := this*.outs.elems;
+    sorted: List(OutSection) = .{ };
+    moved := try a.alloc(usize, outs.len);
+    for order: u32 in 0..RELOC + 2 {
+        for k: in from {
+            if outs[k*]*.order == order {
+                moved[k*]* = sorted.elems.len;
+                try sorted mut&.append(a, outs[k*]*);
+            }
+        }
+    }
+    this*.outs = sorted;
+    for f: in this*.files.elems {
+        for s: in f*.object.sections.elems {
+            if s*.out != NONE {
+                s*.out = moved[s*.out]*;
+            }
+        }
+    }
+    for o: in this*.outs.elems {
+        in_order := true;
+        for i: in o*.inputs.elems, k: usize in 0.. {
+            in_order = in_order and (k == 0 or !goes_before(i*, o*.inputs.elems[k - 1]*));
+        }
+        if !in_order {
+            try std.sort.stable_sort_by(a, o*.inputs.elems, goes_before);
+        }
+    }
+    return .ok;
+};
+
+goes_before := proc(x: Input, y: Input) -> bool {
+    if x.rank != y.rank {
+        return x.rank < y.rank;
+    }
+    order := x.key.order(y.key);
+    if order != .equal {
+        return order == .less;
+    }
+    return !x.last and y.last;
+};
+
+// The place of each input section in its section of the program, and of
+// each of those in memory: `.reloc`, whose size depends on where those
+// before it are, and the debug information after them.
+Linker.layout := proc(this: *mut Self) -> Result(LinkError) {
+    addr := SECTION_ALIGNMENT;
+    for o: in this*.outs.elems {
+        if o*.name.eq(".reloc"&) {
+            this*.moves = try this.base_relocations();
+            o*.size = u64.from(this*.moves.len);
+        }
+        size: u64 = 0;
+        for i: in o*.inputs.elems {
+            s := this*.files.elems[i*.file]*.object.sections.elems[i*.section];
+            size = align_up(size, s*.alignment);
+            s*.offset = size;
+            size += s*.size;
+            if s*.size > 0 {
+                o*.flags |= u32.truncate(s*.flags) & SECTION_FLAGS;
+                o*.bare = o*.bare and s*.kind == link.SHT_NOBITS;
+            }
+        }
+        if o*.flags & coff.SCN_CNT_CODE != 0 {
+            o*.flags &= ~coff.SCN_MEM_WRITE;     // (`.ctors` is written nowhere)
+        }
+        o*.size = std.math.max(o*.size, size);
+        o*.addr = addr;
+        if o*.size > 0 {
+            addr = align_up(addr + o*.size, SECTION_ALIGNMENT);
+            this*.count += 1;
+            o*.number = this*.count;
+        }
+    }
+    this*.image_size = addr;
+    return .ok;
+};
+
+// What a section of the program takes from its inputs' flags.
+SECTION_FLAGS := coff.SCN_CNT_CODE | coff.SCN_CNT_INITIALIZED_DATA | coff.SCN_CNT_UNINITIALIZED_DATA | coff.SCN_MEM_DISCARDABLE | coff.SCN_MEM_EXECUTE | coff.SCN_MEM_READ | coff.SCN_MEM_WRITE;
+
+// ------------------------------------------------------------ addresses
+
+// Every symbol's address, found once rather than for each relocation
+// naming it (0: an undefined weak symbol).
+Linker.find_addresses := proc(this: *mut Self) -> Result(LinkError) {
+    a := this*.a;
+    addresses := try a.alloc(*[]u64, this*.files.elems.len);
+    for f: in this*.files.elems, k: usize in 0.. {
+        found := try a.alloc(u64, f*.object.syms.elems.len);
+        for x: in found, n: usize in 0.. {
+            x* = 0;
+            if this.lookup(k, n)? => d: {
+                x* = this.address_of(d);
+            }
+        }
+        addresses[k]* = found;
+    }
+    this*.addresses = addresses;
+    return .ok;
+};
+
+// The address of definition `d`.
+Linker.address_of := proc(this: *Self, d: Def) -> u64 {
+    o := this*.files.elems[d.file]*.object&;
+    s := o*.syms.elems[d.sym];
+    if s*.section == link.SHN_ABS {
+        return s*.value;
+    }
+    sect := o*.sections.elems[usize.from(s*.section)];
+    if sect*.out == NONE {
+        return NOWHERE;
+    }
+    return IMAGE_BASE + this*.outs.elems[sect*.out]*.addr + sect*.offset + s*.value;
+};
+
+// The section of the program symbol `sym` of file `file` is in, if any.
+Linker.section_of := proc(this: *Self, file: usize, sym: usize) -> ?*OutSection {
+    d := this.lookup(file, sym)? orelse return null;
+    o := this*.files.elems[d.file]*.object&;
+    s := o*.syms.elems[d.sym];
+    if s*.section == link.SHN_ABS or o*.sections.elems[usize.from(s*.section)]*.out == NONE {
+        return null;
+    }
+    return this*.outs.elems[o*.sections.elems[usize.from(s*.section)]*.out];
+};
+
+// The list of pseudo-relocations: for each, where the variable's entry in
+// the import table is, where the address to correct is, and its bits.
+Linker.write_pseudos := proc(this: *mut Self) -> Result(LinkError) {
+    if this*.pseudos.elems.len == 0 {
+        return .ok;
+    }
+    made := this*.files.elems[this*.files.elems.len - 1];
+    list := try this*.a.alloc(u8, made*.object.sections.elems[this*.pseudo_section]*.bytes.len);
+    std.mem.copy(list, made*.object.sections.elems[this*.pseudo_section]*.bytes);
+    for p: in this*.pseudos.elems, k: usize in 0.. {
+        s := this*.files.elems[p*.file]*.object.sections.elems[p*.section];
+        row := list[12 + 12 * k..];
+        u32.truncate(this*.addresses[p*.file]*[usize.from(p*.sym)]* - IMAGE_BASE).write(row, .little);
+        u32.truncate(this*.outs.elems[s*.out]*.addr + s*.offset + p*.offset).write(row[4..], .little);
+        u32.from(64).write(row[8..], .little);
+    }
+    made*.object.sections.elems[this*.pseudo_section]*.bytes = list;
+    return .ok;
+};
+
+// `.reloc`: the addresses in the program that move with the image, by
+// page: each page's address and the size of its part, then 2 bytes for
+// each (10 << 12: 64 bits, and where in the page), padded to 4 bytes.
+Linker.base_relocations := proc(this: *Self) -> Result(LinkError, *[]u8) {
+    a := this*.a;
+    places: List(u32) = .{ };
+    for o: in this*.outs.elems {
+        if o*.bare or is_debug(o*.name) {
+            continue;
+        }
+        for i: in o*.inputs.elems {
+            f := this*.files.elems[i*.file];
+            s := f*.object.sections.elems[i*.section];
+            for r: in s*.relocs.elems {
+                if r*.kind != u32.from(coff.REL_ADDR64) {
+                    continue;
+                }
+                d := this.lookup(i*.file, usize.from(r*.sym))? orelse continue;
+                sym := this*.files.elems[d.file]*.object.syms.elems[d.sym];
+                if sym*.section == link.SHN_ABS and sym*.other == 0 {
+                    continue;            // (a number, not an address)
+                }
+                try places mut&.append(a, u32.truncate(o*.addr + s*.offset + r*.offset));
+            }
+        }
+    }
+    list := places.elems;
+    for p: in list, k: usize in 0.. {
+        if k > 0 and p* < list[k - 1]* {
+            std.sort.sort(list);
+            break;
+        }
+    }
+    out: List(u8) = .{ };
+    k: usize = 0;
+    while k < list.len {
+        page := list[k]* / 0x1000;
+        end := k;
+        while end < list.len and list[end]* / 0x1000 == page {
+            end += 1;
+        }
+        count := end - k + (end - k) % 2;
+        at := out.elems.len;
+        try out mut&.append_n(a, 0, 8 + 2 * count);
+        (page * 0x1000).write(out.elems[at..], .little);
+        u32.truncate(8 + 2 * count).write(out.elems[at + 4..], .little);
+        for p: in list[k..end], n: usize in 0.. {
+            u16.truncate(10 << 12 | p* % 0x1000).write(out.elems[at + 8 + 2 * n..], .little);
+        }
+        k = end;
+    }
+    return out.elems;
+};
+
+// ------------------------------------------------------------ the file
+
+// The program's bytes: the headers, the sections relocated, the symbols
+// and their names.
+Linker.write := proc(this: *mut Self) -> Result(LinkError, *[]u8) {
+    a := this*.a;
+    entry := this*.globals&.get(ENTRY)? orelse return bad("no mainCRTStartup to start the program at"&);
+    headers := align_up(HEADERS + 40 * u64.from(this*.count), FILE_ALIGNMENT);
+    if headers > SECTION_ALIGNMENT {
+        return bad("too many sections"&);
+    }
+    at := headers;
+    for o: in this*.outs.elems {
+        if o*.number == 0 or o*.bare {
+            continue;
+        }
+        o*.offset = at;
+        o*.file_size = align_up(o*.size, FILE_ALIGNMENT);
+        at += o*.file_size;
+    }
+    end := at;
+    // the symbols and the string table (the sections' long names too)
+    symtab: List(u8) = .{ };
+    strings: List(u8) = .{ };
+    try strings mut&.append_n(a, 0, 4);
+    long := try a.alloc(u32, this*.outs.elems.len);
+    for o: in this*.outs.elems, at: in long {
+        at* = 0;
+        if o*.number != 0 and o*.name.len > 8 {
+            at* = u32.truncate(strings.elems.len);
+            try strings mut&.extend(a, o*.name);
+            try strings mut&.append(a, 0);
+        }
+    }
+    symbols: u32 = 0;
+    if !this*.opts.strip {
+        symbols = try this.write_symbols(symtab mut&, strings mut&);
+    }
+    u32.truncate(strings.elems.len).write(strings.elems, .little);
+    names := symbols > 0 or strings.elems.len > 4;
+    total := usize.from(end);
+    if names {
+        total += symtab.elems.len + strings.elems.len;
+    }
+    out := try a.alloc(u8, total);
+    std.mem.set(out[0..usize.from(headers)], 0);
+    try this.relocate(out);
+    for o: in this*.outs.elems {
+        if o*.name.eq(".reloc"&) and o*.number != 0 {
+            std.mem.copy(o*.bytes, this*.moves);
+        }
+        if o*.name.eq(".pdata"&) {
+            try sort_unwind(a, o*.bytes);
+        }
+    }
+    if names {
+        std.mem.copy(out[usize.from(end)..], symtab.elems);
+        std.mem.copy(out[usize.from(end) + symtab.elems.len..], strings.elems);
+    }
+    // the headers
+    std.mem.copy(out, DOS_HEADER&);
+    std.mem.copy(out[0x4E..], DOS_TEXT&);
+    h := out[0x80..];
+    std.mem.copy(h, "PE\0\0"&);
+    u16.from(0x8664).write(h[4..], .little);         // x86-64
+    u16.truncate(this*.count).write(h[6..], .little);
+    u32.from(0).write(h[8..], .little);              // time stamp: none (the same program each time)
+    u32.truncate(end if names else 0).write(h[12..], .little);
+    symbols.write(h[16..], .little);
+    u16.from(0xF0).write(h[20..], .little);          // the optional header's size
+    traits: u16 = 0x2 | 0x4 | 0x20;                  // executable, no line numbers, addresses above 2 GB
+    if this*.opts.strip {
+        traits |= 0x8 | 0x200;                       // no symbols, no debug information
+    }
+    traits.write(h[22..], .little);
+    p := h[24..];
+    u16.from(0x20B).write(p, .little);               // PE32+
+    p[2]* = 2;                                       // (GNU ld's version, whose layout this is)
+    p[3]* = 41;
+    sizes: [3]u64 = [0, 0, 0];                       // code, data, zeros
+    code_at: u64 = 0;
+    for o: in this*.outs.elems {
+        if o*.number == 0 {
+            continue;
+        }
+        if o*.bare {
+            sizes[2] += align_up(o*.size, FILE_ALIGNMENT);
+        } else if o*.flags & coff.SCN_CNT_CODE != 0 {
+            sizes[0] += o*.file_size;
+            if code_at == 0 {
+                code_at = o*.addr;
+            }
+        } else {
+            sizes[1] += o*.file_size;
+        }
+    }
+    for size: in sizes&, k: usize in 0.. {
+        u32.truncate(size*).write(p[4 + 4 * k..], .little);
+    }
+    u32.truncate(this.address_of(entry) - IMAGE_BASE).write(p[16..], .little);
+    u32.truncate(code_at).write(p[20..], .little);
+    IMAGE_BASE.write(p[24..], .little);
+    u32.truncate(SECTION_ALIGNMENT).write(p[32..], .little);
+    u32.truncate(FILE_ALIGNMENT).write(p[36..], .little);
+    u16.from(4).write(p[40..], .little);             // the system's version: 4.0
+    u16.from(5).write(p[48..], .little);             // the subsystem's: 5.2
+    u16.from(2).write(p[50..], .little);
+    u32.truncate(this*.image_size).write(p[56..], .little);
+    u32.truncate(headers).write(p[60..], .little);
+    this*.opts.subsystem.write(p[68..], .little);
+    u16.from(0x160).write(p[70..], .little);         // anywhere in 64 bits, no code in data
+    this*.opts.stack.write(p[72..], .little);        // the stack: reserved, committed; the heap
+    u64.from(0x1000).write(p[80..], .little);
+    u64.from(0x10_0000).write(p[88..], .little);
+    u64.from(0x1000).write(p[96..], .little);
+    u32.from(16).write(p[108..], .little);           // the directories
+    try this.write_directories(p[112..]);
+    // the section headers
+    n: usize = 0;
+    for o: in this*.outs.elems, at: in long {
+        if o*.number == 0 {
+            continue;
+        }
+        s := h[24 + 0xF0 + 40 * n..];
+        n += 1;
+        if at* == 0 {
+            std.mem.copy(s, o*.name);
+        } else {
+            std.mem.copy(s, try f"/{at*}".allocate(a));
+        }
+        u32.truncate(o*.size).write(s[8..], .little);
+        u32.truncate(o*.addr).write(s[12..], .little);
+        u32.truncate(o*.file_size).write(s[16..], .little);
+        u32.truncate(o*.offset).write(s[20..], .little);
+        flags := o*.flags;
+        if !o*.bare {
+            flags &= ~coff.SCN_CNT_UNINITIALIZED_DATA;       // (zeros among the bytes)
+        }
+        flags.write(s[36..], .little);
+    }
+    return out;
+};
+
+ENTRY := "mainCRTStartup"&;
+HEADERS: u64 = 0x80 + 4 + 20 + 0xF0;                 // before the section headers
+
+// What DOS reads: a program that prints it isn't for DOS, and where the
+// real header is (0x80).
+DOS_HEADER: [78]u8 = [
+    0x4D,
+    0x5A,
+    0x90,
+    0x00,
+    0x03,
+    0x00,
+    0x00,
+    0x00,
+    0x04,
+    0x00,
+    0x00,
+    0x00,
+    0xFF,
+    0xFF,
+    0x00,
+    0x00,
+    0xB8,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x40,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x80,
+    0x00,
+    0x00,
+    0x00,
+    0x0E,
+    0x1F,
+    0xBA,
+    0x0E,
+    0x00,
+    0xB4,
+    0x09,
+    0xCD,
+    0x21,
+    0xB8,
+    0x01,
+    0x4C,
+    0xCD,
+    0x21,
+];
+DOS_TEXT := "This program cannot be run in DOS mode.\r\r\n$";
+
+// The directories in the header: where the import table, the resources,
+// the unwinding tables, `.reloc`, the thread-local data's description,
+// the load configuration and the import addresses are.
+Linker.write_directories := proc(this: *Self, d: *mut []u8) -> Result(LinkError) {
+    for o: in this*.outs.elems {
+        if o*.number == 0 {
+            continue;
+        }
+        k: usize = 0;
+        if o*.name.eq(".idata"&) {
+            k = 1;
+        } else if o*.name.eq(".rsrc"&) {
+            k = 2;
+        } else if o*.name.eq(".pdata"&) {
+            k = 3;
+        } else if o*.name.eq(".reloc"&) {
+            k = 5;
+        } else {
+            continue;
+        }
+        directory(d, k, o*.addr, o*.size);
+    }
+    if this*.globals&.get("_tls_used"&)? => tls: {
+        directory(d, 9, this.address_of(tls) - IMAGE_BASE, 40);
+    }
+    if this*.globals&.get("_load_config_used"&)? => used: {
+        // (its first number is its size)
+        rva := this.address_of(used) - IMAGE_BASE;
+        for o: in this*.outs.elems {
+            if o*.number != 0 and !o*.bare and rva >= o*.addr and rva + 4 <= o*.addr + o*.size {
+                directory(d, 10, rva, u64.from(u32.read(o*.bytes[usize.from(rva - o*.addr)..], .little)));
+            }
+        }
+    }
+    start := this.address_of(this*.globals&.get("__IAT_start__"&)?);
+    end := this.address_of(this*.globals&.get("__IAT_end__"&)?);
+    if end > start {
+        directory(d, 12, start - IMAGE_BASE, end - start);
+    }
+    return .ok;
+};
+
+directory := proc(d: *mut []u8, k: usize, addr: u64, size: u64) {
+    u32.truncate(addr).write(d[8 * k..], .little);
+    u32.truncate(size).write(d[8 * k + 4..], .little);
+};
+
+// `.pdata` in the order of the procedures' addresses, as Windows looks
+// them up: 12 bytes each, the first number where the procedure starts.
+sort_unwind := proc(a: Allocator, bytes: *mut []u8) -> Result(LinkError) {
+    Row := struct { start: u32, end: u32, info: u32 };
+    count := bytes.len / 12;
+    sorted := true;
+    before: u32 = 0;
+    for k: usize in 0..count {
+        start := u32.read(bytes[12 * k..], .little);
+        sorted = sorted and start >= before;
+        before = start;
+    }
+    if sorted {
+        return .ok;
+    }
+    rows := try a.alloc(Row, count);
+    for r: in rows, k: usize in 0.. {
+        e := bytes[12 * k..];
+        r* = .{ .start = u32.read(e, .little), .end = u32.read(e[4..], .little), .info = u32.read(e[8..], .little) };
+    }
+    std.sort.sort_by(rows, proc(x: Row, y: Row) -> bool { return x.start < y.start });
+    for r: in rows, k: usize in 0.. {
+        e := bytes[12 * k..];
+        r*.start.write(e, .little);
+        r*.end.write(e[4..], .little);
+        r*.info.write(e[8..], .little);
+    }
+    return .ok;
+};
+
+// The program's symbols for debuggers, 18 bytes each: each file's own
+// (not those for the linker alone, `.L...`) and the definitions for all.
+// Their number.
+Linker.write_symbols := proc(this: *mut Self, symtab: *mut List(u8), strings: *mut List(u8)) -> Result(LinkError, u32) {
+    a := this*.a;
+    n: u32 = 0;
+    for f: in this*.files.elems[0..this*.files.elems.len - 1] {
+        for s: in f*.object.syms.elems {
+            if s*.name.len == 0 or s*.kind == link.STT_SECTION or s*.section == link.SHN_UNDEF or s*.section == link.SHN_ABS or s*.section == link.SHN_COMMON or s*.name.starts_with(".L"&) {
+                continue;
+            }
+            sect := f*.object.sections.elems[usize.from(s*.section)];
+            if sect*.out == NONE {
+                continue;
+            }
+            e: [18]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            if s*.name.len <= 8 {
+                std.mem.copy(e mut&[..], s*.name);
+            } else {
+                u32.truncate(strings*.elems.len).write(e mut&[4..], .little);
+                try strings.extend(a, s*.name);
+                try strings.append(a, 0);
+            }
+            u32.truncate(sect*.offset + s*.value).write(e mut&[8..], .little);
+            u16.truncate(this*.outs.elems[sect*.out]*.number).write(e mut&[12..], .little);
+            if s*.kind == link.STT_FUNC {
+                coff.SYM_TYPE_FUNCTION.write(e mut&[14..], .little);
+            }
+            e[16] = coff.SYM_CLASS_STATIC if s*.bind == link.STB_LOCAL else coff.SYM_CLASS_EXTERNAL;
+            try symtab.extend(a, e&[..]);
+            n += 1;
+        }
+    }
+    return n;
+};
+
+// The bytes of each section of the program in its place in `file`: its
+// inputs' relocated (link.fill), between them int3 in code, else zeros.
+Linker.relocate := proc(this: *mut Self, file: *mut []u8) -> Result(LinkError) {
+    a := this*.a;
+    pieces: List(link.Piece) = .{ };
+    for o: in this*.outs.elems {
+        if o*.number == 0 or o*.bare {
+            continue;
+        }
+        at := usize.from(o*.offset);
+        room := file[at..at + usize.from(o*.file_size)];
+        o*.bytes = room[..usize.from(o*.size)];
+        gap: u8 = 0xCC if o*.flags & coff.SCN_CNT_CODE != 0 else 0;
+        filled: usize = 0;
+        for i: in o*.inputs.elems {
+            s := this*.files.elems[i*.file]*.object.sections.elems[i*.section];
+            if s*.kind == link.SHT_NOBITS {
+                continue;                // (zeros: those after it fill it)
+            }
+            base := usize.from(s*.offset);
+            std.mem.set(room[filled..base], gap if s*.bytes.len > 0 else 0);
+            filled = base + s*.bytes.len;
+            try link.split(a, pieces mut&, .{ .object = i*.file, .s = s, .place = room[base..filled], .addr = IMAGE_BASE + o*.addr + s*.offset });
+        }
+        std.mem.set(room[filled..], 0);
+    }
+    return link.fill(a, pieces.elems, usize.from(this), apply_piece&);
+};
+
+// The relocations of a piece applied in its place (on each thread of
+// link.fill; `a`: for the message of an error).
+apply_piece := proc(linker: usize, a: Allocator, p: *mut link.Piece) -> Result(LinkError) {
+    l := (*Linker).from(linker);
+    for r: in p*.s*.relocs.elems[p*.first..p*.last] {
+        try l.apply(a, p, r);
+    }
+    return .ok;
+};
+
+Linker.apply := proc(this: *Self, a: Allocator, p: *link.Piece, r: *link.Rel) -> Result(LinkError) {
+    o := this*.files.elems[p*.object]*.object&;
+    kind := r*.kind;
+    field: u64 = 8 if kind == u32.from(coff.REL_ADDR64) else 4;
+    if r*.offset + (2 if kind == u32.from(coff.REL_SECTION) else field) > u64.from(p*.place.len) {
+        return bad(try f"{o*.name}: a relocation past the end of {p*.s*.name}".allocate(a));
+    }
+    place := p*.place[usize.from(r*.offset)..];
+    S := this*.addresses[p*.object]*[usize.from(r*.sym)]*;
+    target := o*.syms.elems[usize.from(r*.sym)];
+    if S == NOWHERE {
+        if p*.s*.flags & u64.from(coff.SCN_MEM_DISCARDABLE) == 0 {
+            return bad(try f"{o*.name}: {p*.s*.name} names {target*.name}, in a section left out".allocate(a));
+        }
+        std.mem.set(place[..usize.from(field)], 0);      // (debug information of what another object has)
+        return .ok;
+    }
+    v := i64.bitcast(S) + r*.addend;
+    switch u16.truncate(kind) {
+        coff.REL_ABSOLUTE do { }
+        coff.REL_ADDR64 do { v.write(place, .little) }
+        coff.REL_ADDR32 do { try narrow(a, o, target, place, v, 0, 0xFFFF_FFFF) }
+        coff.REL_ADDR32NB do { try narrow(a, o, target, place, v - i64.from(IMAGE_BASE), 0, 0xFFFF_FFFF) }
+        coff.REL_REL32 do { try narrow(a, o, target, place, v - i64.bitcast(p*.addr + r*.offset + 4), -0x8000_0000, 0x7FFF_FFFF) }
+        coff.REL_SECTION do {
+            out := this.section_of(p*.object, usize.from(r*.sym))? orelse return bad(try f"{o*.name}: the section of {target*.name}, which has none".allocate(a));
+            u16.truncate(out*.number).write(place, .little);
+        }
+        coff.REL_SECREL do {
+            out := this.section_of(p*.object, usize.from(r*.sym))? orelse return bad(try f"{o*.name}: the section of {target*.name}, which has none".allocate(a));
+            try narrow(a, o, target, place, v - i64.from(IMAGE_BASE + out*.addr), 0, 0xFFFF_FFFF);
+        }
+        else {
+            return bad(try f"{o*.name}: relocation type {kind} (in {p*.s*.name}), which this linker doesn't know".allocate(a));
+        }
+    }
+    return .ok;
+};
+
+// A 32-bit value at `place`, from `min` to `max`.
+narrow := proc(a: Allocator, o: *link.Object, target: *link.Symbol, place: *mut []u8, v: i64, min: i64, max: i64) -> Result(LinkError) {
+    if v < min or v > max {
+        return bad(try f"{o*.name}: {target*.name} doesn't fit in 32 bits from there".allocate(a));
+    }
+    u32.truncate(u64.bitcast(v)).write(place, .little);
+    return .ok;
+};
