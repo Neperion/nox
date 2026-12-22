@@ -1,0 +1,487 @@
+// Loads and stores side by side as one: a number read byte by byte, or
+// written so (`u32.read`, `u64.write`, in either byte order), and the
+// constants of a struct's fields that share a word.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { join }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+Memory := struct {
+    a: Allocator,
+    f: *mut ir.Func,
+    uses: *mut []u32,                // how many times each value is used
+    defs: *mut []?ir.Inst,           // what makes it
+    at: *mut []u32,                  // which instruction of its block that is
+    block: *mut []u32,               // and the block
+    now: u32 = 0,                    // the block looked at
+    parts: List(Part) = .{ },
+    edits: *mut []Edit = std.mem.empty(Edit),    // what becomes of each store of the block
+    out: List(ir.Inst) = .{ },                   // what takes the place of some
+};
+
+// (`gone`: it is part of another store; the last of those is where that
+// one goes, `count` instructions of `out`.)
+Edit := struct { gone: bool = false, from: usize = 0, count: usize = 0 };
+
+// Bits `shift` to `shift + 8 * width` of a number: the `width` bytes at
+// `base + off`, which instruction `at` loads or stores (a store: `val`).
+Part := struct { base: Val, off: i64, width: u64, shift: u64 = 0, at: u32, val: Val = NONE };
+
+// Whether any were joined.
+join := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    n := f*.vals.elems.len;
+    s := Memory{ .a = a, .f = f, .uses = try filled(u32, a, n, 0), .defs = try filled(?ir.Inst, a, n, null), .at = try filled(u32, a, n, NONE), .block = try filled(u32, a, n, NONE) };
+    this := s mut&;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems, k: u32 in 0.. {
+            opt_graph.each_use(i, counted, this);
+            if i*.dst != NONE {
+                this*.defs[ix(i*.dst)]* = i*;
+                this*.at[ix(i*.dst)]* = k;
+                this*.block[ix(i*.dst)]* = b*;
+            }
+        }
+        for phi: in blk*.phis.elems {
+            for v: in phi*.ins {
+                counted(this, v);
+            }
+        }
+        opt_graph.each_end_use(blk, counted, this);
+    }
+    any := false;
+    for b: in g*.order.elems {
+        this*.now = b*;
+        any = (try this.loads(f*.blocks.elems[ix(b*)])) or any;
+        any = (try this.stores(f*.blocks.elems[ix(b*)])) or any;
+    }
+    return any;
+};
+
+counted := proc(s: *mut Memory, v: *mut Val) {
+    s*.uses[ix(v*)]* += 1;
+};
+
+Memory.def := proc(this: *Self, v: Val) -> ir.Inst {
+    return this*.defs[ix(v)]*? orelse ir.Inst{ .op = .line } if ix(v) < this*.defs.len else ir.Inst{ .op = .line };
+};
+
+Memory.konst := proc(this: *Self, v: Val) -> ?i64 {
+    d := this.def(v);
+    return d.imm if d.op == .iconst else null;
+};
+
+// The address `v` + `off`, as far back as constants go.
+Memory.place := proc(this: *Self, v: Val, off: i64) -> (Val, i64) {
+    at := v;
+    sum := off;
+    while true {
+        d := this.def(at);
+        if d.op != .add or this*.f.ty(at) != .ptr or this*.f.ty(d.a) != .ptr {
+            return (at, sum);
+        }
+        n := this.konst(d.b)? orelse return (at, sum);
+        if n < -0x4000_0000 or n > 0x4000_0000 or sum < -0x4000_0000 or sum > 0x4000_0000 {
+            return (at, sum);
+        }
+        sum += n;
+        at = d.a;
+    }
+};
+
+is_number := proc(t: ir.Ty) -> bool {
+    return t == .i8 or t == .i16 or t == .i32 or t == .i64;
+};
+
+number := proc(size: u64) -> ir.Ty {
+    return .i64 if size == 8 else .i32 if size == 4 else .i16 if size == 2 else .i8;
+};
+
+// ------------------------------------------------------------ loads
+
+Memory.loads := proc(this: *mut Self, blk: *mut ir.Block) -> Result(AllocError, bool) {
+    f := this*.f;
+    roots := false;
+    for i: in blk*.insts.elems {
+        roots = roots or i*.op == .bor;
+    }
+    if !roots {
+        return false;
+    }
+    // how many writes come before each instruction
+    writes := try this*.a.alloc(u32, blk*.insts.elems.len);
+    count: u32 = 0;
+    for i: in blk*.insts.elems, w: in writes {
+        w* = count;
+        if !opt_graph.pure(i) and i*.op != .load and i*.op != .line {
+            count += 1;
+        } else if i*.op == .load and i*.flags != 0 {
+            count += 1;
+        }
+    }
+    // (a number put together ends in the last `or`: from the end)
+    found := try filled(?Whole, this*.a, blk*.insts.elems.len, null);
+    any := false;
+    k := blk*.insts.elems.len;
+    while k > 0 {
+        k -= 1;
+        i := blk*.insts.elems[k];
+        if i*.op != .bor or this*.uses[ix(i*.dst)]* == 0 or !is_number(f.ty(i*.dst)) {
+            continue;
+        }
+        parts := this*.parts mut&;
+        parts.truncate(0);
+        if !(try this.terms(i*.a, 0)) or !(try this.terms(i*.b, 0)) {
+            continue;
+        }
+        whole := together(parts*.elems, ir.ty_size(f.ty(i*.dst), 8))? orelse continue;
+        first := u32.max;
+        for p: in parts*.elems {
+            first = std.math.min(first, writes[ix(p*.at)]*);
+        }
+        if first != writes[k]* {
+            continue;                        // (something may have been written there meanwhile)
+        }
+        found[k]* = whole;
+        any = true;
+        this.unused(i*.a);
+        this.unused(i*.b);
+    }
+    if !any {
+        return false;
+    }
+    out: List(ir.Inst) = .{ };
+    try out mut&.reserve(f*.a, blk*.insts.elems.len + 8);
+    for i: in blk*.insts.elems, w: in found {
+        if w* == null {
+            try out mut&.append(f*.a, i*);
+            continue;
+        }
+        whole := w*?;
+        ty := number(whole.size);
+        same := ty == f.ty(i*.dst);
+        v := i*.dst if same and !whole.swapped else try f.val(ty);
+        try out mut&.append(f*.a, .{ .op = .load, .dst = v, .a = whole.base, .imm = whole.off });
+        if whole.swapped {
+            turned := i*.dst if same else try f.val(ty);
+            try out mut&.append(f*.a, .{ .op = .bswap, .dst = turned, .a = v });
+            v = turned;
+        }
+        if !same {
+            try out mut&.append(f*.a, .{ .op = .zext, .dst = i*.dst, .a = v });
+        }
+    }
+    blk*.insts = out;
+    return true;
+};
+
+// `v`, part of a number that is one load now, isn't used there any more:
+// nor is what only it used.
+Memory.unused := proc(this: *mut Self, v: Val) {
+    this*.uses[ix(v)]* -= 1;
+    if this*.uses[ix(v)]* != 0 {
+        return;
+    }
+    d := this.def(v);
+    switch d.op {
+        .bor do {
+            this.unused(d.a);
+            this.unused(d.b);
+        }
+        .shl, .zext do { this.unused(d.a) }
+        else { }
+    }
+};
+
+// Notes the loads whose bits `v`, shifted left by `shift`, consists of;
+// false if there is anything else in it.
+Memory.terms := proc(this: *mut Self, v: Val, shift: u64) -> Result(AllocError, bool) {
+    if ix(v) >= this*.defs.len or this*.uses[ix(v)]* != 1 or this*.block[ix(v)]* != this*.now or this*.parts.elems.len > 8 {
+        return false;
+    }
+    d := this.def(v);
+    switch d.op {
+        .bor do { return (try this.terms(d.a, shift)) and try this.terms(d.b, shift) }
+        .zext do {
+            return is_number(this*.f.ty(d.a)) and try this.terms(d.a, shift);
+        }
+        .shl do {
+            n := this.konst(d.b)? orelse return false;
+            return n >= 0 and n < 64 and try this.terms(d.a, shift + u64.bitcast(n));
+        }
+        .load do {
+            ty := this*.f.ty(v);
+            if d.flags != 0 or d.c != NONE or !is_number(ty) {
+                return false;
+            }
+            (base:, off:) = this.place(d.a, d.imm);
+            try this*.parts mut&.append(this*.a, .{ .base = base, .off = off, .width = u64.from(ir.ty_size(ty, 8)), .shift = shift, .at = this*.at[ix(v)]* });
+            return true;
+        }
+        else { return false }
+    }
+};
+
+Whole := struct { base: Val, off: i64, size: u64, swapped: bool };
+
+// The parts as one load of at most `most` bytes, if they are one.
+together := proc(parts: *mut []Part, most: u64) -> ?Whole {
+    if parts.len < 2 {
+        return null;
+    }
+    std.sort.sort_by(parts, proc(x: Part, y: Part) -> bool {
+        return x.shift < y.shift;
+    });
+    size: u64 = 0;
+    for p: in parts {
+        if p*.shift != 8 * size or p*.base != parts[0]*.base {
+            return null;
+        }
+        size += p*.width;
+    }
+    if size > most or size != 2 and size != 4 and size != 8 {
+        return null;
+    }
+    up := true;
+    down := true;
+    last := parts[parts.len - 1]*;
+    for p: in parts {
+        n := i64.bitcast(p*.shift / 8);
+        up = up and p*.off == parts[0]*.off + n;
+        down = down and p*.width == 1 and p*.off == parts[0]*.off - n;
+    }
+    if up {
+        return .{ .base = parts[0]*.base, .off = parts[0]*.off, .size = size, .swapped = false };
+    }
+    return .{ .base = last.base, .off = last.off, .size = size, .swapped = true } if down else null;
+};
+
+// ------------------------------------------------------------ stores
+
+Memory.stores := proc(this: *mut Self, blk: *mut ir.Block) -> Result(AllocError, bool) {
+    f := this*.f;
+    parts := this*.parts mut&;
+    parts.truncate(0);
+    joined := false;
+    insts := blk*.insts.elems;
+    stores: usize = 0;
+    for i: in insts {
+        stores += usize.from(i*.op == .store);
+    }
+    if stores < 2 {
+        return false;
+    }
+    this*.edits = try filled(Edit, this*.a, insts.len, .{ });
+    for i: in insts, k: u32 in 0.. {
+        switch i*.op {
+            .store do {
+                ty := f.ty(i*.b);
+                if i*.flags != 0 or i*.c != NONE or !is_number(ty) {
+                    joined = (try this.settle()) or joined;
+                    continue;
+                }
+                (base:, off:) = this.place(i*.a, i*.imm);
+                size := u64.from(ir.ty_size(ty, 8));
+                if parts*.elems.len > 0 and (parts*.elems[0]*.base != base or shared(parts*.elems, off, size)) {
+                    joined = (try this.settle()) or joined;
+                }
+                try parts.append(this*.a, .{ .base = base, .off = off, .width = size, .at = k, .val = i*.b });
+            }
+            .load do {
+                if parts*.elems.len == 0 {
+                    continue;
+                }
+                (base:, off:) = this.place(i*.a, i*.imm);
+                if i*.flags != 0 or i*.c != NONE or parts*.elems[0]*.base != base or shared(parts*.elems, off, u64.from(ir.ty_size(f.ty(i*.dst), 8))) {
+                    joined = (try this.settle()) or joined;
+                }
+            }
+            else {
+                if !opt_graph.pure(i) and i*.op != .line {
+                    joined = (try this.settle()) or joined;
+                }
+            }
+        }
+    }
+    joined = (try this.settle()) or joined;
+    if !joined {
+        return false;
+    }
+    out: List(ir.Inst) = .{ };
+    try out mut&.reserve(f*.a, insts.len + this*.out.elems.len);
+    for i: in insts, e: in this*.edits {
+        if e*.gone {
+            try out mut&.extend(f*.a, this*.out.elems[e*.from..e*.from + e*.count]);
+        } else {
+            try out mut&.append(f*.a, i*);
+        }
+    }
+    blk*.insts = out;
+    this*.out mut&.truncate(0);
+    return true;
+};
+
+// Whether one of the parts has a byte of the `size` ones at `off`.
+shared := proc(parts: *[]Part, off: i64, size: u64) -> bool {
+    for p: in parts {
+        if p*.off < off + i64.bitcast(size) and off < p*.off + i64.bitcast(p*.width) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The stores noted, that nothing in between reads or writes over: those
+// side by side that one store can do become one, where the last was.
+Memory.settle := proc(this: *mut Self) -> Result(AllocError, bool) {
+    parts := this*.parts.elems;
+    any := false;
+    if parts.len >= 2 {
+        std.sort.sort_by(parts, proc(x: Part, y: Part) -> bool {
+            return x.off < y.off;
+        });
+        k: usize = 0;
+        while k < parts.len {
+            n: usize = 1;
+            for size: u64 in [8, 4, 2] {
+                run := this.run(parts[k..], size);
+                if run > 1 {
+                    from := this*.out.elems.len;
+                    if try this.one_store(parts[k..k + run], size) {
+                        at: u32 = 0;
+                        for p: in parts[k..k + run] {
+                            at = std.math.max(at, p*.at);
+                        }
+                        for p: in parts[k..k + run] {
+                            this*.edits[ix(p*.at)]* = .{ .gone = true, .from = from, .count = this*.out.elems.len - from if p*.at == at else 0 };
+                        }
+                        any = true;
+                        n = run;
+                        break;
+                    }
+                }
+            }
+            k += n;
+        }
+    }
+    this*.parts mut&.truncate(0);
+    return any;
+};
+
+// How many of the first parts are the `size` bytes from the first on.
+Memory.run := proc(this: *Self, parts: *[]Part, size: u64) -> usize {
+    sum: u64 = 0;
+    for p: in parts, k: usize in 0.. {
+        if p*.off != parts[0]*.off + i64.bitcast(sum) {
+            return 0;
+        }
+        sum += p*.width;
+        if sum == size {
+            return k + 1;
+        }
+        if sum > size {
+            return 0;
+        }
+    }
+    return 0;
+};
+
+// The store of `size` bytes that does what `parts` do, added to `out`, if
+// there is one.
+Memory.one_store := proc(this: *mut Self, parts: *[]Part, size: u64) -> Result(AllocError, bool) {
+    f := this*.f;
+    base := parts[0]*.base;
+    off := parts[0]*.off;
+    // constants
+    all: u64 = 0;
+    known := true;
+    for p: in parts {
+        if this.konst(p*.val) == null {
+            known = false;
+            break;
+        }
+        n := this.konst(p*.val)?;
+        mask: u64 = (u64.from(1) << u6.truncate(8 * p*.width)) - 1;
+        all |= (u64.bitcast(n) & mask) << u6.truncate(8 * u64.bitcast(p*.off - off));
+    }
+    if known {
+        v := try f.val(number(size));
+        try this*.out mut&.append(this*.a, .{ .op = .iconst, .dst = v, .imm = i64.bitcast(all) });
+        try this*.out mut&.append(this*.a, .{ .op = .store, .a = base, .b = v, .imm = off });
+        return true;
+    }
+    // or the bytes of one number, in either order
+    for swapped: bool in [false, true] {
+        whole := NONE;
+        same := true;
+        for p: in parts {
+            n := u64.bitcast(p*.off - off);
+            if swapped and p*.width != 1 {
+                same = false;
+                break;
+            }
+            v := this.bits_of(p*.val, 8 * (size - 1 - n) if swapped else 8 * n, 8 * p*.width);
+            if v == NONE or whole != NONE and v != whole {
+                same = false;
+                break;
+            }
+            whole = v;
+        }
+        if !same or u64.from(ir.ty_size(f.ty(whole), 8)) < size {
+            continue;
+        }
+        v := whole;
+        if u64.from(ir.ty_size(f.ty(v), 8)) != size {
+            low := try f.val(number(size));
+            try this*.out mut&.append(this*.a, .{ .op = .trunc, .dst = low, .a = v });
+            v = low;
+        }
+        if swapped {
+            turned := try f.val(number(size));
+            try this*.out mut&.append(this*.a, .{ .op = .bswap, .dst = turned, .a = v });
+            v = turned;
+        }
+        try this*.out mut&.append(this*.a, .{ .op = .store, .a = base, .b = v, .imm = off });
+        return true;
+    }
+    return false;
+};
+
+// The number that `v` has bits `from` to `from + n` of, if it is made so.
+Memory.bits_of := proc(this: *Self, v: Val, from: u64, n: u64) -> Val {
+    d := this.def(v);
+    if d.op != .trunc {
+        return NONE;
+    }
+    at := d.a;
+    if from > 0 {
+        d = this.def(at);
+        if d.op != .shr or this.konst(d.b) != i64.bitcast(from) {
+            return NONE;
+        }
+        at = d.a;
+    }
+    // (past what leaves those bits as they are)
+    while true {
+        d = this.def(at);
+        end := from + n;
+        if d.op == .trunc and end <= 8 * u64.from(ir.ty_size(this*.f.ty(at), 8)) {
+            at = d.a;
+        } else if d.op == .zext and end <= 8 * u64.from(ir.ty_size(this*.f.ty(d.a), 8)) {
+            at = d.a;
+        } else if d.op == .band and this.konst(d.b)? => mask: and u64.bitcast(mask) >> u6.truncate(from) & ((u64.from(1) << u6.truncate(n)) - 1) == (u64.from(1) << u6.truncate(n)) - 1 {
+            at = d.a;
+        } else {
+            return at if is_number(this*.f.ty(at)) else NONE;
+        }
+    }
+};
