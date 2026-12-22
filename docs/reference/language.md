@@ -1085,7 +1085,8 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   `break`/`continue`, `return`, optionals, results and `try`, integer and
   float arithmetic (floats rounded to their type as at run time; a
   result of -0.0 is left to run time); a panic is a compile error.
-- `switch` and `if` on compile-time values only compile the selected branch.
+- `switch` and `if` on compile-time values only compile the selected branch
+  (but every arm of a `switch` on a known number: `switch n & 3`).
   A `switch` on a value that exists only while compiling (a type, an `int`)
   tests its prongs in order while compiling (ranges too); a capture names
   the value, and with no prong taken and no `else` it is an error.
