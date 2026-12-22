@@ -126,7 +126,7 @@ open document.
 | `opt_graph.nox` | a procedure's blocks as a graph: what comes before each, dominators, loops, how often each runs (`Graph.guess`) |
 | `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
-| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
+| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
 | `opt_unread.nox`, `opt_tails.nox` | writes to locals that nothing reads left out, copies cut down to what is read of them, a local copied into another as that one; with `-O small`, blocks that end alike made to share their end |
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
 | `opt_keep.nox` | what the optimizer made of each procedure of a program, and its machine code, kept in the cache's `optimized/` and found there by what they were made of (`Keep.find`) |
@@ -818,8 +818,11 @@ its own linker.
   Last, `opt_unread.nox` goes through what is still kept in memory from
   the end back: a write that nothing reads before the next one goes, and
   a copy of a struct becomes one of the part that is read.
-  A small procedure that calls itself takes itself in, a few times over
-  (`inline_itself`). On x86-64, a loop over arrays gets another in
+  A call of a procedure to itself that is the last thing it does becomes
+  another turn of a loop (`opt_turns.nox`); in a build without checks also
+  one whose result is added to something or multiplied with it, if it
+  makes no other. A small procedure that still calls itself takes itself
+  in, a few times over (`inline_itself`). On x86-64, a loop over arrays gets another in
   front of it that does several turns at once on vectors of 16 bytes
   (`opt_vector.nox`), as many as are sure to come before any of its ways
   out, a failed bounds check too; the loop as it was does the rest, if
