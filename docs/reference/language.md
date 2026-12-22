@@ -1368,11 +1368,12 @@ each type its variants hold (variants that hold the same type share one).
 index out of bounds, an integer overflow, a division by zero, a shift too
 large, a null unwrapped, a union read as another variant, `assert`,
 `panic`. An invocation that fails one writes nothing more to buffers and
-workgroup memory, and the first to fail leaves its kernel, its id and which
-check it was in a buffer that the library reads (the gpu library's
-`device.kernel_fault(s)`), with the check's file and line. The others go
-on. It also leaves its loops, but not in a kernel with a barrier, which all
-of a workgroup must reach: there an endless loop stays endless. `-O fast`
+workgroup memory. As it ends, it adds itself to a buffer that the library
+reads (the gpu library's `device.kernel_fault(s)`): how many failed, and of
+the first the kernel, its id, and which check it was, with file and line.
+The others go on. It also leaves its loops, but not in a kernel with a
+barrier, which all of a workgroup must reach: there an endless loop stays
+endless. `-O fast`
 and `-O small` leave the checks out, and so does
 `builtin.set_runtime_safety(false)` at the top of a file for its
 procedures.
