@@ -490,15 +490,15 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   builds"): on x86-64, programs run about as fast as through gcc at
   `-O3` (a recursive Fibonacci takes twice as long) and are built eight
   to eleven times faster (the compiler, 109,000 lines, in 4.7 s). With
-  `-O small` the compiler is 3% larger than through gcc and programs of
-  a few hundred lines up to 22%, and they run in 20% less time. On
-  AArch64 they are built six times faster and more, and run about as
-  many instructions as gcc's (loops over arrays aren't made of vectors
-  there yet). The cache keeps what became of each procedure, so after an
-  edit only that procedure is optimized again, and those it could be
-  inlined into: the compiler is then built in 1.1 s. On x86-64,
-  arithmetic on several numbers at once is SSE2's, as every such
-  processor has it: for AVX, `--cpu x86-64-v3` (or `native`),
+  `-O small` the compiler is 3% larger than through gcc and small
+  programs up to 22%, and they run in 20% less time. On AArch64 they are
+  built six times faster and more, and run about as many instructions as
+  gcc's (loops over arrays aren't made of vectors there yet). The cache
+  keeps what became of each procedure, so after an edit only that
+  procedure is optimized again, and those it could be inlined into: the
+  compiler is then built in 1.1 s. On x86-64, arithmetic on several
+  numbers at once is SSE2's, as every such processor has it: for AVX,
+  `--cpu x86-64-v3` (or `native`),
   through C. On macOS the C compiler still links the program, from one
   object per module. The machine code is made on every core once the
   procedures are lowered. A debug build of the
