@@ -116,12 +116,19 @@ open document.
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`); the units such a program is made of, kept whole (`Store.keep_unit`), and the parts of `whole.nox`'s graph: what a procedure is (`who_of`, `who_is`) and what it asked of the build (`scan_step`, `ask`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
-| `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame |
+| `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame; not for optimized x86-64 code, which `opt_regs.nox` does |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
 | `a64.nox` | the intermediate form to AArch64 machine code, with the AAPCS64 calling convention (Linux) and Apple's variant of it (macOS) |
 | `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
 | `a64_text.nox` | the assembler of inline assembly in AArch64 machine code: GNU as's syntax to its words |
+| `opt.nox` | the optimizer of optimized builds, on the intermediate form (see "Optimized builds"): which passes run, in what order; each of the files named `opt_*` is one, or what they share |
+| `opt_graph.nox` | a procedure's blocks as a graph: what comes before each, dominators, loops, how often each runs (`Graph.guess`) |
+| `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
+| `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
+| `opt_blocks.nox`, `opt_loops.nox`, `opt_memory.nox`, `opt_wide.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loads and stores side by side as one; 128-bit integers as two of 64 |
+| `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
+| `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory), the registers, the instructions |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
@@ -735,8 +742,7 @@ its own linker.
   through std's `nox_std_panic`, or `panic_without_std` in a program
   without std (`Lower.fail_with`, `Lower.panic`); a `switch` on strings
   compares with its `equal`, and a copy between parts that may overlap
-  is the `move` instruction (`rep movsb`, backwards when it must be), not
-  `memmove`. The error return trace is runtime.nox's too (the C file's
+  calls its `move_bytes`, not `memmove`. The error return trace is runtime.nox's too (the C file's
   `main` and test runner reach it through macros, `Gen.trace_macros`),
   and `builtin.call_stack` follows the frame pointers (the `frame`
   instruction) where the C file has libgcc's unwinder, with
@@ -765,9 +771,39 @@ its own linker.
   assembly on each CPU that has one (C's `sqrt` would set `errno` through
   the C library), and the checker folds it with `ctfloat`'s exact
   `Float.sqrt`.
+- **Optimized builds.** `--backend native` with `-O safe`, `-O fast` or
+  `-O small` keeps every procedure's intermediate form until the last is
+  lowered (`Native.make_later`), then optimizes them together, each after
+  those it calls (`opt_program.nox`), so that what is inlined is what is
+  left of the callee; those that call each other in a circle never take
+  one of the circle in. What nothing calls any more isn't in the program
+  (`Program.drop_unused`). The threads take the procedures in that order,
+  and what comes out is the same whichever does what. For one procedure
+  (`opt.simplify`), its locals become values (each made once, `ir.Phi`
+  where paths meet), and the passes over the values, the blocks and the
+  loops go round until nothing changes, at most four times. A branch
+  tells the blocks behind it what its condition was, as bounds of the
+  values compared: that is what removes the checks of `-O safe`. (What is
+  known of a value is known where it is: in a loop, not of what it was
+  the last time around, `Values.into_phi`.)
+  On x86-64 the registers are then given out by what each saves
+  (`opt_regs.nox`): a value that lives across a call gets a register
+  calls keep, or is saved around it if the call rarely runs. A procedure
+  that calls nothing and needs no place in memory has no frame, and a
+  last call is a jump (`Gen.tails`), so neither shows its caller in
+  `builtin.call_stack`; C at `-O3` does the same. For Windows and
+  AArch64 the passes that are x86-64's own are left out (`opt_wide.nox`,
+  `opt_memory.nox`, the registers): the phis go back to slots, and
+  `regalloc.nox` and the target's file go on as in a debug build.
+  The object of an optimized build is made anew each time: it isn't kept
+  by module.
 - **Seeing what it does.** `NOX_NATIVE_REPORT=1` prints how many
   procedures became machine code and why any others didn't;
-  `NOX_DUMP_IR=1` prints the intermediate form of each one that did.
+  `NOX_DUMP_IR=1` prints the intermediate form of each one that did,
+  `NOX_DUMP_OPT=1` what the optimizer made of it. `NOX_OPT=1` optimizes
+  debug builds too (the suite can run so), `NOX_OPT=0` none, and
+  `NOX_OPT_MOST=N` only the first N procedures: halving N finds the one
+  that is optimized wrong.
   `bin/nox run tests/run.nox -- --backend native` runs the suite with it (by
   default the suite builds through C, the backend every target has), and
   `NOX_NATIVE_REPORT=1` also prints the time spent lowering and making
