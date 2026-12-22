@@ -73,30 +73,35 @@ cache, an entry not used for five days is removed: once a day, a build
 that writes to the cache looks for them. Deleting the cache costs only
 time.
 
-A program built through C that comes to more than about two megabytes
-of C (the compiler itself, most programs past 20,000 lines) is written
-as several C files of about a megabyte each, which the C compiler
-compiles side by side, one per core; the cache keeps each file's object,
-so a file whose C didn't change isn't compiled again. A module stays in
-the same file from build to build, and the C names don't depend on the
-rest of the program, so an edit changes only the files of the modules it
-touches (and the first file, with the data, when it adds a string or a
-global). In an optimized build, a procedure that was edited and those
-around it move to a small C file of their own: the first edit there
-compiles the file they were in again, the next ones only the small one.
-On four cores the compiler (109,000 lines) builds with `-O safe` in 48 s
-instead of 170 s, in 3 to 10 s after a first edit in a procedure, and in
-3.3 s after the next ones; a 350,000-line program's debug build through C takes
-15 s instead of 51 s, and 4.4 s after a one-line edit. A procedure that
-no other file names stays `static` in its own, and an optimized build
-copies into a file the small procedures it calls, and a larger one (up
-to 8 KB of C) that only it calls, in a loop, so the C compiler inlines
-them as in one file; it can't inline the others across files, which
-makes the compiler built that way about 2.5% slower. `--keep-c`, `--coverage`, fuzzing,
-libraries, freestanding and WebAssembly targets, and programs that ask
-`builtin.stack_need` at run time (std.Stream's evented tasks do) are one
-file; `NOX_C_UNITS=N` asks for about N files of procedures whatever the
-size (`1`: one).
+A program built through C is written as several C files, which the C
+compiler compiles side by side, one per core; the cache keeps each
+file's object, so a file whose C didn't change isn't compiled again.
+There are 6 to 12 of them, fewer in a program of less than about 1,000
+lines and more in one past 50,000, whose files have about a megabyte of
+C each. A module stays in the same file from build to build, and the C
+names don't depend on the rest of the program, so an edit changes only
+the files of the modules it touches (and the first file, with the data,
+when it adds a string or a global). In an optimized build, a procedure
+that was edited and those around it move to a small C file of their own:
+the first edit there compiles the file they were in again, the next ones
+only the small one. On four cores a terminal editor of 3,000 lines
+builds with `-O safe` in 1.6 s instead of the 4.2 s one file takes, and
+in 0.7 s after an edit. The compiler (109,000 lines) builds with `-O
+safe` in 43 s, in 3 to 9 s after a first edit in a procedure, and in
+2.7 s after the next ones; a 350,000-line program's
+debug build through C takes 15 s instead of 51 s, and 4.4 s after a
+one-line edit. A procedure that no other file names stays `static` in
+its own, and an optimized build copies into a file the small procedures
+it calls, and a larger one (up to 8 KB of C) that only it calls, in a
+loop, so the C compiler inlines them as in one file; it can't inline the
+others across files, which makes the compiler built that way about 2.5%
+slower, and those copies make a program of a few thousand lines 10 to
+20% larger. With `-O small`, which is for the smallest program, one is
+several files only from about two megabytes of C on. `--keep-c`,
+`--coverage`, fuzzing, libraries, freestanding and WebAssembly targets,
+and programs that ask `builtin.stack_need` at run time (std.Stream's
+evented tasks do) are one file; `NOX_C_UNITS=N` asks for about N files
+of procedures whatever the size (`1`: one).
 
 A build whose files haven't changed since the last one of the same
 command line is skipped. A build that succeeds leaves an entry in the

@@ -103,7 +103,10 @@ open document.
 | `cgen.nox` | `Gen`: the parts of the C file, C names, C types in dependency order with a `_Static_assert` of each layout; `StackInfo` for `nox stack` |
 | `cgen_prog.nox` | constants and their C spelling, procedures (`write_proc`, the queue), globals (C static initializers only: no code runs before `main`), `extern`s, the whole program and its `main` |
 | `cgen_expr.nox` | expressions: checked arithmetic, conversions, calls, builtins (`Gen.intrinsic`), f-strings, `try` and `orelse`; what needs statements is a GNU statement expression `({ ... })` |
-| `cgen_stmt.nox` | statements: blocks, loops and `switch` as C blocks; `break`, `continue` and `return` run the `defer`s they leave, then jump |
+| `cgen_stmt.nox` | statements: blocks, loops and `switch` as C blocks; `break` and `continue` run the `defer`s they leave, then jump; those a `return` leaves are at the procedure's end (`write_exits`) |
+| `entries.nox` | tables of procedures (interfaces) whose entries nothing reads: which fields are entries, what reads one, and the procedures held back until something does (`Gen.hold`, `Gen.entry_read`), for both back ends |
+| `cgen_units.nox` | the C as several files that compile side by side (`Gen.units`): what goes in which, what each declares, the small file of edited procedures, the tables of places |
+| `crew.nox` | many jobs alike shared out between the cores (`side_by_side`), for `cgen_units.nox` |
 | `prelude.c` | the C runtime pasted at the top of every program (`builtin.read_file("prelude.c")` in `cgen_prog.nox`): slices, panics, checks, error return traces, the crash handler |
 | `wgsl.nox` | GPU kernels and shaders: a `proc.kernel`, `proc.vertex` or `proc.fragment` and the procedures it calls, from their typed bodies, as one WGSL module (`compile`, the value of `builtin.gpu.kernel` and `builtin.gpu.shader`), with the CPU's checks as calls that set a fault record (`wgsl_fault.wgsl`); what the GPU can't do is an error at its node. A pointer into a buffer is the place's own text (`Place`), a procedure written once for each such place. Textures are `lib/builtin/gpu.nox`: opaque types whose methods call WGSL's functions through `builtin.gpu.wgsl(name, R, (args...))` (`W.wgsl_call`); what the kernel does with each is found while writing it (`Facts.uses`). A shader's values become WGSL locations, one for each number or vector (`W.parts`, `W.shader_entry`) |
 | **Native back end** | |
@@ -276,6 +279,23 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   struct of its values (`struct nox_fenvN`), one for the f-strings whose
   C is alike; the formatting itself is the Nox code of
   `lib/builtin/format.nox`.
+- **What a table names and nothing reads.** A program has the procedures
+  it reaches from `main`, and the constant of an interface (`VTable{
+  .read = file_read&, ... }`) names all of its procedures: a program that
+  reads one file would have std.Stream's sockets, name lookups and
+  processes, too. So a procedure in a global's data, as a field of a
+  struct (one declared at the top level of a module, with no layout
+  promised to C), is held back until some code reads that field
+  (`entries.nox`), and if none does, its place has the address of a
+  procedure that traps (`nox_unread`). What reads a field: a member,
+  destructuring, `==`, and whatever may show the struct's bytes (a
+  pointer to it converted to another type's or to a number, a bitcast, a
+  member of a C union, a C function given it). Machine code replayed from
+  the cache asks for what it read again, as an event of its own
+  (`reuse.nox`). A library, a program that exports procedures to C, and
+  `--coverage` have them all. examples/wordfreq.nox came out 40% smaller
+  in a debug build and 30% in an optimized one, which takes a third less
+  time.
 - **C names that stay put.** No name in the C is numbered in the order
   the compiler met things, so that an edit renames nothing outside what
   it changed: a type's number is a hash of what it is (its kind, name and
@@ -294,50 +314,82 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   at `-O0`, writes less where the same thing comes back often: a checked
   `+ - * / %` of an integer type C has is a call of the prelude's
   operation for that type (`nox_add_int64_t(a, b, "file:line:col")`,
-  `NOX_ARITH`) rather than the check written out, a `try` whose result
-  has one error returns it with no `switch`, and an index into a slice
-  whose code has no effect reads it twice rather than keeping it in a
-  temporary (`Gen.checked_op`, `Gen.read_twice`): gcc compiles
+  `NOX_ARITH`) rather than the check written out, and an index into a
+  slice whose code has no effect reads it twice rather than keeping it in
+  a temporary (`Gen.checked_op`, `Gen.read_twice`): gcc compiles
   arithmetic-heavy code a quarter faster, other code 5 to 15% faster.
   Optimizing builds keep the C as it was: there it gains nothing.
-- **Several C files.** A large program's C is also written as several
-  files the C compiler compiles side by side (`cgen_units.nox`,
-  `Gen.units`, from the one file's parts, which the generator marks as it
-  writes them: `Gen.note`). The first file (`NOX_UNIT_MAIN`) has the data,
-  the string literals, the helpers that keep tables, `main` and what the
-  prelude defines once (`NOX_ONCE`, `NOX_SHARED`); each of the others the
-  procedures of some modules, about a megabyte of C. A module stays in
-  the file it was in at the last build (the cache keeps where each went,
-  `c-units/`; a module larger than a file goes procedure by procedure),
-  so an edit doesn't move the others, and the files are made afresh only
-  when they grow too uneven. Every file starts with the prelude and then
-  declares only what its C names (found by scanning it for names): the
-  types, the prototypes of other files' procedures (`NOX_LOCAL` is then a
-  hidden symbol rather than `static`, prelude.c's `NOX_UNITS`), the
-  string literals and data it reads. A procedure no other file names is
-  `static`; the helpers (f-strings, equality) and, in an optimized build,
-  the small procedures that are only called (never their address taken)
-  are copied, `static`, into each file that calls them, and a larger one
-  (up to 8 KB of C) into the one other file that calls it inside a `for`
-  loop, so gcc can still inline them. The driver's `compile_units` runs
-  one C compiler per core, the largest file first, and keeps each object
-  in the cache, so a file whose C is unchanged isn't compiled again.
-- **Small files after an edit.** gcc takes about 10 s to optimize one of
-  those files, so in an optimized build an edit should change as little
-  C as possible. A procedure whose C isn't what it was at the last build
-  (`c-units/` has a hash of each one's) moves to a file of edited ones,
-  with those around it in its module (`move_edited`, 128 KB at most, and
-  only when no more than that changed): the first edit compiles the file
-  it leaves again, too, the next ones only the small file. When that is
-  full (256 KB) it stays as it is, and another starts. A line added
-  moves everything below it, so the places that checks, `try` and
+- **C that is quick to optimize.** gcc's time in an optimized build
+  follows the number of statements it is given, before its own passes
+  remove any, so what every procedure repeats is written with as few as
+  do the job. A `for` loop is a C loop that counts up to its number of
+  passes, worked out once before it (`LoopParts`), with a range's item
+  made from the count; only a range whose number of passes may not fit
+  (64-bit with `..=`, 128-bit) stops at its last item instead. Whether an
+  optional or a union that keeps its variant in a niche holds a variant
+  is one comparison of what is stored (`Gen.holds`), not a call that
+  works out which it is. A `return` whose result is known to be `.ok`
+  tests for no error to trace, and `try` with one error has no `switch`.
+  And a procedure's `defer`s are written once, at its end, each at a
+  label that goes on to the one before it (`write_exits`): a `return`
+  stores its value and jumps to the last one met so far, where it used to
+  repeat them all. The `defer`s of a block left by its end, `break` or
+  `continue` are still written there. The compiler's own C became an
+  eighth shorter, gcc's time a tenth less, and the program 5 to 10%
+  faster. (One shared exit for the errors of every `try`, too, made gcc
+  slower: a long list of ways into one place costs it more than the few
+  statements each has.)
+- **Several C files.** A program's C is also written as several files
+  the C compiler compiles side by side (`cgen_units.nox`, `Gen.units`,
+  from the one file's parts, which the generator marks as it writes
+  them: `Gen.note`). The first file (`NOX_UNIT_MAIN`) has the data, the
+  string literals, the helpers that keep tables, `main` and what the
+  prelude defines once (`NOX_ONCE`, `NOX_SHARED`); each of the others
+  the procedures of some modules. In a large program a file has about a
+  megabyte of C; in a smaller one a half, a quarter... of that, down to
+  32 KB, so that there are 6 to 12 files (hello world has two; a program
+  with less C, or with `-O small` one that isn't large, is one file). A
+  module stays in the file it was in at the last build (the cache keeps
+  where each went, `c-units/`; a module larger than a file goes
+  procedure by procedure), so an edit doesn't move the others, and the
+  files are made afresh only when they grow too uneven. Every file
+  starts with the prelude and then declares only what its C names (found
+  by scanning it for names): the types, the prototypes of other files'
+  procedures (`NOX_LOCAL` is then a hidden symbol rather than `static`,
+  prelude.c's `NOX_UNITS`), the string literals and data it reads. A
+  procedure no other file names is `static`; the helpers (f-strings,
+  equality) and, in an optimized build, the small procedures that are
+  only called (never their address taken) are copied, `static`, into
+  each file that calls them, and a larger one (up to 8 KB of C) into the
+  one other file that calls it inside a `for` loop, so gcc can still
+  inline them. The driver's `compile_units` runs one C compiler per
+  core, the largest file first, and keeps each object in the cache, so a
+  file whose C is unchanged isn't compiled again. The names each part
+  has, where each goes and the files' text are worked out on every core
+  (`crew.nox`), and the text of the one file isn't put together when
+  there are several (`nox c` still writes it).
+- **Small files after an edit.** gcc takes about 10 s to optimize a
+  megabyte of C, so in an optimized build an edit should change as
+  little C as possible. A procedure whose C isn't what it was at the
+  last build (`c-units/` has a hash of each one's) moves to a file of
+  edited ones, with those around it in its module (`move_edited`, an
+  eighth of a file at most, 32 KB in a smaller program, and only when no
+  more than that changed): the first edit compiles the file it leaves
+  again, too, the next ones only the small file. When that is full
+  (twice that) it stays as it is, and another starts. A line added moves
+  everything below it, so the places that checks, `try` and
   `builtin.caller_location()` name (`"src/main.nox:3:7"`) aren't in the
   procedures' C but in one more C file, a table for each declaration
-  (`place_tables`: `nox_at_N[2]`, all rows as wide): only that file, which
-  has no code, changes. `-O small` keeps them where they are, as a
-  table holds the places of checks gcc removes, too. And everything a
-  file declares or defines is written in the order of the names, so
-  what the generator comes to in another order is the same C.
+  (`place_tables`: `nox_at_N[2]`, all rows as wide): only that file,
+  which has no code, changes. A table holds the places of the checks gcc
+  removes, too, which made programs of a few thousand lines 20 to 60%
+  larger. So below two megabytes of C, a module keeps its places in its
+  C until it is edited (`moved_tables`; `c-units/` has the first place
+  of each declaration): a program built from nothing, a release, is 10
+  to 20% larger than from one file, for the small procedures that
+  several files have a copy of. And everything a file declares or
+  defines is written in the order of the names, so what the generator
+  comes to in another order is the same C.
 - **Numbers C may lack.** An integer stored in 128 bits (`u128`, `i128`,
   `u100`...) never meets a C operator: the generated C calls the
   prelude's `nox_u128_add`, `nox_i128_lt`, `nox_u128_from_f64`...
@@ -751,8 +803,10 @@ its own linker.
   false (NOX_LIBC=1 keeps the C library, and `nox c` writes C for one).
   Its C starts with `#define NOX_NO_LIBC 1` (`cgen_prog.nox`): the
   prelude then defines `memcpy` and its kin and `strlen` (weak symbols:
-  gcc calls them), a few `printf`-like helpers, and takes its memory
-  with `mmap`. The driver adds `lib/std/start/linux.nox` (`_start`,
+  gcc calls them; on x86-64 and AArch64 a short copy is two moves that
+  may overlap and a longer one 32 bytes at a time, as `rep movsb` takes
+  as long to start as to copy a kilobyte), a few `printf`-like helpers,
+  and takes its memory with `mmap`. The driver adds `lib/std/start/linux.nox` (`_start`,
   the signal return, `clone`'s and the fiber switch's few instructions,
   in assembly; `_start` and a new thread's first frame mark the
   outermost frame for unwinders) and links with `-nostdlib -static

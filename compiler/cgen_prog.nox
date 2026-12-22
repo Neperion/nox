@@ -259,6 +259,9 @@ Gen.value_code := proc(this: *mut Self, v: Value, t0: Type, pos: Pos, init: bool
             return try f"(({try this.ctype(t)})\{ {name}.a, {items.len} \})".allocate(a);
         }
         .global_ref => r: do {
+            for shown: in try this.shown_as(r.global*.type_of, t) {
+                try this.entry_read(shown*.s, shown*.k);
+            }
             name := try this.global_name(r.global, pos);
             if r.len? => n: {
                 if init {
@@ -268,6 +271,9 @@ Gen.value_code := proc(this: *mut Self, v: Value, t0: Type, pos: Pos, init: bool
             }
             if t*.kind.many_ptr => _ {
                 return try f"(({try this.ctype(t)})&{name})".allocate(a);    // `table[&]`: its first item
+            }
+            if t*.kind.ptr => pt: and (try this.settle(pt.elem)) != (try this.settle(r.global*.type_of)) {
+                return try f"(({try this.ctype(t)})&{name})".allocate(a);    // `(*Handle).from(hidden&)`
             }
             return try f"(&{name})".allocate(a);
         }
@@ -306,6 +312,9 @@ Gen.bits_value := proc(this: *mut Self, n: BigInt, t: Type) -> Result(GenError, 
 // A static variable holding a compile-time value (what a pointer known at
 // compile time points to).
 Gen.static_object := proc(this: *mut Self, v: Value, t: Type, pos: Pos) -> Result(GenError, *str) {
+    outer := this*.holding;
+    defer this*.holding = outer;
+    this*.holding = .off;
     try this.complete(t);
     name := ""&;
     if this*.native != null {
@@ -457,7 +466,8 @@ Gen.aggregate_value := proc(this: *mut Self, items: *[]Value, t: Type, pos: Pos,
                     }
                     continue;
                 }
-                try out mut&.extend(a, try f".{try this.field(f*.name)} = {try this.value_code(items[k]*, ft, pos, init)}".allocate(a));
+                code := (try this.entry_code(t, k, items[k]*, ft))? orelse try this.value_code(items[k]*, ft, pos, init);
+                try out mut&.extend(a, try f".{try this.field(f*.name)} = {code}".allocate(a));
             }
         }
         .tuple => elems: do {
@@ -1087,9 +1097,7 @@ Gen.write_c := proc(this: *mut Self, def: *mut ProcDef, known: ?T.Body) -> Resul
     }
     try fn*.scopes mut&.append(a, .{ });
     try this.stmts(body.stmts);
-    if fn*.ret*.kind == .void {
-        try this.run_defers(0);                 // falling off the end
-    }
+    try this.write_exits(fn*.ret*.kind == .void);
     proto := try this.proto(def, params.elems);
     // the C names of its locals and parameters, now that all its C is known
     texts: [3]*[]u8 = [proto, fn*.decls.elems, fn*.body.elems];
@@ -1732,7 +1740,7 @@ Gen.global_name := proc(this: *mut Self, gl: *T.Global, pos: Pos) -> Result(GenE
         // machine code: the object's data, which C declares (C defines what
         // the data writer doesn't handle)
         if (try this.start_value(gl, data))? => v: {
-            how := lower.DataHow{ .writable = !read_only, .thread = gl*.is_thread, .alignment = gl*.alignment, .section = gl*.section };
+            how := lower.DataHow{ .writable = !read_only, .thread = gl*.is_thread, .alignment = gl*.alignment, .section = gl*.section, .holds = gl*.section == null };
             if try lower.write_data(n, this, name, v, t, how, pos) {
                 try this.emit(this*.globals mut&, f"extern {storage}{ct_const} {name};");
                 return used;
@@ -1744,15 +1752,26 @@ Gen.global_name := proc(this: *mut Self, gl: *T.Global, pos: Pos) -> Result(GenE
         return used;
     }
     init := gl*.init?;
+    head := try f"{storage}{aligned}{ct_const} {name}".allocate(a);
+    if gl*.section != null {
+        try this.entries_read(t);            // (something else may read it)
+    }
     if init*.value? => v: {
-        try this.emit(this*.globals mut&, f"{storage}{aligned}{ct_const} {name} = {try this.value_code(v, t, pos, true)};");
+        try this.global_value(head, v, t, pos);
         return used;
     }
     if data? => v: {
-        try this.emit(this*.globals mut&, f"{storage}{aligned}{ct_const} {name} = {try this.value_code(v, t, pos, true)};");
+        try this.global_value(head, v, t, pos);
         return used;
     }
     if try this.c_constant(init) {
+        if this*.holds_back and (try this.entries_in(t)).len > 0 {
+            if (try this*.c.run_data(init))? => v: {
+                try this.emit(this*.globals mut&, f"{head};");
+                try this.global_value(head, v, t, pos);
+                return used;
+            }
+        }
         // set by C: declared first, for an initializer holding its address
         try this.emit(this*.globals mut&, f"{storage}{aligned}{ct_const} {name};");
         if (try this.static_code(init))? => code: {
@@ -2166,6 +2185,7 @@ Gen.program := proc(this: *mut Self, entries: *[]Entry, kind: *str) -> Result(Ge
     all_c: [4]*[]u8 = [this*.funcs.elems, this*.helper_defs.elems, glue.elems, main_ret];
     trace_macros := try this.trace_macros(all_c&[..]);
     try this.drain();                        // (the runtime's trace procedures, when named)
+    try this.late_values();
     if this*.native? => n: {
         try lower.finish(n, this);
         try lower.write_proc_map(n, this);
@@ -2239,7 +2259,46 @@ Gen.program := proc(this: *mut Self, entries: *[]Entry, kind: *str) -> Result(Ge
     if !this*.ty*.target&.c_has_f128() {
         try this.emit(out mut&, f"#define NOX_SOFT_F128 1");
     }
-    pre := out.elems.len;                    // (the #defines before the prelude: each file's too)
+    if !separate_assembly(this*.ty*.target.name) {
+        for text: in this*.c*.assembly.elems {
+            try this.emit(this*.assembly mut&, f"__asm__({try cgen.c_string(a, text*)});");
+        }
+    }
+    gdb := try this.gdb_script();
+    strings: List(u8) = .{ };
+    try this.string_literals(strings mut&);
+    // `main`, for an operating system
+    main: List(u8) = .{ };
+    hosted := !kind.eq("lib"&) and !free and !native_main;
+    if hosted {
+        try this.emit(main mut&, f"/* the arguments live as long as the program: a global keeps them (not a leak, for LeakSanitizer) */");
+        try this.emit(main mut&, f"nox_str *nox_args_memory;");
+        try this.emit(main mut&, f"int main(int argc, char **argv) \{");
+        try this.emit(main mut&, f"    nox_crash_init(&argc);");
+        if this*.coverage {
+            try this.emit(main mut&, f"    atexit(nox_cov_write);");
+        }
+        try this.emit(main mut&, f"    nox_str *nox_args = nox_args_memory = (nox_str *)nox_xalloc(sizeof(nox_str) * (size_t)argc);");
+        try this.emit(main mut&, f"    for (int i = 0; i < argc; i++) \{");
+        try this.emit(main mut&, f"        nox_args[i].ptr = (uint8_t *)argv[i];");
+        try this.emit(main mut&, f"        nox_args[i].len = strlen(argv[i]);");
+        try this.emit(main mut&, f"    \}");
+        try this.emit(main mut&, f"    nox_argv_global = ({argv_c})\{ nox_args, (size_t)argc \};");
+        try main mut&.extend(a, glue.elems);
+        try this.emit(main mut&, f"    fflush(stdout);");
+        try this.emit(main mut&, f"    {main_ret}");
+        try this.emit(main mut&, f"\}");
+        parts := units_part.Parts{ .defines = out.elems, .prelude = PRELUDE&, .gdb = gdb, .strings = strings.elems, .argv_c = argv_c, .trace_macros = trace_macros, .main = main.elems };
+        if (this*.units_wanted > 1 or this*.units_forced > 0) and this*.native == null and !this*.coverage and this*.stack == null {
+            this*.unit_texts = try this.units(parts);
+            if this*.unit_texts.len > 0 {
+                return ""&;                  // (the files are the program)
+            }
+        } else if this*.native != null and !this*.coverage and this*.stack == null {
+            parts.defines = try a.dupe(out.elems);   // (`out` goes on)
+            this*.file_parts = parts;        // (Gen.native_file)
+        }
+    }
     try out mut&.extend(a, PRELUDE&);
     try this.emit(out mut&, f"/* ---- types ---- */");
     try out mut&.extend(a, this*.forwards.elems);
@@ -2247,18 +2306,10 @@ Gen.program := proc(this: *mut Self, entries: *[]Entry, kind: *str) -> Result(Ge
     try this.emit(out mut&, f"/* ---- externs ---- */");
     try out mut&.extend(a, this*.externs.elems);
     try this.emit(out mut&, f"/* ---- global assembly (builtin.assemble) ---- */");
-    if !separate_assembly(this*.ty*.target.name) {
-        for text: in this*.c*.assembly.elems {
-            try this.emit(this*.assembly mut&, f"__asm__({try cgen.c_string(a, text*)});");
-        }
-    }
     try out mut&.extend(a, this*.assembly.elems);
-    gdb := try this.gdb_script();
     try out mut&.extend(a, gdb);
     try this.emit(out mut&, f"/* ---- string literals ---- */");
-    strings_at := out.elems.len;
-    try this.string_literals(out mut&);
-    strings_text := out.elems[strings_at..];
+    try out mut&.extend(a, strings.elems);
     try this.emit(out mut&, f"/* ---- prototypes ---- */");
     try out mut&.extend(a, this*.protos.elems);
     try out mut&.extend(a, this*.helper_protos.elems);
@@ -2288,33 +2339,7 @@ Gen.program := proc(this: *mut Self, entries: *[]Entry, kind: *str) -> Result(Ge
         try this.emit(out mut&, f"\}");
         return as_text(out.elems);
     }
-    if native_main {
-        return as_text(out.elems);
-    }
-    main_at := out.elems.len;
-    try this.emit(out mut&, f"/* the arguments live as long as the program: a global keeps them (not a leak, for LeakSanitizer) */");
-    try this.emit(out mut&, f"nox_str *nox_args_memory;");
-    try this.emit(out mut&, f"int main(int argc, char **argv) \{");
-    try this.emit(out mut&, f"    nox_crash_init(&argc);");
-    if this*.coverage {
-        try this.emit(out mut&, f"    atexit(nox_cov_write);");
-    }
-    try this.emit(out mut&, f"    nox_str *nox_args = nox_args_memory = (nox_str *)nox_xalloc(sizeof(nox_str) * (size_t)argc);");
-    try this.emit(out mut&, f"    for (int i = 0; i < argc; i++) \{");
-    try this.emit(out mut&, f"        nox_args[i].ptr = (uint8_t *)argv[i];");
-    try this.emit(out mut&, f"        nox_args[i].len = strlen(argv[i]);");
-    try this.emit(out mut&, f"    \}");
-    try this.emit(out mut&, f"    nox_argv_global = ({argv_c})\{ nox_args, (size_t)argc \};");
-    try out mut&.extend(a, glue.elems);
-    try this.emit(out mut&, f"    fflush(stdout);");
-    try this.emit(out mut&, f"    {main_ret}");
-    try this.emit(out mut&, f"\}");
-    parts := units_part.Parts{ .defines = out.elems[..pre], .prelude = PRELUDE&, .gdb = gdb, .strings = strings_text, .argv_c = argv_c, .trace_macros = trace_macros, .main = out.elems[main_at..] };
-    if (this*.units_wanted > 1 or this*.units_forced > 0) and this*.native == null and !this*.coverage and this*.stack == null {
-        this*.unit_texts = try this.units(parts);
-    } else if this*.native != null and !this*.coverage and this*.stack == null {
-        this*.file_parts = parts;            // (Gen.native_file)
-    }
+    try out mut&.extend(a, main.elems);
     return as_text(out.elems);
 };
 

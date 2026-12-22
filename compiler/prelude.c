@@ -817,20 +817,119 @@ static inline nox_f16 nox_f16_from_long(long double x) {
 #define NOX_SYS_KILL 37
 #define NOX_SYS_EXIT_GROUP 248
 #endif
-#if defined(__GNUC__) && !defined(__clang__)
+#if defined(__clang__)
+#define NOX_NO_LOOP_CALLS __attribute__((no_builtin("memcpy", "memmove", "memset", "bcmp")))
+#elif defined(__GNUC__)
 #define NOX_NO_LOOP_CALLS __attribute__((optimize("no-tree-loop-distribute-patterns")))
 #else
 #define NOX_NO_LOOP_CALLS
 #endif
-/* the C compiler calls these on its own (copies, zeroing, lengths) */
+/* The C compiler calls these on its own (copies, zeroing, lengths; a loop
+   that copies bytes too). Most are of a few bytes: those are two moves
+   that may overlap, with no loop and none of the start-up time of
+   `rep movsb`, which the long ones use on x86-64. */
+#if defined(__x86_64__) || defined(__aarch64__)
+typedef uint16_t nox_w2 __attribute__((aligned(1), may_alias));
+typedef uint32_t nox_w4 __attribute__((aligned(1), may_alias));
+typedef uint64_t nox_w8 __attribute__((aligned(1), may_alias));
+typedef uint8_t nox_w16 __attribute__((vector_size(16), aligned(1), may_alias));
+#define NOX_LONG_COPY 2048
+
+/* `n` bytes, 64 at most, all read before any is written */
+static inline __attribute__((always_inline)) void nox_copy_short(uint8_t *d, const uint8_t *s, size_t n) {
+    if (n > 32) {
+        nox_w16 a = *(const nox_w16 *)s, b = *(const nox_w16 *)(s + 16), y = *(const nox_w16 *)(s + n - 32), z = *(const nox_w16 *)(s + n - 16);
+        *(nox_w16 *)d = a; *(nox_w16 *)(d + 16) = b; *(nox_w16 *)(d + n - 32) = y; *(nox_w16 *)(d + n - 16) = z;
+    } else if (n > 16) {
+        nox_w16 a = *(const nox_w16 *)s, z = *(const nox_w16 *)(s + n - 16);
+        *(nox_w16 *)d = a; *(nox_w16 *)(d + n - 16) = z;
+    } else if (n >= 8) {
+        uint64_t a = *(const nox_w8 *)s, z = *(const nox_w8 *)(s + n - 8);
+        *(nox_w8 *)d = a; *(nox_w8 *)(d + n - 8) = z;
+    } else if (n >= 4) {
+        uint32_t a = *(const nox_w4 *)s, z = *(const nox_w4 *)(s + n - 4);
+        *(nox_w4 *)d = a; *(nox_w4 *)(d + n - 4) = z;
+    } else if (n > 0) {
+        uint8_t a = s[0], m = s[n / 2], z = s[n - 1];
+        d[0] = a; d[n / 2] = m; d[n - 1] = z;
+    }
+}
+
+/* the bytes from the first to the last: right too where `dst` is below
+   `src` and they overlap */
 NOX_WEAK NOX_NO_LOOP_CALLS void *memcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
+    if (n <= 64) { nox_copy_short(d, s, n); return dst; }
 #if defined(__x86_64__)
-    void *d = dst;
-    __asm__ __volatile__("rep movsb" : "+D"(d), "+S"(src), "+c"(n) : : "memory");
+    if (n >= NOX_LONG_COPY) {
+        void *to = dst;
+        __asm__ __volatile__("rep movsb" : "+D"(to), "+S"(src), "+c"(n) : : "memory");
+        return dst;
+    }
+#endif
+    nox_w16 y = *(const nox_w16 *)(s + n - 32), z = *(const nox_w16 *)(s + n - 16);
+    uint8_t *end = d + n;
+    for (size_t left = n - 32; left > 0 && left <= n; left -= 32, d += 32, s += 32) {
+        nox_w16 a = *(const nox_w16 *)s, b = *(const nox_w16 *)(s + 16);
+        *(nox_w16 *)d = a; *(nox_w16 *)(d + 16) = b;
+    }
+    *(nox_w16 *)(end - 32) = y; *(nox_w16 *)(end - 16) = z;
+    return dst;
+}
+NOX_WEAK NOX_NO_LOOP_CALLS void *memmove(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
+    if (n <= 64) { nox_copy_short(d, s, n); return dst; }
+    if ((uintptr_t)d - (uintptr_t)s >= n) return memcpy(dst, src, n);   /* no overlap from below */
+    nox_w16 a = *(const nox_w16 *)s, b = *(const nox_w16 *)(s + 16);
+    for (; n > 32; n -= 32) {
+        nox_w16 y = *(const nox_w16 *)(s + n - 32), z = *(const nox_w16 *)(s + n - 16);
+        *(nox_w16 *)(d + n - 32) = y; *(nox_w16 *)(d + n - 16) = z;
+    }
+    *(nox_w16 *)d = a; *(nox_w16 *)(d + 16) = b;
+    return dst;
+}
+NOX_WEAK NOX_NO_LOOP_CALLS void *memset(void *dst, int c, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    uint64_t w = (uint8_t)c * 0x0101010101010101ull;
+    if (n < 16) {
+        if (n >= 8) { *(nox_w8 *)d = w; *(nox_w8 *)(d + n - 8) = w; }
+        else if (n >= 4) { *(nox_w4 *)d = (uint32_t)w; *(nox_w4 *)(d + n - 4) = (uint32_t)w; }
+        else if (n > 0) { d[0] = (uint8_t)w; d[n / 2] = (uint8_t)w; d[n - 1] = (uint8_t)w; }
+        return dst;
+    }
+#if defined(__x86_64__)
+    if (n >= NOX_LONG_COPY) {
+        void *to = dst;
+        __asm__ __volatile__("rep stosb" : "+D"(to), "+c"(n) : "a"(c) : "memory");
+        return dst;
+    }
+#endif
+    for (size_t i = 0; i < n - 16; i += 16) { *(nox_w8 *)(d + i) = w; *(nox_w8 *)(d + i + 8) = w; }
+    *(nox_w8 *)(d + n - 16) = w; *(nox_w8 *)(d + n - 8) = w;
+    return dst;
+}
+/* 8 bytes at a time (as numbers whose first byte counts most, where they
+   differ), the last ones with some again */
+NOX_WEAK NOX_NO_LOOP_CALLS int memcmp(const void *a, const void *b, size_t n) {
+    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+    if (n < 8) {
+        for (; n; n--, x++, y++) if (*x != *y) return *x < *y ? -1 : 1;
+        return 0;
+    }
+    uint64_t p, q;
+    for (; n > 8; n -= 8, x += 8, y += 8) {
+        p = *(const nox_w8 *)x; q = *(const nox_w8 *)y;
+        if (p != q) goto differ;
+    }
+    p = *(const nox_w8 *)(x + n - 8); q = *(const nox_w8 *)(y + n - 8);
+    if (p == q) return 0;
+differ:
+    return __builtin_bswap64(p) < __builtin_bswap64(q) ? -1 : 1;
+}
 #else
+NOX_WEAK NOX_NO_LOOP_CALLS void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst; const uint8_t *s = (const uint8_t *)src;
     while (n--) *d++ = *s++;
-#endif
     return dst;
 }
 NOX_WEAK NOX_NO_LOOP_CALLS void *memmove(void *dst, const void *src, size_t n) {
@@ -841,20 +940,16 @@ NOX_WEAK NOX_NO_LOOP_CALLS void *memmove(void *dst, const void *src, size_t n) {
     return dst;
 }
 NOX_WEAK NOX_NO_LOOP_CALLS void *memset(void *dst, int c, size_t n) {
-#if defined(__x86_64__)
-    void *d = dst;
-    __asm__ __volatile__("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory");
-#else
     uint8_t *d = (uint8_t *)dst;
     while (n--) *d++ = (uint8_t)c;
-#endif
     return dst;
 }
-NOX_WEAK int memcmp(const void *a, const void *b, size_t n) {
+NOX_WEAK NOX_NO_LOOP_CALLS int memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
     for (; n; n--, x++, y++) if (*x != *y) return *x < *y ? -1 : 1;
     return 0;
 }
+#endif
 NOX_WEAK NOX_NO_LOOP_CALLS size_t strlen(const char *s) {
     size_t n = 0;
     while (s[n]) n++;
@@ -1623,6 +1718,10 @@ static NOX_UNUSED void nox_check_vec_len(size_t len, size_t want, const char *lo
 typedef struct { } nox_zptr;
 static NOX_UNUSED _Alignas(16) char nox_zst[1];
 
+/* What a table of procedures has where nothing in the program reads it
+   (compiler/entries.nox): never called. */
+static NOX_UNUSED NOX_COLD void nox_unread(void) { __builtin_trap(); }
+
 /* Error return trace (debug and safe builds): where an error was returned,
    then each `try` that passed it on. An error handled without `try` drops
    what its call recorded. (`--backend native`: lib/std/start/runtime.nox's
@@ -1631,7 +1730,8 @@ static NOX_UNUSED _Alignas(16) char nox_zst[1];
 NOX_SHARED NOX_THREAD_LOCAL const char *nox_trace[NOX_TRACE_MAX];   /* each thread's own */
 NOX_SHARED NOX_THREAD_LOCAL size_t nox_trace_len;
 
-static NOX_UNUSED void nox_trace_push(const char *loc) {
+/* (a call: written out at each `try`, it was a tenth of what gcc compiled) */
+static NOX_UNUSED NOX_COLD void nox_trace_push(const char *loc) {
     if (nox_trace_len < NOX_TRACE_MAX) nox_trace[nox_trace_len] = loc;
     nox_trace_len++;
 }

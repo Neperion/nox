@@ -99,8 +99,8 @@ fetch := proc(s: Stream, ms: u64) -> u64 {
 
 // Two fetches that may overlap: knows nothing about how.
 both := proc(s: Stream) -> u64 {
-    a := s.async(fetch, (s, u64.from(100)));
-    b := s.async(fetch, (s, u64.from(100)));
+    a := s.async(fetch, (s, u64.from(300)));
+    b := s.async(fetch, (s, u64.from(300)));
     return a mut&.await(s) + b mut&.await(s);
 };
 
@@ -113,25 +113,25 @@ test_three_ways := proc() -> Result(Error) {
 
     one := Stream.blocking();                     // one thing at a time
     t := one.now(.monotonic);
-    try expect(both(one) == 200 and elapsed_ms(one, t) >= 200);
+    try expect(both(one) == 600 and elapsed_ms(one, t) >= 600);
 
     pool := std.stream.Threaded.new(a);           // a pool of threads
     defer pool mut&.drop();
     threads := pool mut&.stream();
     t = threads.now(.monotonic);
-    try expect(both(threads) == 200 and elapsed_ms(threads, t) < 200);
+    try expect(both(threads) == 600 and elapsed_ms(threads, t) < 600);
 
     loop := std.stream.Evented.new(a);            // one thread, fibers
     defer loop mut&.drop();
     fibers := loop mut&.stream();
     t = fibers.now(.monotonic);
-    try expect(both(fibers) == 200 and elapsed_ms(fibers, t) < 200);
+    try expect(both(fibers) == 600 and elapsed_ms(fibers, t) < 600);
     return .ok;
 };
 ```
 
 `both` is written once. With `Stream.blocking()`, `s.async` just runs
-the call then and there, and the two fetches take 200 ms in a row. With
+the call then and there, and the two fetches take 600 ms in a row. With
 `Threaded`, each runs on a pool thread and they overlap. With `Evented`,
 both run in the calling thread, each on a small stack of its own (a
 *fiber*): when one sleeps, the loop switches to the other, and when every

@@ -20,13 +20,15 @@ their documented layout rules on a 64-bit target.
   receiving procedure is specialized for each one, so the call is direct
   and inlinable, like a C++ lambda or a Rust closure passed by generic
   (and unlike a C function pointer).
-- **The whole program is one C translation unit**, so the C compiler sees
-  every procedure at once and inlines across modules. C and C++ need LTO
-  for that. A large program is several C files, compiled side by side
-  (see the tooling reference): each file gets its own copy of the small
-  procedures it calls, and of a larger one only it calls in a loop, so
-  they still inline; the others inline only within their file (the
-  compiler built that way is 2.5% slower).
+- **The whole program is compiled together**, so small procedures inline
+  across modules; C and C++ need LTO for that. It is several C files,
+  compiled side by side (see the tooling reference): each file gets its
+  own copy of the small procedures it calls, and of a larger one only it
+  calls in a loop, so they still inline; the others inline only within
+  their file. Nine small tests of the library (JSON, sorting, hash maps,
+  formatting...) run as fast as from one C file, within 2% in all, and
+  the compiler is 2.5% slower. `NOX_C_UNITS=1` makes one C file, which
+  the C compiler sees whole.
 - **`?*T` and `?[*]T`** are one pointer, `null` stored as 0 (Rust's and
   Zig's rule for pointers).
 - **Struct fields are reordered** to save padding (largest alignment
