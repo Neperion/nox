@@ -17,6 +17,7 @@
 // evaluation"), and each run-time check is the C backend's (Gen.fail): the
 // same condition, message and place.
 std := import("std.nox");
+builtin := import("builtin");
 as_text := import("text.nox").as_text;
 using std.prelude;
 ir := import("ir.nox");
@@ -25,6 +26,7 @@ x64_asm := import("x64_asm.nox");
 x64 := import("x64.nox");
 opt := import("opt.nox");
 opt_graph := import("opt_graph.nox");
+opt_program := import("opt_program.nox");
 a64 := import("a64.nox");
 elf := import("elf.nox");
 link := import("link.nox");
@@ -244,7 +246,7 @@ BATCH: usize = 250;
 // written) and placed, and their memory freed.
 Native.written := proc(this: *mut Self) -> Result(AllocError) {
     this*.since_flush += 1;
-    if this*.since_flush >= BATCH {
+    if this*.since_flush >= BATCH and !this*.m.optimize { // (optimized together)
         try this.hand_out();
     }
     return .ok;
@@ -1933,7 +1935,7 @@ Native.compile := proc(this: *mut Self, f: *mut ir.Func, section: *str, hidden: 
     if keeping? => k: {
         k*.may_fail = fails;
     }
-    if this*.threads > 0 and !fails {
+    if this*.threads > 0 and (!fails or this*.m.optimize and try this.can_make(f)) {
         made.later = true;
         return Compiling{ .made = made };
     }
@@ -1950,6 +1952,22 @@ Native.compile := proc(this: *mut Self, f: *mut ir.Func, section: *str, hidden: 
             }
         }
     }
+};
+
+// Whether the machine code of `f` can be made, tried when it might not
+// (x64.may_fail): then it is optimized with the others. (Not with inline
+// assembly: making it adds to the module.)
+Native.can_make := proc(this: *mut Self, f: *mut ir.Func) -> Result(AllocError, bool) {
+    if f*.assemblies.elems.len > 0 {
+        return false;
+    }
+    arena := std.heap.ArenaAllocator.new(memory.allocator);
+    defer arena mut&.drop();
+    as := x64_asm.Asm{ .a = arena mut&.allocator() };
+    if this*.m.aarch64 {
+        return a64.compile(arena mut&.allocator(), this*.m mut&, f, as mut&) == .ok;
+    }
+    return x64.compile(arena mut&.allocator(), this*.m mut&, f, as mut&) == .ok;
 };
 
 // The C compiler writes the procedure, because of `why`: if it is kept
@@ -1979,11 +1997,15 @@ Native.settle := proc(this: *mut Self, made: *mut Made) -> Result(AllocError, bo
     return true;
 };
 
-// The machine code of `f`, for the module's processor.
-machine_code := proc(a: Allocator, m: *mut ir.Module, f: *mut ir.Func, as: *mut x64_asm.Asm) -> Result(x64.Fail, x64.Compiled) {
-    graph: ?*mut opt_graph.Graph = null;
-    if m*.optimize {
-        graph = try opt.optimize(a, m, f);
+// The machine code of `f`, for the module's processor (`given`: its
+// graph, optimized; `alone`: it isn't yet, if it is to be).
+machine_code := proc(a: Allocator, m: *mut ir.Module, f: *mut ir.Func, as: *mut x64_asm.Asm, given: ?*mut opt_graph.Graph = null, alone: bool = true) -> Result(x64.Fail, x64.Compiled) {
+    graph := given;
+    if m*.optimize and graph == null and alone {
+        graph = try opt.simplify(a, m, f);
+    }
+    if graph? => g: and !try opt.finish(a, m, g) {
+        graph = null;
     }
     if m*.aarch64 {
         return a64.compile(a, m, f, as);
@@ -2024,7 +2046,7 @@ Native.place_code := proc(this: *mut Self) -> Result(AllocError) {
 
 // What the threads making machine code share (Native.make_later): the
 // procedures, and the next one to take.
-Work := struct { m: *mut ir.Module, items: *[]*mut Made, next: std.atomic.Value(usize) = .{ .raw = 0 } };
+Work := struct { m: *mut ir.Module, items: *[]*mut Made, next: std.atomic.Value(usize) = .{ .raw = 0 }, program: ?*mut opt_program.Program = null };
 
 // Makes the machine code left for later (Made.later), the procedures
 // shared out between `threads` threads (this one among them), the next
@@ -2051,22 +2073,47 @@ Native.make_later := proc(this: *mut Self) -> Result(AllocError, *mut []std.heap
         arena* = std.heap.ArenaAllocator.new(memory.allocator);
     }
     work := Work{ .m = this*.m mut&, .items = waiting.elems };
-    threads: List(std.thread.Thread) = .{ };
-    if std.thread.has_threads {
-        for arena: in arenas[1..] {
-            switch std.thread.Thread.spawn(std.heap.allocator, make_some, (work mut&, arena)) {
-                .ok => t: do { try threads mut&.append(a, t) }
-                .err do { break }            // (fewer threads: the others do the rest)
-            }
+    if this*.m.optimize {
+        list := try a.alloc(*mut ir.Func, waiting.elems.len);
+        for f: in list, made: in waiting.elems {
+            f* = made**.f;
         }
+        program := try opt_program.Program.new(a, this*.m&, list);
+        try on_threads(a, arenas, optimize_some, program);
+        if program*.failed {
+            return .out_of_memory;
+        }
+        work.program = program;
     }
-    make_some(work mut&, arenas[0]);
-    for t: in threads.elems {
-        t*.join();
-    }
+    try on_threads(a, arenas, make_some, work mut&);
     this*.code_ns += timer mut&.lap(s);
     try made_all(waiting.elems);
     return arenas;
+};
+
+with W: type {
+    // `run(given, arena)` on a thread for each of `arenas`, this one the first.
+    on_threads := proc(a: Allocator, arenas: *mut []std.heap.ArenaAllocator, run: compl, given: W) -> Result(AllocError) {
+        threads: List(std.thread.Thread) = .{ };
+        if std.thread.has_threads {
+            for arena: in arenas[1..] {
+                switch std.thread.Thread.spawn(std.heap.allocator, run, (given, arena)) {
+                    .ok => t: do { try threads mut&.append(a, t) }
+                    .err do { break }            // (fewer threads: the others do the rest)
+                }
+            }
+        }
+        builtin.call(run, (given, arenas[0]));
+        for t: in threads.elems {
+            t*.join();
+        }
+        return .ok;
+    };
+}
+
+// A thread optimizing procedures (Native.make_later).
+optimize_some := proc(program: *mut opt_program.Program, arena: *mut std.heap.ArenaAllocator) {
+    program.work(arena.allocator());
 };
 
 // Every procedure left for later made (make_some), or why not.
@@ -2093,7 +2140,11 @@ make_some := proc(work: *mut Work, arena: *mut std.heap.ArenaAllocator) {
         }
         made := work*.items[k]*;
         made*.as = .{ .a = a };
-        switch machine_code(a, work*.m, made*.f, made*.as mut&) {
+        graph: ?*mut opt_graph.Graph = null;
+        if work*.program? => p: {
+            graph = p*.bodies[usize.from(made*.f*.sym)]*?*.g;
+        }
+        switch machine_code(a, work*.m, made*.f, made*.as mut&, graph, work*.program == null) {
             .ok => done: do {
                 made*.as mut&.finish();
                 made*.done = done;
@@ -2942,6 +2993,11 @@ lower_proc := proc(n: *mut Native, g: *mut Gen, def: *mut ProcDef, body: T.Body)
     k := try n.sym(name, .func);
     f := try a.create(ir.Func);
     f* = ir.Func{ .a = a, .name = name, .sym = k };
+    if def*.lit*.inline {
+        f*.inline = .always;
+    } else if def*.lit*.noinline or def*.lit*.section != null or g.is_test_entry(def) {
+        f*.inline = .never;
+    }
     file := cgen.module_path(def*.scope);
     if g*.lines {
         f*.file = try n.debug_path(file);
