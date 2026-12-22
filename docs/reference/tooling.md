@@ -481,7 +481,7 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   it with the C library itself. It builds `-O debug` programs for x86-64
   Linux, x86-64 Windows, AArch64 Linux and macOS on Apple silicon by default (`build`, `run`,
   `test` and `stack`; not with `--sanitize`, whose checks are compiled
-  into the C), and `-O safe` programs for x86-64 Linux and Windows (not with `--cpu`,
+  into the C), and `-O safe` and `-O fast` programs for x86-64 Linux and Windows (not with `--cpu`,
   nor with a `--cflag` that tells the C compiler how to optimize, `-m…`,
   `-f…` or `-O…`); `--backend c` builds them through C
   instead. The other modes and targets go through C; `--backend native`

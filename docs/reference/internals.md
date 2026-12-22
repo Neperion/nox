@@ -126,7 +126,7 @@ open document.
 | `opt_graph.nox` | a procedure's blocks as a graph: what comes before each, dominators, loops, how often each runs (`Graph.guess`) |
 | `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
-| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
+| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
 | `opt_unread.nox`, `opt_tails.nox` | writes to locals that nothing reads left out, copies cut down to what is read of them, a local copied into another as that one; with `-O small`, blocks that end alike made to share their end |
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
 | `opt_keep.nox` | what the optimizer made of each procedure of a program, and its machine code, kept in the cache's `optimized/` and found there by what they were made of (`Keep.find`) |
@@ -434,7 +434,7 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 The native code generator (`--backend native`: `build`, `run`, `test`
 and `stack`, for x86-64 Linux and Windows and AArch64 Linux and macOS
 so far, and the default there for `-O debug`, for x86-64 for `-O safe`
-too, `driver.backend_for`)
+and `-O fast` too, `driver.backend_for`)
 makes machine code itself, without the C compiler. It is built in stages
 (roadmap, "After self-hosting"). Stage 2 made every procedure of the
 suite and of the compiler machine code; stage 3 made that code as fast
@@ -795,10 +795,11 @@ its own linker.
   assembly on each CPU that has one (C's `sqrt` would set `errno` through
   the C library), and the checker folds it with `ctfloat`'s exact
   `Float.sqrt`.
-- **Optimized builds.** `-O safe` on x86-64 Linux, and `--backend native`
-  with `-O safe`, `-O fast` or `-O small`, keeps every procedure's intermediate form until the last is
-  lowered (`Native.make_later`), then optimizes them together, each after
-  those it calls (`opt_program.nox`), so that what is inlined is what is
+- **Optimized builds.** `-O safe` and `-O fast` on x86-64 Linux and
+  Windows, and `--backend native` with any optimized mode, keep every
+  procedure's intermediate form until the last is lowered
+  (`Native.make_later`), then optimize them together, each after those it
+  calls (`opt_program.nox`), so that what is inlined is what is
   left of the callee; those that call each other in a circle never take
   one of the circle in. What nothing calls any more isn't in the program
   (`Program.drop_unused`). The threads take the procedures in that order,
@@ -821,7 +822,16 @@ its own linker.
   (`inline_itself`). On x86-64, a loop over arrays gets another in
   front of it that does several turns at once on vectors of 16 bytes
   (`opt_vector.nox`), as many as are sure to come before any of its ways
-  out, a failed bounds check too; the loop as it was does the rest.
+  out, a failed bounds check too; the loop as it was does the rest, if
+  there is any. Such a loop may choose between two values, add up what it
+  reads or look for the largest, and have items of several sizes: it does
+  as many turns at once as its smallest items fit in a vector. That
+  nothing is written where another array is read is made sure of before it
+  starts (`Vectors.build`), unless they are different variables; the
+  memory a procedure's result goes to is its own until the procedure gives
+  its address away. A loop that always does the same few turns becomes
+  those turns, one after the other (`opt_unroll.nox`). The inner loops go
+  first, as the ones around them may be on vectors then (`opt.loops`).
   The registers are then given out by what each saves
   (`opt_regs.nox`): a value that lives across a call gets a register
   calls keep, or is saved around it if the call rarely runs. A procedure
