@@ -1252,7 +1252,8 @@ f-strings, which are known at compile time when everything in them is:
 
 `main := proc()`, `proc() -> Result(E)` or `proc(argv: *[]*[]u8)` (the
 arguments as bytes: a program can be given any). When `main`
-returns an `err`, it is printed and the exit code is 1. `nox test` runs
+returns an `err`, it is printed (not on a chip, whose program would then
+hold the code that formats it) and the exit code is 1. `nox test` runs
 every top-level procedure whose name starts with `test` (and takes no
 parameters); `--filter TEXT` runs only those whose name contains TEXT. A
 test fails when it returns an `err`, or when it leaves allocations of
@@ -1348,6 +1349,8 @@ wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
   `builtin.gpu.texture_barrier()` for storage textures.
 - **Atomics** are `builtin.atomic_*` and `std.atomic.Value`, on a `u32` or
   an `i32` in a buffer or in workgroup memory, always `.relaxed`.
+- **Subgroups** are the invocations a GPU runs in step, 4 to 128 of a
+  workgroup (see below).
 
 **Textures.** `builtin.gpu` has WGSL's texture types. A kernel takes a
 pointer to one: `*` reads it, `*mut` writes a storage texture.
@@ -1401,10 +1404,63 @@ smear := proc.kernel(8, 8)(
   and `compare` and `gather_compare` compare a depth texture's with a
   number. Only textures of `f32`s and depths are blended.
 
+- `ExternalTexture` is a frame of a page's video, read where it is: it has
+  `size()`, `load(at)` and `sample(sampler, at)`, which takes no level and
+  never blends from past the edge. The desktop has none.
+
 A procedure takes textures and samplers the same way. The compiler finds
 what a kernel does with each and declares it so; a library reads it from
 `builtin.gpu.Kernel.uses`, and the texture type's kind from
 `Texture2d(f32).layout()`. A sampler either compares or samples, not both.
+
+**Subgroups.** Invocations that run in step can add up, compare and swap
+what each has without memory in between. The device must be asked for it
+(gpu's `Feature.subgroups`), and says itself how many a subgroup has.
+
+```nox
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+gpu := builtin.gpu;
+
+static.group total: u32;
+
+// Adds up `values`, a workgroup at a time: one atomic for each subgroup.
+sum := proc.kernel(64)(values: *[]u32, out: *mut []u32, id: gpu.Ids, sub: gpu.SubgroupIds) {
+    part := gpu.subgroup_add(values[id.global.x]*);
+    if sub.index == gpu.subgroup_broadcast_first(sub.index) {
+        _ = builtin.atomic_rmw(total mut&, .add, part, .relaxed);
+    }
+    gpu.barrier();
+    if id.local_index == 0 {
+        out[id.group.x]* = total;
+    }
+};
+```
+
+- A parameter of type `gpu.SubgroupIds` has the invocation's `index` in its
+  subgroup and the subgroup's `size`. It takes no binding.
+- `subgroup_add`, `subgroup_mul`, `subgroup_min`, `subgroup_max`,
+  `subgroup_and`, `subgroup_or` and `subgroup_xor` make one value of all of
+  theirs. `subgroup_exclusive_add` and `subgroup_exclusive_mul` take the
+  invocations before this one, `subgroup_inclusive_add` and
+  `subgroup_inclusive_mul` this one too. Sums and products wrap around,
+  without a check.
+- `subgroup_all` and `subgroup_any` join `bool`s, and `subgroup_ballot`
+  gives a bit for each invocation.
+- `subgroup_broadcast(x, n)` is the `x` of invocation `n`, known at compile
+  time, `subgroup_broadcast_first(x)` that of the first there is. With a
+  number known at run time, `subgroup_shuffle(x, n)` takes invocation
+  `n`'s, `subgroup_shuffle_xor(x, mask)` that of `index ^ mask`, and
+  `subgroup_shuffle_up(x, n)` and `subgroup_shuffle_down(x, n)` that of the
+  one `n` before and `n` after. Where there is none, the value is anything.
+- `quad_swap_x`, `quad_swap_y`, `quad_swap_diagonal` and `quad_broadcast`
+  do it in fours: 2 by 2 pixels in a fragment shader, four in a row in a
+  kernel.
+
+An invocation that doesn't get to a call, because of an `if` or a loop it
+left, isn't in it: the others do it without. Fragment shaders have subgroups
+too, vertex shaders don't.
 
 **What a kernel can use.** Most of the language, in the kernel and in any
 procedure it calls, the library's included (`std.math`, `std.math.vec`):
@@ -1497,7 +1553,8 @@ shade := proc.fragment(photo: *gpu.Texture2d(f32), smooth: *gpu.Sampler, corner:
   `gpu.Depth` is the pixel's depth. `gpu.discard()` leaves the pixel as it
   was, from any procedure.
 - `gpu.dpdx(v)`, `gpu.dpdy(v)` and `gpu.fwidth(v)` say how much `v` differs
-  in the pixels beside this one, in fragment shaders only. The pixels
+  in the pixels beside this one (an `f32` or a vector of them), in fragment
+  shaders only. The pixels
   beside each other all have to get there: after an `if` or in a loop that
   some of them leave, the GPU gives anything (NVIDIA's gives 0). So it is
   with a `sample` that isn't given its level: take the color before the
