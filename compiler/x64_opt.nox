@@ -66,6 +66,9 @@ handled := proc(f: *ir.Func, i: *ir.Inst) -> bool {
         .add_ovf_s, .add_ovf_u, .sub_ovf_s, .sub_ovf_u do { return whole(dt) }
         .mul_ovf_s do { return whole(dt) and dt != .i8 }
         .mul_ovf_u do { return dt == .i32 or dt == .i64 }
+        .mul_wide_s, .mul_wide_u, .adc, .sbb do { return dt == .i64 }
+        .fshl, .fshr do { return dt == .i32 or dt == .i64 }
+        .select do { return whole(dt) }
         .fadd, .fsub, .fmul, .fdiv, .fneg, .fsqrt do { return real(dt) }
         .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge do { return whole(at) }
         .feq, .fne, .flt, .fle, .fgt, .fge do { return real(at) }
@@ -118,7 +121,8 @@ effect := proc(f: *ir.Func, i: *ir.Inst) -> Effect {
             }
             return .{ .taken = CALL };
         }
-        .sdiv, .udiv, .srem, .urem, .mul_ovf_u do { return .{ .taken = bit(x.RDX) } }
+        .sdiv, .udiv, .srem, .urem, .mul_ovf_u, .mul_wide_s, .mul_wide_u do { return .{ .taken = bit(x.RDX) } }
+        .fshl, .fshr do { return .{ .taken = bit(x.RCX) if i*.c != NONE else 0 } }
         .shl, .shr, .sar do { return .{ .taken = bit(x.RCX) if i*.b != NONE else 0 } }
         .copy do {
             size := u64.bitcast(i*.imm);
@@ -464,6 +468,18 @@ quick := proc(g: *mut Gen, i: *ir.Inst) -> Result(x64.Fail, bool) {
             try g.did_overflow(i*.dst2, x.CC_O);
             try g.made(i*.dst, x.RAX);
         }
+        .mul_wide_s, .mul_wide_u do {
+            other := try g.src(i*.b, x.R11);
+            try g.bring(x.RAX, i*.a);
+            try as.unary(5 if i*.op == .mul_wide_s else 4, 8, other);
+            if i*.dst2 != NONE {
+                try g.made(i*.dst2, x.RDX);
+            }
+            try g.made(i*.dst, x.RAX);
+        }
+        .adc, .sbb do { try g.carried(i) }
+        .fshl, .fshr do { try g.funnel(i) }
+        .select do { try g.select(i) }
         .fadd, .fsub, .fmul, .fdiv do {
             double := f.ty(i*.dst) == .f64;
             op: x.Sse = .add;
@@ -701,6 +717,19 @@ Gen.arith := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
             return this.narrowed(i*.dst, d);
         }
     }
+    if op == .@"and" and (this.held(a) != null or this.in_frame(a)) and this*.locs[usize.from(b)]*.konst => mask: {
+        // (its low bytes, zero-extended)
+        n := x64.fit(mask, this.width(b), false);
+        bytes: u8 = 1 if n == 0xFF else 2 if n == 0xFFFF else 4 if n == 0xFFFF_FFFF else 0;
+        if bytes != 0 and bytes < this.width(a) {
+            if this.held(a)? => r: {
+                try as.extend(false, bytes, d, r);
+            } else {
+                try as.load(bytes, d, this.val(a));
+            }
+            return this.made(i*.dst, d);
+        }
+    }
     try this.bring(d, a);
     try this.op_val(op, size, d, b, x.R11);
     if op == .@"and" or op == .@"or" or op == .xor {
@@ -775,14 +804,161 @@ Gen.shift := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
     return this.made(i*.dst, d) if op == .shr else this.narrowed(i*.dst, d);
 };
 
+// (a:b) shifted: a rotation when they are the same value.
+Gen.funnel := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    as := this*.as;
+    size := this.width(i*.dst);
+    d := this.dest(i*.dst);
+    left := i*.op == .fshl;
+    base := i*.a if left else i*.b;          // (what the result is most of)
+    other := i*.b if left else i*.a;
+    n: ?u8 = null;
+    if i*.c == NONE {
+        n = u8.truncate(u64.bitcast(i*.imm));
+        if this.held(other) == d and this.held(base) != d {
+            (base, other) = (other, base);
+            left = !left;
+            n = size * 8 - n?;
+        }
+    } else if d == x.RCX or this.held(i*.c) == d or this.held(other) == d and other != base {
+        d = x.RAX;
+    }
+    if other == base {
+        try this.bring(d, base);
+        if n == null {
+            try this.bring(x.RCX, i*.c);
+        }
+        try as.rotate(left, size, d, n);
+        return this.made(i*.dst, d);
+    }
+    from := try this.src(other, x.R11);
+    if from == x.RCX and n == null {
+        try as.mov(8, x.R11, from);
+        from = x.R11;
+    }
+    try this.bring(d, base);
+    if n == null {
+        try this.bring(x.RCX, i*.c);
+    }
+    try as.shift_two(left, size, d, from, n);
+    return this.made(i*.dst, d);
+};
+
+// a + b + c, a - b - c, where c is the carry of what came before.
+Gen.carried := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    as := this*.as;
+    adds := i*.op == .adc;
+    if this*.cc == x64.NO_CC {
+        try this.get(x.R11, i*.c);
+        try as.alu_imm(.add, 1, x.R11, -1);
+    }
+    this*.cc = x64.NO_CC;
+    d := this.dest(i*.dst);
+    a := i*.a;
+    b := i*.b;
+    if this.held(b) == d and this.held(a) != d {
+        if adds {
+            (a, b) = (b, a);
+        } else {
+            d = x.RAX;
+        }
+    }
+    // (moves, which leave the flags as they are)
+    if this.held(a) != d {
+        try this.get(d, a);
+    }
+    op: x.Alu = .adc if adds else .sbb;
+    if this.imm(b, true)? => n: {
+        try as.alu_imm(op, 8, d, n);
+    } else if this.in_frame(b) {
+        try as.alu_mem(op, 8, d, this.val(b));
+    } else {
+        try as.alu(op, 8, d, try this.src(b, x.R11));
+    }
+    try this.did_overflow(i*.dst2, x.CC_B);
+    return this.made(i*.dst, d);
+};
+
+// a ? b : c, by a move that happens or doesn't.
+Gen.select := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    as := this*.as;
+    cc := this*.cc;
+    if cc == x64.NO_CC {
+        cc = x.CC_NE;
+        if this.in_frame(i*.a) {
+            try as.cmp_mem_imm(1, this.val(i*.a), 0);
+        } else {
+            r := try this.src(i*.a, x.RAX);
+            try as.test(1, r, r);
+        }
+    }
+    // (the flags stay for another of the same)
+    more := false;
+    if this*.after.len > 0 {
+        next := this*.after[0];
+        more = next*.op == .select and next*.a == i*.a and this.steady(next*.b) and this.steady(next*.c);
+    }
+    this*.cc = cc if more else x64.NO_CC;
+    size := this.move_size(i*.dst);
+    d := this.dest(i*.dst);
+    b := i*.b;
+    c := i*.c;
+    if this.held(b) == d and this.held(c) != d {
+        (b, c) = (c, b);
+        cc ^= 1;
+    }
+    if this.held(c) != d {
+        try this.get(d, c);
+    }
+    if this.in_frame(b) and this.width(b) >= 4 {
+        try as.cmov_mem(cc, size, d, this.val(b));
+    } else {
+        try as.cmov(cc, size, d, try this.src(b, x.R11));
+    }
+    return this.made(i*.dst, d);
+};
+
+// Whether getting `v` in a register leaves the flags as they are.
+Gen.steady := proc(this: *Self, v: Val) -> bool {
+    switch this*.locs[usize.from(v)]* {
+        .frame, .reg, .konst, .xmm do { return true }
+        else { return false }
+    }
+};
+
+// Whether the flags `cc` of value `v`, just made, are all that is needed
+// of it: for the branch that ends the block, or for the instructions that
+// follow.
+Gen.stays := proc(this: *mut Self, v: Val, cc: u8) -> bool {
+    if this.fuses(v) {
+        this*.cc = cc;
+        return true;
+    }
+    count: u32 = 0;
+    for i: in this*.after {
+        if i*.op == .select and i*.a == v and this.steady(i*.b) and this.steady(i*.c) {
+            count += 1;
+            continue;
+        }
+        if count == 0 and (i*.op == .adc or i*.op == .sbb) and i*.c == v and cc == x.CC_B and this.steady(i*.a) and this.steady(i*.b) {
+            count = 1;
+        }
+        break;
+    }
+    if count == 0 or this*.reads[usize.from(v)]* != count {
+        return false;
+    }
+    this*.cc = cc;
+    return true;
+};
+
 // The overflow flag `cc` as value `v`, or left for the branch after it
 // (the flags are kept).
 Gen.did_overflow := proc(this: *mut Self, v: Val, cc: u8) -> Result(AllocError) {
     if v == NONE {
         return .ok;
     }
-    if this.fuses(v) {
-        this*.cc = cc;
+    if this.stays(v, cc) {
         return .ok;
     }
     return this.flag(v, cc);
@@ -858,8 +1034,7 @@ Gen.compare := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
             try as.alu(.cmp, size, r, try this.src(i*.b, x.R11));
         }
     }
-    if this.fuses(i*.dst) {
-        this*.cc = cc;
+    if this.stays(i*.dst, cc) {
         return .ok;
     }
     return this.flag(i*.dst, cc);
@@ -889,8 +1064,7 @@ Gen.fcompare := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
         else { }
     }
     cc := x.CC_A if i*.op == .flt or i*.op == .fgt else x.CC_AE;
-    if this.fuses(i*.dst) {
-        this*.cc = cc;
+    if this.stays(i*.dst, cc) {
         return .ok;
     }
     return this.flag(i*.dst, cc);
