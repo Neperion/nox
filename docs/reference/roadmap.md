@@ -496,15 +496,19 @@ The redesigned middle: the larger part of the work.
   - [ ] A native optimizer, for `-O safe`: locals promoted to values
     (`opt.nox`), then the usual passes (inlining, constants, dead code,
     register hints), until its code comes close to C's at `-O3`.
-    - [x] x86-64 (2026-12-22): `--backend native` with an optimized mode.
+    - [x] x86-64 (2026-12-22): `--backend native` with an optimized mode,
+      and the default for `-O safe` on x86-64 Linux, as decided.
       The compiler built so takes 7 s on four cores (45 to 75 s through
       gcc). Of nine programs, two run faster than gcc's (words, matmul),
       four level (json, inflate, sort, regex), sha256 is 5% slower, text
       formatting a quarter, and a recursive Fibonacci far slower (gcc
-      folds most of its calls together).
+      folds most of its calls together). Loops over arrays use vectors as
+      gcc's do (fill, xor, `y[i] += a * x[i]`), with bounds checks too,
+      which keep gcc from it.
     - [ ] The register allocator and the passes of x86-64 for AArch64 and
       Windows too.
-    - [ ] The default for `-O safe` where it is close enough (to decide).
+    - [ ] An optimized build that keeps the procedures an edit didn't
+      change, as debug builds do.
   - [x] Stage 5: no libc, with an own linker (2026-12-13). What
     native code leaves to procedures (128-bit
     division, `f128`, `f16` and `f80` conversions, `%` of floats) is Nox

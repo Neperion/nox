@@ -8,10 +8,12 @@ std := import("std.nox");
 using std.prelude;
 ir := import("ir.nox");
 opt_graph := import("opt_graph.nox");
+opt_keep := import("opt_keep.nox");
+reuse := import("reuse.nox");
 Graph := opt_graph.Graph;
 ix := opt_graph.ix;
 
-export { Body, inline_calls, may_take_place, measure }
+export { Body, inline_calls, inline_itself, may_take_place, could, measure }
 
 Val := ir.Val;
 NONE := ir.NONE;
@@ -28,6 +30,18 @@ Body := struct {
     rank: u32 = 0,                   // where it comes in the order they are optimized
     circle: u32 = 0,                 // the same for those that call each other in a circle
     gone: bool = false,              // nothing calls or names it any more (Program.drop_unused)
+    // what is kept of it between builds: as it was lowered (reuse.nox),
+    keeping: ?*mut reuse.Keeping = null,
+    // and optimized (opt_keep.nox)
+    refs: opt_keep.Refs = .{ },      // the symbols and places it may name, numbered
+    keyed: bool = false,
+    key: [2]u64 = [0, 0],            // what it is made of (if `keyed`)
+    names: *[]u64 = []&,             // those its optimized form names
+    form: *[]u8 = []&,               // that form, if it could take the place of a call,
+    hash: [2]u64 = [0, 0],           // and its hash
+    kept: bool = false,              // an earlier build made it: `f` isn't optimized, `g` is null
+    code: *[]u8 = []&,               // and its machine code, if it had any
+    entry: *[]u8 = []&,              // what the next build finds of it
 };
 
 // The sizes (measure) of the bodies that take the place of a call: of any
@@ -44,8 +58,11 @@ RARE: f32 = 0.2;
 WHOLE: u32 = 100;
 ONCE: u32 = 1000;
 ALWAYS: u32 = 4000;                  // `proc.inline`
-// The size a procedure grows to by the bodies of others.
+// The size a procedure grows to by the bodies of others,
 MOST: u32 = 4000;
+// and by its own (inline_itself), and how many times over.
+ITSELF: u32 = 200;
+LEVELS := 8;
 
 // How many instructions `f` takes, about, without the blocks of `cold`:
 // those that end in a panic aren't counted, but for the jump there.
@@ -92,7 +109,9 @@ may_take_place := proc(f: *ir.Func) -> bool {
 
 // Replaces calls in `me` by the bodies in `bodies` (by symbol); whether
 // there was any to replace.
-inline_calls := proc(a: Allocator, me: *mut Body, bodies: *[]?*mut Body, trace: u32, small: bool) -> Result(AllocError, bool) {
+// (`long`: memory that outlives `me`'s graph, for what a body kept by an
+// earlier build shares with it once it is read: its aggregates.)
+inline_calls := proc(a: Allocator, long: Allocator, me: *mut Body, bodies: *[]?*mut Body, trace: u32, small: bool, told: bool, keep: ?*opt_keep.Keep) -> Result(AllocError, bool) {
     g := me*.g?;
     f := me*.f;
     cold := try g.cold_blocks(a, trace);
@@ -115,16 +134,37 @@ inline_calls := proc(a: Allocator, me: *mut Body, bodies: *[]?*mut Body, trace: 
                 continue;
             }
             body := bodies[ix(c*.sym)]*? orelse continue;
-            if body*.circle == me*.circle or !body*.fits or !worth(f, c, body, deep, size, small or rare) or !matches(f, i&, c, body*.f) {
+            if body*.circle == me*.circle or !body*.fits or !worth(f, c, body, deep, size, small or rare) {
+                continue;
+            }
+            if keep? => k: {
+                body = try k.opened(long, body);
+            }
+            if !matches(f, i&, c, body*.f) {
                 continue;
             }
             size += body*.size;
             b = try splice(a, g, b, k - 1, body);
+            if told {
+                try f*.holds mut&.append(f*.a, body*.f*.name);
+                try f*.holds mut&.extend(f*.a, body*.f*.holds.elems);
+            }
             k = 0;
             any = true;
         }
     }
     return any;
+};
+
+// Whether there may be a call that is `worth` it, whatever the caller.
+could := proc(body: *Body) -> bool {
+    if !body*.fits {
+        return false;
+    }
+    if body*.f*.inline == .always {
+        return body*.size <= ALWAYS;
+    }
+    return body*.size <= WHOLE or body*.calls == 1 and !body*.named and body*.size <= ONCE;
 };
 
 worth := proc(f: *ir.Func, c: *ir.Call, body: *Body, deep: bool, size: u32, small: bool) -> bool {
@@ -155,6 +195,64 @@ worth := proc(f: *ir.Func, c: *ir.Call, body: *Body, deep: bool, size: u32, smal
         }
     }
     return body*.hot <= most;
+};
+
+// A small procedure that calls itself (a walk over a tree, say) with its
+// own body in the place of those calls, and of the calls in these, as long
+// as it stays below ITSELF: one call then does the work of several.
+inline_itself := proc(a: Allocator, me: *mut Body, trace: u32) -> Result(AllocError, bool) {
+    f := me*.f;
+    g := me*.g?;
+    size := measure(f, g);
+    if size > SMALL or !may_take_place(f) {
+        return false;
+    }
+    // what it is now
+    was := try a.create(ir.Func);
+    was* = f*;
+    was*.vals = .{ };
+    try was*.vals mut&.extend(a, f*.vals.elems);
+    was*.slots = .{ };
+    try was*.slots mut&.extend(a, f*.slots.elems);
+    was*.blocks = .{ };
+    try was*.blocks mut&.extend(a, f*.blocks.elems);
+    their := try a.create(Graph);
+    their* = Graph{ .a = a, .f = was };
+    for l: in g*.preds.elems {
+        try their*.preds mut&.append(a, .{ });
+        try their*.preds.elems[their*.preds.elems.len - 1].extend(a, l*.elems);
+    }
+    itself := Body{ .f = was, .g = their, .size = size };
+    any := false;
+    for level: usize in 0..LEVELS {
+        cold := try g.cold_blocks(a, trace);
+        often := try g.guess(a, cold);
+        more := false;
+        for b: in g*.order.elems {
+            if cold[ix(b*)]* or often[ix(b*)]* < RARE {
+                continue;
+            }
+            for i: in f*.blocks.elems[ix(b*)]*.insts.elems, k: usize in 0.. {
+                c := i*.call? orelse continue;
+                if i*.op != .call or c*.sym != f*.sym or !matches(f, i, c, was) {
+                    continue;
+                }
+                if size + itself.size > ITSELF {
+                    return any;
+                }
+                size += itself.size;
+                _ = try splice(a, g, b*, k, itself&);
+                more = true;
+                break;
+            }
+        }
+        if !more {
+            break;
+        }
+        any = true;
+        try g.arrange();
+    }
+    return any;
 };
 
 // Whether `v` is a constant or an address (made at the start of the
@@ -193,8 +291,11 @@ matches := proc(f: *ir.Func, i: *ir.Inst, c: *ir.Call, callee: *ir.Func) -> bool
             }
             continue;
         }
-        if arg*.val == NONE and arg*.parts.len == 0 and p*.slot != NONE {
+        if arg*.val == NONE and arg*.parts.len == 0 and (p*.slot != NONE or p*.val != NONE) {
             return false;
+        }
+        if p*.val != NONE {
+            continue;                        // (its address: `splice`)
         }
         for v: in arg*.vals&, w: in p*.vals& {
             if w* != NONE and (v* == NONE or !alike(f.ty(v*), callee.ty(w*))) {
@@ -215,6 +316,11 @@ matches := proc(f: *ir.Func, i: *ir.Inst, c: *ir.Call, callee: *ir.Func) -> bool
         }
     }
     return c*.ret_agg == null or callee*.result != null or (c*.ret_to != NONE) == callee.returns_in_memory();
+};
+
+// A value, and those in registers.
+with_regs := proc(v: Val, regs: ir.Regs) -> [5]Val {
+    return [v, regs[0], regs[1], regs[2], regs[3]];
 };
 
 // Whether a `ret` of `f` gives the address of its result.
@@ -248,6 +354,14 @@ as_type := proc(f: *mut ir.Func, b: *mut ir.Block, v: Val, ty: ir.Ty) -> Result(
     return out;
 };
 
+// The parts of argument `arg` stored at `to`.
+fill := proc(a: Allocator, out: *mut List(ir.Inst), to: Val, arg: *ir.Arg) -> Result(AllocError) {
+    for part: in arg*.parts {
+        try out.append(a, .{ .op = .store, .a = to, .b = part*.val, .imm = i64.bitcast(part*.off) });
+    }
+    return .ok;
+};
+
 // The call at instruction `at` of block `b` replaced by `body`; the block
 // that holds what comes after it.
 splice := proc(a: Allocator, g: *mut Graph, b: u32, at: usize, body: *Body) -> Result(AllocError, u32) {
@@ -272,7 +386,20 @@ splice := proc(a: Allocator, g: *mut Graph, b: u32, at: usize, body: *Body) -> R
         params = params[1..];
     }
     for p: in params, arg: in c*.args {
-        for v: in [p*.val, p*.vals[0], p*.vals[1]], w: in [arg*.val, arg*.vals[0], arg*.vals[1]] {
+        if p*.agg? => agg: and p*.val != NONE {
+            // (an address the body only reads from at its start:
+            // opt_win.nox)
+            if arg*.val != NONE {
+                map[ix(p*.val)]* = arg*.val;
+                continue;
+            }
+            to := try f.val(.ptr);
+            try before mut&.append(f*.a, .{ .op = .slot, .dst = to, .imm = i64.from(try f.slot(agg*.size, agg*.alignment)) });
+            try fill(f*.a, before mut&, to, arg);
+            map[ix(p*.val)]* = to;
+            continue;
+        }
+        for v: in with_regs(p*.val, p*.vals), w: in with_regs(arg*.val, arg*.vals) {
             if v == NONE {
                 continue;
             }
@@ -289,9 +416,7 @@ splice := proc(a: Allocator, g: *mut Graph, b: u32, at: usize, body: *Body) -> R
             if arg*.val != NONE {
                 try before mut&.append(f*.a, .{ .op = .copy, .a = to, .b = arg*.val, .imm = i64.bitcast(p*.agg?*.size) });
             }
-            for part: in arg*.parts {
-                try before mut&.append(f*.a, .{ .op = .store, .a = to, .b = part*.val, .imm = i64.bitcast(part*.off) });
-            }
+            try fill(f*.a, before mut&, to, arg);
         }
     }
     // the caller's block in two
@@ -304,7 +429,7 @@ splice := proc(a: Allocator, g: *mut Graph, b: u32, at: usize, body: *Body) -> R
     rest*.rets = blk*.rets;
     blk*.insts = before;
     blk*.term = .{ .jump = first };
-    blk*.rets = [NONE, NONE];
+    blk*.rets = ir.NO_REGS;
     for k: usize in 0..from*.blocks.elems.len {
         _ = try f.block();
     }
@@ -318,7 +443,7 @@ splice := proc(a: Allocator, g: *mut Graph, b: u32, at: usize, body: *Body) -> R
         }
     }
     // the body's blocks
-    results: [3]List(Val) = [.{ }, .{ }, .{ }];
+    results: [5]List(Val) = [.{ }, .{ }, .{ }, .{ }, .{ }];
     cx := Copying{ .map = map };
     their := body*.g?;
     try g*.preds.elems[ix(first)].append(g*.a, b);
@@ -391,7 +516,7 @@ splice := proc(a: Allocator, g: *mut Graph, b: u32, at: usize, body: *Body) -> R
             else { to*.term = old*.term }
         }
     }
-    for v: in [i.dst, c*.rets[0], c*.rets[1]], list: in results& {
+    for v: in with_regs(i.dst, c*.rets), list: in results& {
         if v != NONE {
             try f*.blocks.elems[ix(after)]*.phis mut&.append(f*.a, .{ .dst = v, .ins = list*.elems });
         }

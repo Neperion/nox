@@ -116,8 +116,8 @@ open document.
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`); the units such a program is made of, kept whole (`Store.keep_unit`), and the parts of `whole.nox`'s graph: what a procedure is (`who_of`, `who_is`) and what it asked of the build (`scan_step`, `ask`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
-| `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame; not for optimized x86-64 code, which `opt_regs.nox` does |
-| `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention |
+| `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame; not for optimized code, which `opt_regs.nox` does |
+| `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention or Windows' |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
 | `a64.nox` | the intermediate form to AArch64 machine code, with the AAPCS64 calling convention (Linux) and Apple's variant of it (macOS) |
 | `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
@@ -126,9 +126,12 @@ open document.
 | `opt_graph.nox` | a procedure's blocks as a graph: what comes before each, dominators, loops, how often each runs (`Graph.guess`) |
 | `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
-| `opt_blocks.nox`, `opt_loops.nox`, `opt_memory.nox`, `opt_wide.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loads and stores side by side as one; 128-bit integers as two of 64 |
+| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
+| `opt_keep.nox` | what the optimizer made of each procedure of a program, and its machine code, kept in the cache's `optimized/` and found there by what they were made of (`Keep.find`) |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory), the registers, the instructions |
+| `opt_a64.nox`, `a64_opt.nox` | the same for AArch64, with the same `opt_regs.nox`: the last shape (addresses with a shifted index, operands shifted or extended, products added), the instructions |
+| `opt_shape.nox` | what the last shapes of both share: a branch on `x or y` as two, a comparison right before the branch that asks about it, a division and its remainder as one |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
@@ -510,11 +513,17 @@ its own linker.
   traces and debuggers go through machine code) and the DWARF call frame
   rules in `.debug_frame` for gdb. Data defined elsewhere is reached
   through a pointer to it (`.refptr.NAME`, as gcc does), which MinGW's
-  start-up code fills in for a DLL's. A thread's global is reached
-  through a procedure of the C file (`Native.tls_address`): whether the
-  C compiler emulates thread-local data (gcc 13) or uses the image's
-  (newer gcc, clang) stays its business. `winapi` and `stdcall` are C's
-  calling convention there. Inline assembly stays C on Windows.
+  start-up code fills in for a DLL's. A thread's globals are the image's
+  thread-local data (`.tls$NOX`, between what MinGW's start-up code has in
+  `.tls` and `.tls$ZZZ`): a thread's own is in the block that number
+  `_tls_index` of the pointers at `gs:[0x58]` says
+  (`Asm.win_tls_address`), and C reaches it the same way (`prelude.c`,
+  `nox_own_thread`), since gcc 13 emulates `_Thread_local`. One the C file
+  defines (it is aligned to more than 16, or has a value the data writer
+  doesn't know) stays the C compiler's business: machine code asks a
+  procedure of that file where it is (`Native.kept_by_c`,
+  `Native.tls_address`). `winapi` and `stdcall` are C's calling convention
+  there. Inline assembly stays C on Windows.
 - **AArch64.** For AArch64 Linux (`ir.Module.aarch64`) `a64.nox` makes
   the machine code from the same intermediate form, and `a64_asm.nox`
   encodes it into the buffer, labels and relocations of `x64_asm.nox`
@@ -529,42 +538,51 @@ its own linker.
   pointer and `sp` fixed after the prologue, with the room its calls
   need at the bottom of the frame; values get `x19` to `x28`, and it
   computes in `x9` to `x15` and `x17` (`x16` is the assembler's: an
-  offset no instruction holds goes through it). A branch that can't
+  offset no instruction holds goes through it). (Optimized code uses
+  every register: "Optimized builds".) A branch that can't
   reach (a conditional one goes 1 MB) makes the procedure again with the
   long forms (`a64.compile`). `elf.nox` writes the object for AArch64
-  (its relocations, the call frame rules of `x29` and `x30`); a thread's
-  global is reached through C (`ir.Module.tls_via_c`), as on Windows.
+  (its relocations, the call frame rules of `x29` and `x30`). A thread's
+  own variable is at a distance from the thread pointer, `tpidr_el0`,
+  that the linker writes into two `add`s (`Enc.tls_addr`), a C library's
+  at one read from the global offset table; on macOS and in a shared
+  library it is reached through C (`ir.Module.tls_via_c`).
   Inline assembly becomes machine code too (`a64.Gen.assembly`): its text
   through `a64_text.nox`, a small assembler of the instructions such text
   has; a procedure whose text has another, or names a symbol, stays C.
   `link.nox` links the program (`link_a64.nox`: AArch64's relocations,
   its PLT entries, and the Cortex-A53's fault, whose instructions it
   moves away as GNU ld does). A debug build runs under
-  `qemu-aarch64` in the suite (`tests/run.nox`, case "aarch64-linux"),
+  `qemu-aarch64` in the suite (`tests/run.nox`, case "aarch64-linux"; an
+  `-O safe` one in "aarch64-linux, with -O safe"),
   and the compiler built this way writes the same C for itself as the
   x86-64 one.
 - **macOS.** On Apple's AArch64 (`ir.Module.macos`) the calls follow
-  Apple's variant of AAPCS64 (`a64.lay_out`, checked against clang): an
-  `i128` or an aggregate aligned to 16 takes the next two integer
-  registers, not an even pair; a scalar past the registers takes its own
-  size on the stack (an `i8` or `i16`, widened to 32 bits as C's caller
-  does, its 1 or 2 bytes: `ir.Arg.bytes`), a float aggregate its own
-  size; each `...` argument of a C variadic function goes on the stack
-  in 8 bytes; an `f128` is passed as the 16-byte struct C has for it
-  there (no 128-bit float). The callee-saved registers sit in pairs
-  right below the frame record (all AArch64 frames), so Apple's compact
+  Apple's variant of AAPCS64 (`ir.Module.apple`, `a64.lay_out`, checked
+  against clang): an `i128` or an aggregate aligned to 16 takes the next
+  two integer registers, not an even pair; a scalar past the registers
+  takes its own size on the stack (an `i8` or `i16`, widened to 32 bits
+  as C's caller does, its 1 or 2 bytes: `ir.Arg.bytes`), a float
+  aggregate its own size; each `...` argument of a C variadic function
+  goes on the stack in 8 bytes; an `f128` is passed as the 16-byte
+  struct C has for it there (no 128-bit float). The callee-saved
+  registers sit in pairs right below the frame record (as in all AArch64
+  frames but those of optimized Linux programs), so Apple's compact
   unwinding encoding describes every frame (`UNWIND_ARM64_MODE_FRAME`
   and the pairs, `Compiled.unwind`). `macho.nox` writes the object: one
   segment, `__text`, `__TEXT,__const` (read-only data without
   addresses), `__DATA,__const` (with them: the dynamic linker moves
   them), `__data`, `__bss`, `__LD,__compact_unwind` (`object`, in
-  `link.nox`'s terms, as units are kept, and `file_of`, its file); symbols get C's
-  `_`; an instruction's relocation keeps its addend in an `ADDEND`
-  entry (24 bits: `a64.Gen.sym_ptr` adds a bigger offset itself). No
-  debug information yet, and a procedure or global in a section of its
-  own stays C (Mach-O names a segment too). `tests/lang/c_abi.nox`
-  checks each kind of argument and result against the C compiler, both
-  ways, on every system.
+  `link.nox`'s terms, as units are kept, and `file_of`, its file);
+  symbols get C's `_`; an instruction's relocation keeps its addend in
+  an `ADDEND` entry (24 bits: `a64.Gen.sym_ptr` adds a bigger offset
+  itself). No debug information yet, and a procedure or global in a
+  section of its own stays C (Mach-O names a segment too).
+  `tests/lang/c_abi.nox` checks each kind of argument and result against
+  the C compiler, both ways, on every system. `NOX_APPLE_CALLS=1` gives
+  a program for AArch64 Linux macOS's calls: the suite runs those that
+  need no C under QEMU, optimized, so most of this is tested without a
+  Mac.
 - **Registers.** `regalloc.nox` decides where each value lives. A
   constant, or the address of a slot or a symbol plus a constant
   offset, is kept nowhere: it is made where it is used, and folded into
@@ -775,8 +793,8 @@ its own linker.
   assembly on each CPU that has one (C's `sqrt` would set `errno` through
   the C library), and the checker folds it with `ctfloat`'s exact
   `Float.sqrt`.
-- **Optimized builds.** `--backend native` with `-O safe`, `-O fast` or
-  `-O small` keeps every procedure's intermediate form until the last is
+- **Optimized builds.** `-O safe` on x86-64 Linux, and `--backend native`
+  with `-O safe`, `-O fast` or `-O small`, keeps every procedure's intermediate form until the last is
   lowered (`Native.make_later`), then optimizes them together, each after
   those it calls (`opt_program.nox`), so that what is inlined is what is
   left of the callee; those that call each other in a circle never take
@@ -785,22 +803,70 @@ its own linker.
   and what comes out is the same whichever does what. For one procedure
   (`opt.simplify`), its locals become values (each made once, `ir.Phi`
   where paths meet), and the passes over the values, the blocks and the
-  loops go round until nothing changes, at most four times. A branch
+  loops go round while that may find more, at most four times. (What is
+  known of a value is known before the blocks that use it are looked at,
+  so once is enough but in a loop, or after a branch of known outcome is
+  skipped, or once a branch is gone and what it asked for isn't needed:
+  what `opt.pass` returns.) A branch
   tells the blocks behind it what its condition was, as bounds of the
   values compared: that is what removes the checks of `-O safe`. (What is
   known of a value is known where it is: in a loop, not of what it was
   the last time around, `Values.into_phi`.)
-  On x86-64 the registers are then given out by what each saves
+  A small procedure that calls itself takes itself in, a few times over
+  (`inline_itself`). On x86-64, a loop over arrays gets another in
+  front of it that does several turns at once on vectors of 16 bytes
+  (`opt_vector.nox`), as many as are sure to come before any of its ways
+  out, a failed bounds check too; the loop as it was does the rest.
+  The registers are then given out by what each saves
   (`opt_regs.nox`): a value that lives across a call gets a register
   calls keep, or is saved around it if the call rarely runs. A procedure
   that calls nothing and needs no place in memory has no frame, and a
   last call is a jump (`Gen.tails`), so neither shows its caller in
-  `builtin.call_stack`; C at `-O3` does the same. For Windows and
-  AArch64 the passes that are x86-64's own are left out (`opt_wide.nox`,
-  `opt_memory.nox`, the registers): the phis go back to slots, and
-  `regalloc.nox` and the target's file go on as in a debug build.
-  The object of an optimized build is made anew each time: it isn't kept
-  by module.
+  `builtin.call_stack`; C at `-O3` does the same.
+  On Windows calls keep `rsi`, `rdi` and `xmm6` to `xmm15` as well
+  (`x64_opt.nox`, `machine_win`), which a procedure that uses them saves
+  at the top of its frame, pushed or stored, as its unwinding table says
+  (`Gen.unwind_info`). What goes by the address of a copy there is that
+  address to the optimizer (`opt_win.nox`): a parameter is a pointer the
+  procedure's own slot is filled from at the start, so that one split into
+  its parts loads only those it uses, and one still whole in the end is
+  used where it came (`in_place`).
+  For AArch64 all of this is the same but the loops on vectors, which are
+  x86-64's alone so far. `opt_a64.nox` gives the intermediate form its
+  last shape and `a64_opt.nox` makes the instructions, with what that
+  processor has: an operand shifted, turned or extended in the
+  instruction that uses it, a product added or subtracted in one,
+  `csel` and its kin, a bit tested and branched on. Loads and stores next to each other become `ldp` and
+  `stp` as they are written (`Enc.paired`). Floats no instruction holds
+  lie behind the procedure's code (`Enc.literal`). On Linux a frame of
+  up to 504 bytes has the frame record at its bottom, so that one `stp`
+  makes the frame and one `ldp` ends it (`Gen.under`); the call frame
+  rules of the object say so for each procedure (`elf.Frame.rules`).
+  What making a procedure's machine code takes in memory the next one on
+  that thread uses again (`make_some`), so the compiler builds itself in
+  1.5 GB.
+- **Optimized builds after an edit.** An optimized build reuses lowered
+  procedures as a debug build does (above), but takes only their
+  intermediate form: what becomes of it depends on what is inlined into
+  it. That is kept apart, in a file for each program and mode in the
+  cache's `optimized/` (`opt_keep.nox`): for each procedure its optimized
+  form, if a call may be replaced by it, and its machine code with its
+  relocations, unless every call was. It is found by a hash (`Keep.find`)
+  of its form before it was optimized, and of the optimized form of each
+  procedure it calls that could take the place of the call, with what
+  decides whether it does (its size, whether it is called once). Both
+  name symbols and the places of failed checks by numbers, which move
+  with every edit, so in what is hashed and what is kept they are
+  numbered in the order the procedure first names them (`Refs`), with
+  what the machine code depends on beside them: whether a symbol is
+  reached directly, a function or data. So an edit makes again the
+  procedure it is in, and a caller only if it could take in what changed.
+  Of the 19,267 procedures of the compiler, one edited in `opt_values.nox`
+  leaves 19,200 as they were, and the build after it takes 1.1 s instead
+  of 4.6 s. The program is the same, byte for byte, as one built without
+  a cache (`tests/run.nox`, `Case.edited_again`). `NOX_REUSE_REPORT=1`
+  says how many were as they were. A program built with `-O safe` is one
+  object, not one for each module.
 - **Seeing what it does.** `NOX_NATIVE_REPORT=1` prints how many
   procedures became machine code and why any others didn't;
   `NOX_DUMP_IR=1` prints the intermediate form of each one that did,

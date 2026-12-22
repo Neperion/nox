@@ -24,10 +24,13 @@ x := import("x64_asm.nox");
 e := import("a64_asm.nox");
 ra := import("regalloc.nox");
 x64 := import("x64.nox");
+opt_graph := import("opt_graph.nox");
+opt_regs := import("opt_regs.nox");
+a64_opt := import("a64_opt.nox");
 asm_text := import("a64_text.nox");
 as_text := import("text.nox").as_text;
 
-export { compile }
+export { compile, hfa_of, returned_in_memory, lay_out, Layout, Gen, fit, int_cc, float_cc, piece_of, NO_CC }
 
 Enc := e.Enc;
 Mem := e.Mem;
@@ -62,6 +65,7 @@ Gen := struct {
     val_at: *mut []i32,      // a value's place: [x29 + val_at[v]] (kept in the frame)
     locs: *mut []ra.Loc,     // where each value is kept
     saved: *[]u8,            // the callee-saved registers kept, saved[k] at [x29 - 8 * (k + 1)]
+    vectors: *[]u8 = []&,    // and the vector ones below them, by opt_regs.nox's numbers
     reads: *[]u32,           // how many times each value is read
     ending: ir.Term = .none, // the end of the block being written
     last: bool = false,      // the instruction being written is its last
@@ -69,11 +73,20 @@ Gen := struct {
     slot_at: *mut []i32,
     sret_at: i32 = 0,        // the caller's pointer for a result in memory
     labels: *mut []u32,      // each block's
+    goes: *[]u32 = std.mem.empty(u32),   // the block a jump to each ends up at (a64_opt.find_ends)
     frame: i64 = 0,          // sp = x29 - frame
     copies_at: u64 = 0,      // where the copies of the arguments passed by address start (sp + this)
+    // (what follows: a64_opt.nox)
+    after: *[]ir.Inst = []&, // the instructions that follow
+    folded: ?*ir.Inst = null,    // the last one that is part of the one that uses it (ir.FOLDED)
+    masked: Val = NONE,      // the `band` whose flags are all there is of it
+    test: a64_opt.Test = .{ },   // what the branch asks about, if not the flags
+    tail: bool = false,      // the call being written is the procedure's last act
+    under: bool = false,         // the frame record is below the frame, not above it
+    bare: bool = false,      // a procedure without a frame
 };
 
-// [x29 + disp], reached from sp.
+// [x29 + disp], reached from sp (`Gen.under`: from the frame's top).
 Gen.at := proc(this: *Self, disp: i64) -> Mem {
     return .{ .base = e.SP, .disp = this*.frame + disp };
 };
@@ -92,7 +105,7 @@ Gen.get := proc(this: *Self, reg: u8, v: Val, signed: bool = false) -> Result(Al
     w := this.width(v);
     switch this*.locs[usize.from(v)]* {
         .frame do { return this*.e.load(8 if w > 8 else w, reg, this.val(v), signed) }
-        .xmm do { return .ok }                  // (opt_regs.nox's, on x86-64)
+        .xmm => r: do { return this*.e.fmov_from(w == 8, reg, r) }
         .reg => r: do {
             // (kept zero-extended: Gen.put)
             if signed and w < 8 {
@@ -128,6 +141,7 @@ Gen.put := proc(this: *Self, v: Val, reg: u8) -> Result(AllocError) {
     switch this*.locs[usize.from(v)]* {
         .frame do { return this*.e.store(this.width(v), this.val(v), reg) }
         .reg => r: do { return this*.e.extend(false, this.width(v), r, reg) }
+        .xmm => r: do { return this*.e.fmov_to(this.width(v) == 8, r, reg) }
         else { return .ok }                     // (made where it is used)
     }
 };
@@ -189,8 +203,17 @@ Gen.near := proc(this: *Self, k: u32) -> bool {
     return this*.m.near(k);
 };
 
-// `reg` = the address of symbol `k` plus `offset` (not a thread-local one).
+// `reg` = the address of symbol `k` plus `offset` (a thread-local one's may
+// change x16).
 Gen.sym_ptr := proc(this: *Self, reg: u8, k: u32, offset: i64) -> Result(AllocError) {
+    if this*.m*.syms.elems[usize.from(k)]*.kind == .tls {
+        if this*.m.own_tls(k) {
+            return this*.e.tls_addr(reg, k, offset);
+        }
+        // (the C library's)
+        try this*.e.got_tls_addr(reg, k, 16);
+        return this*.e.add_imm(reg, reg, offset);
+    }
     if this.near(k) {
         if this*.m*.macos and (offset >= 0x80_0000 or offset < -0x80_0000) {
             // (Mach-O keeps the addend of an instruction's relocation in
@@ -207,10 +230,16 @@ Gen.sym_ptr := proc(this: *Self, reg: u8, k: u32, offset: i64) -> Result(AllocEr
 // A float value and a vector register (an f16 in its low 2 bytes, as
 // passed; an f128 in all 16).
 Gen.fget := proc(this: *Self, vreg: u8, v: Val) -> Result(AllocError) {
+    if this*.locs[usize.from(v)]* != .frame {
+        return this.fbring(vreg, v);            // (a64_opt.nox)
+    }
     return this*.e.fload(this.width(v), vreg, this.val(v));
 };
 
 Gen.fput := proc(this: *Self, v: Val, vreg: u8) -> Result(AllocError) {
+    if this*.locs[usize.from(v)]* != .frame {
+        return this.fmade(v, vreg);
+    }
     return this*.e.fstore(this.width(v), this.val(v), vreg);
 };
 
@@ -546,15 +575,21 @@ asm_saved := proc(r: u8, taken: *AsmRegs, save: i64) -> ?i64 {
 
 // ------------------------------------------------------------ procedures
 
-// Writes `f` (its code in `as`).
-compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut x.Asm) -> Result(Fail, Compiled) {
+// Writes `f` (its code in `as`; `graph`: it is optimized).
+compile := proc(a: Allocator, m: *mut ir.Module, f: *mut ir.Func, as: *mut x.Asm, graph: ?*mut opt_graph.Graph = null) -> Result(Fail, Compiled) {
     for t: in f*.vals.elems {
         if t* == .f80 {
             return Fail{ .unsupported = "an f80 on AArch64"& };     // (x86's: the C compiler calls compiler_rt_64's)
         }
     }
+    // (an optimized procedure's values by opt_regs.nox, its code by
+    // a64_opt.nox)
+    placing: ?opt_regs.Placing = null;
+    if graph? => o: {
+        placing = try opt_regs.place(a, o, m, a64_opt.machine_apple& if m*.apple else a64_opt.machine&);
+    }
     en := Enc{ .as = as };
-    switch write(a, m, f, en mut&) {
+    switch write(a, m, f, en mut&, graph, placing) {
         .ok => done: do { return done }
         .err => why: do {
             far := false;
@@ -573,14 +608,24 @@ compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut x.Asm) ->
     as*.fixups mut&.truncate(0);
     as*.lines mut&.truncate(0);
     en = Enc{ .as = as, .long = true };
-    return write(a, m, f, en mut&);
+    return write(a, m, f, en mut&, graph, placing);
 };
 
 // (write: a conditional branch too far for its instruction)
 TOO_FAR := "a branch too far"&;
 
-write := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, en: *mut Enc) -> Result(Fail, Compiled) {
-    kept := try ra.plan(a, f, m, POOL&);
+write := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, en: *mut Enc, graph: ?*mut opt_graph.Graph, placing: ?opt_regs.Placing) -> Result(Fail, Compiled) {
+    kept := try ra.plan(a, f, m, POOL&) if placing == null else ra.Plan{ .locs = placing?.locs, .used = placing?.used, .reads = placing?.reads };
+    vectors: *[]u8 = []&;
+    if placing != null {
+        // (the vector registers behind the others)
+        n: usize = 0;
+        while n < kept.used.len and kept.used[n]* < a64_opt.BASE {
+            n += 1;
+        }
+        vectors = try saved_pairs(a, kept.used[n..], a64_opt.BASE + 8, 4);
+        kept.used = kept.used[..n];
+    }
     g := Gen{
         .a = a,
         .m = m,
@@ -588,16 +633,20 @@ write := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, en: *mut Enc) -> Res
         .e = en,
         .val_at = try alloc_i32(a, f*.vals.elems.len),
         .locs = kept.locs,
-        .saved = try saved_pairs(a, kept.used),
+        .saved = try saved_pairs(a, kept.used, 19, 5),
+        .vectors = vectors,
         .reads = kept.reads,
         .slot_at = try alloc_i32(a, f*.slots.elems.len),
         .labels = try alloc_u32(a, f*.blocks.elems.len),
     };
     // the frame
-    at := -8 * i64.from(g.saved.len);
+    at := -8 * i64.from(g.saved.len + g.vectors.len);
     for s: in f*.slots.elems, k: usize in 0.. {
         alignment := i64.from(s*.alignment) if s*.alignment > 0 else 1;
         size := i64.bitcast(s*.size);
+        if placing != null and size >= 16 and alignment < 16 {
+            alignment = 16;                     // (as C compilers place arrays)
+        }
         if alignment > 16 {
             // x29 is only 16-aligned: room to move up to the alignment
             // (Gen.slot_addr), from a 16-aligned start
@@ -609,33 +658,65 @@ write := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, en: *mut Enc) -> Res
         g.slot_at[k]* = i32.truncate(at);
     }
     at = at / 8 * 8 if at % 8 == 0 else (at / 8 - 1) * 8;
+    if placing? => p: {
+        at -= i64.bitcast(p.room);
+        for v: in g.val_at, k: usize in 0.. {
+            v* = i32.truncate(at + i64.bitcast(p.at[k]*));
+            if p.homes[k]*? => home: {
+                v* = g.slot_at[usize.from(home.slot)]* + i32.truncate(home.offset);
+            }
+        }
+    }
     for t: in f*.vals.elems, k: usize in 0.. {
-        if g.locs[k]* != .frame {
+        if g.locs[k]* != .frame or placing != null {
             continue;
         }
         at -= 16 if ir.ty_size(t*, 8) == 16 else 8;
         g.val_at[k]* = i32.truncate(at);
     }
-    if f*.ret_agg? => r: and returned_in_memory(r, m*.macos) {
+    if f*.ret_agg? => r: and returned_in_memory(r, m*.apple) {
         at -= 8;
         g.sret_at = i32.truncate(at);
     }
-    area := try call_area(a, f, m*.macos);
+    tails: *[]bool = []&;
+    if graph? => o: {
+        tails = try a64_opt.tails(g mut&, o);
+    }
+    area := try call_area(a, f, m*.apple);
     g.copies_at = area.copies_at;
     frame := (-at + 15) / 16 * 16 + i64.bitcast(area.size);
     if frame > 0x7FFF_0000 {
         return Fail{ .unsupported = "a frame over 2 GB"& };
     }
     g.frame = frame;
+    g.bare = frame == 0 and graph != null and (try a64_opt.needs_none(g mut&, tails));
     for l: in g.labels {
         l* = try en.label();
     }
     if f*.line != 0 {
         try en*.as.line(f*.line);               // (the prologue: the procedure's own line)
     }
-    try en.push_frame();
-    try en.mov(e.FP, e.SP);
-    try en.add_imm(e.SP, e.SP, -frame);
+    // one `stp` makes room for all of a small frame, if nothing is passed on
+    // the stack (Apple's unwinding wants x29 at the frame's top)
+    g.under = placing != null and !m*.macos and frame > 0 and frame + 16 <= 504 and area.size == 0 and (try a64_opt.param_places(g mut&)).stack == 0;
+    if g.under {
+        g.frame += 16;
+        try en.push_all(g.frame);
+        try en.mov(e.FP, e.SP);
+    } else if !g.bare {
+        try en.push_frame();
+        try en.mov(e.FP, e.SP);
+        try en.add_imm(e.SP, e.SP, -frame);
+    }
+    if placing? => p: {
+        try a64_opt.save(g mut&, false);
+        try a64_opt.params(g mut&);
+        try g mut&.optimized(graph?, p&, tails);
+        if !en.finish() {
+            return Fail{ .unsupported = TOO_FAR };
+        }
+        return Compiled{ .stack = 0 if g.bare else u64.bitcast(16 + frame), .slot_at = g.slot_at, .unwind = try g&.unwinding() };
+    }
     for r: in g.saved, k: usize in 0.. {
         try en.store(8, g&.at(-8 * i64.from(k + 1)), r*);
     }
@@ -658,41 +739,100 @@ write := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, en: *mut Enc) -> Res
     if !en.finish() {
         return Fail{ .unsupported = TOO_FAR };
     }
-    unwind: *[]u8 = []&;
-    if m*.macos {
-        // Apple's compact unwinding encoding: a frame on x29 (the frame
-        // record at its top), the pairs saved right below it
-        bytes := try a.alloc(u8, 4);
-        code := UNWIND_ARM64_MODE_FRAME | pairs_of(g.saved);
-        code.write(bytes, .little);
-        unwind = bytes;
+    return Compiled{ .stack = u64.bitcast(16 + frame), .slot_at = g.slot_at, .unwind = try g&.unwinding() };
+};
+
+// The code of an optimized procedure's blocks.
+Gen.optimized := proc(this: *mut Self, graph: *mut opt_graph.Graph, p: *opt_regs.Placing, tails: *[]bool) -> Result(Fail) {
+    try this.find_ends(graph);
+    this*.e*.pairs = true;                          // (but for what is volatile)
+    order: List(u32) = .{ };
+    for b: in p*.order {
+        if this*.goes[usize.from(b*)]* == b* {
+            try order mut&.append(this*.a, b*);     // (the others have no code)
+        }
     }
-    return Compiled{ .stack = u64.bitcast(16 + frame), .slot_at = g.slot_at, .unwind = unwind };
+    for b: in order.elems, n: usize in 0.. {
+        blk := this*.f*.blocks.elems[usize.from(b*)];
+        this*.e.place(this*.labels[usize.from(b*)]*);
+        this*.ending = blk*.term;
+        this*.cc = NO_CC;
+        this*.tail = false;
+        for i: in blk*.insts.elems, j: usize in 0.. {
+            this*.last = j + 1 == blk*.insts.elems.len;
+            this*.after = blk*.insts.elems[j + 1..];
+            this*.tail = this*.last and tails[usize.from(b*)]*;
+            if i*.flags & ir.VOLATILE != 0 {
+                this*.e*.moved = null;
+            }
+            if !try a64_opt.quick(this, i) {
+                try this.inst(i);
+            }
+            if i*.flags & ir.VOLATILE != 0 {
+                this*.e*.moved = null;
+            }
+        }
+        this*.last = false;
+        if !this*.tail {
+            try a64_opt.end(this, graph, p, b*, order.elems[n + 1]* if n + 1 < order.elems.len else NONE);
+        }
+    }
+    try this*.e.place_literals();
+    return .ok;
+};
+
+// How to unwind the procedure (Compiled.unwind). On macOS Apple's compact
+// encoding: a frame on x29 (the frame record at its top), the pairs saved
+// right below it, or no frame. On Linux a byte when it has none.
+Gen.unwinding := proc(this: *Self) -> Result(AllocError, *[]u8) {
+    if !this*.m*.macos {
+        none: *[]u8 = []&;
+        if this*.under {
+            // (elf.nox, FDE_RULES_A64)
+            rules := try this*.a.alloc(u8, 16);
+            size := u64.bitcast(this*.frame);
+            low := u8.truncate(size & 0x7F) | 0x80;
+            for b: in rules, r: in [0x00, 0x41, 0x0E, low, u8.truncate(size >> 7), 0x9D, u8.truncate(size / 8), 0x9E, u8.truncate(size / 8 - 1), 0x41, 0x0D, 0x1D, 0, 0, 0, 0] {
+                b* = r;
+            }
+            return rules;
+        }
+        return x64.NO_FRAME& if this*.bare else none;
+    }
+    code := UNWIND_ARM64_MODE_FRAMELESS;
+    if !this*.bare {
+        code = UNWIND_ARM64_MODE_FRAME | pairs_of(this*.saved, 19) | pairs_of(this*.vectors, a64_opt.BASE + 8) << 8;
+    }
+    bytes := try this*.a.alloc(u8, 4);
+    code.write(bytes, .little);
+    return bytes;
 };
 
 UNWIND_ARM64_MODE_FRAME: u32 = 0x0400_0000;
+UNWIND_ARM64_MODE_FRAMELESS: u32 = 0x0200_0000;
 
-// The registers to save for the callee-saved ones `used`: each pair
-// (x19 and x20, x21 and x22...) one of them is in, whole and in order.
-saved_pairs := proc(a: Allocator, used: *[]u8) -> Result(AllocError, *[]u8) {
-    mask := pairs_of(used);
+// The registers to save for the callee-saved ones `used`, from `first` on:
+// each of the `count` pairs (x19 and x20, x21 and x22...) one of them is
+// in, whole and in order.
+saved_pairs := proc(a: Allocator, used: *[]u8, first: u8, count: u8) -> Result(AllocError, *[]u8) {
+    mask := pairs_of(used, first);
     out: List(u8) = .{ };
-    for p: u8 in 0..5 {
+    for p: u8 in 0..count {
         if mask & (u32.from(1) << p) != 0 {
-            try out mut&.append(a, 19 + 2 * p);
-            try out mut&.append(a, 20 + 2 * p);
+            try out mut&.append(a, first + 2 * p);
+            try out mut&.append(a, first + 2 * p + 1);
         }
     }
     return out.elems;
 };
 
-// The pairs of callee-saved registers `used` touches: bit 0 for x19 and
-// x20, bit 1 for x21 and x22... (Apple's compact unwinding encoding's
-// bits).
-pairs_of := proc(used: *[]u8) -> u32 {
+// The pairs of callee-saved registers `used` touches: bit 0 for `first`
+// (x19) and the next, bit 1 for x21 and x22... (Apple's compact unwinding
+// encoding's bits).
+pairs_of := proc(used: *[]u8, first: u8) -> u32 {
     mask: u32 = 0;
     for r: in used {
-        mask |= u32.from(1) << ((r* - 19) / 2);
+        mask |= u32.from(1) << ((r* - first) / 2);
     }
     return mask;
 };
@@ -928,7 +1068,7 @@ call_area := proc(a: Allocator, f: *ir.Func, apple: bool) -> Result(Fail, Area) 
 Gen.params := proc(this: *mut Self) -> Result(Fail) {
     f := this*.f;
     en := this*.e;
-    apple := this*.m*.macos;
+    apple := this*.m*.apple;
     if f*.ret_agg? => r: and returned_in_memory(r, apple) {
         try en.store(8, this.at(i64.from(this*.sret_at)), X8);
     }
@@ -994,7 +1134,7 @@ Gen.params := proc(this: *mut Self) -> Result(Fail) {
 
 Gen.call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
     en := this*.e;
-    apple := this*.m*.macos;
+    apple := this*.m*.apple;
     lay := try lay_out(this*.a, c*.args, this*.f, apple, c*.fixed);
     // the copies and the arguments on the stack (x9 to x15)
     for arg: in c*.args, k: usize in 0.. {
@@ -1427,11 +1567,7 @@ Gen.inst := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
             try this.put(i*.dst, X9);
         }
         .sym do {
-            k := u32.truncate(i*.imm);
-            if this*.m*.syms.elems[usize.from(k)]*.kind == .tls {
-                return Fail{ .unsupported = "a thread's global on AArch64"& };    // (lower.nox doesn't ask)
-            }
-            try this.sym_ptr(X9, k, i*.imm2);
+            try this.sym_ptr(X9, u32.truncate(i*.imm), i*.imm2);
             try this.put(i*.dst, X9);
         }
         .copy do {
@@ -1539,7 +1675,7 @@ Gen.inst := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
         .frame do {
             try this.put(i*.dst, e.FP);        // (every procedure keeps one: the prologue)
         }
-        .mul_wide_s, .mul_wide_u, .adc, .sbb, .fshl, .fshr, .select, .bswap do { return x64.Fail{ .unsupported = "an instruction only x86-64's optimizer makes"& } }
+        .mul_wide_s, .mul_wide_u, .adc, .sbb, .fshl, .fshr, .select, .bswap, .splat, .vec do { return x64.Fail{ .unsupported = "an instruction only x86-64's optimizer makes"& } }
         .line do { }                            // (above)
     }
     return .ok;
@@ -1787,7 +1923,7 @@ Gen.term := proc(this: *mut Self, t: ir.Term, k: usize) -> Result(Fail) {
             try en.jump_table(X9, labels);
         }
         .ret => v: do {
-            apple := this*.m*.macos;
+            apple := this*.m*.apple;
             if this*.f*.ret_agg? => g: {
                 try this.get(X15, v);
                 if returned_in_memory(g, apple) {
