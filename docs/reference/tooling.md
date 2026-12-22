@@ -481,9 +481,13 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   Linux, x86-64 Windows, AArch64 Linux and macOS on Apple silicon by default (`build`, `run`,
   `test` and `stack`; not with `--sanitize`, whose checks are compiled
   into the C), and `--backend c` builds them through C instead. The
-  other modes and targets go through C: its code is about as fast as
-  gcc's `-O0`, so the optimized modes keep C for now; `--backend native`
-  asks for it in any mode on those four. On macOS the C compiler still
+  other modes and targets go through C; `--backend native` asks for it
+  in any mode on those four. In an optimized mode Nox's own optimizer
+  then works on the program (internals.md, "Optimized builds"): for
+  x86-64, programs run about as fast as through gcc at `-O3` (text
+  formatting a quarter slower, some of the rest faster) and are built
+  seven to ten times faster; for AArch64 and Windows it does less so far.
+  On macOS the C compiler still
   links the program, from one object per module. The machine code is made on
   every core once the procedures are lowered. A debug build of the
   compiler (80,000 lines) takes 2.7 s this way on four cores, and 14 s

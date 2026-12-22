@@ -1,0 +1,634 @@
+// What the optimizer (opt.nox) knows of a procedure's blocks: which come
+// before each, the order they run in, which dominate which, and the
+// loops; and walks over what instructions read and make.
+//
+// While a procedure is optimized each of its values is made once, and
+// what a changing local holds where paths meet is a phi of the block
+// (ir.Phi), with one value for each block before it, in the order of
+// `Graph.preds`. Whoever changes where a block goes keeps those in step
+// (Graph.drop_edge).
+std := import("std.nox");
+builtin := import("builtin");
+using std.prelude;
+ir := import("ir.nox");
+
+export { Graph, args_of, each_use, each_end_use, each_def, targets, ix, filled, pure }
+
+NONE := ir.NONE;
+
+Graph := struct {
+    a: Allocator,
+    f: *mut ir.Func,
+    preds: List(List(u32)) = .{ },       // the blocks before each, each once
+    order: List(u32) = .{ },             // the blocks reached, each after those that dominate it (reverse postorder)
+    at: *mut []u32 = std.mem.empty(u32),         // each block's place in it (NONE: not reached)
+    idom: *mut []u32 = std.mem.empty(u32),       // the block that dominates it most closely (its own for the first)
+    depth: *mut []u32 = std.mem.empty(u32),      // how many dominate it
+    walk: List(u32) = .{ },              // the blocks reached, each before those it dominates, a subtree at a time
+    loops: *mut []u32 = std.mem.empty(u32),      // how many loops it is in
+    inner: *mut []u32 = std.mem.empty(u32),      // the head of the innermost of them (its own for a head), or NONE
+    outer: *mut []u32 = std.mem.empty(u32),      // for the head of a loop: the head of the loop around it, or NONE
+};
+
+// (An index of a list from a number of the intermediate form.)
+ix := proc.inline(v: u32) -> usize {
+    return usize.from(v);
+};
+
+filled := proc(T: type, a: Allocator, n: usize, v: T) -> Result(AllocError, *mut []T) {
+    out := try a.alloc(T, n);
+    for x: in out {
+        x* = v;
+    }
+    return out;
+};
+
+// ------------------------------------------------------------ operands
+
+with C: type {
+    // `f(cx, v)` for each value `i` reads, `v` its place in the
+    // instruction.
+    each_use := proc(i: *mut ir.Inst, f: compl, cx: C) {
+        if i*.a != NONE {
+            builtin.call(f, (cx, i*.a mut&));
+        }
+        if i*.b != NONE {
+            builtin.call(f, (cx, i*.b mut&));
+        }
+        if i*.c != NONE {
+            builtin.call(f, (cx, i*.c mut&));
+        }
+        if i*.call? => c: {
+            if c*.callee != NONE {
+                builtin.call(f, (cx, c*.callee mut&));
+            }
+            if c*.ret_to != NONE {
+                builtin.call(f, (cx, c*.ret_to mut&));
+            }
+            for arg: in c*.args {
+                if arg*.val != NONE {
+                    builtin.call(f, (cx, arg*.val mut&));
+                }
+                for v: in arg*.vals mut& {
+                    if v* != NONE {
+                        builtin.call(f, (cx, v));
+                    }
+                }
+                for p: in arg*.parts {
+                    builtin.call(f, (cx, p*.val mut&));
+                }
+            }
+        }
+    };
+
+    // The same for what the end of a block reads.
+    each_end_use := proc(b: *mut ir.Block, f: compl, cx: C) {
+        switch b*.term {
+            .branch => br: do {
+                v := br.cond;
+                builtin.call(f, (cx, v mut&));
+                if v != br.cond {
+                    b*.term = .{ .branch = .{ .cond = v, .yes = br.yes, .no = br.no } };
+                }
+            }
+            .table => tb: do {
+                v := tb.index;
+                builtin.call(f, (cx, v mut&));
+                if v != tb.index {
+                    b*.term = .{ .table = .{ .index = v, .to = tb.to } };
+                }
+            }
+            .ret => v0: do {
+                if v0 != NONE {
+                    v := v0;
+                    builtin.call(f, (cx, v mut&));
+                    if v != v0 {
+                        b*.term = .{ .ret = v };
+                    }
+                }
+                for v: in b*.rets mut& {
+                    if v* != NONE {
+                        builtin.call(f, (cx, v));
+                    }
+                }
+            }
+            else { }
+        }
+    };
+
+    // `f(cx, v)` for each value `i` makes.
+    each_def := proc(i: *ir.Inst, f: compl, cx: C) {
+        if i*.dst != NONE {
+            builtin.call(f, (cx, i*.dst));
+        }
+        if i*.dst2 != NONE {
+            builtin.call(f, (cx, i*.dst2));
+        }
+        if i*.call? => c: {
+            for v: in c*.rets& {
+                if v* != NONE {
+                    builtin.call(f, (cx, v*));
+                }
+            }
+        }
+    };
+}
+
+// Whether `i` only makes its value from those it reads: without its
+// value read, it needn't run, and run again it gives the same.
+pure := proc(i: *ir.Inst) -> bool {
+    switch i*.op {
+        .load, .store, .copy, .move, .fill, .call, .trap, .xchg, .fetch_add, .cmpxchg, .fence, .pause, .assembly, .frame, .line do { return false }
+        else { return true }
+    }
+};
+
+// The blocks the end `t` of a block may go to (`pair` holds them for a
+// jump or a branch), some more than once.
+targets := proc(t: ir.Term, pair: *mut [2]u32) -> *[]u32 {
+    switch t {
+        .jump => to: do {
+            pair[0]* = to;
+            return pair[0..1];
+        }
+        .branch => br: do {
+            pair[0]* = br.yes;
+            pair[1]* = br.no;
+            return pair[0..2];
+        }
+        .table => tb: do { return tb.to }
+        else { return pair[0..0] }
+    }
+};
+
+// ------------------------------------------------------------ the graph
+
+Graph.new := proc(a: Allocator, f: *mut ir.Func) -> Result(AllocError, Self) {
+    g := Self{ .a = a, .f = f };
+    pair: [2]u32 = undefined;
+    try g mut&.room();
+    for b: in f*.blocks.elems, k: usize in 0.. {
+        for t: in targets(b*.term, pair mut&) {
+            try g mut&.add_edge(u32.truncate(k), t*);
+        }
+    }
+    try g mut&.arrange();
+    return g;
+};
+
+// A list of the blocks before each block made since.
+Graph.room := proc(this: *mut Self) -> Result(AllocError) {
+    while this*.preds.elems.len < this*.f*.blocks.elems.len {
+        try this*.preds mut&.append(this*.a, .{ });
+    }
+    return .ok;
+};
+
+// Block `p` goes to `s` (once more: noted once).
+Graph.add_edge := proc(this: *mut Self, p: u32, s: u32) -> Result(AllocError) {
+    list := this*.preds.elems[ix(s)];
+    for q: in list*.elems {
+        if q* == p {
+            return .ok;
+        }
+    }
+    return list.append(this*.a, p);
+};
+
+// Which of the blocks before `s` is `p`.
+Graph.pred := proc(this: *Self, p: u32, s: u32) -> usize {
+    for q: in this*.preds.elems[ix(s)]*.elems, k: usize in 0.. {
+        if q* == p {
+            return k;
+        }
+    }
+    std.panic("the optimizer: a block that isn't before another");
+};
+
+// Block `p` no longer goes to `s`.
+Graph.drop_edge := proc(this: *mut Self, p: u32, s: u32) {
+    k := this.pred(p, s);
+    _ = this*.preds.elems[ix(s)].remove(k);
+    for phi: in this*.f*.blocks.elems[ix(s)]*.phis.elems {
+        ins := phi*.ins;
+        for j: in k + 1..ins.len {
+            ins[j - 1]* = ins[j]*;
+        }
+        phi*.ins = ins[0..ins.len - 1];
+    }
+};
+
+// The blocks reached from the first in order, what dominates each, and
+// the loops. Blocks not reached are emptied, and no longer before any.
+Graph.arrange := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    f := this*.f;
+    n := f*.blocks.elems.len;
+    try this.room();
+    pair: [2]u32 = undefined;
+    // depth first, each block after all it leads to; then turned around
+    this*.at = try filled(u32, a, n, NONE);
+    next := try filled(u32, a, n, 0);
+    stack: List(u32) = .{ };
+    post: List(u32) = .{ };
+    try stack mut&.append(a, 0);
+    this*.at[0]* = 0;
+    while stack.elems.len > 0 {
+        b := stack.elems[stack.elems.len - 1]*;
+        to := targets(f*.blocks.elems[ix(b)]*.term, pair mut&);
+        k := next[ix(b)]*;
+        if ix(k) < to.len {
+            next[ix(b)]* = k + 1;
+            // (the last first, so that a branch's `yes` comes right after it)
+            s := to[to.len - 1 - ix(k)]*;
+            if this*.at[ix(s)]* == NONE {
+                this*.at[ix(s)]* = 0;
+                try stack mut&.append(a, s);
+            }
+        } else {
+            try post mut&.append(a, b);
+            _ = stack mut&.pop();
+        }
+    }
+    order: List(u32) = .{ };
+    try order mut&.resize(a, post.elems.len);
+    for b: in post.elems, k: usize in 0.. {
+        at := post.elems.len - 1 - k;
+        order.elems[at]* = b*;
+        this*.at[ix(b*)]* = u32.truncate(at);
+    }
+    this*.order = order;
+    for b: in f*.blocks.elems, k: usize in 0.. {
+        if this*.at[k]* == NONE {
+            seen: List(u32) = .{ };
+            for t: in targets(b*.term, pair mut&) {
+                again := false;
+                for s: in seen.elems {
+                    again = again or s* == t*;
+                }
+                if !again {
+                    try seen mut&.append(a, t*);
+                    this.drop_edge(u32.truncate(k), t*);
+                }
+            }
+            b*.insts mut&.truncate(0);
+            b*.phis mut&.truncate(0);
+            b*.rets = [NONE, NONE];
+            b*.term = .unreachable;
+            b*.loop_head = false;
+        }
+    }
+    // what dominates each (Cooper, Harvey and Kennedy, 2001)
+    this*.idom = try filled(u32, a, n, NONE);
+    this*.idom[0]* = 0;
+    changed := true;
+    while changed {
+        changed = false;
+        for b: in order.elems[1..] {
+            new: u32 = NONE;
+            for p: in this*.preds.elems[ix(b*)]*.elems {
+                if this*.idom[ix(p*)]* == NONE {
+                    continue;
+                }
+                new = p* if new == NONE else this.meet(p*, new);
+            }
+            if this*.idom[ix(b*)]* != new {
+                this*.idom[ix(b*)]* = new;
+                changed = true;
+            }
+        }
+    }
+    // the tree of them, a subtree at a time
+    this*.depth = try filled(u32, a, n, 0);
+    first := try filled(u32, a, n, NONE);
+    after := try filled(u32, a, n, NONE);
+    j := order.elems.len;
+    while j > 1 {
+        j -= 1;
+        b := order.elems[j]*;
+        up := ix(this*.idom[ix(b)]*);
+        after[ix(b)]* = first[up]*;
+        first[up]* = b;
+    }
+    this*.walk = .{ };
+    try stack mut&.append(a, 0);
+    while stack mut&.pop()? => b: {
+        try this*.walk mut&.append(a, b);
+        if after[ix(b)]* != NONE {
+            try stack mut&.append(a, after[ix(b)]*);
+        }
+        if first[ix(b)]* != NONE {
+            try stack mut&.append(a, first[ix(b)]*);
+        }
+    }
+    for b: in this*.walk.elems[1..] {
+        this*.depth[ix(b*)]* = this*.depth[ix(this*.idom[ix(b*)]*)]* + 1;
+    }
+    return this.find_loops();
+};
+
+// The closest block that dominates both `p` and `q`.
+Graph.meet := proc(this: *Self, p: u32, q: u32) -> u32 {
+    x := p;
+    y := q;
+    while x != y {
+        while this*.at[ix(x)]* > this*.at[ix(y)]* {
+            x = this*.idom[ix(x)]*;
+        }
+        while this*.at[ix(y)]* > this*.at[ix(x)]* {
+            y = this*.idom[ix(y)]*;
+        }
+    }
+    return x;
+};
+
+// Whether `d` dominates `b`.
+Graph.dominates := proc(this: *Self, d: u32, b: u32) -> bool {
+    x := b;
+    while this*.depth[ix(x)]* > this*.depth[ix(d)]* {
+        x = this*.idom[ix(x)]*;
+    }
+    return x == d;
+};
+
+// Whether block `b` is in the loop of head `h`.
+Graph.within := proc(this: *Self, b: u32, h: u32) -> bool {
+    at := this*.inner[ix(b)]*;
+    while at != NONE {
+        if at == h {
+            return true;
+        }
+        at = this*.outer[ix(at)]*;
+    }
+    return false;
+};
+
+// How many loops each block is in: a loop is a block (`loop_head`) with
+// those that lead back to it without passing it.
+Graph.find_loops := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    n := this*.f*.blocks.elems.len;
+    this*.loops = try filled(u32, a, n, 0);
+    this*.inner = try filled(u32, a, n, NONE);
+    this*.outer = try filled(u32, a, n, NONE);
+    seen := try filled(u32, a, n, NONE);
+    todo: List(u32) = .{ };
+    for h: in this*.order.elems {
+        found := false;
+        for p: in this*.preds.elems[ix(h*)]*.elems {
+            if this*.at[ix(p*)]* >= this*.at[ix(h*)]* and this.dominates(h*, p*) {
+                if !found {
+                    found = true;
+                    seen[ix(h*)]* = h*;
+                    this*.loops[ix(h*)]* += 1;
+                    this*.outer[ix(h*)]* = this*.inner[ix(h*)]*;     // (loops are found from the outermost in)
+                    this*.inner[ix(h*)]* = h*;
+                }
+                if seen[ix(p*)]* != h* {
+                    seen[ix(p*)]* = h*;
+                    try todo mut&.append(a, p*);
+                }
+            }
+        }
+        this*.f*.blocks.elems[ix(h*)]*.loop_head = found;
+        while todo mut&.pop()? => b: {
+            this*.loops[ix(b)]* += 1;
+            this*.inner[ix(b)]* = h*;
+            for p: in this*.preds.elems[ix(b)]*.elems {
+                if seen[ix(p*)]* != h* {
+                    seen[ix(p*)]* = h*;
+                    try todo mut&.append(a, p*);
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// ----------------------------------------------------- packed for others
+
+Packing := struct { vals: *mut []ir.Val };
+
+renamed := proc(p: *mut Packing, v: *mut ir.Val) {
+    v* = p*.vals[ix(v*)]*;
+};
+
+// The arguments of `c` for a copy of it.
+args_of := proc(a: Allocator, c: *ir.Call) -> Result(AllocError, *mut []ir.Arg) {
+    out := try a.dupe(c*.args);
+    for arg: in out {
+        arg*.parts = try a.dupe(arg*.parts);
+    }
+    return out;
+};
+
+// The procedure in as little of `a`'s memory as it takes: the blocks
+// reached, in order, and the values and slots still there, with numbers
+// of their own. The graph it gives has only `preds`.
+Graph.pack := proc(this: *mut Self, a: Allocator) -> Result(AllocError, *mut Self) {
+    f := this*.f;
+    tmp := this*.a;
+    p := Packing{ .vals = try filled(ir.Val, tmp, f*.vals.elems.len, NONE) };
+    slot := try filled(u32, tmp, f*.slots.elems.len, NONE);
+    used := try filled(bool, tmp, f*.slots.elems.len, f*.assemblies.elems.len > 0);
+    vals: List(ir.Ty) = .{ };
+    count: usize = 0;
+    // (what each value is called from now on)
+    Naming := struct { p: *mut Packing, f: *ir.Func, count: usize, order: *mut []ir.Val };
+    naming := Naming{ .p = p mut&, .f = f, .count = 0, .order = try tmp.alloc(ir.Val, f*.vals.elems.len) };
+    name := proc(n: *mut Naming, v: ir.Val) {
+        if v != NONE and n*.p*.vals[ix(v)]* == NONE {
+            n*.p*.vals[ix(v)]* = u32.truncate(n*.count);
+            n*.order[n*.count]* = v;
+            n*.count += 1;
+        }
+    };
+    for x: in f*.params.elems {
+        name(naming mut&, x*.val);
+        name(naming mut&, x*.vals[0]);
+        name(naming mut&, x*.vals[1]);
+        if x*.slot != NONE {
+            used[ix(x*.slot)]* = true;
+        }
+    }
+    for b: in this*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        count += 1;
+        for phi: in blk*.phis.elems {
+            name(naming mut&, phi*.dst);
+        }
+        for i: in blk*.insts.elems {
+            each_def(i, name, naming mut&);
+            if i*.op == .slot {
+                used[usize.truncate(u64.bitcast(i*.imm))]* = true;
+            }
+        }
+    }
+    try vals mut&.reserve(a, naming.count);
+    for v: in naming.order[..naming.count] {
+        try vals mut&.append(a, f*.vals.elems[ix(v*)]*);
+    }
+    slots: List(ir.Slot) = .{ };
+    for s: in f*.slots.elems, k: usize in 0.. {
+        if used[k]* {
+            slot[k]* = u32.truncate(slots.elems.len);
+            try slots mut&.append(a, s*);
+        }
+    }
+    blocks: List(ir.Block) = .{ };
+    try blocks mut&.reserve(a, count);
+    g := try a.create(Self);
+    g* = .{ .a = a, .f = f };
+    try g*.preds mut&.reserve(a, count);
+    for b: in this*.order.elems {
+        old := f*.blocks.elems[ix(b*)];
+        insts: List(ir.Inst) = .{ };
+        try insts mut&.reserve(a, old*.insts.elems.len);
+        for from: in old*.insts.elems {
+            i := from*;
+            if i.call? => c: {
+                d := try a.create(ir.Call);
+                d* = c*;
+                d*.args = try args_of(a, c);
+                for v: in d*.rets mut& {
+                    if v* != NONE {
+                        renamed(p mut&, v);
+                    }
+                }
+                i.call = d;
+            }
+            each_use(i mut&, renamed, p mut&);
+            for v: in [i.dst mut&, i.dst2 mut&] {
+                if v* != NONE {
+                    renamed(p mut&, v);
+                }
+            }
+            if i.op == .slot {
+                i.imm = i64.from(slot[usize.truncate(u64.bitcast(i.imm))]*);
+            }
+            try insts mut&.append(a, i);
+        }
+        phis: List(ir.Phi) = .{ };
+        for phi: in old*.phis.elems {
+            ins := try a.alloc(ir.Val, phi*.ins.len);
+            for v: in ins, w: in phi*.ins {
+                v* = p.vals[ix(w*)]*;
+            }
+            try phis mut&.append(a, .{ .dst = p.vals[ix(phi*.dst)]*, .ins = ins });
+        }
+        term := old*.term;
+        switch old*.term {
+            .jump => t: do { term = .{ .jump = this*.at[ix(t)]* } }
+            .branch => br: do { term = .{ .branch = .{ .cond = br.cond, .yes = this*.at[ix(br.yes)]*, .no = this*.at[ix(br.no)]* } } }
+            .table => tb: do {
+                to := try a.alloc(u32, tb.to.len);
+                for t: in to, s: in tb.to {
+                    t* = this*.at[ix(s*)]*;
+                }
+                term = .{ .table = .{ .index = tb.index, .to = to } };
+            }
+            else { }
+        }
+        new := ir.Block{ .insts = insts, .term = term, .loop_head = old*.loop_head, .phis = phis, .rets = old*.rets };
+        each_end_use(new mut&, renamed, p mut&);
+        try blocks mut&.append(a, new);
+        preds: List(u32) = .{ };
+        try preds mut&.reserve(a, this*.preds.elems[ix(b*)]*.elems.len);
+        for q: in this*.preds.elems[ix(b*)]*.elems {
+            try preds mut&.append(a, this*.at[ix(q*)]*);
+        }
+        try g*.preds mut&.append(a, preds);
+    }
+    params: List(ir.Param) = .{ };
+    try params mut&.extend(a, f*.params.elems);
+    f*.params = params;
+    for x: in f*.params.elems {
+        if x*.val != NONE {
+            renamed(p mut&, x*.val mut&);
+        }
+        for v: in x*.vals mut& {
+            if v* != NONE {
+                renamed(p mut&, v);
+            }
+        }
+        if x*.slot != NONE {
+            x*.slot = slot[ix(x*.slot)]*;
+        }
+    }
+    f*.a = a;
+    f*.vals = vals;
+    f*.slots = slots;
+    f*.blocks = blocks;
+    return g;
+};
+
+// Which blocks only lead to a panic, or note where an error came from
+// (`trace`: the symbol of the procedure that does; NONE: there is none).
+Graph.cold_blocks := proc(this: *Self, a: Allocator, trace: u32 = NONE) -> Result(AllocError, *mut []bool) {
+    f := this*.f;
+    cold := try filled(bool, a, f*.blocks.elems.len, false);
+    pair: [2]u32 = undefined;
+    k := this*.order.elems.len;
+    while k > 0 {
+        k -= 1;
+        b := this*.order.elems[k]*;
+        blk := f*.blocks.elems[ix(b)];
+        if blk*.term == .unreachable {
+            cold[ix(b)]* = true;
+            continue;
+        }
+        if trace != NONE {
+            for i: in blk*.insts.elems {
+                if i*.call? => c: and c*.sym == trace {
+                    cold[ix(b)]* = true;
+                }
+            }
+        }
+        to := targets(blk*.term, pair mut&);
+        all := to.len > 0;
+        for t: in to {
+            all = all and cold[ix(t*)]* and this*.at[ix(t*)]* > this*.at[ix(b)]*;
+        }
+        cold[ix(b)]* = cold[ix(b)]* or all;
+    }
+    return cold;
+};
+
+// How often each block runs for each time the procedure does, as a guess:
+// a loop ten times, either side of a branch half of them, a `cold` block
+// next to never.
+Graph.guess := proc(this: *Self, a: Allocator, cold: *[]bool) -> Result(AllocError, *mut []f32) {
+    f := this*.f;
+    often := try filled(f32, a, f*.blocks.elems.len, 0);
+    pair: [2]u32 = undefined;
+    often[0]* = 1;
+    for b: in this*.order.elems {
+        k := ix(b*);
+        h := this*.inner[k]*;
+        if h == b* {
+            often[k]* *= 10;
+        }
+        often[k]* = std.math.max(often[k]*, NEVER);
+        // (the ways that stay in the loop share it)
+        to := targets(f*.blocks.elems[k]*.term, pair mut&);
+        stay: f32 = 0;
+        for t: in to {
+            if !cold[ix(t*)]* and (h == NONE or this.within(t*, h)) {
+                stay += 1;
+            }
+        }
+        for t: in to {
+            if this*.at[ix(t*)]* <= this*.at[k]* {
+                continue;                        // (the loop's next turn)
+            }
+            part := NEVER;
+            if !cold[ix(t*)]* {
+                part = often[k]* / stay if h == NONE or this.within(t*, h) else often[k]* / 10;
+            }
+            often[ix(t*)]* += part;
+        }
+    }
+    return often;
+};
+
+NEVER: f32 = 0.0001;

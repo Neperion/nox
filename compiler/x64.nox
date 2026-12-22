@@ -23,10 +23,13 @@ using std.prelude;
 ir := import("ir.nox");
 x := import("x64_asm.nox");
 ra := import("regalloc.nox");
+opt_graph := import("opt_graph.nox");
+opt_regs := import("opt_regs.nox");
+x64_opt := import("x64_opt.nox");
 assembler := import("asm.nox");
 link := import("link.nox");
 
-export { compile, may_fail, Compiled, Fail, Class, classify }
+export { compile, may_fail, Compiled, Fail, Class, classify, Gen, lay_out, fit, int_cc, piece_of, NO_CC, Layout }
 
 Asm := x.Asm;
 Mem := x.Mem;
@@ -137,11 +140,17 @@ Gen := struct {
     ending: ir.Term = .none, // the end of the block being written
     last: bool = false,      // the instruction being written is its last
     cc: u8 = NO_CC,          // the flags that instruction left for the branch that ends the block
+    folded: ?*ir.Inst = null,    // the load that is part of the next instruction (ir.FOLDED)
+    masked: Val = NONE,      // the `band` whose flags are all there is of it (x64_opt.nox)
+    after: *[]ir.Inst = []&, // the instructions that follow (x64_opt.nox)
     slot_at: *mut []i32,
     sret_at: i32 = 0,        // the caller's pointer for a result in memory
     labels: *mut []u32,      // each block's
+    goes: *[]u32 = std.mem.empty(u32),   // the block a jump to each ends up at (x64_opt.find_ends)
     passed: i64 = 0,         // the most bytes of arguments a call gets on the stack
     win: bool = false,       // Windows' calling convention (ir.Module.windows)
+    tail: bool = false,      // the call being written is the procedure's last act (x64_opt.nox)
+    bare: bool = false,      // a procedure without a frame (x64_opt.nox)
 };
 
 Gen.val := proc(this: *Self, v: Val) -> Mem {
@@ -172,6 +181,7 @@ Gen.get := proc(this: *Self, reg: u8, v: Val, signed: bool = false) -> Result(Al
             }
             return this*.as.mov(8, reg, r);
         }
+        .xmm => r: do { return this*.as.movq_from_xmm(w == 8, reg, r) }
         .konst => c: do { return this*.as.mov_imm(reg, u64.bitcast(fit(c, w, signed))) }
         .slot => at: do { return this.slot_ptr(reg, at) }
         .sym => at: do { return this.sym_ptr(reg, at.sym, at.offset) }
@@ -190,6 +200,7 @@ Gen.put := proc(this: *Self, v: Val, reg: u8) -> Result(AllocError) {
     switch this*.locs[usize.from(v)]* {
         .frame do { return this*.as.store(this.width(v), this.val(v), reg) }
         .reg => r: do { return this*.as.extend(false, this.width(v), r, reg) }
+        .xmm => r: do { return this*.as.movq_to_xmm(this.width(v) == 8, r, reg) }
         else { return .ok }                     // (made where it is used)
     }
 };
@@ -233,8 +244,11 @@ Gen.near := proc(this: *Self, k: u32) -> bool {
     return this*.m.near(k);
 };
 
-// `reg` = the address of symbol `k` plus `offset` (not a thread-local one).
+// `reg` = the address of symbol `k` plus `offset`.
 Gen.sym_ptr := proc(this: *Self, reg: u8, k: u32, offset: i64) -> Result(AllocError) {
+    if this*.m*.syms.elems[usize.from(k)]*.kind == .tls {
+        return this*.as.tls_address(reg, k, i32.truncate(offset), this*.m.own_tls(k));
+    }
     if this.near(k) {
         return this*.as.lea(reg, .{ .sym = k, .disp = i32.truncate(offset) });
     }
@@ -245,19 +259,68 @@ Gen.sym_ptr := proc(this: *Self, reg: u8, k: u32, offset: i64) -> Result(AllocEr
     return .ok;
 };
 
+// The struct at rsi where the caller takes it: in registers (`p`: its
+// class).
+Gen.agg_back := proc(this: *Self, g: *ir.Agg, p: Passing) -> Result(AllocError) {
+    if p.classes[0] == .x87 {
+        return this*.as.fld(10, .{ .base = x.RSI });
+    }
+    ni: u8 = 0;
+    ns: u8 = 0;
+    for cl: in p.classes[0..usize.from(p.count)], n: usize in 0.. {
+        bytes := class_size(g, p, n);
+        piece := i32.truncate(n) * 8;
+        if cl == .sseup {
+            continue;
+        }
+        if cl == .sse {
+            try this.xmm_load(ns, x.RSI, piece, bytes, x.R11);
+            ns += 1;
+        } else {
+            reg := x.RAX if ni == 0 else x.RDX;
+            ni += 1;
+            try this.load_bytes(reg, x.RSI, piece, bytes);
+        }
+    }
+    return .ok;
+};
+
+// `xmm` = the float whose bits are `bits` (rax helps).
+Gen.real_const := proc(this: *Self, xmm: u8, bits: i64, double: bool) -> Result(AllocError) {
+    n := u64.bitcast(fit(bits, 8 if double else 4, false));
+    if n == 0 {
+        return this*.as.xorps(xmm, xmm);
+    }
+    try this*.as.mov_imm(x.RAX, n);
+    return this*.as.movq_to_xmm(double, xmm, x.RAX);
+};
+
 Gen.fget := proc(this: *Self, xmm: u8, v: Val) -> Result(AllocError) {
-    if this*.f.ty(v) == .f128 {
+    switch this*.locs[usize.from(v)]* {
+        .xmm => r: do { return this*.as.movaps(xmm, r) }
+        .konst => c: do { return this.real_const(xmm, c, this.width(v) == 8) }
+        .frame do { }
+        else {
+            // (the bytes of floats, joined in a register)
+            try this.get(x.RAX, v);
+            return this*.as.movq_to_xmm(true, xmm, x.RAX);
+        }
+    }
+    if this.wide(v) {
         return this*.as.movups_load(xmm, this.val(v));
     }
-    if this*.f.ty(v) == .f16 {
+    if this.width(v) < 4 {
         // (its 16 bits, through rax: no SSE2 load of 2 bytes)
-        try this*.as.load(2, x.RAX, this.val(v));
+        try this*.as.load(this.width(v), x.RAX, this.val(v));
         return this*.as.movq_to_xmm(false, xmm, x.RAX);
     }
-    return this*.as.sse_load(this*.f.ty(v) == .f64, xmm, this.val(v));
+    return this*.as.sse_load(this.width(v) == 8, xmm, this.val(v));
 };
 
 Gen.fput := proc(this: *Self, v: Val, xmm: u8) -> Result(AllocError) {
+    if this*.locs[usize.from(v)]*.xmm => r: {
+        return this*.as.movaps(r, xmm);
+    }
     if this*.f.ty(v) == .f128 {
         return this*.as.movups_store(this.val(v), xmm);
     }
@@ -414,16 +477,24 @@ piece_of := proc(left: u64) -> u8 {
 // the most it passes on the stack to a call), and where each slot is
 // (its offset from rbp; one aligned to more than 16 bytes starts within
 // its room, Gen.slot_addr); on Windows, how to unwind it (an UNWIND_INFO
-// of the `.xdata` section, Gen.unwind_info).
+// of the `.xdata` section, Gen.unwind_info), elsewhere NO_FRAME for a
+// procedure that doesn't make one (elf.nox unwind_table).
 Compiled := struct { stack: u64, slot_at: *[]i32, unwind: *[]u8 = []& };
 
+NO_FRAME: [1]u8 = [0];
+
 // Writes `f`.
-compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut Asm) -> Result(Fail, Compiled) {
+compile := proc(a: Allocator, m: *mut ir.Module, f: *mut ir.Func, as: *mut Asm, graph: ?*mut opt_graph.Graph = null) -> Result(Fail, Compiled) {
     win := m*.windows;
     if win and f*.assemblies.elems.len > 0 {
         return Fail{ .unsupported = "inline assembly on Windows"& };
     }
-    kept := try ra.plan(a, f, m, POOL&);
+    // (an optimized procedure's by opt_regs.nox, its code by x64_opt.nox)
+    placing: ?opt_regs.Placing = null;
+    if graph? => o: {
+        placing = try opt_regs.place(a, o, m, x64_opt.machine&);
+    }
+    kept := try ra.plan(a, f, m, POOL&) if placing == null else ra.Plan{ .locs = placing?.locs, .used = placing?.used, .reads = placing?.reads };
     saved := kept.used;
     if win {
         // rsi and rdi too: the copies use them
@@ -456,9 +527,22 @@ compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut Asm) -> R
         at = -room;
         g.save_at = i32.truncate(at);
     }
+    tails: *[]bool = []&;
+    if graph? => o: {
+        try x64_opt.given_slots(g mut&);
+        tails = try x64_opt.tails(g mut&, o);
+        // (the registers saved first, by pushes)
+        at = -8 * i64.from(saved.len);
+    }
     for s: in f*.slots.elems, k: usize in 0.. {
+        if g.slot_at[k]* > 0 {
+            continue;                           // (a parameter, where the caller put it)
+        }
         alignment := i64.from(s*.alignment) if s*.alignment > 0 else 1;
         size := i64.bitcast(s*.size);
+        if placing != null and size >= 16 and alignment < 16 {
+            alignment = 16;                     // (as C compilers place arrays)
+        }
         if alignment > 16 {
             // rbp is only 16-aligned: room to move up to the alignment
             // (Gen.slot_addr), from a 16-aligned start
@@ -470,14 +554,23 @@ compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut Asm) -> R
         g.slot_at[k]* = i32.truncate(at);
     }
     at = at / 8 * 8 if at % 8 == 0 else (at / 8 - 1) * 8;
+    if placing? => p: {
+        at -= i64.bitcast(p.room);
+        for v: in g.val_at, k: usize in 0.. {
+            v* = i32.truncate(at + i64.bitcast(p.at[k]*));
+            if p.homes[k]*? => home: {
+                v* = g.slot_at[usize.from(home.slot)]* + i32.truncate(home.offset);
+            }
+        }
+    }
     for t: in f*.vals.elems, k: usize in 0.. {
-        if g.locs[k]* != .frame {
+        if g.locs[k]* != .frame or placing != null {
             continue;
         }
         at -= 16 if ir.ty_size(t*, 8) == 16 else 8;
         g.val_at[k]* = i32.truncate(at);
     }
-    if !win {
+    if !win and placing == null {
         at -= 8 * i64.from(g.saved.len);
         g.save_at = i32.truncate(at);
     }
@@ -503,8 +596,17 @@ compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut Asm) -> R
     if f*.line != 0 {
         try as.line(f*.line);                   // (the prologue: the procedure's own line)
     }
-    try as.push(x.RBP);
-    try as.mov(8, x.RBP, x.RSP);
+    g.bare = frame == 0 and graph != null and (try x64_opt.needs_none(g mut&, tails));
+    if !g.bare {
+        try as.push(x.RBP);
+        try as.mov(8, x.RBP, x.RSP);
+    }
+    if placing != null {
+        for r: in g.saved {
+            try as.push(r*);
+        }
+        frame -= 8 * i64.from(g.saved.len);
+    }
     if win and frame >= 4096 {
         // each page of the frame touched in turn: Windows grows the stack
         // only into the page below the one in use
@@ -516,16 +618,59 @@ compile := proc(a: Allocator, m: *mut ir.Module, f: *ir.Func, as: *mut Asm) -> R
     }
     alloc_end := as.pos();
     save_ends := try a.alloc(u64, g.saved.len);
-    for r: in g.saved, k: usize in 0.. {
-        try as.store(8, .{ .disp = g.save_at + 8 * i32.truncate(k) }, r*);
-        save_ends[k]* = as.pos();
+    if placing == null {
+        for r: in g.saved, k: usize in 0.. {
+            try as.store(8, .{ .disp = g.save_at + 8 * i32.truncate(k) }, r*);
+            save_ends[k]* = as.pos();
+        }
+    } else {
+        frame += 8 * i64.from(g.saved.len);
     }
-    unwind: *[]u8 = []&;
+    unwind: *[]u8 = NO_FRAME& if g.bare else []&;
     if win {
         unwind = try g&.unwind_info(frame, room, alloc_end, save_ends);
         try g mut&.win_params();
     } else {
-        try g mut&.params();
+        if placing != null {
+            try x64_opt.params(g mut&);
+        } else {
+            try g mut&.params();
+        }
+    }
+    if placing? => p: {
+        try g mut&.find_ends(graph?);
+        order: List(u32) = .{ };
+        for b: in p.order {
+            if g.goes[usize.from(b*)]* == b* {
+                try order mut&.append(a, b*);        // (the others have no code)
+            }
+        }
+        for b: in order.elems, n: usize in 0.. {
+            blk := f*.blocks.elems[usize.from(b*)];
+            loops := graph?*.loops;
+            if n > 0 and loops[usize.from(b*)]* > loops[usize.from(order.elems[n - 1]*)]* {
+                try as*.heads mut&.append(a, as.pos());
+            }
+            as.place(g.labels[usize.from(b*)]*);
+            g.ending = blk*.term;
+            g.cc = NO_CC;
+            g.tail = false;
+            for i: in blk*.insts.elems, j: usize in 0.. {
+                g.last = j + 1 == blk*.insts.elems.len;
+                g.after = blk*.insts.elems[j + 1..];
+                g.tail = g.last and tails[usize.from(b*)]*;
+                if !try x64_opt.quick(g mut&, i) {
+                    try g mut&.inst(i);
+                }
+            }
+            g.last = false;
+            if g.tail {
+                continue;
+            }
+            try x64_opt.end(g mut&, graph?, p&, b*, order.elems[n + 1]* if n + 1 < order.elems.len else NONE);
+        }
+        try as.shorten();
+        return Compiled{ .stack = u64.bitcast(16 + frame + g.passed), .slot_at = g.slot_at, .unwind = unwind };
     }
     for b: in f*.blocks.elems, k: usize in 0.. {
         as.place(g.labels[k]*);
@@ -921,6 +1066,19 @@ Gen.params := proc(this: *mut Self) -> Result(Fail) {
             .sse => r: do { try this.fput(p*.val, r) }
             .agg_regs => regs: do {
                 g := p*.agg?;
+                if p*.slot == NONE {
+                    for r: in regs&[..], v: in p*.vals& {
+                        if v* == NONE {
+                            break;
+                        }
+                        if r* >= 16 {
+                            try this.fput(v*, r* - 16);
+                        } else {
+                            try this.put(v*, r*);
+                        }
+                    }
+                    continue;
+                }
                 disp := this*.slot_at[usize.from(p*.slot)]*;
                 for r: in regs&[..], n: usize in 0.. {
                     if r* == 0xFF {
@@ -944,7 +1102,14 @@ Gen.params := proc(this: *mut Self) -> Result(Fail) {
     for p: in f*.params.elems, k: usize in 0.. {
         if lay.wheres[k]*.stack => off: {
             from := i32.truncate(off) + 16;
-            if p*.agg? => g: {
+            if p*.agg != null and p*.slot == NONE {
+                for v: in p*.vals&, n: usize in 0.. {
+                    if v* != NONE {
+                        try as.load(this.width(v*), x.RAX, .{ .disp = from + 8 * i32.truncate(n) });
+                        try this.put(v*, x.RAX);
+                    }
+                }
+            } else if p*.agg? => g: {
                 try as.lea(x.RSI, .{ .disp = from });
                 try this.slot_addr(x.RDI, p*.slot);
                 try this.copy_rsi_rdi(g*.size);
@@ -983,7 +1148,25 @@ Gen.call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
     // the arguments on the stack (copies use rdi, rsi, rcx)
     for arg: in c*.args, k: usize in 0.. {
         if lay.wheres[k]*.stack => off: {
-            if arg*.agg? => g: {
+            if arg*.agg != null and arg*.val == NONE {
+                for v: in arg*.vals&, n: usize in 0.. {
+                    if v* != NONE {
+                        try this.get(x.RAX, v*);
+                        try as.store(this.width(v*), .{ .base = x.RSP, .disp = i32.truncate(off) + 8 * i32.truncate(n) }, x.RAX);
+                    }
+                }
+                for p: in arg*.parts {
+                    at := i32.truncate(off) + i32.truncate(p*.off);
+                    if this.wide(p*.val) {
+                        try this.get2(x.RAX, x.RDX, p*.val);
+                        try as.store(8, .{ .base = x.RSP, .disp = at }, x.RAX);
+                        try as.store(8, .{ .base = x.RSP, .disp = at + 8 }, x.RDX);
+                    } else {
+                        try this.get(x.RAX, p*.val);
+                        try as.store(this.width(p*.val), .{ .base = x.RSP, .disp = at }, x.RAX);
+                    }
+                }
+            } else if arg*.agg? => g: {
                 try this.get(x.RSI, arg*.val);
                 try as.lea(x.RDI, .{ .base = x.RSP, .disp = i32.truncate(off) });
                 try this.copy_rsi_rdi(g*.size);
@@ -1008,6 +1191,19 @@ Gen.call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
             .sse => r: do { try this.fget(r, arg*.val) }
             .agg_regs => regs: do {
                 g := arg*.agg?;
+                if arg*.val == NONE {
+                    for r: in regs&[..], v: in arg*.vals& {
+                        if v* == NONE {
+                            break;
+                        }
+                        if r* >= 16 {
+                            try this.fget(r* - 16, v*);
+                        } else {
+                            try this.get(r*, v*);
+                        }
+                    }
+                    continue;
+                }
                 try this.get(x.R11, arg*.val);
                 for r: in regs&[..], n: usize in 0.. {
                     if r* == 0xFF {
@@ -1045,7 +1241,22 @@ Gen.call := proc(this: *mut Self, c: *ir.Call, dst: Val) -> Result(Fail) {
     // the result
     if c*.ret_agg? => g: {
         p := classify(g);
-        if !p.memory {
+        if !p.memory and c*.ret_to == NONE {
+            ni: u8 = 0;
+            ns: u8 = 0;
+            for v: in c*.rets& {
+                if v* == NONE {
+                    break;
+                }
+                if p.classes[usize.from(ni + ns)] == .sse {
+                    try x64_opt.ftaken(this, v*, ns);
+                    ns += 1;
+                } else {
+                    try this.put(v*, x.RAX if ni == 0 else x.RDX);
+                    ni += 1;
+                }
+            }
+        } else if !p.memory {
             try this.get(x.R11, c*.ret_to);
             if p.classes[0] == .x87 {
                 try as.fstp(10, .{ .base = x.R11 });     // (st0)
@@ -2058,6 +2269,7 @@ Gen.inst := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
         .frame do {
             try this.put(i*.dst, x.RBP);       // (every procedure keeps one: the prologue)
         }
+        .mul_wide_s, .mul_wide_u, .adc, .sbb, .fshl, .fshr, .select, .bswap do { return Fail{ .unsupported = "an instruction only the optimizer makes"& } }
         .line do { }                            // (above)
     }
     return .ok;
@@ -2277,13 +2489,30 @@ Gen.inst_f80 := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
         }
         .fext do {
             // (an f32 or f64 to an f80: exactly)
-            try as.fld(this.width(i*.a), this.val(i*.a));
+            if this*.locs[usize.from(i*.a)]* == .frame {
+                try as.fld(this.width(i*.a), this.val(i*.a));
+            } else {
+                // (the x87 loads from memory alone)
+                try this.fget(0, i*.a);
+                try as.push(x.RAX);
+                try as.sse_store(this.width(i*.a) == 8, .{ .base = x.RSP }, 0);
+                try as.fld(this.width(i*.a), .{ .base = x.RSP });
+                try as.pop(x.RAX);
+            }
             try as.fstp(10, this.val(i*.dst));
         }
         .ftrunc do {
             // (rounded to nearest, as the x87's control word says)
             try as.fld(10, this.val(i*.a));
-            try as.fstp(this.width(i*.dst), this.val(i*.dst));
+            if this*.locs[usize.from(i*.dst)]* == .frame {
+                try as.fstp(this.width(i*.dst), this.val(i*.dst));
+            } else {
+                try as.push(x.RAX);
+                try as.fstp(this.width(i*.dst), .{ .base = x.RSP });
+                try as.sse_load(this.width(i*.dst) == 8, 0, .{ .base = x.RSP });
+                try as.pop(x.RAX);
+                try this.fput(i*.dst, 0);
+            }
         }
         else { return Fail{ .unsupported = "an operation of another kind on f80 values"& } }
     }
@@ -2360,6 +2589,21 @@ Gen.term := proc(this: *mut Self, t: ir.Term, k: usize) -> Result(Fail) {
         .ret => v: do {
             if this*.win {
                 try this.win_ret(v);
+            } else if this*.f*.ret_agg != null and v == NONE {
+                ni: u8 = 0;
+                ns: u8 = 0;
+                for w: in this*.f*.blocks.elems[k]*.rets& {
+                    if w* == NONE {
+                        break;
+                    }
+                    if ir.is_float(this*.f.ty(w*)) {
+                        try this.fget(ns, w*);
+                        ns += 1;
+                    } else {
+                        try this.get(x.RAX if ni == 0 else x.RDX, w*);
+                        ni += 1;
+                    }
+                }
             } else if this*.f*.ret_agg? => g: {
                 p := classify(g);
                 try this.get(x.RSI, v);
@@ -2367,26 +2611,8 @@ Gen.term := proc(this: *mut Self, t: ir.Term, k: usize) -> Result(Fail) {
                     try as.load(8, x.RDI, .{ .disp = this*.sret_at });
                     try this.copy_rsi_rdi(g*.size);
                     try as.load(8, x.RAX, .{ .disp = this*.sret_at });
-                } else if p.classes[0] == .x87 {
-                    try as.fld(10, .{ .base = x.RSI });
                 } else {
-                    ni: u8 = 0;
-                    ns: u8 = 0;
-                    for cl: in p.classes[0..usize.from(p.count)], n: usize in 0.. {
-                        bytes := class_size(g, p, n);
-                        piece := i32.truncate(n) * 8;
-                        if cl == .sseup {
-                            continue;
-                        }
-                        if cl == .sse {
-                            try this.xmm_load(ns, x.RSI, piece, bytes, x.R11);
-                            ns += 1;
-                        } else {
-                            reg := x.RAX if ni == 0 else x.RDX;
-                            ni += 1;
-                            try this.load_bytes(reg, x.RSI, piece, bytes);
-                        }
-                    }
+                    try this.agg_back(g, p);
                 }
             } else if v != NONE {
                 if this*.f.ty(v) == .f80 {

@@ -1641,7 +1641,9 @@ declared, so the file is the full list. The rest is ordinary Nox:
   addresses where they start, written to `out`; how many. Read with
   libgcc's unwinder (gcc and Clang); 0 on bare metal and WebAssembly.
   Machine code (`--backend native`) follows its frame pointers instead,
-  up to the first caller that isn't machine code (C's `main`).
+  up to the first caller that isn't machine code (C's `main`). In an
+  optimized build, a procedure that became part of its caller, or whose
+  last act was the call, isn't there.
 - `proc_name(start: usize) -> *str`: the procedure of the program that
   starts at `start`, as `List(u8).append (std/list.nox)`, or `""` (C's
   functions, copies the C compiler made). Using it puts a table of every

@@ -1,0 +1,2999 @@
+// Repeated and needless work removed: the optimizer's pass over the
+// values of a procedure (opt.nox).
+//
+// The blocks are walked down the tree of dominators (opt_graph.nox), so
+// that whatever was computed on every way to a block is known in it. An
+// instruction that computes what an earlier one did becomes that one's
+// value (value numbering); one of constants is folded, and one that
+// arithmetic makes simpler is rewritten. A branch tells what its
+// condition was to the blocks behind it, as the outcome of a comparison
+// and as bounds of the values compared: that is what removes the checks
+// of the safe build that can't fail (an index a loop or an earlier check
+// keeps below the length, an addition that can't overflow).
+//
+// Memory is followed the same way: a load of what was just stored or
+// loaded there is that value, as long as nothing in between may have
+// written there. Two addresses are apart when they are in different slots
+// or symbols, or at different offsets from one address; a slot whose
+// address goes nowhere is only written through it.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { simplify, drop_dead }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// How a value is made (the value it was found to be is in Values.to).
+Def := struct { op: ir.Op, ty: ir.Ty, a: Val = NONE, b: Val = NONE, imm: i64 = 0, imm2: i64 = 0, block: u32 = 0 };
+
+// What is known of an integer: its bounds as an unsigned number, and as a
+// signed one.
+Range := struct { lo: u64, hi: u64, least: i64, most: i64 };
+
+// An expression computed before: what makes it, and its value.
+Entry := struct { key: Key, val: Val, next: u32 };
+Key := struct { op: u8, ty: u8, a: Val = NONE, b: Val = NONE, c: Val = NONE, imm: i64 = 0, imm2: i64 = 0 };
+
+// A value in memory: at `off` bytes from value `base`.
+Held := struct { base: Val, off: i64, ty: ir.Ty, val: Val };
+
+// What a loop may write: anything (a call), or these.
+Written := struct { all: bool = false, at: List(Place) = .{ } };
+
+// Memory an instruction reads or writes: `size` bytes at `off` from
+// `base` (`size` 0: any number, before or after it too).
+Place := struct { base: Val, off: i64, size: u64 };
+
+// Which memory an address is in: a slot or a symbol (a number), or not
+// known; and how far from its start, if known.
+Root := struct { kind: RootKind, k: u32 = 0, off: i64 = 0, known: bool = true };
+RootKind := union { slot:, sym:, unknown: };
+
+// Something to put back when a block's subtree is done.
+Undo := union { entry: u32, range: struct { v: Val, old: Range }, known: struct { v: Val, old: Val } };
+
+BUCKETS: usize = 1024;
+
+// Expressions by what makes them: the last ones added of each bucket
+// first, so that those of a block's subtree can be taken off again.
+Table := struct { heads: *mut []u32, entries: List(Entry) = .{ } };
+
+Values := struct {
+    a: Allocator,
+    m: *ir.Module,
+    g: *mut Graph,
+    f: *mut ir.Func,
+    defs: List(Def),
+    to: List(Val),                   // the value each was found to be (NONE: itself)
+    known: List(Val),                // and in the blocks behind a branch
+    ranges: List(Range),
+    born: List(Range),               // the same wherever the value is, not only here
+    second: List(Val),               // of an operation that may overflow: whether it did
+    first: List(Val),                // and of that: the operation's value
+    seen: Table,                     // the expressions computed on every way here
+    fixed: Table,                    // the constants and addresses in `consts`
+    undo: List(Undo) = .{ },
+    consts: List(ir.Inst) = .{ },    // constants and addresses, made at the start of the procedure
+    out: List(ir.Inst) = .{ },       // the block being written again
+    block: u32 = 0,
+    held: List(Held) = .{ },         // what is in memory, here
+    ends: *mut []*[]Held,            // and at the end of each block
+    done: *mut []bool,
+    escapes: *mut []bool,            // the slots whose address goes elsewhere
+    written: *mut []Written,         // by loop head
+    met: List(Range),                // what a phi may be, from the blocks before it so far
+    deep: u32 = 0,                   // the phis being looked into (Values.into_phi)
+    changed: bool = false,
+};
+
+// Rewrites `g`'s procedure; whether that changed anything.
+simplify := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    n := f*.vals.elems.len;
+    s := Values{
+        .a = a,
+        .m = m,
+        .g = g,
+        .f = f,
+        .defs = .{ },
+        .to = .{ },
+        .known = .{ },
+        .ranges = .{ },
+        .born = .{ },
+        .second = .{ },
+        .first = .{ },
+        .seen = .{ .heads = try filled(u32, a, BUCKETS, NONE) },
+        .fixed = .{ .heads = try filled(u32, a, BUCKETS, NONE) },
+        .ends = try filled(*[]Held, a, f*.blocks.elems.len, []&),
+        .done = try filled(bool, a, f*.blocks.elems.len, false),
+        .escapes = try filled(bool, a, f*.slots.elems.len, false),
+        .written = try filled(Written, a, f*.blocks.elems.len, .{ }),
+        .met = .{ },
+    };
+    this := s mut&;
+    try this*.defs mut&.reserve(a, n + n / 4 + 16);
+    for k: usize in 0..n {
+        try this.room(f*.vals.elems[k]*);
+    }
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems {
+            if i*.dst != NONE {
+                this.note(i*.dst, i, b*);
+            }
+            if i*.dst2 != NONE {
+                this*.defs.elems[ix(i*.dst2)]*.block = b*;
+                if i*.op != .cmpxchg {
+                    this*.second.elems[ix(i*.dst)]* = i*.dst2;
+                    if this.ty(i*.dst2) == .i8 {
+                        this.bound(i*.dst2, unsigned(0, 1));
+                    }
+                }
+                if may_overflow(i*.op) {
+                    this*.first.elems[ix(i*.dst2)]* = i*.dst;
+                }
+            }
+            opt_graph.each_def(i, placed, this);
+        }
+        for phi: in blk*.phis.elems {
+            d := this*.defs.elems[ix(phi*.dst)];
+            d*.block = b*;
+            d*.imm2 = PHI;
+        }
+    }
+    this*.block = 0;
+    try this.find_escapes();
+    try this.find_written();
+    marks: List(usize) = .{ };
+    for b: in g*.walk.elems {
+        while marks.elems.len > ix(g*.depth[ix(b*)]*) {
+            this.leave((marks mut&.pop())?);
+        }
+        try marks mut&.append(a, this*.undo.elems.len);
+        try this.visit(b*);
+    }
+    if this*.consts.elems.len > 0 {
+        first := f*.blocks.elems[0];
+        try this*.consts mut&.extend(f*.a, first*.insts.elems);
+        first*.insts = this*.consts;
+    }
+    return this*.changed;
+};
+
+// Notes of one more value.
+Values.room := proc(this: *mut Self, ty: ir.Ty) -> Result(AllocError) {
+    a := this*.a;
+    try this*.defs mut&.append(a, .{ .op = .call, .ty = ty });       // (made in some way that says nothing of it)
+    try this*.to mut&.append(a, NONE);
+    try this*.known mut&.append(a, NONE);
+    try this*.second mut&.append(a, NONE);
+    try this*.first mut&.append(a, NONE);
+    try this*.ranges mut&.append(a, full(ty));
+    try this*.born mut&.append(a, full(ty));
+    try this*.met mut&.append(a, .{ .lo = u64.max, .hi = 0, .least = i64.max, .most = i64.min });
+    return .ok;
+};
+
+// `v` is within `r` wherever it is known (Values.narrow: only here).
+Values.bound := proc(this: *mut Self, v: Val, r: Range) {
+    this*.ranges.elems[ix(v)]* = r;
+    this*.born.elems[ix(v)]* = r;
+};
+
+Values.fresh := proc(this: *mut Self, ty: ir.Ty) -> Result(AllocError, Val) {
+    v := try this*.f.val(ty);
+    try this.room(ty);
+    return v;
+};
+
+Values.note := proc(this: *mut Self, v: Val, i: *ir.Inst, b: u32) {
+    d := this*.defs.elems[ix(v)];
+    d*.op = i*.op;
+    d*.a = i*.a;
+    d*.b = i*.b;
+    d*.imm = i*.imm;
+    d*.imm2 = i*.imm2;
+    d*.block = b;
+    if i*.c != NONE or i*.flags & (ir.VOLATILE | ir.ATOMIC) != 0 {
+        d*.op = .call;
+    }
+    this*.block = b;
+};
+
+placed := proc(this: *mut Values, v: Val) {
+    this*.defs.elems[ix(v)]*.block = this*.block;
+};
+
+// What the walk noted since `mark` undone.
+Values.leave := proc(this: *mut Self, mark: usize) {
+    while this*.undo.elems.len > mark {
+        switch (this*.undo mut&.pop())? {
+            .entry => bucket: do {
+                last := (this*.seen.entries mut&.pop())?;
+                this*.seen.heads[ix(bucket)]* = last.next;
+            }
+            .range => r: do { this*.ranges.elems[ix(r.v)]* = r.old }
+            .known => k: do { this*.known.elems[ix(k.v)]* = k.old }
+        }
+    }
+};
+
+// The value `v` was found to be, here.
+Values.find := proc(this: *Self, v: Val) -> Val {
+    at := v;
+    while true {
+        if this*.to.elems[ix(at)]* != NONE {
+            at = this*.to.elems[ix(at)]*;
+        } else if this*.known.elems[ix(at)]* != NONE {
+            at = this*.known.elems[ix(at)]*;
+        } else {
+            return at;
+        }
+    }
+};
+
+// The value `v` was found to be, wherever it is.
+Values.was := proc(this: *Self, v: Val) -> Val {
+    at := v;
+    while this*.to.elems[ix(at)]* != NONE {
+        at = this*.to.elems[ix(at)]*;
+    }
+    return at;
+};
+
+// ------------------------------------------------------------ numbers
+
+bits_of := proc(ty: ir.Ty) -> u32 {
+    return ir.ty_size(ty, 8) * 8;
+};
+
+// The biggest unsigned number of `bits` bits.
+most_of := proc(bits: u32) -> u64 {
+    return u64.max if bits >= 64 else (u64.from(1) << u6.truncate(bits)) - 1;
+};
+
+// The low `bits` bits of `n`, as a signed number.
+signed_of := proc(n: u64, bits: u32) -> i64 {
+    if bits >= 64 {
+        return i64.bitcast(n);
+    }
+    up := u6.truncate(64 - bits);
+    return i64.bitcast(n << up) >> up;
+};
+
+// Whether values of type `ty` are integers followed here (at most 64
+// bits).
+small := proc(ty: ir.Ty) -> bool {
+    return ty == .i8 or ty == .i16 or ty == .i32 or ty == .i64 or ty == .ptr;
+};
+
+full := proc(ty: ir.Ty) -> Range {
+    bits := bits_of(ty);
+    if !small(ty) {
+        return .{ .lo = 0, .hi = u64.max, .least = i64.min, .most = i64.max };
+    }
+    return .{ .lo = 0, .hi = most_of(bits), .least = signed_of(u64.from(1) << u6.truncate(bits - 1), bits), .most = i64.bitcast(most_of(bits - 1)) };
+};
+
+// The number constant `v` is (its low bits, the others 0).
+Values.konst := proc(this: *Self, v: Val) -> ?u64 {
+    d := this*.defs.elems[ix(v)];
+    if d*.op == .iconst and small(d*.ty) {
+        return u64.bitcast(d*.imm) & most_of(bits_of(d*.ty));
+    }
+    return null;
+};
+
+// The constant `n` of type `ty`.
+Values.const_of := proc(this: *mut Self, ty: ir.Ty, n: u64) -> Result(AllocError, Val) {
+    return this.at_start(.iconst, ty, signed_of(n, bits_of(ty)), 0);
+};
+
+// A constant, or the address of a slot or symbol: made at the start of
+// the procedure, once.
+Values.at_start := proc(this: *mut Self, op: ir.Op, ty: ir.Ty, number: i64, imm2: i64) -> Result(AllocError, Val) {
+    imm := number;
+    if op == .iconst and small(ty) {
+        imm = signed_of(u64.bitcast(number) & most_of(bits_of(ty)), bits_of(ty));     // (one way to write it)
+    }
+    key := Key{ .op = ir.Op.tag_of(op), .ty = ir.Ty.tag_of(ty), .imm = imm, .imm2 = imm2 };
+    if this*.fixed&.get(key)? => v: {
+        return v;
+    }
+    v := try this.fresh(ty);
+    i := ir.Inst{ .op = op, .dst = v, .imm = imm, .imm2 = imm2 };
+    try this*.consts mut&.append(this*.f*.a, i);
+    block := this*.block;
+    this.note(v, i&, 0);
+    this*.block = block;
+    if op == .iconst and small(ty) {
+        n := u64.bitcast(imm) & most_of(bits_of(ty));
+        this.bound(v, .{ .lo = n, .hi = n, .least = imm, .most = imm });
+    }
+    _ = try this*.fixed mut&.add(this*.a, key, v);
+    return v;
+};
+
+// ------------------------------------------------------------ expressions seen
+
+bucket_of := proc(k: Key) -> usize {
+    h := u64.from(k.op) | u64.from(k.ty) << 8;
+    h = u64.wrapping.mul(h ^ u64.from(k.a), 0x9E37_79B9_7F4A_7C15);
+    h = u64.wrapping.mul(h ^ h >> 29 ^ u64.from(k.b), 0xBF58_476D_1CE4_E5B9);
+    h = u64.wrapping.mul(h ^ h >> 32 ^ u64.bitcast(k.imm) ^ u64.from(k.c), 0x94D0_49BB_1331_11EB);
+    h = u64.wrapping.mul(h ^ h >> 30 ^ u64.bitcast(k.imm2), 0x9E37_79B9_7F4A_7C15);
+    return usize.truncate(h >> 40) % BUCKETS;
+};
+
+Table.get := proc(this: *Self, k: Key) -> ?Val {
+    at := this*.heads[bucket_of(k)]*;
+    while at != NONE {
+        e := this*.entries.elems[ix(at)];
+        if e*.key == k {
+            return e*.val;
+        }
+        at = e*.next;
+    }
+    return null;
+};
+
+// Adds an expression; gives its bucket.
+Table.add := proc(this: *mut Self, a: Allocator, k: Key, v: Val) -> Result(AllocError, u32) {
+    bucket := bucket_of(k);
+    try this*.entries mut&.append(a, .{ .key = k, .val = v, .next = this*.heads[bucket]* });
+    this*.heads[bucket]* = u32.truncate(this*.entries.elems.len - 1);
+    return u32.truncate(bucket);
+};
+
+// `k` is `v`, in this block and those it dominates.
+Values.remember := proc(this: *mut Self, k: Key, v: Val) -> Result(AllocError) {
+    bucket := try this*.seen mut&.add(this*.a, k, v);
+    return this*.undo mut&.append(this*.a, .{ .entry = bucket });
+};
+
+// ------------------------------------------------------------ bounds
+
+meet := proc(x: Range, y: Range) -> Range {
+    out := Range{
+        .lo = std.math.max(x.lo, y.lo),
+        .hi = std.math.min(x.hi, y.hi),
+        .least = std.math.max(x.least, y.least),
+        .most = std.math.min(x.most, y.most),
+    };
+    return out;
+};
+
+widest := proc(x: Range, y: Range) -> Range {
+    return .{ .lo = std.math.min(x.lo, y.lo), .hi = std.math.max(x.hi, y.hi), .least = std.math.min(x.least, y.least), .most = std.math.max(x.most, y.most) };
+};
+
+// What the bounds of one kind say of the other, for a number of `bits`
+// bits.
+Range.settled := proc(self: Self, bits: u32) -> Self {
+    r := self;
+    top := most_of(bits - 1);                // (the biggest that is the same number both ways)
+    if r.hi <= top {
+        r.least = std.math.max(r.least, i64.bitcast(r.lo));
+        r.most = std.math.min(r.most, i64.bitcast(r.hi));
+    } else if r.lo > top {
+        r.least = std.math.max(r.least, signed_of(r.lo, bits));
+        r.most = std.math.min(r.most, signed_of(r.hi, bits));
+    }
+    if r.least >= 0 {
+        r.lo = std.math.max(r.lo, u64.bitcast(r.least));
+        r.hi = std.math.min(r.hi, u64.bitcast(r.most));
+    } else if r.most < 0 {
+        r.lo = std.math.max(r.lo, u64.bitcast(r.least) & most_of(bits));
+        r.hi = std.math.min(r.hi, u64.bitcast(r.most) & most_of(bits));
+    }
+    return r;
+};
+
+unsigned := proc(lo: u64, hi: u64) -> Range {
+    return .{ .lo = lo, .hi = hi, .least = i64.min, .most = i64.max };
+};
+
+// The bounds of `v` here: those kept, and what the values it is made of
+// have become since (`depth` steps back).
+Values.range := proc(this: *Self, v: Val, depth: u32 = 2) -> Range {
+    r := this*.ranges.elems[ix(v)]*;
+    d := this*.defs.elems[ix(v)];
+    if depth == 0 or !small(d*.ty) or r.lo == r.hi {
+        return r;
+    }
+    bits := bits_of(d*.ty);
+    all := most_of(bits);
+    switch d*.op {
+        .zext do {
+            x := this.range(this.find(d*.a), depth - 1);
+            r = meet(r, .{ .lo = x.lo, .hi = x.hi, .least = i64.bitcast(x.lo), .most = i64.bitcast(x.hi) });
+        }
+        .sext do {
+            x := this.range(this.find(d*.a), depth - 1);
+            r = meet(r, .{ .lo = 0, .hi = all, .least = x.least, .most = x.most });
+        }
+        .trunc do {
+            x := this.range(this.find(d*.a), depth - 1);
+            if x.hi <= all {
+                r = meet(r, unsigned(x.lo, x.hi));
+            }
+        }
+        .bits, .mov do {
+            if small(this*.defs.elems[ix(d*.a)]*.ty) and bits_of(this*.defs.elems[ix(d*.a)]*.ty) == bits {
+                r = meet(r, this.range(this.find(d*.a), depth - 1));
+            }
+        }
+        .band do {
+            x := this.range(this.find(d*.a), depth - 1);
+            y := this.range(this.find(d*.b), depth - 1);
+            r = meet(r, unsigned(0, std.math.min(x.hi, y.hi)));
+        }
+        .bor, .bxor do {
+            x := this.range(this.find(d*.a), depth - 1);
+            y := this.range(this.find(d*.b), depth - 1);
+            top := std.math.max(x.hi, y.hi);
+            // (every bit up to the highest either may have)
+            top |= top >> 1;
+            top |= top >> 2;
+            top |= top >> 4;
+            top |= top >> 8;
+            top |= top >> 16;
+            top |= top >> 32;
+            r = meet(r, unsigned(std.math.max(x.lo, y.lo) if d*.op == .bor else 0, top));
+        }
+        .shr do {
+            if this.konst(this.find(d*.b))? => n: and n < u64.from(bits) {
+                x := this.range(this.find(d*.a), depth - 1);
+                r = meet(r, unsigned(x.lo >> u6.truncate(n), x.hi >> u6.truncate(n)));
+            }
+        }
+        .shl do {
+            if this.konst(this.find(d*.b))? => n: and n < u64.from(bits) {
+                x := this.range(this.find(d*.a), depth - 1);
+                if x.hi <= all >> u6.truncate(n) {
+                    r = meet(r, unsigned(x.lo << u6.truncate(n), x.hi << u6.truncate(n)));
+                }
+            }
+        }
+        .udiv do {
+            x := this.range(this.find(d*.a), depth - 1);
+            y := this.range(this.find(d*.b), depth - 1);
+            if y.hi > 0 {
+                r = meet(r, unsigned(x.lo / y.hi, x.hi / std.math.max(y.lo, 1)));
+            }
+        }
+        .urem do {
+            x := this.range(this.find(d*.a), depth - 1);
+            y := this.range(this.find(d*.b), depth - 1);
+            if y.hi > 0 {
+                r = meet(r, unsigned(0, std.math.min(x.hi, y.hi - 1)));
+            }
+        }
+        .add, .add_ovf_u, .add_ovf_s do {
+            x := this.range(this.find(d*.a), depth - 1);
+            y := this.range(this.find(d*.b), depth - 1);
+            if x.hi <= all and y.hi <= all - x.hi {
+                r = meet(r, unsigned(x.lo + y.lo, x.hi + y.hi));
+            }
+            if fits_sum(x, y, bits) {
+                r = meet(r, .{ .lo = 0, .hi = all, .least = x.least + y.least, .most = x.most + y.most });
+            }
+        }
+        .sub, .sub_ovf_u, .sub_ovf_s do {
+            x := this.range(this.find(d*.a), depth - 1);
+            y := this.range(this.find(d*.b), depth - 1);
+            if x.lo >= y.hi {
+                r = meet(r, unsigned(x.lo - y.hi, x.hi - y.lo));
+            }
+            if fits_difference(x, y, bits) {
+                r = meet(r, .{ .lo = 0, .hi = all, .least = x.least - y.most, .most = x.most - y.least });
+            }
+        }
+        .mul, .mul_ovf_u, .mul_ovf_s do {
+            x := this.range(this.find(d*.a), depth - 1);
+            y := this.range(this.find(d*.b), depth - 1);
+            if x.hi == 0 or y.hi <= all / x.hi {
+                r = meet(r, unsigned(x.lo * y.lo, x.hi * y.hi));
+            }
+        }
+        .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge, .feq, .fne, .flt, .fle, .fgt, .fge do { r = meet(r, unsigned(0, 1)) }
+        else { return r }
+    }
+    if r.lo > r.hi or r.least > r.most {
+        return this*.ranges.elems[ix(v)]*;       // (a contradiction: a block never reached)
+    }
+    return r.settled(bits);
+};
+
+// Whether every sum of numbers in `x` and `y` is one of `bits` bits,
+// signed.
+fits_sum := proc(x: Range, y: Range, bits: u32) -> bool {
+    all := full_signed(bits);
+    if x.least < all.least or x.most > all.most or y.least < all.least or y.most > all.most {
+        return false;                        // (not of this type: a contradiction)
+    }
+    return (y.most <= 0 or x.most <= all.most - y.most) and (y.least >= 0 or x.least >= all.least - y.least);
+};
+
+fits_difference := proc(x: Range, y: Range, bits: u32) -> bool {
+    all := full_signed(bits);
+    if x.least < all.least or x.most > all.most or y.least < all.least or y.most > all.most {
+        return false;
+    }
+    return (y.least >= 0 or x.most <= all.most + y.least) and (y.most <= 0 or x.least >= all.least + y.most);
+};
+
+full_signed := proc(bits: u32) -> Range {
+    top := i64.bitcast(most_of(bits - 1));
+    return .{ .lo = 0, .hi = most_of(bits), .least = -top - 1, .most = top };
+};
+
+// `v` is known to be within `r` in this block and those behind it.
+Values.narrow := proc(this: *mut Self, v: Val, r: Range) -> Result(AllocError) {
+    ty := this*.defs.elems[ix(v)]*.ty;
+    if !small(ty) or this.konst(v) != null {
+        return .ok;
+    }
+    old := this*.ranges.elems[ix(v)]*;
+    new := meet(meet(old, r).settled(bits_of(ty)), full(ty));
+    if new == old or new.lo > new.hi or new.least > new.most {
+        return .ok;                          // (nothing new; or a block never reached)
+    }
+    try this*.undo mut&.append(this*.a, .{ .range = .{ .v = v, .old = old } });
+    this*.ranges.elems[ix(v)]* = new;
+    if new.lo == new.hi {
+        try this*.undo mut&.append(this*.a, .{ .known = .{ .v = v, .old = NONE } });
+        this*.known.elems[ix(v)]* = try this.const_of(ty, new.lo);
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ comparisons
+
+// A comparison as one of three (`eq`, `slt`, `ult`), whether that one's
+// outcome is turned around, and its operands.
+Compare := struct { op: ir.Op, not: bool, a: Val, b: Val };
+
+compared := proc(op: ir.Op, a: Val, b: Val) -> ?Compare {
+    switch op {
+        .eq do { return .{ .op = .eq, .not = false, .a = a, .b = b } }
+        .ne do { return .{ .op = .eq, .not = true, .a = a, .b = b } }
+        .slt do { return .{ .op = .slt, .not = false, .a = a, .b = b } }
+        .sge do { return .{ .op = .slt, .not = true, .a = a, .b = b } }
+        .sgt do { return .{ .op = .slt, .not = false, .a = b, .b = a } }
+        .sle do { return .{ .op = .slt, .not = true, .a = b, .b = a } }
+        .ult do { return .{ .op = .ult, .not = false, .a = a, .b = b } }
+        .uge do { return .{ .op = .ult, .not = true, .a = a, .b = b } }
+        .ugt do { return .{ .op = .ult, .not = false, .a = b, .b = a } }
+        .ule do { return .{ .op = .ult, .not = true, .a = b, .b = a } }
+        else { return null }
+    }
+};
+
+// The table's key of what a comparison of integers is known to be: its
+// value there is a constant.
+fact_key := proc(op: ir.Op, a: Val, b: Val) -> Key {
+    if op == .eq and a > b {
+        return .{ .op = ir.Op.tag_of(op), .ty = FACT, .a = b, .b = a };
+    }
+    return .{ .op = ir.Op.tag_of(op), .ty = FACT, .a = a, .b = b };
+};
+
+FACT: u8 = 0xFF;
+
+// What the comparison `c` (without its `not`) gives here, if that is
+// known.
+Values.outcome := proc(this: *mut Self, c: Compare) -> ?bool {
+    ty := this*.defs.elems[ix(c.a)]*.ty;
+    if !small(ty) {
+        return null;
+    }
+    if c.a == c.b {
+        return c.op == .eq;
+    }
+    if this*.seen&.get(fact_key(c.op, c.a, c.b))? => known: {
+        return known == 1;
+    }
+    x := this.range(c.a);
+    y := this.range(c.b);
+    switch c.op {
+        .eq do {
+            if x.hi < y.lo or y.hi < x.lo or x.most < y.least or y.most < x.least {
+                return false;
+            }
+        }
+        .ult do {
+            if x.hi < y.lo {
+                return true;
+            }
+            if x.lo >= y.hi {
+                return false;
+            }
+        }
+        else {
+            if x.most < y.least {
+                return true;
+            }
+            if x.least >= y.most {
+                return false;
+            }
+        }
+    }
+    return null;
+};
+
+// Notes that comparison `c` (without its `not`) gave `yes`.
+Values.learn_compare := proc(this: *mut Self, c: Compare, yes: bool) -> Result(AllocError) {
+    ty := this*.defs.elems[ix(c.a)]*.ty;
+    if !small(ty) or c.a == c.b {
+        return .ok;
+    }
+    try this.remember(fact_key(c.op, c.a, c.b), 1 if yes else 0);
+    x := this.range(c.a);
+    y := this.range(c.b);
+    none := unsigned(0, u64.max);
+    switch c.op {
+        .eq do {
+            if yes {
+                try this.remember(fact_key(.ult, c.a, c.b), 0);
+                try this.remember(fact_key(.ult, c.b, c.a), 0);
+                try this.remember(fact_key(.slt, c.a, c.b), 0);
+                try this.remember(fact_key(.slt, c.b, c.a), 0);
+                try this.narrow(c.a, y);
+                try this.narrow(c.b, x);
+            } else {
+                // (a bound that is ruled out moves by one)
+                try this.narrow(c.a, without(x, y));
+                try this.narrow(c.b, without(y, x));
+            }
+        }
+        .ult do {
+            if yes {
+                try this.remember(fact_key(.ult, c.b, c.a), 0);
+                try this.remember(fact_key(.eq, c.a, c.b), 0);
+                r := none;
+                r.hi = u64.saturating.sub(y.hi, 1);
+                try this.narrow(c.a, r);
+                r = none;
+                r.lo = u64.saturating.add(x.lo, 1);
+                try this.narrow(c.b, r);
+            } else {
+                r := none;
+                r.lo = y.lo;
+                try this.narrow(c.a, r);
+                r = none;
+                r.hi = x.hi;
+                try this.narrow(c.b, r);
+            }
+        }
+        else {
+            if x.least >= 0 and y.least >= 0 {
+                try this.remember(fact_key(.ult, c.a, c.b), 1 if yes else 0);
+            }
+            if yes {
+                try this.remember(fact_key(.slt, c.b, c.a), 0);
+                try this.remember(fact_key(.eq, c.a, c.b), 0);
+                r := none;
+                r.most = y.most - 1 if y.most > i64.min else y.most;
+                try this.narrow(c.a, r);
+                r = none;
+                r.least = x.least + 1 if x.least < i64.max else x.least;
+                try this.narrow(c.b, r);
+            } else {
+                r := none;
+                r.least = y.least;
+                try this.narrow(c.a, r);
+                r = none;
+                r.most = x.most;
+                try this.narrow(c.b, r);
+            }
+        }
+    }
+    return .ok;
+};
+
+// `x` without the number `y` is, if it is one, at an end of `x`.
+without := proc(x: Range, y: Range) -> Range {
+    r := x;
+    if y.lo == y.hi {
+        if r.lo == y.lo and r.lo < r.hi {
+            r.lo += 1;
+        } else if r.hi == y.lo and r.lo < r.hi {
+            r.hi -= 1;
+        }
+    }
+    if y.least == y.most {
+        if r.least == y.least and r.least < r.most {
+            r.least += 1;
+        } else if r.most == y.least and r.least < r.most {
+            r.most -= 1;
+        }
+    }
+    return r;
+};
+
+// Notes that `v` (an i8 that is 0 or not) turned out to be `yes`: not 0.
+Values.learn := proc(this: *mut Self, v0: Val, yes: bool) -> Result(AllocError) {
+    v := this.find(v0);
+    d := this*.defs.elems[ix(v)]*;
+    if d.op == .iconst {
+        return .ok;
+    }
+    if !yes or this.range(v).hi <= 1 {
+        n: u64 = 1 if yes else 0;
+        try this.narrow(v, unsigned(n, n));
+    } else {
+        try this.narrow(v, unsigned(1, u64.max));
+    }
+    if compared(d.op, this.find(d.a) if d.a != NONE else NONE, this.find(d.b) if d.b != NONE else NONE)? => c: {
+        return this.learn_compare(c, yes != c.not);
+    }
+    switch d.op {
+        .band do {
+            if yes and this.range(this.find(d.a)).hi <= 1 and this.range(this.find(d.b)).hi <= 1 {
+                try this.learn(d.a, true);
+                try this.learn(d.b, true);
+            }
+        }
+        .bor do {
+            if !yes {
+                try this.learn(d.a, false);
+                try this.learn(d.b, false);
+            }
+        }
+        .bxor do {
+            if this.konst(this.find(d.b))? => n: and n == 1 and this.range(this.find(d.a)).hi <= 1 {
+                try this.learn(d.a, !yes);
+            }
+        }
+        .zext, .trunc do {
+            if d.op == .zext or !yes and this.range(this.find(d.a)).hi <= 0xFF {
+                try this.learn(d.a, yes);
+            }
+        }
+        else {
+            if this*.first.elems[ix(v)]* != NONE and !yes {
+                try this.learn_fits(this*.first.elems[ix(v)]*);
+            }
+        }
+    }
+    return .ok;
+};
+
+// Notes what it says of `v`, an operation that may overflow, and of its
+// operands that it didn't.
+Values.learn_fits := proc(this: *mut Self, v: Val) -> Result(AllocError) {
+    d := this*.defs.elems[ix(v)]*;
+    if !small(d.ty) {
+        return .ok;
+    }
+    a := this.find(d.a);
+    b := this.find(d.b);
+    x := this.range(a);
+    y := this.range(b);
+    all := full(d.ty);
+    none := unsigned(0, u64.max);
+    r := none;
+    switch d.op {
+        .add_ovf_u do {
+            try this.narrow(a, unsigned(0, all.hi - y.lo));
+            try this.narrow(b, unsigned(0, all.hi - x.lo));
+            try this.narrow(v, unsigned(std.math.max(x.lo, y.lo), all.hi));
+            try this.remember(fact_key(.ult, v, a), 0);
+            try this.remember(fact_key(.ult, v, b), 0);
+            if y.lo > 0 {
+                try this.remember(fact_key(.ult, a, v), 1);
+            }
+        }
+        .sub_ovf_u do {
+            try this.remember(fact_key(.ult, a, b), 0);
+            try this.remember(fact_key(.ult, a, v), 0);
+            try this.narrow(a, unsigned(y.lo, all.hi));
+            try this.narrow(b, unsigned(0, x.hi));
+            try this.narrow(v, unsigned(0, x.hi));
+        }
+        .mul_ovf_u do {
+            if y.lo > 0 {
+                try this.narrow(a, unsigned(0, all.hi / y.lo));
+                try this.narrow(v, unsigned(x.lo, all.hi));
+            }
+            if x.lo > 0 {
+                try this.narrow(b, unsigned(0, all.hi / x.lo));
+            }
+        }
+        .add_ovf_s do {
+            if y.least > 0 {
+                r.most = all.most - y.least;
+                try this.narrow(a, r);
+                r = none;
+                r.least = x.least;
+                try this.narrow(v, r);
+            } else if y.most < 0 {
+                r.least = all.least - y.most;
+                try this.narrow(a, r);
+            }
+        }
+        .sub_ovf_s do {
+            if y.least > 0 {
+                r.least = all.least + y.least;
+                try this.narrow(a, r);
+            }
+        }
+        else { }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ instructions
+
+// Writes an instruction making `op` of `a` and `b`: value `want`, or a new
+// one.
+Values.emit := proc(this: *mut Self, op: ir.Op, ty: ir.Ty, a: Val, b: Val, imm: i64, want: Val) -> Result(AllocError, Val) {
+    v := want if want != NONE else try this.fresh(ty);
+    i := ir.Inst{ .op = op, .dst = v, .a = a, .b = b, .imm = imm };
+    try this*.out mut&.append(this*.f*.a, i);
+    this.note(v, i&, this*.block);
+    this.bound(v, this.range(v, 1));
+    return v;
+};
+
+commutes := proc(op: ir.Op) -> bool {
+    switch op {
+        .add, .mul, .band, .bor, .bxor, .eq, .ne, .fadd, .fmul, .add_ovf_s, .add_ovf_u, .mul_ovf_s, .mul_ovf_u do { return true }
+        else { return false }
+    }
+};
+
+// The comparison that gives the same with its operands exchanged.
+turned := proc(op: ir.Op) -> ir.Op {
+    switch op {
+        .slt do { return .sgt }
+        .sle do { return .sge }
+        .sgt do { return .slt }
+        .sge do { return .sle }
+        .ult do { return .ugt }
+        .ule do { return .uge }
+        .ugt do { return .ult }
+        .uge do { return .ule }
+        else { return op }
+    }
+};
+
+// The one that gives the opposite.
+opposite := proc(op: ir.Op) -> ir.Op {
+    switch op {
+        .eq do { return .ne }
+        .ne do { return .eq }
+        .slt do { return .sge }
+        .sle do { return .sgt }
+        .sgt do { return .sle }
+        .sge do { return .slt }
+        .ult do { return .uge }
+        .ule do { return .ugt }
+        .ugt do { return .ule }
+        else { return .ult }
+    }
+};
+
+is_compare := proc(op: ir.Op) -> bool {
+    switch op {
+        .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge do { return true }
+        else { return false }
+    }
+};
+
+// `x op y` for constants of `bits` bits, if it has a value.
+folded := proc(op: ir.Op, x: u64, y: u64, bits: u32) -> ?u64 {
+    all := most_of(bits);
+    p := signed_of(x, bits);
+    q := signed_of(y, bits);
+    yes: u64 = 1;
+    switch op {
+        .add do { return u64.wrapping.add(x, y) & all }
+        .sub do { return u64.wrapping.sub(x, y) & all }
+        .mul do { return u64.wrapping.mul(x, y) & all }
+        .band do { return x & y }
+        .bor do { return x | y }
+        .bxor do { return x ^ y }
+        .udiv do {
+            if y != 0 {
+                return x / y;
+            }
+        }
+        .urem do {
+            if y != 0 {
+                return x % y;
+            }
+        }
+        .sdiv, .srem do {
+            if y != 0 and q != -1 {
+                return u64.bitcast(p / q if op == .sdiv else p - p / q * q) & all;
+            }
+        }
+        .shl do {
+            if y < u64.from(bits) {
+                return x << u6.truncate(y) & all;
+            }
+        }
+        .shr do {
+            if y < u64.from(bits) {
+                return x >> u6.truncate(y);
+            }
+        }
+        .sar do {
+            if y < u64.from(bits) {
+                return u64.bitcast(p >> u6.truncate(y)) & all;
+            }
+        }
+        .eq do { return yes if x == y else 0 }
+        .ne do { return yes if x != y else 0 }
+        .slt do { return yes if p < q else 0 }
+        .sle do { return yes if p <= q else 0 }
+        .sgt do { return yes if p > q else 0 }
+        .sge do { return yes if p >= q else 0 }
+        .ult do { return yes if x < y else 0 }
+        .ule do { return yes if x <= y else 0 }
+        .ugt do { return yes if x > y else 0 }
+        .uge do { return yes if x >= y else 0 }
+        else { }
+    }
+    return null;
+};
+
+// The power of two `n` is, if it is one.
+power := proc(n: u64) -> ?u64 {
+    if n == 0 or n & (n - 1) != 0 {
+        return null;
+    }
+    k: u64 = 0;
+    while n >> u6.truncate(k) != 1 {
+        k += 1;
+    }
+    return k;
+};
+
+Values.ty := proc(this: *Self, v: Val) -> ir.Ty {
+    return this*.defs.elems[ix(v)]*.ty;
+};
+
+// The value of `op` on `a` and `b` (values as `find` gives them), of type
+// `ty`: one there is, or a new one (`want`, if it is given).
+Values.make := proc(this: *mut Self, op0: ir.Op, ty: ir.Ty, a0: Val, b0: Val = NONE, want: Val = NONE) -> Result(AllocError, Val) {
+    op := op0;
+    a := a0;
+    b := b0;
+    if b != NONE and small(this.ty(a)) {
+        if commutes(op) {
+            if this.konst(b) == null and (this.konst(a) != null or a > b) and (ty != .ptr or op != .add or this.ty(b) == .ptr) {
+                (a, b) = (b, a);
+            }
+        } else if is_compare(op) and this.konst(a) != null and this.konst(b) == null {
+            (a, b) = (b, a);
+            op = turned(op);
+        }
+        if (try this.simpler(op, ty, a, b))? => v: {
+            return v;
+        }
+    } else if b == NONE {
+        if (try this.converted(op, ty, a))? => v: {
+            return v;
+        }
+    }
+    key := Key{ .op = ir.Op.tag_of(op), .ty = ir.Ty.tag_of(ty), .a = a, .b = b };
+    if this*.seen&.get(key)? => v: {
+        return v;
+    }
+    if this*.defs.elems[ix(a)]*.imm2 == PHI and this*.deep < 3 and (b == NONE or this.konst(b) != null) and this.quick() {
+        if (try this.into_phi(op, ty, a, b))? => v: {
+            try this.remember(key, v);
+            return v;
+        }
+    }
+    v := try this.emit(op, ty, a, b, 0, want);
+    try this.remember(key, v);
+    return v;
+};
+
+// What marks a phi (its Def.imm2).
+PHI: i64 = 0x0050_4849;
+
+// The most blocks before one whose phis are looked into.
+MOST_WAYS: usize = 12;
+
+// `op` of phi `a` (and of the constant `b`), as a phi of what it is of
+// each value `a` may be: a caller asks whether a procedure that was
+// inlined failed by taking a byte out of what it returned, a constant on
+// most ways. Null if that takes an instruction on more than one of them.
+//
+// What is known of a value here is known of it as it is now. In a loop
+// whose head is `a`'s block, a value made in the loop came to the phi the
+// last time around, when it was another: nothing here says what it was.
+Values.into_phi := proc(this: *mut Self, op: ir.Op, ty: ir.Ty, a: Val, b: Val) -> Result(AllocError, ?Val) {
+    compares := is_compare(op);
+    if !(compares or op == .trunc or op == .zext or op == .sext or op == .shr or op == .band) {
+        return null;
+    }
+    f := this*.f;
+    h := this*.defs.elems[ix(a)]*.block;
+    preds := this*.g*.preds.elems[ix(h)]*.elems;
+    if preds.len < 2 or preds.len > MOST_WAYS {
+        return null;
+    }
+    for p: in preds {
+        if !this*.done[ix(p*)]* {
+            return null;
+        }
+    }
+    from: *[]Val = []&;
+    for phi: in f*.blocks.elems[ix(h)]*.phis.elems {
+        if phi*.dst == a {
+            from = phi*.ins;
+        }
+    }
+    if from.len != preds.len {
+        return null;
+    }
+    ins := try f*.a.alloc(Val, from.len);
+    left: ?usize = null;                 // the way that takes an instruction
+    this*.deep += 1;
+    defer this*.deep -= 1;
+    mark := this*.undo.elems.len;
+    written := this*.out.elems.len;
+    for v0: in from, p: in preds, out: in ins, k: usize in 0.. {
+        before := this*.g.dominates(h, this*.defs.elems[ix(this.was(v0*))]*.block);
+        v := this.was(v0*) if before else this.find(v0*);
+        if this.undefined(v) {
+            out* = try this.const_of(ty, 0);
+            continue;
+        }
+        out* = NONE;
+        if !before and this.may_fold(v) {
+            r := try this.make(op, ty, v, b);
+            if this*.out.elems.len > written {
+                this*.out mut&.truncate(written);
+                this.leave(mark);
+            } else if this.konst(r) != null or !compares and this*.g.dominates(this*.defs.elems[ix(r)]*.block, p*) {
+                out* = r;
+            }
+        }
+        if out* == NONE {
+            if left != null or compares or !(f*.blocks.elems[ix(p*)]*.term.jump => _) {
+                return null;
+            }
+            left = k;
+        }
+    }
+    if left? => k: {
+        // (made at the end of that block)
+        v := try this.fresh(ty);
+        i := ir.Inst{ .op = op, .dst = v, .a = this.was(from[k]*), .b = b };
+        p := preds[k]*;
+        try f*.blocks.elems[ix(p)]*.insts mut&.append(f*.a, i);
+        now := this*.block;
+        this.note(v, i&, p);
+        this*.block = now;
+        if op == .zext {
+            this.bound(v, unsigned(0, most_of(bits_of(this.ty(i.a)))));
+        }
+        ins[k]* = v;
+    }
+    r := this*.born.elems[ix(ins[0]*)]*;
+    same := true;
+    for x: in ins {
+        same = same and x* == ins[0]*;
+        r = widest(r, this*.born.elems[ix(x*)]*);
+    }
+    if same {
+        return ins[0]*;
+    }
+    for phi: in f*.blocks.elems[ix(h)]*.phis.elems {
+        equal := this.ty(phi*.dst) == ty;
+        for x: in phi*.ins, w: in ins {
+            equal = equal and x* == w*;
+        }
+        if equal {
+            return phi*.dst;
+        }
+    }
+    v := try this.fresh(ty);
+    try f*.blocks.elems[ix(h)]*.phis mut&.append(f*.a, .{ .dst = v, .ins = ins });
+    d := this*.defs.elems[ix(v)];
+    d*.block = h;
+    d*.imm2 = PHI;
+    this.bound(v, r);
+    this*.changed = true;
+    return v;
+};
+
+// Whether an operation on `v` may be known without an instruction.
+Values.may_fold := proc(this: *Self, v: Val) -> bool {
+    d := this*.defs.elems[ix(v)];
+    if d*.imm2 == PHI and d*.op == .call {
+        return true;
+    }
+    r := this*.ranges.elems[ix(v)]*;
+    return r.hi != most_of(bits_of(d*.ty)) or r.lo != 0 or d*.op == .iconst or d*.op == .bor or d*.op == .shl or d*.op == .shr or d*.op == .band or d*.op == .zext or d*.op == .sext or d*.op == .trunc;
+};
+
+// What two operands of at most 64 bits come to, if that is something
+// simpler (constants are on the right).
+Values.simpler := proc(this: *mut Self, op: ir.Op, ty: ir.Ty, a: Val, b: Val) -> Result(AllocError, ?Val) {
+    bt := this.ty(b);
+    bits := bits_of(this.ty(a));
+    all := most_of(bits);
+    d := this*.defs.elems[ix(a)]*;
+    y := this.konst(b);
+    if this.konst(a)? => p: and y? => q: and small(ty) {
+        if folded(op, p, q, bits)? => n: {
+            return try this.const_of(ty, n);
+        }
+    }
+    // (what `a` is made of, when its right side is a constant)
+    inner: ?u64 = null;
+    if d.b != NONE and small(this.ty(this.find(d.b))) {
+        inner = this.konst(this.find(d.b));
+    }
+    if is_compare(op) {
+        return this.simpler_compare(op, a, b);
+    }
+    switch op {
+        .add do {
+            if y? => n: {
+                if n == 0 and this.ty(a) == ty {
+                    return a;
+                }
+                if d.op == .add and this.ty(this.find(d.a)) == ty and inner? => m: {
+                    return try this.make(.add, ty, this.find(d.a), try this.const_of(bt, u64.wrapping.add(m, n) & most_of(bits_of(bt))));
+                }
+            }
+            e := this*.defs.elems[ix(b)]*;
+            if e.op == .neg and this.ty(a) == ty {
+                return try this.make(.sub, ty, a, this.find(e.a));
+            }
+            // p + (q - p) is q
+            if e.op == .sub and this.find(e.b) == a and this.ty(this.find(e.a)) == ty {
+                return this.find(e.a);
+            }
+            if d.op == .sub and this.find(d.b) == b and this.ty(this.find(d.a)) == ty {
+                return this.find(d.a);
+            }
+        }
+        .sub do {
+            if a == b {
+                return try this.const_of(ty, 0);
+            }
+            if y? => n: {
+                if n == 0 and this.ty(a) == ty {
+                    return a;
+                }
+                if this.ty(a) == ty {
+                    return try this.make(.add, ty, a, try this.const_of(bt, u64.wrapping.sub(0, n) & most_of(bits_of(bt))));
+                }
+            }
+            if d.op == .add {
+                // (p + q) - p is q
+                p := this.find(d.a);
+                q := this.find(d.b);
+                if p == b and this.ty(q) == ty {
+                    return q;
+                }
+                if q == b and this.ty(p) == ty {
+                    return p;
+                }
+            }
+            e := this*.defs.elems[ix(b)]*;
+            if e.op == .add {
+                p := this.find(e.a);
+                q := this.find(e.b);
+                if p == a and this.ty(q) == ty {
+                    return try this.make(.neg, ty, q);
+                }
+                if d.op == .add and this.find(d.a) == p and small(this.ty(q)) {
+                    // (p + q1) - (p + q2)
+                    q1 := this.find(d.b);
+                    if this.ty(q1) == ty and this.ty(q) == ty {
+                        return try this.make(.sub, ty, q1, q);
+                    }
+                }
+            }
+        }
+        .mul do {
+            if y? => n: {
+                if n == 0 {
+                    return try this.const_of(ty, 0);
+                }
+                if n == 1 {
+                    return a;
+                }
+                if n == all {
+                    return try this.make(.neg, ty, a);
+                }
+                if power(n)? => k: {
+                    return try this.make(.shl, ty, a, try this.const_of(ty, k));
+                }
+                if d.op == .mul and inner? => m: {
+                    return try this.make(.mul, ty, this.find(d.a), try this.const_of(ty, u64.wrapping.mul(m, n) & all));
+                }
+            }
+        }
+        .shl, .shr, .sar do {
+            n := y? orelse return null;
+            if n == 0 {
+                return a;
+            }
+            if n >= u64.from(bits) {
+                return null;
+            }
+            if op == .sar and this.range(a).least >= 0 {
+                return try this.make(.shr, ty, a, b);
+            }
+            if op == .shl and d.op == .band and inner? => m: {
+                // (a field taken out, put back where it was)
+                e := this*.defs.elems[ix(this.find(d.a))];
+                if e*.op == .shr and this.konst(this.find(e*.b)) == n {
+                    return try this.make(.band, ty, this.find(e*.a), try this.const_of(ty, m << u6.truncate(n) & all));
+                }
+            }
+            if inner? => m: and m < u64.from(bits) {
+                if d.op == op {
+                    if m + n < u64.from(bits) {
+                        return try this.make(op, ty, this.find(d.a), try this.const_of(bt, m + n));
+                    }
+                    if op != .sar {
+                        return try this.const_of(ty, 0);
+                    }
+                }
+                if op == .shr and d.op == .shl and m == n {
+                    p := this.find(d.a);
+                    return try this.make(.band, ty, p, try this.const_of(ty, all >> u6.truncate(n)));
+                }
+                if op == .shl and d.op == .shr and m == n {
+                    p := this.find(d.a);
+                    return try this.make(.band, ty, p, try this.const_of(ty, all >> u6.truncate(n) << u6.truncate(n) & all));
+                }
+            }
+            if op == .shr {
+                if this.range(a).hi >> u6.truncate(n) == 0 {
+                    return try this.const_of(ty, 0);
+                }
+                if d.op == .bor {
+                    // (parts put together in one register, taken apart)
+                    p := this.find(d.a);
+                    q := this.find(d.b);
+                    if this.may_have(p) >> u6.truncate(n) == 0 {
+                        return try this.make(.shr, ty, q, b);
+                    }
+                    if this.may_have(q) >> u6.truncate(n) == 0 {
+                        return try this.make(.shr, ty, p, b);
+                    }
+                }
+            }
+        }
+        .band do {
+            if a == b {
+                return a;
+            }
+            if y? => n: {
+                if n == 0 {
+                    return b;
+                }
+                if n == all or n & (n + 1) == 0 and this.range(a).hi <= n {
+                    return a;
+                }
+                if d.op == .band and inner? => m: {
+                    return try this.make(.band, ty, this.find(d.a), try this.const_of(ty, m & n));
+                }
+                has := this.may_have(a);
+                if has & n == 0 {
+                    return try this.const_of(ty, 0);
+                }
+                if has & ~n == 0 {
+                    return a;
+                }
+                if d.op == .bor {
+                    p := this.find(d.a);
+                    q := this.find(d.b);
+                    if this.may_have(q) & n == 0 {
+                        return try this.make(.band, ty, p, b);
+                    }
+                    if this.may_have(p) & n == 0 {
+                        return try this.make(.band, ty, q, b);
+                    }
+                }
+            }
+        }
+        .bor do {
+            if a == b {
+                return a;
+            }
+            if y? => n: {
+                if n == 0 {
+                    return a;
+                }
+                if n == all {
+                    return b;
+                }
+            }
+            e := this*.defs.elems[ix(b)]*;
+            // (what a mask left of a value, and more of it)
+            p := this.find(d.a) if d.op == .band else a;
+            q := this.find(e.a) if e.op == .band else b;
+            if p == q {
+                m := this.konst(this.find(d.b)) if d.op == .band else all;
+                n := this.konst(this.find(e.b)) if e.op == .band else all;
+                if m? => m1: and n? => n1: {
+                    return try this.make(.band, ty, p, try this.const_of(ty, m1 | n1));
+                }
+            }
+            // the fields of a value, taken apart and put together again
+            y1 := this.part(b);
+            for v: in [d.a, d.b] {
+                if d.op != .bor {
+                    break;
+                }
+                x1 := this.part(this.find(v));
+                if x1.of == y1.of {
+                    other := this.find(d.b if v == d.a else d.a);
+                    return try this.make(.bor, ty, other, try this.make(.band, ty, x1.of, try this.const_of(ty, x1.mask | y1.mask)));
+                }
+            }
+            // a rotation (or the bits of two values together)
+            if this.quick() and (d.op == .shl and e.op == .shr or d.op == .shr and e.op == .shl) and bits >= 32 {
+                x := this.konst(this.find(d.b))? orelse return null;
+                z := this.konst(this.find(e.b))? orelse return null;
+                if x + z == u64.from(bits) and x > 0 and z > 0 {
+                    left := d if d.op == .shl else e;
+                    right := e if d.op == .shl else d;
+                    return try this.funnel(ty, this.find(left.a), this.find(right.a), this.find(left.b));
+                }
+            }
+        }
+        .bxor do {
+            if a == b {
+                return try this.const_of(ty, 0);
+            }
+            if y? => n: {
+                if n == 0 {
+                    return a;
+                }
+                if d.op == .bxor and inner? => m: {
+                    return try this.make(.bxor, ty, this.find(d.a), try this.const_of(ty, m ^ n));
+                }
+                if n == 1 and is_compare(d.op) {
+                    return try this.make(opposite(d.op), ty, this.find(d.a), this.find(d.b));
+                }
+            }
+        }
+        .udiv, .urem do {
+            if y? => n: {
+                if n == 1 {
+                    return a if op == .udiv else try this.const_of(ty, 0);
+                }
+                if power(n)? => k: {
+                    if op == .udiv {
+                        return try this.make(.shr, ty, a, try this.const_of(ty, k));
+                    }
+                    return try this.make(.band, ty, a, try this.const_of(ty, n - 1));
+                }
+            }
+            if this.range(a).hi < this.range(b).lo {
+                return try this.const_of(ty, 0) if op == .udiv else a;
+            }
+            if y? => n: and n > 1 and this.quick() {
+                return this.divided(op, ty, a, n);
+            }
+        }
+        .sdiv, .srem do {
+            if y? => n: and n == 1 {
+                return a if op == .sdiv else try this.const_of(ty, 0);
+            }
+            if this.range(a).least >= 0 and this.range(b).least >= 0 {
+                return try this.make(.udiv if op == .sdiv else .urem, ty, a, b);
+            }
+            if y? => n: and signed_of(n, bits) > 1 and this.quick() {
+                return this.divided(op, ty, a, n);
+            }
+        }
+        else { }
+    }
+    return null;
+};
+
+// Whether x64_opt.nox makes the machine code, which has every operation.
+Values.quick := proc(this: *Self) -> bool {
+    return !this*.m*.windows and !this*.m*.aarch64;
+};
+
+// The bits of `a` then `b` shifted left by `n`: the first half.
+Values.funnel := proc(this: *mut Self, ty: ir.Ty, a: Val, b: Val, n: Val) -> Result(AllocError, Val) {
+    key := Key{ .op = ir.Op.tag_of(.fshl), .ty = ir.Ty.tag_of(ty), .a = a, .b = b, .c = n };
+    if this*.seen&.get(key)? => v: {
+        return v;
+    }
+    v := try this.fresh(ty);
+    i := ir.Inst{ .op = .fshl, .dst = v, .a = a, .b = b, .c = n };
+    try this*.out mut&.append(this*.f*.a, i);
+    this.note(v, i&, this*.block);
+    try this.remember(key, v);
+    return v;
+};
+
+// The high half of the product of `a` and the constant `n` (64 bits).
+Values.high_of := proc(this: *mut Self, op: ir.Op, a: Val, n: u64) -> Result(AllocError, Val) {
+    b := try this.const_of(.i64, n);
+    key := Key{ .op = ir.Op.tag_of(op), .ty = ir.Ty.tag_of(.i64), .a = a, .b = b };
+    if this*.seen&.get(key)? => v: {
+        return this*.second.elems[ix(v)]*;
+    }
+    low := try this.fresh(.i64);
+    high := try this.fresh(.i64);
+    i := ir.Inst{ .op = op, .dst = low, .dst2 = high, .a = a, .b = b };
+    try this*.out mut&.append(this*.f*.a, i);
+    this.note(low, i&, this*.block);
+    this*.defs.elems[ix(high)]*.block = this*.block;
+    this*.second.elems[ix(low)]* = high;
+    try this.remember(key, low);
+    return high;
+};
+
+// The least `k` for which a multiplication divides: with `m` = 2^k / d
+// rounded up, n * m / 2^k is n / d for every n up to `most`; `m` below
+// `limit` (0: there is none).
+Magic := struct { m: u64 = 0, k: u32 = 0 };
+
+magic := proc(d: u64, most: u64, from: u32, limit: u128) -> Magic {
+    for k: u32 in from..127 {
+        power := u128.from(1) << u7.truncate(k);
+        m := (power + u128.from(d) - 1) / u128.from(d);
+        if m >= limit {
+            break;
+        }
+        over := m * u128.from(d) - power;            // (below d)
+        if u128.from(most) * over < power {
+            return .{ .m = u64.truncate(m), .k = k };
+        }
+    }
+    return .{ };
+};
+
+// `a` divided by a constant `d` over 1, or what is left of it, without a
+// division (Granlund and Montgomery, 1994). (A power of 2 only for a
+// signed one.)
+Values.divided := proc(this: *mut Self, op: ir.Op, ty: ir.Ty, a: Val, d: u64) -> Result(AllocError, ?Val) {
+    signed := op == .sdiv or op == .srem;
+    x := this.range(a);
+    wide := a;
+    if ty != .i64 {
+        wide = try this.make(.sext if signed else .zext, .i64, a);
+    }
+    q := NONE;
+    if !signed {
+        found := magic(d, x.hi, 0, (u128.from(u64.max) + 1) / (u128.from(x.hi) + 1));
+        if found.m != 0 {
+            // (the product fits)
+            q = try this.make(.shr, .i64, try this.make(.mul, .i64, wide, try this.const_of(.i64, found.m)), try this.const_of(.i64, u64.from(found.k)));
+        } else {
+            t: u32 = 0;
+            found = magic(d, x.hi, 64, u128.from(1) << 64);
+            if found.m == 0 {
+                // (an even one: half of both)
+                while d >> u6.truncate(t) & 1 == 0 {
+                    t += 1;
+                }
+                if t > 0 {
+                    found = magic(d >> u6.truncate(t), x.hi >> u6.truncate(t), 64, u128.from(1) << 64);
+                }
+            }
+            if found.m != 0 {
+                n := wide if t == 0 else try this.make(.shr, .i64, wide, try this.const_of(.i64, u64.from(t)));
+                q = try this.high_of(.mul_wide_u, n, found.m);
+                if found.k > 64 {
+                    q = try this.make(.shr, .i64, q, try this.const_of(.i64, u64.from(found.k - 64)));
+                }
+            } else {
+                // (2^64 more than fits: n * m / 2^64 + n, halved on the way)
+                found = magic(d, x.hi, 65, u128.from(1) << 65);
+                if found.m == 0 {
+                    return null;
+                }
+                high := try this.high_of(.mul_wide_u, wide, found.m);
+                half := try this.make(.shr, .i64, try this.make(.sub, .i64, wide, high), try this.const_of(.i64, 1));
+                q = try this.make(.add, .i64, half, high);
+                if found.k > 65 {
+                    q = try this.make(.shr, .i64, q, try this.const_of(.i64, u64.from(found.k - 65)));
+                }
+            }
+        }
+    } else {
+        sign := try this.make(.sar, .i64, wide, try this.const_of(.i64, 63));
+        if power(d)? => k: {
+            // (rounded to 0: one less than `d` added to a negative number first)
+            more := try this.make(.shr, .i64, sign, try this.const_of(.i64, 64 - k));
+            q = try this.make(.sar, .i64, try this.make(.add, .i64, wide, more), try this.const_of(.i64, k));
+        } else {
+            // (of the number without its sign: rounded down, one less when negative)
+            most := u64.from(1) << 63 if ty == .i64 else u64.from(1) << u6.truncate(bits_of(ty) - 1);
+            if ty != .i64 {
+                found := magic(d, most, 0, (u128.from(1) << 63) / u128.from(most));
+                if found.m != 0 {
+                    q = try this.make(.sar, .i64, try this.make(.mul, .i64, wide, try this.const_of(.i64, found.m)), try this.const_of(.i64, u64.from(found.k)));
+                }
+            }
+            if q == NONE {
+                found := magic(d, most, 64, u128.from(1) << 64);
+                if found.m == 0 {
+                    return null;
+                }
+                q = try this.high_of(.mul_wide_s, wide, found.m);
+                if found.m >> 63 != 0 {
+                    q = try this.make(.add, .i64, q, wide);          // (the constant was taken as 2^64 less)
+                }
+                if found.k > 64 {
+                    q = try this.make(.sar, .i64, q, try this.const_of(.i64, u64.from(found.k - 64)));
+                }
+            }
+            q = try this.make(.sub, .i64, q, sign);
+        }
+    }
+    if op == .udiv or op == .sdiv {
+        return q if ty == .i64 else try this.make(.trunc, ty, q);
+    }
+    left := try this.make(.sub, .i64, wide, try this.make(.mul, .i64, q, try this.const_of(.i64, d)));
+    if ty != .i64 {
+        return try this.make(.trunc, ty, left);
+    }
+    return left;
+};
+
+// The bits of `v` that may be 1.
+Values.may_have := proc(this: *Self, v: Val, depth: u32 = 4) -> u64 {
+    d := this*.defs.elems[ix(v)];
+    all := most_of(bits_of(d*.ty));
+    if this.konst(v)? => n: {
+        return n;
+    }
+    if !small(d*.ty) {
+        return u64.max;
+    }
+    // (every bit up to the highest it may have)
+    top := this*.ranges.elems[ix(v)]*.hi;
+    top |= top >> 1;
+    top |= top >> 2;
+    top |= top >> 4;
+    top |= top >> 8;
+    top |= top >> 16;
+    top |= top >> 32;
+    if depth == 0 {
+        return top;
+    }
+    switch d*.op {
+        .zext, .trunc do {
+            if small(this.ty(this.find(d*.a))) {
+                top &= this.may_have(this.find(d*.a), depth - 1);
+            }
+        }
+        .band do { top &= this.may_have(this.find(d*.a), depth - 1) & this.may_have(this.find(d*.b), depth - 1) }
+        .bor, .bxor do { top &= this.may_have(this.find(d*.a), depth - 1) | this.may_have(this.find(d*.b), depth - 1) }
+        .shl, .shr do {
+            if this.konst(this.find(d*.b))? => n: and n < u64.from(bits_of(d*.ty)) {
+                x := this.may_have(this.find(d*.a), depth - 1);
+                top &= x << u6.truncate(n) & all if d*.op == .shl else x >> u6.truncate(n);
+            }
+        }
+        .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge, .feq, .fne, .flt, .fle, .fgt, .fge do { top &= 1 }
+        else { }
+    }
+    return top;
+};
+
+// `v` as some of the bits of another value, the others 0: that one, and
+// which.
+Part := struct { of: Val, mask: u64 };
+
+Values.part := proc(this: *Self, v: Val) -> Part {
+    d := this*.defs.elems[ix(v)];
+    if d*.op == .band and this.konst(this.find(d*.b))? => m: {
+        return .{ .of = this.find(d*.a), .mask = m };
+    }
+    return .{ .of = v, .mask = most_of(bits_of(d*.ty)) };
+};
+
+// The same for a comparison of `a` and `b`.
+Values.simpler_compare := proc(this: *mut Self, op: ir.Op, a: Val, b: Val) -> Result(AllocError, ?Val) {
+    c := compared(op, a, b)? orelse return null;
+    if this.outcome(c)? => yes: {
+        return try this.const_of(.i8, 1 if yes != c.not else 0);
+    }
+    ty := this.ty(a);
+    bits := bits_of(ty);
+    all := most_of(bits);
+    d := this*.defs.elems[ix(a)]*;
+    p := NONE if d.a == NONE else this.find(d.a);
+    q := NONE if d.b == NONE else this.find(d.b);
+    if this.konst(b)? => n: {
+        if op == .eq or op == .ne {
+            if n == 0 or n == 1 {
+                // (whether something is 0 or 1 is itself, or the opposite)
+                if ty == .i8 and this.range(a).hi <= 1 {
+                    if (op == .ne) == (n == 0) {
+                        return a;
+                    }
+                    if is_compare(d.op) {
+                        return try this.make(opposite(d.op), .i8, p, q);
+                    }
+                    if n == 1 {
+                        return try this.make(.eq, .i8, a, try this.const_of(ty, 0));     // (one way to write it)
+                    }
+                }
+                if n == 0 and (d.op == .bxor or d.op == .sub) and this.ty(p) == this.ty(q) and this.ty(p) == ty {
+                    return try this.make(op, .i8, p, q);
+                }
+            }
+            if d.op == .add and this.konst(q)? => m: and this.ty(p) == ty {
+                return try this.make(op, .i8, p, try this.const_of(ty, u64.wrapping.sub(n, m) & all));
+            }
+        }
+        if (d.op == .zext or d.op == .sext and (op == .eq or op == .ne)) and small(this.ty(p)) {
+            from := bits_of(this.ty(p));
+            fits := n <= most_of(from) if d.op == .zext else signed_of(n, bits) == signed_of(n, from);
+            if fits and (op == .eq or op == .ne) {
+                return try this.make(op, .i8, p, try this.const_of(this.ty(p), n & most_of(from)));
+            }
+            if fits {
+                switch op {
+                    .ult, .ule, .ugt, .uge do { return try this.make(op, .i8, p, try this.const_of(this.ty(p), n)) }
+                    else { }
+                }
+            }
+        }
+        // one way to write each comparison with a constant
+        switch op {
+            .ult do {
+                if n == 1 {
+                    return try this.make(.eq, .i8, a, try this.const_of(ty, 0));
+                }
+                if n == all {
+                    return try this.make(.ne, .i8, a, b);
+                }
+            }
+            .ule do {
+                if n < all {
+                    return try this.make(.ult, .i8, a, try this.const_of(ty, n + 1));
+                }
+            }
+            .ugt do {
+                if n < all {
+                    return try this.make(.uge, .i8, a, try this.const_of(ty, n + 1));
+                }
+            }
+            .uge do {
+                if n == 1 {
+                    return try this.make(.ne, .i8, a, try this.const_of(ty, 0));
+                }
+            }
+            .sle do {
+                if signed_of(n, bits) < full(ty).most {
+                    return try this.make(.slt, .i8, a, try this.const_of(ty, u64.wrapping.add(n, 1) & all));
+                }
+            }
+            .sgt do {
+                if signed_of(n, bits) < full(ty).most {
+                    return try this.make(.sge, .i8, a, try this.const_of(ty, u64.wrapping.add(n, 1) & all));
+                }
+            }
+            else { }
+        }
+    } else {
+        e := this*.defs.elems[ix(b)]*;
+        if d.op == e.op and (d.op == .zext or d.op == .sext) {
+            r := this.find(e.a);
+            if this.ty(p) == this.ty(r) and small(this.ty(p)) {
+                if d.op == .sext or op == .eq or op == .ne {
+                    return try this.make(op, .i8, p, r);
+                }
+                switch op {
+                    .slt do { return try this.make(.ult, .i8, p, r) }
+                    .sle do { return try this.make(.ule, .i8, p, r) }
+                    .sgt do { return try this.make(.ugt, .i8, p, r) }
+                    .sge do { return try this.make(.uge, .i8, p, r) }
+                    else { return try this.make(op, .i8, p, r) }
+                }
+            }
+        }
+    }
+    if (op == .slt or op == .sle or op == .sgt or op == .sge) and this.range(a).least >= 0 and this.range(b).least >= 0 {
+        switch op {
+            .slt do { return try this.make(.ult, .i8, a, b) }
+            .sle do { return try this.make(.ule, .i8, a, b) }
+            .sgt do { return try this.make(.ugt, .i8, a, b) }
+            else { return try this.make(.uge, .i8, a, b) }
+        }
+    }
+    return null;
+};
+
+// The same for one operand.
+Values.converted := proc(this: *mut Self, op: ir.Op, ty: ir.Ty, a: Val) -> Result(AllocError, ?Val) {
+    from := this.ty(a);
+    d := this*.defs.elems[ix(a)]*;
+    p := NONE if d.a == NONE else this.find(d.a);
+    if op == .mov {
+        return a;
+    }
+    if op == .bits {
+        if from == ty {
+            return a;
+        }
+        if d.op == .bits and ir.ty_size(this.ty(p), 8) == ir.ty_size(ty, 8) {
+            return try this.make(.bits, ty, p);
+        }
+        if small(from) and small(ty) and this.konst(a)? => n: and bits_of(from) == bits_of(ty) {
+            return try this.const_of(ty, n);
+        }
+        return null;
+    }
+    if op == .u2f and small(from) and this.range(a).hi <= most_of(bits_of(from) - 1) {
+        return try this.make(.s2f, ty, a);
+    }
+    if !small(from) or !small(ty) {
+        return null;
+    }
+    bits := bits_of(from);
+    if this.konst(a)? => n: {
+        switch op {
+            .zext, .trunc do { return try this.const_of(ty, n & most_of(bits_of(ty))) }
+            .sext do { return try this.const_of(ty, u64.bitcast(signed_of(n, bits)) & most_of(bits_of(ty))) }
+            .neg do { return try this.const_of(ty, u64.wrapping.sub(0, n) & most_of(bits)) }
+            .bnot do { return try this.const_of(ty, ~n & most_of(bits)) }
+            else { return null }
+        }
+    }
+    r := this.range(a);
+    switch op {
+        .zext do {
+            if from == ty {
+                return a;
+            }
+            if d.op == .zext {
+                return try this.make(.zext, ty, p);
+            }
+            if d.op == .trunc and this.ty(p) == ty and this.range(p).hi > most_of(bits) {
+                return try this.make(.band, ty, p, try this.const_of(ty, most_of(bits)));
+            }
+            if d.op == .trunc and this.range(p).hi <= most_of(bits) {
+                // (what it lost was 0)
+                wide := bits_of(this.ty(p));
+                if this.ty(p) == ty {
+                    return p;
+                }
+                if wide > bits_of(ty) {
+                    return try this.make(.trunc, ty, p);
+                }
+                if wide < bits_of(ty) {
+                    return try this.make(.zext, ty, p);
+                }
+            }
+        }
+        .sext do {
+            if from == ty {
+                return a;
+            }
+            if r.least >= 0 {
+                return try this.make(.zext, ty, a);
+            }
+            if d.op == .sext {
+                return try this.make(.sext, ty, p);
+            }
+        }
+        .trunc do {
+            if from == ty {
+                return a;
+            }
+            to := bits_of(ty);
+            switch d.op {
+                .trunc do { return try this.make(.trunc, ty, p) }
+                .zext, .sext do {
+                    if this.ty(p) == ty {
+                        return p;
+                    }
+                    if small(this.ty(p)) and bits_of(this.ty(p)) != to {
+                        return try this.make(.trunc if bits_of(this.ty(p)) > to else d.op, ty, p);
+                    }
+                }
+                .band do {
+                    if this.konst(this.find(d.b))? => n: and n & most_of(to) == most_of(to) {
+                        return try this.make(.trunc, ty, p);
+                    }
+                }
+                .bor do {
+                    q := this.find(d.b);
+                    if this.may_have(q) & most_of(to) == 0 {
+                        return try this.make(.trunc, ty, p);
+                    }
+                    if this.may_have(p) & most_of(to) == 0 {
+                        return try this.make(.trunc, ty, q);
+                    }
+                }
+                else { }
+            }
+        }
+        .neg, .bnot do {
+            if d.op == op {
+                return p;
+            }
+        }
+        else { }
+    }
+    return null;
+};
+
+// An operation that may overflow: a plain one when it can't, else the
+// same as an earlier one, or itself.
+Values.checked := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    ty := this.ty(i*.dst);
+    a := this.find(i*.a);
+    b := this.find(i*.b);
+    op := i*.op;
+    if commutes(op) and this.konst(b) == null and (this.konst(a) != null or a > b) {
+        (a, b) = (b, a);
+    }
+    if small(ty) {
+        bits := bits_of(ty);
+        x := this.range(a);
+        y := this.range(b);
+        all := most_of(bits);
+        plain: ?ir.Op = null;
+        switch op {
+            .add_ovf_u do {
+                if y.hi <= all - x.hi {
+                    plain = .add;
+                }
+            }
+            .sub_ovf_u do {
+                if x.lo >= y.hi or this.outcome(.{ .op = .ult, .not = false, .a = a, .b = b }) == false {
+                    plain = .sub;
+                }
+            }
+            .mul_ovf_u do {
+                if x.hi == 0 or y.hi <= all / x.hi {
+                    plain = .mul;
+                }
+            }
+            .add_ovf_s do {
+                if fits_sum(x, y, bits) {
+                    plain = .add;
+                }
+            }
+            .sub_ovf_s do {
+                if fits_difference(x, y, bits) {
+                    plain = .sub;
+                }
+            }
+            .mul_ovf_s do {
+                // (as unsigned numbers, when neither is negative)
+                top := most_of(bits - 1);
+                if x.least >= 0 and y.least >= 0 and (x.hi == 0 or y.hi <= top / x.hi) {
+                    plain = .mul;
+                }
+                if this.konst(b)? => n: and n == 1 {
+                    plain = .mul;
+                }
+            }
+            else { }
+        }
+        if plain? => simple: {
+            v := try this.make(simple, ty, a, b, i*.dst);
+            this.is(i*.dst, v);
+            this.is(i*.dst2, try this.const_of(.i8, 0));
+            this*.changed = true;
+            return .ok;
+        }
+    }
+    key := Key{ .op = ir.Op.tag_of(op), .ty = ir.Ty.tag_of(ty), .a = a, .b = b };
+    if this*.seen&.get(key)? => v: {
+        this.is(i*.dst, v);
+        this.is(i*.dst2, this*.second.elems[ix(v)]*);
+        this*.changed = true;
+        return .ok;
+    }
+    new := i*;
+    new.a = a;
+    new.b = b;
+    try this*.out mut&.append(this*.f*.a, new);
+    this.note(i*.dst, new&, this*.block);
+    try this.remember(key, i*.dst);
+    if small(ty) {
+        // (the same bits as without the check)
+        plain: ir.Op = .mul;
+        if op == .add_ovf_s or op == .add_ovf_u {
+            plain = .add;
+        } else if op == .sub_ovf_s or op == .sub_ovf_u {
+            plain = .sub;
+        }
+        try this.remember(.{ .op = ir.Op.tag_of(plain), .ty = key.ty, .a = a, .b = b }, i*.dst);
+    }
+    return .ok;
+};
+
+may_overflow := proc(op: ir.Op) -> bool {
+    switch op {
+        .add_ovf_s, .add_ovf_u, .sub_ovf_s, .sub_ovf_u, .mul_ovf_s, .mul_ovf_u do { return true }
+        else { return false }
+    }
+};
+
+// What takes three operands or gives two values (ir.nox: mul_wide_u to
+// select).
+Values.of_three := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    ty := this.ty(i*.dst);
+    bits := bits_of(ty);
+    all := most_of(bits);
+    a := this.find(i*.a);
+    b := this.find(i*.b);
+    c := NONE if i*.c == NONE else this.find(i*.c);
+    ka := this.konst(a);
+    kb := this.konst(b);
+    kc: ?u64 = null if c == NONE else this.konst(c);
+    simple := NONE;
+    switch i*.op {
+        .select do {
+            d := this*.defs.elems[ix(a)]*;
+            if ka? => n: {
+                simple = c if n == 0 else b;
+            } else if b == c {
+                simple = b;
+            } else if d.op == .bxor and this.konst(this.find(d.b)) == 1 {
+                // (the other way around)
+                a = this.find(d.a);
+                (b, c) = (c, b);
+            } else if d.op == .ne and this.konst(this.find(d.b)) == 0 and this.ty(this.find(d.a)) == .i8 {
+                a = this.find(d.a);
+            } else if kb == 1 and kc == 0 and this.range(a).hi <= 1 {
+                simple = a if ty == .i8 else try this.make(.zext, ty, a);
+            } else if kb == 0 and kc == 1 and this.range(a).hi <= 1 {
+                flag := try this.make(.bxor, .i8, a, try this.const_of(.i8, 1));
+                simple = flag if ty == .i8 else try this.make(.zext, ty, flag);
+            }
+        }
+        .fshl, .fshr do {
+            if kc? => amount: {
+                n := amount % u64.from(bits);
+                if n == 0 {
+                    simple = a if i*.op == .fshl else b;
+                } else if i*.op == .fshl and kb == 0 {
+                    simple = try this.make(.shl, ty, a, try this.const_of(this.ty(c), n));
+                } else if i*.op == .fshr and ka == 0 {
+                    simple = try this.make(.shr, ty, b, try this.const_of(this.ty(c), n));
+                } else if ka? => x: and kb? => y: {
+                    left := n if i*.op == .fshl else u64.from(bits) - n;
+                    simple = try this.const_of(ty, (x << u6.truncate(left) | y >> u6.truncate(u64.from(bits) - left)) & all);
+                }
+            }
+        }
+        .adc, .sbb do {
+            x := this.range(a);
+            y := this.range(b);
+            adds := i*.op == .adc;
+            plain: ir.Op = .add if adds else .sub;
+            if commutes(plain) and kb == null and (ka != null or a > b) {
+                (a, b) = (b, a);
+                (ka, kb) = (kb, ka);
+            }
+            if kc == 0 {
+                if i*.dst2 != NONE {
+                    j := i*;
+                    j.op = .add_ovf_u if adds else .sub_ovf_u;
+                    j.a = a;
+                    j.b = b;
+                    j.c = NONE;
+                    this*.changed = true;
+                    return this.checked(j&);
+                }
+                simple = try this.make(plain, ty, a, b);
+            } else if x.hi < all and y.hi <= all - 1 - x.hi and adds or !adds and x.lo > y.hi {
+                // (it always fits)
+                if i*.dst2 != NONE {
+                    this.is(i*.dst2, try this.const_of(.i8, 0));
+                }
+                if kb == 0 {
+                    simple = try this.make(plain, ty, a, c if ty == .i8 else try this.make(.zext, ty, c));
+                } else if i*.dst2 != NONE {
+                    j := i*;
+                    j.dst2 = NONE;
+                    this*.changed = true;
+                    return this.of_three(j&);
+                }
+            } else if kb == 0 and i*.dst2 == NONE {
+                simple = try this.make(plain, ty, a, c if ty == .i8 else try this.make(.zext, ty, c));
+            } else if !adds and ka == 0 and kb == 0 {
+                this.is(i*.dst2, c);
+                simple = try this.make(.neg, ty, c if ty == .i8 else try this.make(.zext, ty, c));
+            }
+        }
+        else {
+            // mul_wide_s, mul_wide_u
+            if kb == null and (ka != null or a > b) {
+                (a, b) = (b, a);
+                (ka, kb) = (kb, ka);
+            }
+            x := this.range(a);
+            y := this.range(b);
+            high := NONE;
+            if bits == 64 and ka? => p: and kb? => q: {
+                product := u128.from(p) * u128.from(q);
+                top := u64.truncate(product >> 64);
+                if i*.op == .mul_wide_s {
+                    top = u64.truncate(u128.bitcast(i128.from(i64.bitcast(p)) * i128.from(i64.bitcast(q))) >> 64);
+                }
+                high = try this.const_of(ty, top);
+            } else if (i*.op == .mul_wide_u or x.least >= 0 and y.least >= 0 and (x.hi == 0 or y.hi <= (all >> 1) / x.hi)) and (x.hi == 0 or y.hi <= all / x.hi) {
+                high = try this.const_of(ty, 0);
+            } else if i*.dst2 != NONE and i*.op == .mul_wide_u and kb? => n: and power(n)? => k: and k > 0 and k < u64.from(bits) {
+                high = try this.make(.shr, ty, a, try this.const_of(.i64, u64.from(bits) - k));
+            }
+            if high != NONE {
+                if i*.dst2 != NONE {
+                    this.is(i*.dst2, high);
+                }
+                simple = try this.make(.mul, ty, a, b);
+            }
+        }
+    }
+    if simple != NONE {
+        this.is(i*.dst, simple);
+        this*.changed = true;
+        return .ok;
+    }
+    key := Key{ .op = ir.Op.tag_of(i*.op), .ty = ir.Ty.tag_of(ty), .a = a, .b = b, .c = c };
+    if this*.seen&.get(key)? => v: {
+        other := this*.second.elems[ix(v)]*;
+        if i*.dst2 == NONE or other != NONE {
+            this.is(i*.dst, v);
+            if i*.dst2 != NONE {
+                this.is(i*.dst2, other);
+            }
+            this*.changed = true;
+            return .ok;
+        }
+    }
+    new := i*;
+    new.a = a;
+    new.b = b;
+    new.c = c;
+    this*.changed = this*.changed or a != i*.a or b != i*.b or c != i*.c;
+    try this*.out mut&.append(this*.f*.a, new);
+    this.note(i*.dst, new&, this*.block);
+    return this.remember(key, i*.dst);
+};
+
+// Value `v` is `other`.
+Values.is := proc(this: *mut Self, v: Val, other: Val) {
+    if v != other {
+        this*.to.elems[ix(v)]* = other;
+        this*.changed = true;
+    }
+};
+
+resolved := proc(this: *mut Values, v: *mut Val) {
+    v* = this.find(v*);
+};
+
+// ------------------------------------------------------------ memory
+
+// Which memory address `v` is in.
+Values.root := proc(this: *Self, v0: Val) -> Root {
+    v := v0;
+    off: i64 = 0;
+    known := true;
+    for step: usize in 0..64 {
+        v = this.find(v);
+        d := this*.defs.elems[ix(v)];
+        switch d*.op {
+            .slot do { return .{ .kind = .slot, .k = u32.truncate(d*.imm), .off = off, .known = known } }
+            .sym do { return .{ .kind = .sym, .k = u32.truncate(d*.imm), .off = i64.wrapping.add(off, d*.imm2), .known = known } }
+            .add do {
+                if d*.ty != .ptr or this.ty(this.find(d*.a)) != .ptr {
+                    break;
+                }
+                if this.konst(this.find(d*.b))? => n: and this.ty(this.find(d*.b)) != .ptr {
+                    off = i64.wrapping.add(off, i64.bitcast(n));
+                } else {
+                    known = false;
+                }
+                v = d*.a;
+            }
+            .sub do {
+                if d*.ty != .ptr or this.ty(this.find(d*.a)) != .ptr or this.ty(this.find(d*.b)) == .ptr {
+                    break;
+                }
+                known = false;
+                v = d*.a;
+            }
+            else { break }
+        }
+    }
+    return .{ .kind = .unknown };
+};
+
+// An address as a value and an offset from it.
+Values.split_address := proc(this: *Self, v: Val, off: i64) -> Place {
+    at := Place{ .base = this.find(v), .off = off, .size = 0 };
+    while true {
+        d := this*.defs.elems[ix(at.base)];
+        if d*.op != .add or d*.ty != .ptr or this.ty(this.find(d*.a)) != .ptr or this.ty(this.find(d*.b)) == .ptr {
+            return at;
+        }
+        n := this.konst(this.find(d*.b))? orelse return at;
+        sum := i64.wrapping.add(at.off, i64.bitcast(n));
+        if sum < -0x4000_0000 or sum > 0x4000_0000 {
+            return at;
+        }
+        at.off = sum;
+        at.base = this.find(d*.a);
+    }
+};
+
+// Whether two places may share a byte.
+Values.overlap := proc(this: *Self, x: Place, y: Place) -> bool {
+    if x.base == y.base and x.size > 0 and y.size > 0 {
+        return x.off < y.off + i64.bitcast(y.size) and y.off < x.off + i64.bitcast(x.size);
+    }
+    p := this.root(x.base);
+    q := this.root(y.base);
+    if p.kind == .unknown or q.kind == .unknown {
+        // (a slot whose address goes nowhere is reached by its own address alone)
+        if p.kind == .slot {
+            return this*.escapes[ix(p.k)]*;
+        }
+        if q.kind == .slot {
+            return this*.escapes[ix(q.k)]*;
+        }
+        return true;
+    }
+    if p.kind != q.kind or p.k != q.k {
+        return false;
+    }
+    if !p.known or !q.known or x.size == 0 or y.size == 0 {
+        return true;
+    }
+    a := p.off + x.off;
+    b := q.off + y.off;
+    return a < b + i64.bitcast(y.size) and b < a + i64.bitcast(x.size);
+};
+
+// Whether `v` is an address in a slot nothing else reaches.
+Values.private := proc(this: *Self, v: Val) -> bool {
+    r := this.root(v);
+    return r.kind == .slot and !this*.escapes[ix(r.k)]*;
+};
+
+// Notes the slots whose address goes anywhere but to a load, a store, a
+// copy, or an aggregate passed or returned by value.
+Values.find_escapes := proc(this: *mut Self) -> Result(AllocError) {
+    for b: in this*.g*.order.elems {
+        blk := this*.f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems {
+            switch i*.op {
+                .load do { }
+                .store do { escaping(this, i*.b mut&) }
+                .copy, .fill, .move do { }
+                .add, .sub do {
+                    // (an address made from another one; anything else made of it goes elsewhere)
+                    if this.ty(i*.dst) != .ptr or this.ty(i*.a) != .ptr {
+                        escaping(this, i*.a mut&);
+                    }
+                    escaping(this, i*.b mut&);
+                }
+                .call do {
+                    c := i*.call?;
+                    if c*.callee != NONE {
+                        escaping(this, c*.callee mut&);
+                    }
+                    for arg: in c*.args {
+                        if arg*.agg == null {
+                            escaping(this, arg*.val mut&);
+                        }
+                        for v: in arg*.vals mut& {
+                            if v* != NONE {
+                                escaping(this, v);
+                            }
+                        }
+                        for p: in arg*.parts {
+                            escaping(this, p*.val mut&);
+                        }
+                    }
+                }
+                else { opt_graph.each_use(i, escaping, this) }
+            }
+        }
+        for phi: in blk*.phis.elems {
+            for v: in phi*.ins {
+                escaping(this, v);
+            }
+        }
+        if this*.f*.ret_agg == null or blk*.rets[0] != NONE {
+            opt_graph.each_end_use(blk, escaping, this);
+        }
+    }
+    return .ok;
+};
+
+escaping := proc(this: *mut Values, v: *mut Val) {
+    r := this.root(v*);
+    if r.kind == .slot {
+        this*.escapes[ix(r.k)]* = true;
+    }
+};
+
+// What instruction `i` may write, if anything: `each(place)`, or all.
+Values.writes := proc(this: *Self, i: *ir.Inst, w: *mut Written) -> Result(AllocError) {
+    switch i*.op {
+        .store do {
+            try w*.at mut&.append(this*.a, sized(this.split_address(i*.a, i*.imm), u64.from(ir.ty_size(this.ty(i*.b), 8))));
+            if i*.flags & ir.ATOMIC != 0 {
+                w*.all = true;
+            }
+        }
+        .copy, .fill do { try w*.at mut&.append(this*.a, sized(this.split_address(i*.a, 0), u64.bitcast(i*.imm))) }
+        .move do { try w*.at mut&.append(this*.a, .{ .base = this.find(i*.a), .off = 0, .size = 0 }) }
+        .call do {
+            w*.all = true;
+            if i*.call?*.ret_to != NONE {
+                try w*.at mut&.append(this*.a, .{ .base = this.find(i*.call?*.ret_to), .off = 0, .size = i*.call?*.ret_agg?*.size });
+            }
+        }
+        .xchg, .fetch_add, .cmpxchg, .fence do { w*.all = true }
+        .assembly do {
+            w*.all = true;
+            if i*.call? => c: and c*.ret_to != NONE {
+                try w*.at mut&.append(this*.a, .{ .base = this.find(c*.ret_to), .off = 0, .size = 0 });
+            }
+        }
+        .load do {
+            if i*.flags & ir.ATOMIC != 0 {
+                w*.all = true;                       // (what another thread wrote before is seen after it)
+            }
+        }
+        else { }
+    }
+    return .ok;
+};
+
+sized := proc(p: Place, size: u64) -> Place {
+    return .{ .base = p.base, .off = p.off, .size = size };
+};
+
+// What each loop may write.
+Values.find_written := proc(this: *mut Self) -> Result(AllocError) {
+    g := this*.g;
+    for b: in g*.order.elems {
+        h := g*.inner[ix(b*)]*;
+        if h == NONE {
+            continue;
+        }
+        for i: in this*.f*.blocks.elems[ix(b*)]*.insts.elems {
+            try this.writes(i, this*.written[ix(h)]);
+        }
+    }
+    // and the loops in it (their heads come after its own)
+    k := g*.order.elems.len;
+    while k > 0 {
+        k -= 1;
+        h := g*.order.elems[k]*;
+        up := g*.outer[ix(h)]*;
+        if up != NONE {
+            w := this*.written[ix(h)];
+            outer := this*.written[ix(up)];
+            outer*.all = outer*.all or w*.all;
+            try outer*.at mut&.extend(this*.a, w*.at.elems);
+        }
+    }
+    return .ok;
+};
+
+// What is held in memory after `w` is written.
+Values.forget := proc(this: *mut Self, w: *Written) {
+    kept: usize = 0;
+    list := this*.held mut&;
+    for h: in list*.elems {
+        gone := w*.all and !this.private(h*.base);
+        if !gone {
+            at := Place{ .base = h*.base, .off = h*.off, .size = u64.from(ir.ty_size(h*.ty, 8)) };
+            if w*.at.elems.len > 64 {
+                gone = true;
+            } else {
+                for p: in w*.at.elems {
+                    if this.overlap(p*, at) {
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !gone {
+            list*.elems[kept]* = h*;
+            kept += 1;
+        }
+    }
+    list.truncate(kept);
+};
+
+MOST_HELD: usize = 96;
+
+Values.hold := proc(this: *mut Self, h: Held) -> Result(AllocError) {
+    list := this*.held mut&;
+    if list*.elems.len >= MOST_HELD {
+        list.remove_range(0, MOST_HELD / 4);
+    }
+    return list.append(this*.a, h);
+};
+
+// What is in memory when block `b` starts: what every block before it
+// left there; at the head of a loop, what was there before it and the
+// loop doesn't write.
+Values.enter := proc(this: *mut Self, b: u32) -> Result(AllocError) {
+    list := this*.held mut&;
+    list.truncate(0);
+    first := true;
+    back := false;
+    for p: in this*.g*.preds.elems[ix(b)]*.elems {
+        if !this*.done[ix(p*)]* {
+            if !this*.f*.blocks.elems[ix(b)]*.loop_head {
+                list.truncate(0);
+                return .ok;
+            }
+            back = true;
+            continue;
+        }
+        end := this*.ends[ix(p*)]*;
+        if first {
+            first = false;
+            try list.extend(this*.a, end);
+            continue;
+        }
+        kept: usize = 0;
+        for h: in list*.elems {
+            for e: in end {
+                if e* == h* {
+                    list*.elems[kept]* = h*;
+                    kept += 1;
+                    break;
+                }
+            }
+        }
+        list.truncate(kept);
+    }
+    if back {
+        this.forget(this*.written[ix(b)]);
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ a block
+
+Values.visit := proc(this: *mut Self, b: u32) -> Result(AllocError) {
+    g := this*.g;
+    f := this*.f;
+    blk := f*.blocks.elems[ix(b)];
+    this*.block = b;
+    pair: [2]u32 = undefined;
+    preds := g*.preds.elems[ix(b)]*.elems;
+    if b != 0 {
+        // (one of the blocks before it has been visited, unless a branch
+        // turned out never to come here: a loop is then left with the
+        // ways back to its start)
+        reached := false;
+        for p: in preds {
+            reached = reached or this*.done[ix(p*)]*;
+        }
+        if !reached {
+            try this.cut(b);
+            return .ok;
+        }
+    }
+    if preds.len == 1 and preds[0]* != b {
+        try this.learn_edge(preds[0]*, b);
+    }
+    try this.enter(b);
+    try this.phis(b);
+    old := blk*.insts;
+    this*.out = .{ };
+    try this*.out mut&.reserve(f*.a, old.elems.len);
+    for i: in old.elems {
+        try this.inst(i);
+    }
+    blk*.insts = this*.out;
+    // its end
+    opt_graph.each_end_use(blk, resolved, this);
+    if blk*.term.branch => br: {
+        if this.konst(br.cond)? => n: {
+            try this.go_only(b, br.yes if n & 0xFF != 0 else br.no);
+        } else if br.yes == br.no {
+            blk*.term = .{ .jump = br.yes };
+        } else {
+            // one of `whether a isn't 0`: a itself; `whether it is`: the other way around
+            d := this*.defs.elems[ix(br.cond)]*;
+            if (d.op == .eq or d.op == .ne) and this.ty(this.find(d.a)) == .i8 and this.konst(this.find(d.b)) == 0 {
+                v := this.find(d.a);
+                blk*.term = .{ .branch = .{ .cond = v, .yes = br.yes, .no = br.no } if d.op == .ne else .{ .cond = v, .yes = br.no, .no = br.yes } };
+                this*.changed = true;
+            }
+        }
+    } else if blk*.term.table => tb: {
+        if this.konst(tb.index)? => n: {
+            try this.go_only(b, tb.to[usize.truncate(n)]* if n < u64.from(tb.to.len) else tb.to[tb.to.len - 1]*);
+        }
+    }
+    kept := try this*.a.alloc(Held, this*.held.elems.len);
+    std.mem.copy(kept, this*.held.elems);
+    this*.ends[ix(b)]* = kept;
+    this*.done[ix(b)]* = true;
+    // what goes from here to the phis of the blocks after it
+    to := opt_graph.targets(blk*.term, pair mut&);
+    for t: in to, k: usize in 0.. {
+        again := false;
+        for s: in to[0..k] {
+            again = again or s* == t*;
+        }
+        if again or f*.blocks.elems[ix(t*)]*.phis.elems.len == 0 {
+            continue;
+        }
+        mark := this*.undo.elems.len;
+        if to.len == 2 and to[0]* != to[1]* {
+            try this.learn_edge(b, t*);
+        }
+        n := g.pred(b, t*);
+        for phi: in f*.blocks.elems[ix(t*)]*.phis.elems {
+            v := this.find(phi*.ins[n]*);
+            if v != phi*.ins[n]* {
+                phi*.ins[n]* = v;
+                this*.changed = true;
+            }
+            if small(this.ty(v)) and !this.undefined(v) {
+                r := this.range(v);
+                met := this*.met.elems[ix(phi*.dst)];
+                met* = widest(met*, r);
+            }
+        }
+        this.leave(mark);
+    }
+    return .ok;
+};
+
+// Whether `v` stands for a value nothing set (ir.UNDEF).
+Values.undefined := proc(this: *Self, v: Val) -> bool {
+    d := this*.defs.elems[ix(v)];
+    return d*.op == .iconst and d*.imm2 == NOTHING;
+};
+
+// (Such a constant's Def.imm2: not the one of any other.)
+NOTHING: i64 = 0x7A5A_5A5A;
+
+// Block `b` is never reached: it goes nowhere.
+Values.cut := proc(this: *mut Self, b: u32) -> Result(AllocError) {
+    blk := this*.f*.blocks.elems[ix(b)];
+    pair: [2]u32 = undefined;
+    to := opt_graph.targets(blk*.term, pair mut&);
+    for t: in to, k: usize in 0.. {
+        again := false;
+        for s: in to[0..k] {
+            again = again or s* == t*;
+        }
+        if !again {
+            this*.g.drop_edge(b, t*);
+        }
+    }
+    blk*.insts mut&.truncate(0);
+    blk*.phis mut&.truncate(0);
+    blk*.rets = [NONE, NONE];
+    blk*.term = .unreachable;
+    this*.done[ix(b)]* = true;
+    this*.changed = true;
+    return .ok;
+};
+
+// Block `b` always goes to `to`, one of those it may go to.
+Values.go_only := proc(this: *mut Self, b: u32, to: u32) -> Result(AllocError) {
+    blk := this*.f*.blocks.elems[ix(b)];
+    pair: [2]u32 = undefined;
+    list := opt_graph.targets(blk*.term, pair mut&);
+    for t: in list, k: usize in 0.. {
+        again := t* == to;
+        for s: in list[0..k] {
+            again = again or s* == t*;
+        }
+        if !again {
+            this*.g.drop_edge(b, t*);
+        }
+    }
+    blk*.term = .{ .jump = to };
+    this*.changed = true;
+    return .ok;
+};
+
+// Notes what going from block `p` to block `b` says of the condition at
+// the end of `p`.
+Values.learn_edge := proc(this: *mut Self, p: u32, b: u32) -> Result(AllocError) {
+    switch this*.f*.blocks.elems[ix(p)]*.term {
+        .branch => br: do {
+            if br.yes != br.no {
+                try this.learn(br.cond, b == br.yes);
+            }
+        }
+        .table => tb: do {
+            // (the last is for every other number)
+            found: ?usize = null;
+            for t: in tb.to, k: usize in 0.. {
+                if t* == b {
+                    if found != null or k == tb.to.len - 1 {
+                        return .ok;
+                    }
+                    found = k;
+                }
+            }
+            if found? => k: {
+                try this.narrow(this.find(tb.index), unsigned(u64.from(k), u64.from(k)));
+            }
+        }
+        else { }
+    }
+    return .ok;
+};
+
+// The phis of block `b`: one that is the same whichever way the block is
+// entered is that value, and one like another is it.
+Values.phis := proc(this: *mut Self, b: u32) -> Result(AllocError) {
+    g := this*.g;
+    blk := this*.f*.blocks.elems[ix(b)];
+    all_done := true;
+    for p: in g*.preds.elems[ix(b)]*.elems {
+        all_done = all_done and this*.done[ix(p*)]*;
+    }
+    kept: usize = 0;
+    for phi: in blk*.phis.elems, n: usize in 0.. {
+        one := NONE;
+        nothing := NONE;
+        same := true;
+        for from: in phi*.ins {
+            v := this.find(from*);
+            from* = v;
+            if this.undefined(v) {
+                nothing = v;
+            } else if v != phi*.dst and v != one {
+                same = one == NONE;
+                one = v;
+                if !same {
+                    break;
+                }
+            }
+        }
+        if same and one == NONE {
+            one = nothing;
+        }
+        if same and one != NONE and (nothing == NONE or one == nothing or this*.defs.elems[ix(one)]*.block != b and g.dominates(this*.defs.elems[ix(one)]*.block, b)) {
+            this.is(phi*.dst, one);
+            continue;
+        }
+        double := false;
+        if n < 24 {
+            for other: in blk*.phis.elems[0..kept] {
+                equal := this.ty(other*.dst) == this.ty(phi*.dst);
+                for v: in phi*.ins, w: in other*.ins {
+                    equal = equal and v* == w*;
+                }
+                if equal {
+                    this.is(phi*.dst, other*.dst);
+                    double = true;
+                    break;
+                }
+            }
+        }
+        if double {
+            continue;
+        }
+        if small(this.ty(phi*.dst)) {
+            if all_done {
+                r := this*.met.elems[ix(phi*.dst)]*;
+                if r.lo <= r.hi and r.least <= r.most {
+                    this.bound(phi*.dst, meet(full(this.ty(phi*.dst)), r).settled(bits_of(this.ty(phi*.dst))));
+                }
+            } else if blk*.loop_head {
+                try this.count(b, phi);
+            }
+        }
+        blk*.phis.elems[kept]* = phi*;
+        kept += 1;
+    }
+    blk*.phis mut&.truncate(kept);
+    return .ok;
+};
+
+// Bounds of a loop's counter `phi`: one more each time around, and the
+// loop left when it is a limit it starts no higher than (`for i in
+// 0..n` tests for the last at the end of its body: Lower's loops).
+Values.count := proc(this: *mut Self, h: u32, phi: *ir.Phi) -> Result(AllocError) {
+    g := this*.g;
+    v := phi*.dst;
+    ty := this.ty(v);
+    start := NONE;
+    latch := NONE;
+    next := NONE;
+    for p: in g*.preds.elems[ix(h)]*.elems, w: in phi*.ins {
+        if this*.done[ix(p*)]* {
+            if start != NONE and start != w* {
+                return .ok;
+            }
+            start = w*;
+        } else {
+            if latch != NONE {
+                return .ok;
+            }
+            latch = p*;
+            next = this.find(w*);
+        }
+    }
+    if start == NONE or latch == NONE {
+        return .ok;
+    }
+    d := this*.defs.elems[ix(next)]*;
+    if d.op != .add and d.op != .add_ovf_u and d.op != .add_ovf_s or this.find(d.a) != v or this.konst(this.find(d.b)) != 1 {
+        return .ok;
+    }
+    first := this.range(start);
+    bits := bits_of(ty);
+    // up from the end of the loop: a test of the counter against a limit,
+    // the loop going on when it isn't that yet
+    at := latch;
+    while at != h {
+        p := g*.idom[ix(at)]*;
+        list := g*.preds.elems[ix(at)]*.elems;
+        if list.len == 1 and list[0]* == p and this*.f*.blocks.elems[ix(p)]*.term.branch => br: and br.yes != br.no {
+            c := this*.defs.elems[ix(this.find(br.cond))]*;
+            if (c.op == .eq and br.no == at or c.op == .ne and br.yes == at) and this.find(c.a) == v {
+                limit := this.find(c.b);
+                r := this.range(limit);
+                fixed := g.dominates(this*.defs.elems[ix(limit)]*.block, h) and this*.defs.elems[ix(limit)]*.block != h;
+                if fixed and (first.hi <= r.lo or this.outcome(.{ .op = .ult, .not = false, .a = limit, .b = start }) == false) {
+                    try this.narrow(v, unsigned(first.lo, r.hi));
+                    try this.learn_compare(.{ .op = .ult, .not = false, .a = limit, .b = v }, false);
+                    e := this*.defs.elems[ix(limit)]*;
+                    if e.op == .add and this.konst(this.find(e.b)) == most_of(bits) and this.ty(this.find(e.a)) == ty and this.range(this.find(e.a)).lo > 0 {
+                        // (the limit is the number of times less one)
+                        try this.learn_compare(.{ .op = .ult, .not = false, .a = v, .b = this.find(e.a) }, true);
+                    }
+                    return .ok;
+                }
+            }
+        }
+        at = p;
+    }
+    // no such limit: it never goes below where it starts, if going past
+    // the biggest number stops the program
+    if d.op == .add_ovf_u {
+        return this.narrow(v, unsigned(first.lo, most_of(bits)));
+    }
+    if d.op == .add_ovf_s {
+        r := unsigned(0, u64.max);
+        r.least = first.least;
+        return this.narrow(v, r);
+    }
+    return .ok;
+};
+
+Values.inst := proc(this: *mut Self, old: *ir.Inst) -> Result(AllocError) {
+    i := old*;
+    a := this*.f*.a;
+    switch i.op {
+        .line do { return .ok }
+        .iconst, .fconst, .slot do {
+            if i.flags & ir.UNDEF != 0 {
+                // (kept as they are: any value does)
+                try this*.consts mut&.append(a, i);
+                this*.defs.elems[ix(i.dst)]*.imm2 = NOTHING;
+                return .ok;
+            }
+            this.is(i.dst, try this.at_start(i.op, this.ty(i.dst), i.imm, i.imm2));
+            return .ok;
+        }
+        .sym do {
+            if this*.m*.syms.elems[usize.truncate(i.imm)]*.kind != .tls {
+                this.is(i.dst, try this.at_start(.sym, this.ty(i.dst), i.imm, i.imm2));
+                return .ok;
+            }
+            // (a thread's: a computation)
+            key := Key{ .op = ir.Op.tag_of(i.op), .ty = ir.Ty.tag_of(this.ty(i.dst)), .imm = i.imm, .imm2 = i.imm2 };
+            if this*.seen&.get(key)? => v: {
+                this.is(i.dst, v);
+                return .ok;
+            }
+            try this*.out mut&.append(a, i);
+            return this.remember(key, i.dst);
+        }
+        .add_ovf_s, .add_ovf_u, .sub_ovf_s, .sub_ovf_u, .mul_ovf_s, .mul_ovf_u do { return this.checked(i&) }
+        .mul_wide_s, .mul_wide_u, .adc, .sbb, .fshl, .fshr, .select do { return this.of_three(i&) }
+        .load do {
+            at := this.split_address(i.a, i.imm);
+            i.a = at.base;
+            i.imm = at.off;
+            ty := this.ty(i.dst);
+            if i.flags == 0 {
+                for h: in this*.held.elems {
+                    if h*.base == at.base and h*.off == at.off {
+                        held := this.ty(h*.val);
+                        if held == ty {
+                            this.is(i.dst, this.find(h*.val));
+                            this*.changed = true;
+                            return .ok;
+                        }
+                        if ir.ty_size(held, 8) == ir.ty_size(ty, 8) and ir.ty_size(ty, 8) <= 8 {
+                            v := try this.make(.bits, ty, this.find(h*.val), NONE, i.dst);
+                            this.is(i.dst, v);
+                            this*.changed = true;
+                            return .ok;
+                        }
+                        if small(held) and small(ty) and ir.ty_size(held, 8) > ir.ty_size(ty, 8) {
+                            v := try this.make(.trunc, ty, this.find(h*.val), NONE, i.dst);
+                            this.is(i.dst, v);
+                            this*.changed = true;
+                            return .ok;
+                        }
+                    }
+                }
+            } else if i.flags & ir.ATOMIC != 0 {
+                w := Written{ .all = true };
+                this.forget(w&);
+            }
+            try this*.out mut&.append(a, i);
+            this.note(i.dst, i&, this*.block);
+            if i.flags == 0 {
+                try this.hold(.{ .base = at.base, .off = at.off, .ty = ty, .val = i.dst });
+            }
+            return .ok;
+        }
+        .store do {
+            at := this.split_address(i.a, i.imm);
+            i.a = at.base;
+            i.imm = at.off;
+            i.b = this.find(i.b);
+            ty := this.ty(i.b);
+            if i.flags == 0 {
+                for h: in this*.held.elems {
+                    if h*.base == at.base and h*.off == at.off and this.find(h*.val) == i.b {
+                        this*.changed = true;        // (it is there already)
+                        return .ok;
+                    }
+                }
+            }
+            w := Written{ };
+            try this.writes(i&, w mut&);
+            this.forget(w&);
+            try this*.out mut&.append(a, i);
+            if i.flags == 0 {
+                try this.hold(.{ .base = at.base, .off = at.off, .ty = ty, .val = i.b });
+            }
+            return .ok;
+        }
+        .copy, .fill, .move, .call, .xchg, .fetch_add, .cmpxchg, .fence, .assembly, .trap, .pause, .frame do {
+            opt_graph.each_use(i mut&, resolved, this);
+            w := Written{ };
+            try this.writes(i&, w mut&);
+            if w.all or w.at.elems.len > 0 {
+                this.forget(w&);
+            }
+            try this*.out mut&.append(a, i);
+            return .ok;
+        }
+        else { }
+    }
+    // (what is left makes one value from one or two)
+    x := this.find(i.a);
+    y := NONE if i.b == NONE else this.find(i.b);
+    before := this*.out.elems.len;
+    v := try this.make(i.op, this.ty(i.dst), x, y, i.dst);
+    if v != i.dst {
+        this.is(i.dst, v);
+    } else if this*.out.elems.len > before {
+        last := this*.out.elems[this*.out.elems.len - 1];
+        this*.changed = this*.changed or last*.op != i.op or last*.a != i.a or last*.b != i.b;
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ what nothing uses
+
+// Takes out what makes values nothing uses, and what is written to slots
+// nothing reads.
+drop_dead := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError) {
+    f := g*.f;
+    n := f*.vals.elems.len;
+    u := Uses{
+        .live = try filled(bool, a, n, false),
+        .made = try filled(?*mut ir.Inst, a, n, null),
+        .phi = try filled(?*mut ir.Phi, a, n, null),
+        .read = try filled(bool, a, f*.slots.elems.len, false),
+        .todo = try a.alloc(Val, n),
+    };
+    this := u mut&;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for phi: in blk*.phis.elems {
+            this*.phi[ix(phi*.dst)]* = phi;
+        }
+        for i: in blk*.insts.elems {
+            for v: in [i*.dst, i*.dst2] {
+                if v != NONE {
+                    this*.made[ix(v)]* = i;
+                }
+            }
+        }
+    }
+    // the slots read: those with an address used for anything but to
+    // write there
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems {
+            switch i*.op {
+                .store, .copy do { slot_read(this, i*.b mut&) }
+                .fill do { }
+                .add, .sub, .mov do {
+                    if f.ty(i*.dst) != .ptr {
+                        opt_graph.each_use(i, slot_read, this);
+                    } else if i*.b != NONE {
+                        slot_read(this, i*.b mut&);
+                    }
+                }
+                else { opt_graph.each_use(i, slot_read, this) }
+            }
+        }
+        for phi: in blk*.phis.elems {
+            for v: in phi*.ins {
+                slot_read(this, v);
+            }
+        }
+        opt_graph.each_end_use(blk, slot_read, this);
+    }
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems {
+            if this.needed(i) {
+                i*.flags |= NEEDED;
+                opt_graph.each_use(i, used, this);
+            }
+        }
+        opt_graph.each_end_use(blk, used, this);
+    }
+    while this*.count > 0 {
+        this*.count -= 1;
+        v := this*.todo[this*.count]*;
+        if this*.made[ix(v)]*? => i: {
+            opt_graph.each_use(i, used, this);
+        } else if this*.phi[ix(v)]*? => phi: {
+            for w: in phi*.ins {
+                used(this, w);
+            }
+        }
+    }
+    slots := try filled(bool, a, f*.slots.elems.len, false);
+    for p: in f*.params.elems {
+        if p*.slot != NONE {
+            slots[ix(p*.slot)]* = true;
+        }
+    }
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        kept: usize = 0;
+        for i: in blk*.insts.elems {
+            alive := i*.dst != NONE and this*.live[ix(i*.dst)]*;
+            second := i*.dst2 != NONE and this*.live[ix(i*.dst2)]*;
+            if !alive and !second and i*.flags & NEEDED == 0 {
+                continue;
+            }
+            i*.flags &= ~NEEDED;
+            if i*.dst2 != NONE and !second and i*.op != .cmpxchg {
+                // (an addition whose overflow nothing asks about)
+                switch i*.op {
+                    .add_ovf_s, .add_ovf_u do { i*.op = .add }
+                    .sub_ovf_s, .sub_ovf_u do { i*.op = .sub }
+                    .mul_ovf_s, .mul_ovf_u, .mul_wide_s, .mul_wide_u do { i*.op = .mul }
+                    else { }
+                }
+                i*.dst2 = NONE;
+            }
+            if i*.op == .slot {
+                slots[ix(u32.truncate(i*.imm))]* = true;
+            }
+            blk*.insts.elems[kept]* = i*;
+            kept += 1;
+        }
+        blk*.insts mut&.truncate(kept);
+        kept = 0;
+        for phi: in blk*.phis.elems {
+            if this*.live[ix(phi*.dst)]* {
+                blk*.phis.elems[kept]* = phi*;
+                kept += 1;
+            }
+        }
+        blk*.phis mut&.truncate(kept);
+    }
+    for each: in f*.assemblies.elems {
+        slots[ix(each*.save)]* = true;           // (where x64.nox saves registers around it)
+    }
+    for p: in f*.params.elems {
+        if p*.slot != NONE and !slots[ix(p*.slot)]* {
+            if m*.windows or m*.aarch64 {
+                slots[ix(p*.slot)]* = true;
+            } else {
+                p*.slot = NONE;
+            }
+        }
+    }
+    for s: in f*.slots.elems, k: usize in 0.. {
+        if !slots[k]* {
+            s* = .{ .size = 0, .alignment = 1 };
+        }
+    }
+    return .ok;
+};
+
+// In Inst.flags, during drop_dead: it stays whatever is made of its value.
+NEEDED: u8 = 0x80;
+
+// The values used, those whose own operands are still to be noted
+// (`todo`), and what makes each.
+Uses := struct {
+    live: *mut []bool,
+    made: *mut []?*mut ir.Inst,
+    phi: *mut []?*mut ir.Phi,
+    read: *mut []bool,               // the slots read
+    todo: *mut []Val,
+    count: usize = 0,
+};
+
+used := proc(u: *mut Uses, v: *mut Val) {
+    if !u*.live[ix(v*)]* {
+        u*.live[ix(v*)]* = true;
+        u*.todo[u*.count]* = v*;
+        u*.count += 1;
+    }
+};
+
+// The slot `v` is an address in, if it is one.
+Uses.slot_of := proc(this: *Self, v0: Val) -> ?usize {
+    v := v0;
+    for step: usize in 0..64 {
+        i := this*.made[ix(v)]*? orelse return null;
+        switch i*.op {
+            .slot do { return usize.truncate(i*.imm) }
+            .add, .sub, .mov do { v = i*.a }
+            else { return null }
+        }
+    }
+    return null;
+};
+
+slot_read := proc(u: *mut Uses, v: *mut Val) {
+    if u.slot_of(v*)? => k: {
+        u*.read[k]* = true;
+    }
+};
+
+// Whether `i` must stay whatever is made of its value.
+Uses.needed := proc(this: *Self, i: *ir.Inst) -> bool {
+    switch i*.op {
+        .load do { return i*.flags != 0 }
+        .store, .copy, .fill do {
+            if i*.flags == 0 and this.slot_of(i*.a)? => k: {
+                return this*.read[k]*;
+            }
+            return true;
+        }
+        .frame do { return false }
+        else { return !opt_graph.pure(i) }
+    }
+};

@@ -105,16 +105,24 @@ RelocKind := union { pc32:, plt32:, gotpcrel:, abs64:, tpoff32:, gottpoff:, call
 
 Reloc := struct { offset: u64, sym: u32, kind: RelocKind, addend: i64 };
 
-// A memory operand: `[base + disp]`, or (`sym` set) `[rip + sym + disp]`.
-Mem := struct { base: u8 = RBP, disp: i32 = 0, sym: u32 = 0xFFFF_FFFF, got: bool = false };
+// A memory operand: `[base + disp]`, or (`sym` set) `[rip + sym + disp]`,
+// or (`tls`) `fs:[sym@TPOFF + disp]`, a thread-local variable of the
+// program itself.
+Mem := struct { base: u8 = RBP, disp: i32 = 0, sym: u32 = 0xFFFF_FFFF, got: bool = false, tls: bool = false, index: u8 = NO_INDEX, scale: u8 = 0 };
+
+// Mem.index: none (rsp can't be one). Else a register, times 1 << `scale`;
+// not with `sym`.
+NO_INDEX: u8 = 4;
 
 Alu := union { add:, @"or":, adc:, sbb:, @"and":, sub:, xor:, cmp: };
 Shift := union { shl:, shr:, sar: };
 Sse := union { add:, sub:, mul:, div: };
 
 // The 32 bits at `at` are the distance to `label`: from the end of those
-// bits (a jump's), or from offset `base` (a jump table's).
-Fixup := struct { at: u64, label: u32, base: u64 = NO_LABEL };
+// bits (a jump's), or from offset `base` (a jump table's). `op`: how many
+// bytes before `at` the instruction starts, if it is a jump (else 0).
+// `short`: 8 bits instead (Asm.shorten).
+Fixup := struct { at: u64, label: u32, base: u64 = NO_LABEL, op: u8 = 0, short: bool = false };
 
 // A row of the line table (debug information): the code from `offset` on
 // comes from line `line`.
@@ -127,7 +135,13 @@ Asm := struct {
     labels: List(u64) = .{ },        // a label's offset (NO_LABEL: not placed yet)
     fixups: List(Fixup) = .{ },
     lines: List(Line) = .{ },        // in order of the code
+    heads: List(u64) = .{ },         // where the code of a loop starts (Asm.shorten)
+    zero: Zero = .{ },
 };
+
+// The last instruction whose flags say whether its result is 0 (ZF) and
+// negative (SF): where it ends, its register and the size (Asm.test_zero).
+Zero := struct { at: u64 = NO_LABEL, reg: u8 = 0, size: u8 = 0 };
 
 NO_LABEL: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
@@ -198,6 +212,7 @@ Asm.label := proc(this: *mut Self) -> Result(AllocError, u32) {
 };
 
 Asm.place := proc(this: *mut Self, label: u32) {
+    this*.zero.at = NO_LABEL;
     this*.labels.elems[usize.from(label)]* = this.pos();
 };
 
@@ -209,6 +224,10 @@ Asm.finish := proc(this: *mut Self) {
         rel := i64.bitcast(target) - i64.bitcast(origin);
         bits := u32.truncate(u64.bitcast(rel));
         at := usize.from(f*.at);
+        if f*.short {
+            this*.code.elems[at]* = u8.truncate(u64.bitcast(i64.bitcast(target) - i64.bitcast(f*.at + 1)));
+            continue;
+        }
         this*.code.elems[at]* = u8.truncate(bits);
         this*.code.elems[at + 1]* = u8.truncate(bits >> 8);
         this*.code.elems[at + 2]* = u8.truncate(bits >> 16);
@@ -216,16 +235,177 @@ Asm.finish := proc(this: *mut Self) {
     }
 };
 
+// A change of the code's length: the `was` bytes at `at` become `now`
+// (a jump; or, where a loop starts, bytes added before it).
+Edit := struct { at: u64, was: u64, now: u64, fixup: usize = 0, head: bool = false };
+
+// The code again with its jumps in 2 bytes where the distance fits 8 bits
+// (6, or 5, as they were written), and its loops at a multiple of LOOP
+// bytes. Before `finish`; everything at an offset of the code moves along.
+Asm.shorten := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    edits: List(Edit) = .{ };
+    try edits mut&.reserve(a, this*.fixups.elems.len + this*.heads.elems.len);
+    h: usize = 0;
+    heads := this*.heads.elems;
+    for f: in this*.fixups.elems, k: usize in 0.. {
+        if f*.op == 0 {
+            continue;
+        }
+        at := f*.at - u64.from(f*.op);
+        while h < heads.len and heads[h]* <= at {
+            try edits mut&.append(a, .{ .at = heads[h]*, .was = 0, .now = 0, .head = true });
+            h += 1;
+        }
+        try edits mut&.append(a, .{ .at = at, .was = u64.from(f*.op) + 4, .now = 2, .fixup = k });
+    }
+    for at: in heads[h..] {
+        try edits mut&.append(a, .{ .at = at*, .was = 0, .now = 0, .head = true });
+    }
+    if edits.elems.len == 0 {
+        return .ok;
+    }
+    // where each change is in the new code: a jump that is too far for 8
+    // bits stays long, until none has to
+    starts := try a.alloc(u64, edits.elems.len);
+    moves := Moves{ .edits = edits.elems, .starts = starts };
+    changed := true;
+    while changed {
+        changed = false;
+        at: u64 = 0;
+        from: u64 = 0;
+        for e: in edits.elems, start: in starts {
+            at += e*.at - from;
+            from = e*.at + e*.was;
+            start* = at;
+            if e*.head {
+                e*.now = (LOOP - at % LOOP) % LOOP;
+            }
+            at += e*.now;
+        }
+        for e: in edits.elems, start: in starts {
+            if e*.head or e*.now != 2 {
+                continue;
+            }
+            target := moves&.of(this*.labels.elems[usize.from(this*.fixups.elems[e*.fixup]*.label)]*);
+            far := i64.bitcast(target) - i64.bitcast(start* + 2);
+            if far < -128 or far > 127 {
+                e*.now = e*.was;
+                changed = true;
+            }
+        }
+    }
+    // the bytes
+    code: List(u8) = .{ };
+    old := this*.code.elems;
+    try code mut&.reserve(a, old.len + usize.from(LOOP) * heads.len);
+    from: usize = 0;
+    for e: in edits.elems {
+        at := usize.from(e*.at);
+        try code mut&.extend(a, old[from..at]);
+        from = at + usize.from(e*.was);
+        if e*.head {
+            try nops(a, code mut&, e*.now);
+        } else if e*.now == e*.was {
+            try code mut&.extend(a, old[at..from]);
+        } else {
+            f := this*.fixups.elems[e*.fixup];
+            try code mut&.append(a, 0xEB if f*.op == 1 else old[at + 1]* - 0x10);
+            try code mut&.append(a, 0);
+        }
+    }
+    try code mut&.extend(a, old[from..]);
+    this*.code = code;
+    // what is at an offset of it
+    for e: in edits.elems, start: in starts {
+        if !e*.head {
+            f := this*.fixups.elems[e*.fixup];
+            f*.short = e*.now != e*.was;
+            f*.at = start* + (1 if f*.short else u64.from(f*.op));
+        }
+    }
+    for f: in this*.fixups.elems {
+        if f*.op == 0 {
+            f*.at = moves&.of(f*.at);
+            if f*.base != NO_LABEL {
+                f*.base = moves&.of(f*.base);
+            }
+        }
+    }
+    for l: in this*.labels.elems {
+        if l* != NO_LABEL {
+            l* = moves&.of(l*);
+        }
+    }
+    for r: in this*.relocs.elems {
+        r*.offset = moves&.of(r*.offset);
+    }
+    for l: in this*.lines.elems {
+        l*.offset = moves&.of(l*.offset);
+    }
+    return .ok;
+};
+
+LOOP: u64 = 16;
+
+Moves := struct { edits: *[]Edit, starts: *[]u64 };
+
+// Where what was at offset `at` is now: after the bytes added there, if a
+// loop starts there, and before the jump that is there.
+Moves.of := proc(this: *Self, at: u64) -> u64 {
+    // the changes before it
+    lo: usize = 0;
+    hi := this*.edits.len;
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        e := this*.edits[mid];
+        if e*.at < at or e*.at == at and e*.head {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return at;
+    }
+    e := this*.edits[lo - 1];
+    return this*.starts[lo - 1]* + e*.now + (at - e*.at - e*.was);
+};
+
+// `n` bytes (below LOOP) that do nothing, in as few instructions as it takes.
+nops := proc(a: Allocator, out: *mut List(u8), n: u64) -> Result(AllocError) {
+    left := n;
+    while left > 0 {
+        size := std.math.min(left, 9);
+        try out.extend(a, NOPS[usize.from(size) - 1][0..usize.from(size)]&);
+        left -= size;
+    }
+    return .ok;
+};
+
+// `nop` in 1 to 9 bytes (from 3 on with an operand it doesn't read).
+NOPS: [9][9]u8 = [
+    [0x90, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0x66, 0x90, 0, 0, 0, 0, 0, 0, 0],
+    [0x0F, 0x1F, 0x00, 0, 0, 0, 0, 0, 0],
+    [0x0F, 0x1F, 0x40, 0, 0, 0, 0, 0, 0],
+    [0x0F, 0x1F, 0x44, 0, 0, 0, 0, 0, 0],
+    [0x66, 0x0F, 0x1F, 0x44, 0, 0, 0, 0, 0],
+    [0x0F, 0x1F, 0x80, 0, 0, 0, 0, 0, 0],
+    [0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0, 0],
+    [0x66, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0],
+];
+
 Asm.jmp := proc(this: *mut Self, label: u32) -> Result(AllocError) {
     try this.byte(0xE9);
-    try this*.fixups mut&.append(this*.a, .{ .at = this.pos(), .label = label });
+    try this*.fixups mut&.append(this*.a, .{ .at = this.pos(), .label = label, .op = 1 });
     return this.u32le(0);
 };
 
 Asm.jcc := proc(this: *mut Self, cc: u8, label: u32) -> Result(AllocError) {
     try this.byte(0x0F);
     try this.byte(0x80 | cc);
-    try this*.fixups mut&.append(this*.a, .{ .at = this.pos(), .label = label });
+    try this*.fixups mut&.append(this*.a, .{ .at = this.pos(), .label = label, .op = 2 });
     return this.u32le(0);
 };
 
@@ -288,6 +468,11 @@ Asm.rex := proc(this: *mut Self, w: bool, r: u8, x: u8, b: u8, byte_regs: bool) 
 // ModRM (and SIB, displacement) for register field `reg` and memory `m`.
 Asm.mem_operand := proc(this: *mut Self, reg: u8, m: Mem) -> Result(AllocError) {
     r := (reg & 7) << 3;
+    if m.tls {
+        try this.byte(0x04 | r);
+        try this.byte(0x25);                // [disp32], without base or index
+        return this.tpoff(m.sym, i64.from(m.disp));
+    }
     if m.sym != 0xFFFF_FFFF {
         try this.byte(0x05 | r);            // [rip + disp32]
         kind: RelocKind = .gotpcrel if m.got else .pc32;
@@ -299,6 +484,20 @@ Asm.mem_operand := proc(this: *mut Self, reg: u8, m: Mem) -> Result(AllocError) 
     }
     base := m.base & 7;
     small := m.disp >= -128 and m.disp <= 127;
+    if m.index != NO_INDEX {
+        mod: u8 = 0x80;
+        if m.disp == 0 and base != RBP {
+            mod = 0;
+        } else if small {
+            mod = 0x40;
+        }
+        try this.byte(mod | r | RSP);
+        try this.byte(m.scale << 6 | (m.index & 7) << 3 | base);
+        if mod == 0x40 {
+            return this.byte(u8.bitcast(i8.truncate(m.disp)));
+        }
+        return .ok if mod == 0 else this.i32le(m.disp);
+    }
     if m.disp == 0 and base != RBP {
         try this.byte(0x00 | r | base);
         if base == RSP {
@@ -320,6 +519,17 @@ Asm.mem_operand := proc(this: *mut Self, reg: u8, m: Mem) -> Result(AllocError) 
     return this.i32le(m.disp);
 };
 
+// 32 bits: how far thread-local `sym` + `more` is from the thread pointer.
+Asm.tpoff := proc(this: *mut Self, sym: u32, more: i64) -> Result(AllocError) {
+    try this*.relocs mut&.append(this*.a, .{ .offset = this.pos(), .sym = sym, .kind = .tpoff32, .addend = more });
+    return this.u32le(0);
+};
+
+// The prefix of an instruction on what a thread has of its own.
+Asm.segment := proc(this: *mut Self, m: Mem) -> Result(AllocError) {
+    return this.byte(0x64) if m.tls else .ok;
+};
+
 mem_base := proc(m: Mem) -> u8 {
     if m.sym != 0xFFFF_FFFF {
         return 0;
@@ -330,10 +540,11 @@ mem_base := proc(m: Mem) -> u8 {
 // `op reg, [m]` or `op [m], reg` with opcode bytes `ops` (after the
 // prefixes), operand `size`.
 Asm.rm := proc(this: *mut Self, ops: *[]u8, size: u8, reg: u8, m: Mem) -> Result(AllocError) {
+    try this.segment(m);
     if size == 2 {
         try this.byte(0x66);
     }
-    try this.rex(size == 8, reg, 0, mem_base(m), size == 1 and reg >= 4 and reg < 8);
+    try this.rex(size == 8, reg, m.index, mem_base(m), size == 1 and reg >= 4 and reg < 8);
     for o: in ops {
         try this.byte(o*);
     }
@@ -426,13 +637,13 @@ Asm.store_imm := proc(this: *mut Self, size: u8, m: Mem, imm: i32) -> Result(All
 // The instruction just begun at memory `m` ends `n` bytes of immediate
 // after its displacement: a rip-relative distance counts them too.
 Asm.imm_after := proc(this: *mut Self, m: Mem, n: i64) {
-    if m.sym != 0xFFFF_FFFF {
+    if m.sym != 0xFFFF_FFFF and !m.tls {
         this*.relocs.elems[this*.relocs.elems.len - 1]*.addend -= n;
     }
 };
 
-Asm.lea := proc(this: *mut Self, dst: u8, m: Mem) -> Result(AllocError) {
-    return this.rm([0x8D]&, 8, dst, m);
+Asm.lea := proc(this: *mut Self, dst: u8, m: Mem, size: u8 = 8) -> Result(AllocError) {
+    return this.rm([0x8D]&, size, dst, m);
 };
 
 // `dst = [rip + sym@GOTPCREL]`: the address of a symbol defined elsewhere.
@@ -450,6 +661,33 @@ Asm.load_gottpoff := proc(this: *mut Self, dst: u8, sym: u32) -> Result(AllocErr
     try this.byte(0x05 | ((dst & 7) << 3));
     try this*.relocs mut&.append(this*.a, .{ .offset = this.pos(), .sym = sym, .kind = .gottpoff, .addend = -4 });
     return this.u32le(0);
+};
+
+// `dst` = the address of `sym` + `more`, a thread-local variable: of the
+// program itself (`own`), or wherever it is.
+Asm.tls_address := proc(this: *mut Self, dst: u8, sym: u32, more: i32, own: bool) -> Result(AllocError) {
+    if own {
+        try this.thread_pointer(dst);
+        try this.rex(true, dst, 0, dst, false);
+        try this.byte(0x8D);
+        try this.byte(0x80 | (dst & 7) << 3 | (dst & 7));
+        if dst & 7 == RSP {
+            try this.byte(0x24);
+        }
+        return this.tpoff(sym, i64.from(more));
+    }
+    try this.load_gottpoff(dst, sym);
+    // dst += [fs:0]
+    try this.byte(0x64);
+    try this.rex(true, dst, 0, 0, false);
+    try this.byte(0x03);
+    try this.byte(0x04 | (dst & 7) << 3);
+    try this.byte(0x25);
+    try this.u32le(0);
+    if more != 0 {
+        return this.alu_imm(.add, 8, dst, more);
+    }
+    return .ok;
 };
 
 // `dst = [fs:0]`: the thread pointer (Linux keeps it at its own address).
@@ -493,24 +731,24 @@ Asm.pause := proc(this: *mut Self) -> Result(AllocError) {
     return this.byte(0x90);
 };
 
-// Sign or zero extension of a register's low `from` bytes to 64 bits.
-Asm.extend := proc(this: *mut Self, signed: bool, from: u8, dst: u8, src: u8) -> Result(AllocError) {
+// Sign or zero extension of a register's low `from` bytes to 64 bits
+// (`size` 4: a sign only to 32, the others 0).
+Asm.extend := proc(this: *mut Self, signed: bool, from: u8, dst: u8, src: u8, size: u8 = 8) -> Result(AllocError) {
+    if from == 1 {
+        // movzx r32, r8, or movsx (a REX for sil/dil)
+        try this.rex(signed and size == 8, dst, 0, src, src >= 4 and src < 8);
+        try this.byte(0x0F);
+        try this.byte(0xBE if signed else 0xB6);
+        return this.byte(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
     if signed {
         switch from {
-            1 do { return this.rr([0x0F, 0xBE]&, 8, dst, src) }
-            2 do { return this.rr([0x0F, 0xBF]&, 8, dst, src) }
-            4 do { return this.rr([0x63]&, 8, dst, src) }
+            2 do { return this.rr([0x0F, 0xBF]&, size, dst, src) }
+            4 do { return this.rr([0x63]&, 8, dst, src) if size == 8 else this.mov(4, dst, src) }
             else { return this.mov(8, dst, src) }
         }
     }
     switch from {
-        1 do {
-            // movzx r32, r8 (a REX for sil/dil)
-            try this.rex(false, dst, 0, src, src >= 4 and src < 8);
-            try this.byte(0x0F);
-            try this.byte(0xB6);
-            return this.byte(0xC0 | ((dst & 7) << 3) | (src & 7));
-        }
         2 do { return this.rr([0x0F, 0xB7]&, 4, dst, src) }
         4 do { return this.mov(4, dst, src) }
         else { return this.mov(8, dst, src) }
@@ -535,21 +773,34 @@ alu_digit := proc(op: Alu) -> u8 {
 // `dst op= src` (size 1, 2, 4 or 8).
 Asm.alu := proc(this: *mut Self, op: Alu, size: u8, dst: u8, src: u8) -> Result(AllocError) {
     code := (alu_digit(op) << 3) | (0 if size == 1 else 1);
-    return this.rr([code]&, size, src, dst);
+    try this.rr([code]&, size, src, dst);
+    this.made_flags(op, size, dst);
+    return .ok;
 };
 
-// `dst op= imm` (a sign-extended 32-bit immediate).
-Asm.alu_imm := proc(this: *mut Self, op: Alu, size: u8, dst: u8, imm: i32) -> Result(AllocError) {
-    digit := alu_digit(op);
-    if size == 1 {
-        try this.rr([0x80]&, 1, digit, dst);
+Asm.made_flags := proc(this: *mut Self, op: Alu, size: u8, dst: u8) {
+    if op != .cmp {
+        this*.zero = .{ .at = this.pos(), .reg = dst, .size = size };
+    }
+};
+
+// `dst op= [m]`.
+Asm.alu_mem := proc(this: *mut Self, op: Alu, size: u8, dst: u8, m: Mem) -> Result(AllocError) {
+    code := (alu_digit(op) << 3) | (2 if size == 1 else 3);
+    try this.rm([code]&, size, dst, m);
+    this.made_flags(op, size, dst);
+    return .ok;
+};
+
+// `cmp [m], imm`.
+Asm.cmp_mem_imm := proc(this: *mut Self, size: u8, m: Mem, imm: i32) -> Result(AllocError) {
+    if size == 1 or imm >= -128 and imm <= 127 {
+        try this.rm([0x80 if size == 1 else 0x83]&, size, 7, m);
+        this.imm_after(m, 1);
         return this.byte(u8.bitcast(i8.truncate(imm)));
     }
-    if imm >= -128 and imm <= 127 {
-        try this.rr([0x83]&, size, digit, dst);
-        return this.byte(u8.bitcast(i8.truncate(imm)));
-    }
-    try this.rr([0x81]&, size, digit, dst);
+    try this.rm([0x81]&, size, 7, m);
+    this.imm_after(m, 2 if size == 2 else 4);
     if size == 2 {
         v := u16.bitcast(i16.truncate(imm));
         try this.byte(u8.truncate(v));
@@ -558,18 +809,63 @@ Asm.alu_imm := proc(this: *mut Self, op: Alu, size: u8, dst: u8, imm: i32) -> Re
     return this.i32le(imm);
 };
 
+// `test [m], imm`: a byte of it if the number is one.
+Asm.test_mem_imm := proc(this: *mut Self, size: u8, m: Mem, imm: i32) -> Result(AllocError) {
+    if size == 1 or imm >= 0 and imm <= 0xFF {
+        try this.rm([0xF6]&, 1, 0, m);
+        this.imm_after(m, 1);
+        return this.byte(u8.truncate(u32.bitcast(imm)));
+    }
+    if size == 2 {
+        try this.rm([0xF7]&, 2, 0, m);
+        this.imm_after(m, 2);
+        v := u16.bitcast(i16.truncate(imm));
+        try this.byte(u8.truncate(v));
+        return this.byte(u8.truncate(v >> 8));
+    }
+    // (4 bytes say as much where none above them are asked for)
+    try this.rm([0xF7]&, 8 if size == 8 and imm < 0 else 4, 0, m);
+    this.imm_after(m, 4);
+    return this.i32le(imm);
+};
+
+// `dst op= imm` (a sign-extended 32-bit immediate).
+Asm.alu_imm := proc(this: *mut Self, op: Alu, size: u8, dst: u8, imm: i32) -> Result(AllocError) {
+    digit := alu_digit(op);
+    if size == 1 or imm >= -128 and imm <= 127 {
+        try this.rr([0x80 if size == 1 else 0x83]&, size, digit, dst);
+        try this.byte(u8.bitcast(i8.truncate(imm)));
+    } else {
+        try this.rr([0x81]&, size, digit, dst);
+        if size == 2 {
+            v := u16.bitcast(i16.truncate(imm));
+            try this.byte(u8.truncate(v));
+            try this.byte(u8.truncate(v >> 8));
+        } else {
+            try this.i32le(imm);
+        }
+    }
+    this.made_flags(op, size, dst);
+    return .ok;
+};
+
 // `dst *= src` (size 2, 4 or 8; signed and unsigned give the same low bits).
 Asm.imul := proc(this: *mut Self, size: u8, dst: u8, src: u8) -> Result(AllocError) {
     return this.rr([0x0F, 0xAF]&, size, dst, src);
 };
 
-// `dst = src * imm` (64 bits; a sign-extended 32-bit immediate).
-Asm.imul_imm := proc(this: *mut Self, dst: u8, src: u8, imm: i32) -> Result(AllocError) {
+// `dst *= [m]` (size 2, 4 or 8).
+Asm.imul_mem := proc(this: *mut Self, size: u8, dst: u8, m: Mem) -> Result(AllocError) {
+    return this.rm([0x0F, 0xAF]&, size, dst, m);
+};
+
+// `dst = src * imm` (a sign-extended 32-bit immediate; size 4 or 8).
+Asm.imul_imm := proc(this: *mut Self, dst: u8, src: u8, imm: i32, size: u8 = 8) -> Result(AllocError) {
     if imm >= -128 and imm <= 127 {
-        try this.rr([0x6B]&, 8, dst, src);
+        try this.rr([0x6B]&, size, dst, src);
         return this.byte(u8.bitcast(i8.truncate(imm)));
     }
-    try this.rr([0x69]&, 8, dst, src);
+    try this.rr([0x69]&, size, dst, src);
     return this.i32le(imm);
 };
 
@@ -577,6 +873,13 @@ Asm.imul_imm := proc(this: *mut Self, dst: u8, src: u8, imm: i32) -> Result(Allo
 // 3 neg, 2 not.
 Asm.unary := proc(this: *mut Self, digit: u8, size: u8, reg: u8) -> Result(AllocError) {
     return this.rr([0xF6 if size == 1 else 0xF7]&, size, digit, reg);
+};
+
+// The bytes of `reg` (4 or 8) the other way around.
+Asm.bswap := proc(this: *mut Self, size: u8, reg: u8) -> Result(AllocError) {
+    try this.rex(size == 8, 0, 0, reg, false);
+    try this.byte(0x0F);
+    return this.byte(0xC8 | (reg & 7));
 };
 
 // rdx:rax = the sign of rax (cwd, cdq, cqo), for a signed division.
@@ -621,8 +924,65 @@ Asm.shrd := proc(this: *mut Self, dst: u8, src: u8) -> Result(AllocError) {
     return this.rr([0x0F, 0xAD]&, 8, src, dst);
 };
 
+// The same on `size` bytes (4 or 8), by `n` or (null) by cl: to the left
+// (shld) or the right (shrd).
+Asm.shift_two := proc(this: *mut Self, left: bool, size: u8, dst: u8, src: u8, n: ?u8) -> Result(AllocError) {
+    code: u8 = 0xA4 if left else 0xAC;
+    if n? => k: {
+        try this.rr([0x0F, code]&, size, src, dst);
+        return this.byte(k);
+    }
+    return this.rr([0x0F, code + 1]&, size, src, dst);
+};
+
+// `dst` rotated to the left or the right, by `n` or (null) by cl.
+Asm.rotate := proc(this: *mut Self, left: bool, size: u8, dst: u8, n: ?u8) -> Result(AllocError) {
+    digit: u8 = 0 if left else 1;
+    if n? => k: {
+        try this.rr([0xC0 if size == 1 else 0xC1]&, size, digit, dst);
+        return this.byte(k);
+    }
+    return this.rr([0xD2 if size == 1 else 0xD3]&, size, digit, dst);
+};
+
+// `dst = src` (or what `m` holds) if condition `cc` holds (size 4 or 8).
+Asm.cmov := proc(this: *mut Self, cc: u8, size: u8, dst: u8, src: u8) -> Result(AllocError) {
+    return this.rr([0x0F, 0x40 | cc]&, size, dst, src);
+};
+
+Asm.cmov_mem := proc(this: *mut Self, cc: u8, size: u8, dst: u8, m: Mem) -> Result(AllocError) {
+    return this.rm([0x0F, 0x40 | cc]&, size, dst, m);
+};
+
 Asm.test := proc(this: *mut Self, size: u8, x: u8, y: u8) -> Result(AllocError) {
     return this.rr([0x84 if size == 1 else 0x85]&, size, y, x);
+};
+
+// The flags of `test reg, reg` (ZF and SF), which the instruction before
+// may have left.
+Asm.test_zero := proc(this: *mut Self, size: u8, reg: u8) -> Result(AllocError) {
+    z := this*.zero;
+    if z.at == this.pos() and z.reg == reg and z.size == size {
+        return .ok;
+    }
+    return this.test(size, reg, reg);
+};
+
+// `test reg, imm`: the flags of `reg & imm`, on as few bytes as show it
+// (ZF only).
+Asm.test_imm := proc(this: *mut Self, size: u8, reg: u8, imm: i32) -> Result(AllocError) {
+    if imm >= 0 and imm <= 0xFF {
+        if reg == RAX {
+            try this.byte(0xA8);
+        } else {
+            try this.rex(false, 0, 0, reg, reg >= 4 and reg < 8);
+            try this.byte(0xF6);
+            try this.byte(0xC0 | (reg & 7));
+        }
+        return this.byte(u8.truncate(u32.bitcast(imm)));
+    }
+    try this.rr([0xF7]&, 4 if imm >= 0 or size == 4 else 8, 0, reg);
+    return this.i32le(imm);
 };
 
 // `dst8 = condition` (the low byte; the rest unchanged).
@@ -641,6 +1001,17 @@ Asm.call_sym := proc(this: *mut Self, sym: u32) -> Result(AllocError) {
     return this.u32le(0);
 };
 
+// A jump to a procedure, whose return is then this one's.
+Asm.jmp_sym := proc(this: *mut Self, sym: u32) -> Result(AllocError) {
+    try this.byte(0xE9);
+    try this*.relocs mut&.append(this*.a, .{ .offset = this.pos(), .sym = sym, .kind = .plt32, .addend = -4 });
+    return this.u32le(0);
+};
+
+Asm.jmp_reg := proc(this: *mut Self, reg: u8) -> Result(AllocError) {
+    return this.rr([0xFF]&, 4, 4, reg);
+};
+
 Asm.call_reg := proc(this: *mut Self, reg: u8) -> Result(AllocError) {
     return this.rr([0xFF]&, 4, 2, reg);
 };
@@ -653,6 +1024,11 @@ Asm.push := proc(this: *mut Self, reg: u8) -> Result(AllocError) {
 Asm.pop := proc(this: *mut Self, reg: u8) -> Result(AllocError) {
     try this.rex(false, 0, 0, reg, false);
     return this.byte(0x58 | (reg & 7));
+};
+
+// `mov rsp, rbp; pop rbp`.
+Asm.leave := proc(this: *mut Self) -> Result(AllocError) {
+    return this.byte(0xC9);
 };
 
 Asm.ret := proc(this: *mut Self) -> Result(AllocError) {
@@ -694,19 +1070,39 @@ Asm.sse := proc(this: *mut Self, double: bool, op: u8, reg: u8, rm: u8) -> Resul
 };
 
 Asm.sse_load := proc(this: *mut Self, double: bool, dst: u8, m: Mem) -> Result(AllocError) {
+    try this.segment(m);
     try this.byte(0xF2 if double else 0xF3);
-    try this.rex(false, dst, 0, mem_base(m), false);
+    try this.rex(false, dst, m.index, mem_base(m), false);
     try this.byte(0x0F);
     try this.byte(0x10);
     return this.mem_operand(dst, m);
 };
 
 Asm.sse_store := proc(this: *mut Self, double: bool, m: Mem, src: u8) -> Result(AllocError) {
+    try this.segment(m);
     try this.byte(0xF2 if double else 0xF3);
-    try this.rex(false, src, 0, mem_base(m), false);
+    try this.rex(false, src, m.index, mem_base(m), false);
     try this.byte(0x0F);
     try this.byte(0x11);
     return this.mem_operand(src, m);
+};
+
+// `xmm = op xmm, [m]` (Asm.sse's `op`).
+Asm.sse_mem := proc(this: *mut Self, double: bool, op: u8, reg: u8, m: Mem) -> Result(AllocError) {
+    try this.segment(m);
+    try this.byte(0xF2 if double else 0xF3);
+    try this.rex(false, reg, m.index, mem_base(m), false);
+    try this.byte(0x0F);
+    try this.byte(op);
+    return this.mem_operand(reg, m);
+};
+
+// movaps: all of a vector register.
+Asm.movaps := proc(this: *mut Self, dst: u8, src: u8) -> Result(AllocError) {
+    try this.rex(false, dst, 0, src, false);
+    try this.byte(0x0F);
+    try this.byte(0x28);
+    return this.byte(0xC0 | ((dst & 7) << 3) | (src & 7));
 };
 
 Asm.sse_arith := proc(this: *mut Self, op: Sse, double: bool, dst: u8, src: u8) -> Result(AllocError) {
@@ -729,6 +1125,18 @@ Asm.ucomi := proc(this: *mut Self, double: bool, x: u8, y: u8) -> Result(AllocEr
     try this.byte(0x0F);
     try this.byte(0x2E);
     return this.byte(0xC0 | ((x & 7) << 3) | (y & 7));
+};
+
+// ucomiss/ucomisd x, [m].
+Asm.ucomi_mem := proc(this: *mut Self, double: bool, xmm: u8, m: Mem) -> Result(AllocError) {
+    try this.segment(m);
+    if double {
+        try this.byte(0x66);
+    }
+    try this.rex(false, xmm, m.index, mem_base(m), false);
+    try this.byte(0x0F);
+    try this.byte(0x2E);
+    return this.mem_operand(xmm, m);
 };
 
 // xmm `dst` = integer register `src` converted (64-bit signed source when
@@ -783,14 +1191,14 @@ Asm.xorps := proc(this: *mut Self, dst: u8, src: u8) -> Result(AllocError) {
 
 // movups: all 16 bytes of an xmm register from [m] or into it (an f128).
 Asm.movups_load := proc(this: *mut Self, dst: u8, m: Mem) -> Result(AllocError) {
-    try this.rex(false, dst, 0, mem_base(m), false);
+    try this.rex(false, dst, m.index, mem_base(m), false);
     try this.byte(0x0F);
     try this.byte(0x10);
     return this.mem_operand(dst, m);
 };
 
 Asm.movups_store := proc(this: *mut Self, m: Mem, src: u8) -> Result(AllocError) {
-    try this.rex(false, src, 0, mem_base(m), false);
+    try this.rex(false, src, m.index, mem_base(m), false);
     try this.byte(0x0F);
     try this.byte(0x11);
     return this.mem_operand(src, m);

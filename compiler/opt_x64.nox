@@ -1,0 +1,711 @@
+// The last shape of an optimized procedure (opt.nox) before its x86-64
+// machine code (x64_opt.nox):
+//
+//   a branch on `x or y`, or on `x and y`, becomes two: each compares and
+//   jumps, where making both values first takes four instructions more;
+//   an address made of a base and an index moves into the load or store
+//   that uses it, `[base + index * 8 + 16]` (ir.INDEXED);
+//   a comparison only a branch asks about comes right before it, which
+//   then uses its flags;
+//   a number that is loaded for one operation is read by it, from memory
+//   (ir.FOLDED);
+//   a shift by a constant has it in `imm`, and no `b`;
+//   a division and what is left of it are one;
+//   a block entered from one that also goes elsewhere has one of its own
+//   in between if it has phis, for their moves.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+opt_values := import("opt_values.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { prepare }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+Shape := struct {
+    a: Allocator,
+    g: *mut Graph,
+    f: *mut ir.Func,
+    uses: *mut []u32,                // how many times each value is used
+    defs: *mut []?ir.Inst,           // what makes it
+    block: *mut []u32,               // and where
+    now: u32 = 0,
+};
+
+prepare := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError) {
+    f := g*.f;
+    s := try scanned(a, g);
+    this := s mut&;
+    split := false;
+    n := f*.blocks.elems.len;
+    for b: u32 in 0..u32.truncate(n) {
+        split = (try this.two_branches(b)) or split;
+    }
+    split = (try this.split_edges()) or split;
+    if split {
+        try g.arrange();
+    }
+    if (try narrow(a, g)) or split {
+        s = try scanned(a, g);
+    }
+    for b: in f*.blocks.elems {
+        one_division(b);
+        for i: in b*.insts.elems {
+            if (i*.op == .load or i*.op == .store) and i*.flags & ir.ATOMIC == 0 and moved(f.ty(i*.dst if i*.op == .load else i*.b)) {
+                this.address(i);
+            }
+            // (a shift by a constant: without a value for it, which rcx would take)
+            if (i*.op == .shl or i*.op == .shr or i*.op == .sar) and ir.ty_size(f.ty(i*.dst), 8) <= 8 {
+                if this*.defs[ix(i*.b)]*? => d: and d.op == .iconst {
+                    i*.b = NONE;
+                    i*.imm = d.imm & 63;
+                }
+            }
+            // (the processor itself takes no more than the low bits of it)
+            this.masked(i);
+            if i*.op == .fshl or i*.op == .fshr {
+                if this*.defs[ix(i*.c)]*? => d: and d.op == .iconst {
+                    i*.c = NONE;
+                    i*.imm = d.imm & i64.from(8 * ir.ty_size(f.ty(i*.dst), 8) - 1);
+                }
+            }
+        }
+    }
+    try opt_values.drop_dead(a, m, g);
+    s = try scanned(a, g);
+    for b: in f*.blocks.elems {
+        this.compare_before_select(b);
+        this.compare_last(b);
+        this.fold(b);
+    }
+    return .ok;
+};
+
+// `a / b` and `a % b` of a block, together where the first of them is.
+one_division := proc(b: *mut ir.Block) {
+    list := b*.insts.elems;
+    n := list.len;
+    k: usize = 0;
+    while k < n {
+        i := list[k];
+        k += 1;
+        signed := i*.op == .sdiv or i*.op == .srem;
+        if !signed and i*.op != .udiv and i*.op != .urem or i*.dst2 != NONE {
+            continue;
+        }
+        whole := i*.op == .sdiv or i*.op == .udiv;
+        other: ir.Op = .srem if signed else .urem;
+        if !whole {
+            other = .sdiv if signed else .udiv;
+        }
+        for j: usize in k..n {
+            o := list[j]*;
+            if o.op != other or o.a != i*.a or o.b != i*.b or o.dst2 != NONE {
+                continue;
+            }
+            i*.dst2 = o.dst if whole else i*.dst;
+            i*.dst = i*.dst if whole else o.dst;
+            i*.op = .sdiv if signed else .udiv;
+            for at: usize in j + 1..n {
+                list[at - 1]* = list[at]*;
+            }
+            n -= 1;
+            break;
+        }
+    }
+    b*.insts mut&.truncate(n);
+};
+
+// A shift by some of the low bits of a number is one by that number.
+Shape.masked := proc(this: *Self, i: *mut ir.Inst) {
+    of := i*.b mut&;
+    switch i*.op {
+        .shl, .shr, .sar do { }
+        .fshl, .fshr do { of = i*.c mut& }
+        else { return }
+    }
+    bytes := ir.ty_size(this*.f.ty(i*.dst), 8);
+    if of* == NONE or bytes != 4 and bytes != 8 {
+        return;
+    }
+    d := this*.defs[ix(of*)]*? orelse return;
+    if d.op == .band {
+        n := this.konst_of(d.b)? orelse return;
+        least := i64.from(8 * bytes - 1);
+        if n & least == least {
+            of* = d.a;
+        }
+    }
+};
+
+// How values are read: `to` is the one type all their uses take the low
+// bytes of (`.none`: not known yet).
+Reads := struct { ty: ir.Ty = .none, all: bool = true };
+
+Narrow := struct { reads: *mut []Reads, now: *mut []Val, any: bool = false };
+
+read_whole := proc(n: *mut Narrow, v: *mut Val) {
+    n*.reads[ix(v*)]*.all = false;
+};
+
+read_now := proc(n: *mut Narrow, v: *mut Val) {
+    v* = n*.now[ix(v*)]*;
+};
+
+// What a call gives, or the procedure is given, of which only the low
+// bytes are read is a value of that size; whether there was any.
+narrow := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    count := f*.vals.elems.len;
+    n := Narrow{ .reads = try filled(Reads, a, count, .{ }), .now = try a.alloc(Val, count) };
+    this := n mut&;
+    for v: in this*.now, k: u32 in 0.. {
+        v* = k;
+    }
+    for b: in f*.blocks.elems {
+        for i: in b*.insts.elems {
+            if i*.op != .trunc {
+                opt_graph.each_use(i, read_whole, this);
+                continue;
+            }
+            r := this*.reads[ix(i*.a)];
+            r*.all = r*.all and (r*.ty == .none or r*.ty == f.ty(i*.dst));
+            r*.ty = f.ty(i*.dst);
+        }
+        for phi: in b*.phis.elems {
+            for v: in phi*.ins {
+                read_whole(this, v);
+            }
+        }
+        opt_graph.each_end_use(b, read_whole, this);
+    }
+    for p: in f*.params.elems {
+        this.made(f, p*.val);
+        for v: in p*.vals& {
+            this.made(f, v*);
+        }
+    }
+    for b: in f*.blocks.elems {
+        for i: in b*.insts.elems {
+            if i*.op == .call {
+                this.made(f, i*.dst);
+                for v: in i*.call?*.rets& {
+                    this.made(f, v*);
+                }
+            }
+        }
+    }
+    if !this*.any {
+        return false;
+    }
+    for b: in f*.blocks.elems {
+        kept: usize = 0;
+        for i: in b*.insts.elems {
+            if i*.op == .trunc and f.ty(i*.a) == f.ty(i*.dst) {
+                this*.now[ix(i*.dst)]* = i*.a;
+                continue;
+            }
+            b*.insts.elems[kept]* = i*;
+            kept += 1;
+        }
+        b*.insts mut&.truncate(kept);
+    }
+    for b: in f*.blocks.elems {
+        for i: in b*.insts.elems {
+            opt_graph.each_use(i, read_now, this);
+        }
+        for phi: in b*.phis.elems {
+            for v: in phi*.ins {
+                read_now(this, v);
+            }
+        }
+        opt_graph.each_end_use(b, read_now, this);
+    }
+    return true;
+};
+
+Narrow.made := proc(this: *mut Self, f: *mut ir.Func, v: Val) {
+    if v == NONE or f.ty(v) != .i64 and f.ty(v) != .i32 {
+        return;
+    }
+    r := this*.reads[ix(v)]*;
+    if r.all and r.ty != .none {
+        f*.vals.elems[ix(v)]* = r.ty;
+        this*.any = true;
+    }
+};
+
+// Whether a value of type `ty` is loaded and stored by x64_opt.nox.
+moved := proc(ty: ir.Ty) -> bool {
+    switch ty {
+        .i8, .i16, .i32, .i64, .ptr, .f32, .f64 do { return true }
+        else { return false }
+    }
+};
+
+scanned := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, Shape) {
+    f := g*.f;
+    n := f*.vals.elems.len;
+    s := Shape{ .a = a, .g = g, .f = f, .uses = try filled(u32, a, n, 0), .defs = try filled(?ir.Inst, a, n, null), .block = try filled(u32, a, n, NONE) };
+    this := s mut&;
+    for b: in f*.blocks.elems, k: usize in 0.. {
+        for i: in b*.insts.elems {
+            opt_graph.each_use(i, counted, this);
+            if i*.dst != NONE and i*.dst2 == NONE {
+                this*.defs[ix(i*.dst)]* = i*;
+                this*.block[ix(i*.dst)]* = u32.truncate(k);
+            }
+        }
+        for phi: in b*.phis.elems {
+            for v: in phi*.ins {
+                counted(this, v);
+            }
+        }
+        opt_graph.each_end_use(b, counted, this);
+    }
+    return s;
+};
+
+counted := proc(s: *mut Shape, v: *mut Val) {
+    s*.uses[ix(v*)]* += 1;
+};
+
+is_compare := proc(op: ir.Op) -> bool {
+    switch op {
+        .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge, .feq, .fne, .flt, .fle, .fgt, .fge do { return true }
+        else { return false }
+    }
+};
+
+// `v` is 0 or 1, made by a comparison in block `b` for its branch alone.
+Shape.only_compared := proc(this: *Self, v: Val, b: u32) -> bool {
+    if ix(v) >= this*.uses.len or this*.uses[ix(v)]* != 1 or this*.block[ix(v)]* != b {
+        return false;
+    }
+    d := this*.defs[ix(v)]*? orelse return false;
+    return is_compare(d.op);
+};
+
+// Splits a branch on two comparisons; whether it was one.
+Shape.two_branches := proc(this: *mut Self, b: u32) -> Result(AllocError, bool) {
+    f := this*.f;
+    g := this*.g;
+    any := false;
+    at := b;
+    while true {
+        br := f*.blocks.elems[ix(at)]*.term.branch orelse return any;
+        if ix(br.cond) >= this*.uses.len or this*.uses[ix(br.cond)]* != 1 or this*.block[ix(br.cond)]* != b {
+            return any;
+        }
+        d := this*.defs[ix(br.cond)]*? orelse return any;
+        if d.op != .bor and d.op != .band {
+            return any;
+        }
+        // (at least one of them compares here: else both values are there already)
+        first := d.a;
+        second := d.b;
+        if !this.only_compared(first, b) and this.only_compared(second, b) {
+            (first, second) = (second, first);
+        }
+        if !this.only_compared(first, b) and !this.is_either(first, b) {
+            return any;
+        }
+        if d.op == .band and !(this.is_flag(first) and this.is_flag(second)) {
+            return any;
+        }
+        next := try f.block();
+        try g.room();
+        last := f*.blocks.elems[ix(at)];
+        new := f*.blocks.elems[ix(next)];
+        // the other's comparison is made only if it is asked for
+        if this.only_compared(second, b) {
+            for i: in last*.insts.elems, k: usize in 0.. {
+                if i*.dst == second {
+                    try new*.insts mut&.append(f*.a, i*);
+                    _ = last*.insts mut&.remove(k);
+                    break;
+                }
+            }
+        }
+        new*.term = .{ .branch = .{ .cond = second, .yes = br.yes, .no = br.no } };
+        both := br.no if d.op == .bor else br.yes;      // reached through `next` alone now
+        early := br.yes if d.op == .bor else br.no;
+        last*.term = .{ .branch = .{ .cond = first, .yes = br.yes, .no = next } if d.op == .bor else .{ .cond = first, .yes = next, .no = br.no } };
+        try g.add_edge(at, next);
+        for p: in g*.preds.elems[ix(both)]*.elems {
+            if p* == at {
+                p* = next;
+            }
+        }
+        from := g.pred(at, early);
+        try g.add_edge(next, early);
+        for phi: in f*.blocks.elems[ix(early)]*.phis.elems {
+            ins := try f*.a.alloc(Val, phi*.ins.len + 1);
+            std.mem.copy(ins[0..phi*.ins.len], phi*.ins);
+            ins[phi*.ins.len]* = phi*.ins[from]*;
+            phi*.ins = ins;
+        }
+        this*.uses[ix(br.cond)]* = 0;
+        any = true;
+        // (either may be two again: the first is)
+    }
+};
+
+// `v` is made here by an `or` or an `and` for the branch alone.
+Shape.is_either := proc(this: *Self, v: Val, b: u32) -> bool {
+    if ix(v) >= this*.uses.len or this*.uses[ix(v)]* != 1 or this*.block[ix(v)]* != b {
+        return false;
+    }
+    d := this*.defs[ix(v)]*? orelse return false;
+    return d.op == .bor or d.op == .band;
+};
+
+Shape.is_flag := proc(this: *Self, v: Val) -> bool {
+    if ix(v) >= this*.defs.len {
+        return false;
+    }
+    d := this*.defs[ix(v)]*? orelse return false;
+    return is_compare(d.op) or (d.op == .bor or d.op == .band or d.op == .bxor) and this.is_flag(d.a) and this.is_flag(d.b);
+};
+
+// A block of its own on each way from a block with several ways on to a
+// block with phis; whether there were any.
+Shape.split_edges := proc(this: *mut Self) -> Result(AllocError, bool) {
+    f := this*.f;
+    g := this*.g;
+    any := false;
+    pair: [2]u32 = undefined;
+    n := f*.blocks.elems.len;
+    for b: usize in 0..n {
+        list := opt_graph.targets(f*.blocks.elems[b]*.term, pair mut&);
+        if list.len < 2 {
+            continue;
+        }
+        to := try this*.a.dupe(list);
+        for t: in to, k: usize in 0.. {
+            again := false;
+            for s: in to[0..k] {
+                again = again or s* == t*;
+            }
+            if again or f*.blocks.elems[ix(t*)]*.phis.elems.len == 0 {
+                continue;
+            }
+            own := try f.block();
+            try g.room();
+            f*.blocks.elems[ix(own)]*.term = .{ .jump = t* };
+            blk := f*.blocks.elems[b];
+            switch blk*.term {
+                .branch => br: do { blk*.term = .{ .branch = .{ .cond = br.cond, .yes = own if br.yes == t* else br.yes, .no = own if br.no == t* else br.no } } }
+                .table => tb: do {
+                    changed := try f*.a.dupe(tb.to);
+                    for x: in changed {
+                        if x* == t* {
+                            x* = own;
+                        }
+                    }
+                    blk*.term = .{ .table = .{ .index = tb.index, .to = changed } };
+                }
+                else { }
+            }
+            for p: in g*.preds.elems[ix(t*)]*.elems {
+                if p* == u32.truncate(b) {
+                    p* = own;
+                }
+            }
+            try g.add_edge(u32.truncate(b), own);
+            any = true;
+        }
+    }
+    return any;
+};
+
+Shape.konst := proc(this: *Self, v: Val) -> ?i64 {
+    d := this*.defs[ix(v)]*? orelse return null;
+    if d.op == .iconst and ir.ty_size(this*.f.ty(v), 8) == 8 {
+        return d.imm;
+    }
+    return null;
+};
+
+// The number `v` is, of any size.
+Shape.konst_of := proc(this: *Self, v: Val) -> ?i64 {
+    d := this*.defs[ix(v)]*? orelse return null;
+    return d.imm if d.op == .iconst else null;
+};
+
+fits := proc(n: i64) -> bool {
+    return n >= -0x4000_0000 and n <= 0x4000_0000;
+};
+
+// The address of load or store `i` in one piece with it.
+Shape.address := proc(this: *Self, i: *mut ir.Inst) {
+    f := this*.f;
+    // a constant added to the base
+    while true {
+        d := this*.defs[ix(i*.a)]*? orelse break;
+        if d.op != .add or f.ty(d.b) == .ptr {
+            break;
+        }
+        n := this.konst(d.b)? orelse break;
+        if !fits(i64.wrapping.add(i*.imm, n)) {
+            break;
+        }
+        i*.imm += n;
+        i*.a = d.a;
+    }
+    d := this*.defs[ix(i*.a)]*? orelse return;
+    if d.op != .add or f.ty(d.b) != .i64 or this.konst(d.b) != null {
+        return;
+    }
+    if this*.defs[ix(d.a)]*? => base: and base.op == .sym and this*.uses[ix(i*.a)]* > 1 {
+        return;                              // (its address takes a register: the sum may as well)
+    }
+    i*.flags |= ir.INDEXED;
+    i*.a = d.a;
+    i*.c = d.b;
+    i*.imm2 = 0;
+    while true {
+        e := this*.defs[ix(i*.c)]*? orelse break;
+        if e.op == .shl and i*.imm2 == 0 {
+            k := this.konst(e.b)? orelse break;
+            if k < 1 or k > 3 {
+                break;
+            }
+            i*.imm2 = k;
+            i*.c = e.a;
+            continue;
+        }
+        if e.op == .add {
+            n := this.konst(e.b)? orelse break;
+            more := i64.wrapping.mul(n, 1 << u6.truncate(i*.imm2));
+            if !fits(n) or !fits(more) or !fits(i*.imm + more) {
+                break;
+            }
+            i*.imm += more;
+            i*.c = e.a;
+            continue;
+        }
+        break;
+    }
+    while true {
+        e := this*.defs[ix(i*.a)]*? orelse return;
+        if e.op != .add or f.ty(e.b) == .ptr {
+            return;
+        }
+        n := this.konst(e.b)? orelse return;
+        if !fits(i64.wrapping.add(i*.imm, n)) {
+            return;
+        }
+        i*.imm += n;
+        i*.a = e.a;
+    }
+};
+
+// The comparison the branch at the end of `b` asks about, made right
+// before it (and the mask whose bits it asks about before that).
+Shape.compare_last := proc(this: *Self, b: *mut ir.Block) {
+    br := b*.term.branch orelse return;
+    list := b*.insts.elems;
+    end := list.len;
+    wanted := br.cond;
+    k := end;
+    while k > 0 {
+        k -= 1;
+        i := list[k]*;
+        if i.dst != wanted {
+            // (what uses it needs it before)
+            w := Wants{ .v = wanted };
+            opt_graph.each_use(list[k], wants, w mut&);
+            if w.found and wanted == br.cond {
+                return;
+            }
+            continue;
+        }
+        if wanted == br.cond {
+            if !is_compare(i.op) {
+                return;
+            }
+        } else if i.op != .band {
+            return;
+        }
+        for j: in k + 1..end {
+            list[j - 1]* = list[j]*;
+        }
+        end -= 1;
+        list[end]* = i;
+        if wanted != br.cond or i.op != .eq and i.op != .ne or this.konst_of(i.b) != 0 or ix(i.a) >= this*.uses.len or this*.uses[ix(i.a)]* != 1 {
+            return;
+        }
+        wanted = i.a;
+    }
+};
+
+Wants := struct { v: Val, found: bool = false };
+
+wants := proc(w: *mut Wants, v: *mut Val) {
+    if v* == w*.v {
+        w*.found = true;
+    }
+};
+
+// The comparison a `select` asks about, right before it.
+Shape.compare_before_select := proc(this: *Self, b: *mut ir.Block) {
+    list := b*.insts.elems;
+    for i: in list, k: usize in 0.. {
+        if i*.op != .select or k == 0 or list[k - 1]*.dst == i*.a or ix(i*.a) >= this*.uses.len or this*.uses[ix(i*.a)]* != 1 {
+            continue;
+        }
+        j := k - 1;
+        while j > 0 and list[j]*.dst != i*.a {
+            j -= 1;
+        }
+        if list[j]*.dst != i*.a or !is_compare(list[j]*.op) {
+            continue;
+        }
+        kept := list[j]*;
+        while j + 1 < k {
+            list[j]* = list[j + 1]*;
+            j += 1;
+        }
+        list[k - 1]* = kept;
+    }
+};
+
+// How far back a load moves down to what uses it.
+FAR: usize = 24;
+
+// Loads whose only use is an operation of the same block, which can read
+// the memory itself: right before it, if nothing in between writes.
+Shape.fold := proc(this: *Self, b: *mut ir.Block) {
+    list := b*.insts.elems;
+    for k: usize in 1..list.len {
+        i := list[k];
+        v := this.from_memory(i);
+        if v == NONE and i*.op == .band and k + 1 < list.len and this.asks_bits(i, list[k + 1]) and this.loaded(i*.a, 1) {
+            v = i*.a;
+        }
+        if v == NONE {
+            continue;
+        }
+        j := k;
+        found := false;
+        while j > 0 and k - j < FAR {
+            j -= 1;
+            if list[j]*.dst == v {
+                found = true;
+                break;
+            }
+            if !opt_graph.pure(list[j]) and list[j]*.op != .load and list[j]*.op != .line {
+                break;
+            }
+        }
+        if !found or list[j]*.flags & (ir.VOLATILE | ir.ATOMIC) != 0 {
+            continue;
+        }
+        load := list[j]*;
+        load.flags |= ir.FOLDED;
+        while j + 1 < k {
+            list[j]* = list[j + 1]*;
+            j += 1;
+        }
+        list[j]* = load;
+    }
+};
+
+// The operand of `i` that it can read from memory (NONE: none): the
+// second, which may be the first after a turn.
+Shape.from_memory := proc(this: *Self, i: *mut ir.Inst) -> Val {
+    f := this*.f;
+    least: u32 = 4;
+    turns := false;
+    op := i*.op;
+    switch i*.op {
+        .add, .mul, .bor, .bxor, .band, .add_ovf_s, .add_ovf_u, .mul_ovf_s, .fadd, .fmul, .feq, .fne do { turns = true }
+        .sub, .sub_ovf_s, .sub_ovf_u, .fsub, .fdiv, .fgt, .fge do { }
+        .flt, .fle do {
+            // (made as the others, turned around: Gen.fcompare)
+            return i*.a if this.loaded(i*.a, 4) else NONE;
+        }
+        .eq, .ne do { turns = true }
+        .slt do {
+            op = .sgt;
+            turns = true;
+        }
+        .sle do {
+            op = .sge;
+            turns = true;
+        }
+        .sgt do {
+            op = .slt;
+            turns = true;
+        }
+        .sge do {
+            op = .sle;
+            turns = true;
+        }
+        .ult do {
+            op = .ugt;
+            turns = true;
+        }
+        .ule do {
+            op = .uge;
+            turns = true;
+        }
+        .ugt do {
+            op = .ult;
+            turns = true;
+        }
+        .uge do {
+            op = .ule;
+            turns = true;
+        }
+        else { return NONE }
+    }
+    if i*.b == NONE or i*.a == i*.b {
+        return NONE;
+    }
+    if is_compare(i*.op) {
+        least = 1;
+        if this.konst_of(i*.b)? => n: {
+            small := ir.ty_size(f.ty(i*.a), 8) < 8 or n >= -0x8000_0000 and n < 0x8000_0000;
+            return i*.a if small and this.loaded(i*.a, 1) else NONE;
+        }
+    }
+    if this.konst_of(i*.b) != null {
+        return NONE;
+    }
+    if this.loaded(i*.b, least) {
+        return i*.b;
+    }
+    if turns and this.loaded(i*.a, least) {
+        (i*.a, i*.b) = (i*.b, i*.a);
+        i*.op = op;
+        return i*.b;
+    }
+    return NONE;
+};
+
+// Whether `next` asks if `i`, a value and a mask, is 0, and nothing else
+// does anything with it (Gen.only_bits).
+Shape.asks_bits := proc(this: *Self, i: *ir.Inst, next: *ir.Inst) -> bool {
+    if next*.op != .eq and next*.op != .ne or next*.a != i*.dst or this.konst_of(next*.b) != 0 or ix(i*.dst) >= this*.uses.len or this*.uses[ix(i*.dst)]* != 1 {
+        return false;
+    }
+    n := this.konst_of(i*.b)? orelse return false;
+    return ir.ty_size(this*.f.ty(i*.a), 8) < 8 or n >= -0x8000_0000 and n < 0x8000_0000;
+};
+
+// Whether `v` is only loaded for one use, and has at least `least` bytes.
+Shape.loaded := proc(this: *Self, v: Val, least: u32) -> bool {
+    if ix(v) >= this*.uses.len or this*.uses[ix(v)]* != 1 {
+        return false;
+    }
+    d := this*.defs[ix(v)]*? orelse return false;
+    ty := this*.f.ty(v);
+    return d.op == .load and moved(ty) and ir.ty_size(ty, 8) >= least;
+};

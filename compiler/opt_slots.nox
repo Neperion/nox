@@ -1,0 +1,1125 @@
+// Locals as values: the optimizer's first step (opt.nox).
+//
+// The lowering keeps every local in a slot of the frame, and reads and
+// writes it there. A slot whose address goes nowhere (each use of it a
+// load, a store, a copy, or an aggregate passed or returned) is split
+// into the parts the procedure reads and writes: a slice is a pointer and
+// a length, a struct its fields. A part always read and written whole is
+// a variable, and each variable's values are then found where they are
+// used (opt_vars.nox: phis where paths meet), so that neither the slot nor
+// its loads and stores are left. A part read or written in several ways is
+// a number they take bytes of, when a register holds it, or gets a slot of
+// its own.
+//
+// Where an aggregate is passed or returned in registers, the call names
+// what goes in each (ir.Arg.vals, ir.Call.rets) instead of memory.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+x64 := import("x64.nox");
+opt_graph := import("opt_graph.nox");
+opt_vars := import("opt_vars.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { split, stored_result }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// A value that is an address in a slot: `off` bytes from its start, or
+// somewhere in it (`known` false).
+Addr := struct { slot: u32 = NONE, off: i64 = 0, known: bool = true };
+
+// Bytes `lo` to `hi` of a slot: of type `ty` if they are always read and
+// written together, else `none` (`settle` makes an integer of those that
+// fit one: Split.read, write). `to`: the variable, or the slot, they
+// become.
+Piece := struct { lo: u64, hi: u64, ty: ir.Ty, to: u32 = NONE };
+
+// Bytes of a slot read (or written) as a block.
+Span := struct { lo: u64, hi: u64, read: bool };
+
+Info := struct {
+    keep: bool = false,              // it stays as it is
+    pieces: List(Piece) = .{ },      // in order, apart
+    spans: List(Span) = .{ },
+};
+
+// `n` bytes copied from slot `b` to slot `a`.
+Copy := struct { a: u32, at_a: u64, b: u32, at_b: u64, n: u64 };
+
+// A slot bigger than this that is copied whole stays in memory.
+MOST_BYTES: u64 = 128;
+MOST_PIECES: usize = 48;
+
+Split := struct {
+    a: Allocator,
+    m: *ir.Module,
+    g: *mut Graph,
+    f: *mut ir.Func,
+    addrs: *mut []Addr,              // by value (those made since the scan have none)
+    consts: *mut []?i64,
+    infos: *mut []Info,
+    copies: List(Copy) = .{ },
+    vars: List(ir.Ty) = .{ },
+    out: List(ir.Inst) = .{ },       // the block being written again
+};
+
+// Splits the slots of `g`'s procedure and turns their parts into values;
+// whether that changed anything.
+split := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    s := Split{
+        .a = a,
+        .m = m,
+        .g = g,
+        .f = f,
+        .addrs = try filled(Addr, a, f*.vals.elems.len, .{ }),
+        .consts = try filled(?i64, a, f*.vals.elems.len, null),
+        .infos = try filled(Info, a, f*.slots.elems.len, .{ }),
+    };
+    this := s mut&;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems {
+            try this.scan(i);
+        }
+        this.scan_end(blk);
+    }
+    for p: in f*.params.elems {
+        if p*.agg? => agg: and p*.slot != NONE {
+            try this.span(.{ .slot = p*.slot }, agg*.size, false);
+        }
+    }
+    for b: in g*.order.elems {
+        for phi: in f*.blocks.elems[ix(b*)]*.phis.elems {
+            for v: in phi*.ins {
+                this.escape(v*);
+            }
+        }
+    }
+    split := try this.settle();
+    if !split and (m*.windows or m*.aarch64) {
+        return false;
+    }
+    for b: in g*.order.elems {
+        try this.rewrite(b*);
+    }
+    try opt_vars.promote(a, g, s.vars.elems);
+    return true;
+};
+
+// A result that goes in the caller's memory, written there by the procedure
+// itself: its address is a parameter like others, and each `ret` a copy to
+// it. (So a result made in a slot, then copied, is written there at once.)
+stored_result := proc(a: Allocator, g: *mut Graph) -> Result(AllocError) {
+    f := g*.f;
+    agg := f*.ret_agg? orelse return .ok;
+    if !x64.classify(agg).memory {
+        return .ok;
+    }
+    to := try f.val(.ptr);
+    params: List(ir.Param) = .{ };
+    try params mut&.append(a, .{ .val = to });
+    try params mut&.extend(a, f*.params.elems);
+    f*.params = params;
+    f*.result = agg;
+    f*.ret_agg = null;
+    f*.ret = .ptr;
+    for b: in f*.blocks.elems {
+        if b*.term.ret => v: {
+            if v != NONE {
+                try b*.insts mut&.append(a, .{ .op = .copy, .a = to, .b = v, .imm = i64.bitcast(agg*.size) });
+            }
+            b*.term = .{ .ret = to };
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ what each slot is used for
+
+Split.escape := proc(this: *mut Self, v: Val) {
+    if v != NONE and this*.addrs[ix(v)]*.slot != NONE {
+        this*.infos[ix(this*.addrs[ix(v)]*.slot)]*.keep = true;
+    }
+};
+
+// The value at `v` plus `disp`, of type `ty`, read or written.
+Split.scalar := proc(this: *mut Self, v: Val, disp: i64, ty: ir.Ty, flags: u8) -> Result(AllocError) {
+    at := this*.addrs[ix(v)]*;
+    if at.slot == NONE {
+        return .ok;
+    }
+    info := this*.infos[ix(at.slot)];
+    n := u64.from(ir.ty_size(ty, 8));
+    lo := at.off + disp;
+    if info*.keep or !at.known or flags != 0 or lo < 0 or u64.bitcast(lo) + n > this*.f*.slots.elems[ix(at.slot)]*.size {
+        info*.keep = true;
+        return .ok;
+    }
+    _ = try this.piece(info, u64.bitcast(lo), u64.bitcast(lo) + n, ty);
+    return .ok;
+};
+
+// `n` bytes at `at`, read or written as a block.
+Split.span := proc(this: *mut Self, at: Addr, n: u64, read: bool) -> Result(AllocError) {
+    if at.slot == NONE {
+        return .ok;
+    }
+    info := this*.infos[ix(at.slot)];
+    size := this*.f*.slots.elems[ix(at.slot)]*.size;
+    if info*.keep or !at.known or at.off < 0 or u64.bitcast(at.off) + n > size or size > MOST_BYTES {
+        info*.keep = true;
+        return .ok;
+    }
+    return info*.spans mut&.append(this*.a, .{ .lo = u64.bitcast(at.off), .hi = u64.bitcast(at.off) + n, .read = read });
+};
+
+Split.scan := proc(this: *mut Self, i: *mut ir.Inst) -> Result(AllocError) {
+    addrs := this*.addrs;
+    switch i*.op {
+        .iconst do { this*.consts[ix(i*.dst)]* = i*.imm }
+        .slot do { addrs[ix(i*.dst)]* = .{ .slot = u32.truncate(i*.imm) } }
+        .mov, .bits do {
+            if this*.f.ty(i*.dst) == .ptr {
+                addrs[ix(i*.dst)]* = addrs[ix(i*.a)]*;
+            } else {
+                this.escape(i*.a);
+            }
+        }
+        .add do {
+            at := addrs[ix(i*.a)]*;
+            this.escape(i*.b);
+            if at.slot != NONE {
+                if this*.f.ty(i*.dst) != .ptr {
+                    this.escape(i*.a);
+                } else if this*.consts[ix(i*.b)]*? => c: and at.known {
+                    addrs[ix(i*.dst)]* = .{ .slot = at.slot, .off = i64.wrapping.add(at.off, c) };
+                } else {
+                    addrs[ix(i*.dst)]* = .{ .slot = at.slot, .known = false };
+                    this*.infos[ix(at.slot)]*.keep = true;
+                }
+            }
+        }
+        .load do { try this.scalar(i*.a, i*.imm, this*.f.ty(i*.dst), i*.flags) }
+        .store do {
+            this.escape(i*.b);
+            try this.scalar(i*.a, i*.imm, this*.f.ty(i*.b), i*.flags);
+        }
+        .copy do {
+            x := addrs[ix(i*.a)]*;
+            y := addrs[ix(i*.b)]*;
+            n := u64.bitcast(i*.imm);
+            try this.span(x, n, false);
+            try this.span(y, n, true);
+            if x.slot != NONE and y.slot != NONE and x.known and y.known {
+                if x.slot == y.slot {
+                    this.escape(i*.a);
+                } else {
+                    try this*.copies mut&.append(this*.a, .{ .a = x.slot, .at_a = u64.bitcast(x.off), .b = y.slot, .at_b = u64.bitcast(y.off), .n = n });
+                }
+            }
+        }
+        .fill do { try this.span(addrs[ix(i*.a)]*, u64.bitcast(i*.imm), false) }
+        .call do {
+            c := i*.call?;
+            this.escape(c*.callee);
+            for arg: in c*.args {
+                if arg*.agg? => agg: {
+                    if arg*.val != NONE {
+                        try this.span(addrs[ix(arg*.val)]*, agg*.size, true);
+                    }
+                } else {
+                    this.escape(arg*.val);
+                }
+                for v: in arg*.vals& {
+                    this.escape(v*);
+                }
+                for p: in arg*.parts {
+                    this.escape(p*.val);
+                }
+            }
+            if c*.ret_to != NONE {
+                try this.span(addrs[ix(c*.ret_to)]*, c*.ret_agg?*.size, false);
+            }
+        }
+        else { opt_graph.each_use(i, escaping, this) }
+    }
+    return .ok;
+};
+
+escaping := proc(s: *mut Split, v: *mut Val) {
+    s.escape(v*);
+};
+
+Split.scan_end := proc(this: *mut Self, b: *mut ir.Block) {
+    if this*.f*.ret_agg? => agg: and b*.term.ret => v: and v != NONE {
+        at := this*.addrs[ix(v)]*;
+        if this.span(at, agg*.size, true) != .ok {
+            this.escape(v);
+        }
+        return;
+    }
+    opt_graph.each_end_use(b, escaping, this);
+};
+
+// ------------------------------------------------------------ the parts
+
+// Notes that bytes `lo` to `hi` are used together, as a `ty` (`none`: in
+// some other way): with what overlaps them otherwise they are one part,
+// used in several ways. Whether that changed the parts.
+Split.piece := proc(this: *mut Self, info: *mut Info, lo: u64, hi: u64, ty: ir.Ty) -> Result(AllocError, bool) {
+    list := info*.pieces mut&;
+    k: usize = 0;
+    while k < list*.elems.len and list*.elems[k]*.hi <= lo {
+        k += 1;
+    }
+    if k == list*.elems.len or list*.elems[k]*.lo >= hi {
+        try list.insert(this*.a, k, .{ .lo = lo, .hi = hi, .ty = ty });
+        return true;
+    }
+    p := list*.elems[k];
+    if p*.lo == lo and p*.hi == hi and (ty != .none or p*.ty == .none) {
+        return false;
+    }
+    if p*.ty == .none and p*.lo <= lo and p*.hi >= hi {
+        return false;
+    }
+    p*.ty = .none;
+    p*.lo = std.math.min(p*.lo, lo);
+    p*.hi = std.math.max(p*.hi, hi);
+    while k + 1 < list*.elems.len and list*.elems[k + 1]*.lo < p*.hi {
+        p*.hi = std.math.max(p*.hi, list*.elems[k + 1]*.hi);
+        _ = list.remove(k + 1);
+    }
+    return true;
+};
+
+// The parts of each slot, the same on both sides of a copy; whether any
+// slot is split.
+Split.settle := proc(this: *mut Self) -> Result(AllocError, bool) {
+    f := this*.f;
+    filled_gaps := false;
+    changed := true;
+    rounds: usize = 0;
+    while changed {
+        changed = false;
+        rounds += 1;
+        for c: in this*.copies.elems {
+            x := this*.infos[ix(c*.a)];
+            y := this*.infos[ix(c*.b)];
+            if x*.keep or y*.keep {
+                continue;
+            }
+            if rounds > 12 {
+                x*.keep = true;
+                y*.keep = true;
+                changed = true;
+                continue;
+            }
+            changed = (try this.carry(x, c*.at_a, y, c*.at_b, c*.n)) or changed;
+            changed = (try this.carry(y, c*.at_b, x, c*.at_a, c*.n)) or changed;
+        }
+        for info: in this*.infos {
+            if info*.keep {
+                continue;
+            }
+            for sp: in info*.spans.elems {
+                for p: in info*.pieces.elems {
+                    // (a block that takes part of it only)
+                    if p*.ty != .none and p*.lo < sp*.hi and p*.hi > sp*.lo and (p*.lo < sp*.lo or p*.hi > sp*.hi) {
+                        p*.ty = .none;
+                        changed = true;
+                    }
+                }
+            }
+            if info*.pieces.elems.len > MOST_PIECES {
+                info*.keep = true;
+                changed = true;
+            }
+        }
+        if !changed and !filled_gaps {
+            filled_gaps = true;
+            for info: in this*.infos {
+                if !info*.keep {
+                    for sp: in info*.spans.elems {
+                        if sp*.read {
+                            changed = (try this.fill_gaps(info, sp*.lo, sp*.hi)) or changed;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    any := false;
+    for info: in this*.infos, k: usize in 0.. {
+        if info*.keep {
+            continue;
+        }
+        for p: in info*.pieces.elems {
+            any = true;
+            if p*.ty == .none and number_of(i64.bitcast(p*.hi - p*.lo)) != null {
+                p*.ty = word(p*.hi - p*.lo);
+            }
+            if p*.ty != .none {
+                p*.to = u32.truncate(this*.vars.elems.len);
+                try this*.vars mut&.append(this*.a, p*.ty);
+            } else {
+                whole := std.math.max(f*.slots.elems[k]*.alignment, 1);
+                while p*.lo % u64.from(whole) != 0 {
+                    whole /= 2;
+                }
+                p*.to = try f.slot(p*.hi - p*.lo, whole);
+            }
+        }
+        any = any or info*.spans.elems.len > 0;
+    }
+    return any;
+};
+
+// The parts of `x` among the `n` bytes at `at_x` are parts of `y` at
+// `at_y` too. Whether that changed any.
+Split.carry := proc(this: *mut Self, x: *mut Info, at_x: u64, y: *mut Info, at_y: u64, n: u64) -> Result(AllocError, bool) {
+    changed := false;
+    for p: in x*.pieces.elems {
+        if p*.hi <= at_x or p*.lo >= at_x + n {
+            continue;
+        }
+        lo := std.math.max(p*.lo, at_x);
+        hi := std.math.min(p*.hi, at_x + n);
+        whole := lo == p*.lo and hi == p*.hi;
+        if !whole and p*.ty != .none {
+            p*.ty = .none;
+            changed = true;
+        }
+        changed = (try this.piece(y, lo - at_x + at_y, hi - at_x + at_y, p*.ty)) or changed;
+    }
+    return changed;
+};
+
+// Parts for the bytes from `lo` to `hi` that no load or store names, but
+// a block takes. A small number next to them grows over them, as far as a
+// word of 8 bytes goes: `{ tag: u8, value: u64 }` is copied as two words,
+// and so written and read (a load of 8 bytes that were stored apart waits
+// for the stores). The others are words, as big as their place allows.
+Split.fill_gaps := proc(this: *mut Self, info: *mut Info, lo: u64, hi: u64) -> Result(AllocError, bool) {
+    changed := false;
+    at := lo;
+    k: usize = 0;
+    while at < hi {
+        while k < info*.pieces.elems.len and info*.pieces.elems[k]*.hi <= at {
+            k += 1;
+        }
+        end := hi;
+        if k < info*.pieces.elems.len {
+            if info*.pieces.elems[k]*.lo <= at {
+                at = info*.pieces.elems[k]*.hi;
+                continue;
+            }
+            end = std.math.min(hi, info*.pieces.elems[k]*.lo);
+        }
+        if k > 0 and grown(info*.pieces.elems[k - 1]*, at, end, true)? => n: {
+            p := info*.pieces.elems[k - 1];
+            p*.ty = .none;
+            p*.hi = p*.lo + n;
+            at = p*.hi;
+            changed = true;
+            continue;
+        }
+        if k < info*.pieces.elems.len and end == info*.pieces.elems[k]*.lo and grown(info*.pieces.elems[k]*, at, end, false)? => n: {
+            p := info*.pieces.elems[k];
+            p*.ty = .none;
+            p*.lo = p*.hi - n;
+            changed = true;
+            continue;
+        }
+        size: u64 = 8;
+        while at % size != 0 or at + size > end {
+            size /= 2;
+        }
+        _ = try this.piece(info, at, at + size, word(size));
+        changed = true;
+        at += size;
+    }
+    return changed;
+};
+
+// How many bytes part `p` has once it grew into those from `lo` to `hi`
+// next to it (`up`: after it), if it can.
+grown := proc(p: Piece, lo: u64, hi: u64, up: bool) -> ?u64 {
+    had := p.hi - p.lo;
+    if ir.is_float(p.ty) or had >= 8 or (p.hi != lo if up else p.lo != hi) {
+        return null;
+    }
+    for n: u64 in [8, 4, 2] {
+        if n > had and (p.lo % n == 0 and p.lo + n <= hi if up else p.hi % n == 0 and p.hi >= lo + n) {
+            return n;
+        }
+    }
+    return null;
+};
+
+// The integer type of `size` bytes.
+word := proc(size: u64) -> ir.Ty {
+    if size == 8 {
+        return .i64;
+    }
+    if size == 4 {
+        return .i32;
+    }
+    return .i16 if size == 2 else .i8;
+};
+
+// ------------------------------------------------------------ the procedure written again
+
+Split.emit := proc(this: *mut Self, i: ir.Inst) -> Result(AllocError) {
+    return this*.out mut&.append(this*.a, i);
+};
+
+Split.op := proc(this: *mut Self, op: ir.Op, ty: ir.Ty, x: Val, y: Val = NONE) -> Result(AllocError, Val) {
+    dst := try this*.f.val(ty);
+    try this.emit(.{ .op = op, .dst = dst, .a = x, .b = y });
+    return dst;
+};
+
+Split.const_of := proc(this: *mut Self, ty: ir.Ty, n: i64) -> Result(AllocError, Val) {
+    dst := try this*.f.val(ty);
+    try this.emit(.{ .op = .fconst if ir.is_float(ty) else .iconst, .dst = dst, .imm = n, .imm2 = n if ir.ty_size(ty, 8) == 16 else 0 });
+    return dst;
+};
+
+// Reads and writes of a variable, until opt_vars.promote: a load or store
+// at no address, of the variable numbered `imm`.
+Split.get := proc(this: *mut Self, k: u32, ty: ir.Ty) -> Result(AllocError, Val) {
+    dst := try this*.f.val(ty);
+    try this.get_into(k, dst);
+    return dst;
+};
+
+Split.get_into := proc(this: *mut Self, k: u32, dst: Val) -> Result(AllocError) {
+    held := this*.vars.elems[ix(k)]*;
+    if held == this*.f.ty(dst) {
+        return this.emit(.{ .op = .load, .dst = dst, .imm = i64.from(k) });
+    }
+    v := try this*.f.val(held);
+    try this.emit(.{ .op = .load, .dst = v, .imm = i64.from(k) });
+    return this.emit(.{ .op = .bits, .dst = dst, .a = v });
+};
+
+Split.set := proc(this: *mut Self, k: u32, v: Val) -> Result(AllocError) {
+    held := this*.vars.elems[ix(k)]*;
+    w := v if held == this*.f.ty(v) else try this.op(.bits, held, v);
+    return this.emit(.{ .op = .store, .b = w, .imm = i64.from(k) });
+};
+
+// The `n` bytes from `lo` on of part `p`, a variable: a `word`.
+Split.read := proc(this: *mut Self, p: Piece, lo: u64, n: u64) -> Result(AllocError, Val) {
+    size := p.hi - p.lo;
+    if n == size {
+        return this.get(p.to, word(n));
+    }
+    v := try this.get(p.to, word(size));
+    if lo != p.lo {
+        if size != 8 {
+            v = try this.op(.zext, .i64, v);
+            size = 8;
+        }
+        v = try this.op(.shr, .i64, v, try this.const_of(.i64, i64.bitcast((lo - p.lo) * 8)));
+    }
+    return this.op(.trunc, word(n), v);
+};
+
+// And written, `v` of any type that size.
+Split.write := proc(this: *mut Self, p: Piece, lo: u64, n: u64, v: Val) -> Result(AllocError) {
+    size := p.hi - p.lo;
+    if n == size {
+        return this.set(p.to, v);
+    }
+    number := v if this*.f.ty(v) == word(n) else try this.op(.bits, word(n), v);
+    number = try this.op(.zext, .i64, number);
+    at := (lo - p.lo) * 8;
+    if at != 0 {
+        number = try this.op(.shl, .i64, number, try this.const_of(.i64, i64.bitcast(at)));
+    }
+    others := try this.get(p.to, word(size));
+    if size != 8 {
+        others = try this.op(.zext, .i64, others);
+    }
+    mask := ~(repeated(0xFF, n) << u6.truncate(at));
+    others = try this.op(.band, .i64, others, try this.const_of(.i64, i64.bitcast(mask)));
+    all := try this.op(.bor, .i64, others, number);
+    return this.set(p.to, all if size == 8 else try this.op(.trunc, word(size), all));
+};
+
+Split.slot := proc(this: *mut Self, k: u32) -> Result(AllocError, Val) {
+    dst := try this*.f.val(.ptr);
+    try this.emit(.{ .op = .slot, .dst = dst, .imm = i64.from(k) });
+    return dst;
+};
+
+// Memory: `at` plus `off`.
+Place := struct { at: Val, off: i64 };
+
+Split.address := proc(this: *mut Self, p: Place) -> Result(AllocError, Val) {
+    if p.off == 0 {
+        return p.at;
+    }
+    return this.op(.add, .ptr, p.at, try this.const_of(.i64, p.off));
+};
+
+Split.load := proc(this: *mut Self, ty: ir.Ty, p: Place) -> Result(AllocError, Val) {
+    dst := try this*.f.val(ty);
+    try this.emit(.{ .op = .load, .dst = dst, .a = p.at, .imm = p.off });
+    return dst;
+};
+
+Split.store := proc(this: *mut Self, p: Place, v: Val) -> Result(AllocError) {
+    return this.emit(.{ .op = .store, .a = p.at, .b = v, .imm = p.off });
+};
+
+// The split slot value `v` is an address in, and its offset.
+Split.parted := proc(this: *Self, v: Val) -> ?Addr {
+    if v == NONE or ix(v) >= this*.addrs.len {
+        return null;
+    }
+    at := this*.addrs[ix(v)]*;
+    if at.slot == NONE or this*.infos[ix(at.slot)]*.keep {
+        return null;
+    }
+    return at;
+};
+
+// The parts of the slot at `at`.
+Split.pieces := proc(this: *Self, at: Addr) -> *[]Piece {
+    return this*.infos[ix(at.slot)]*.pieces.elems;
+};
+
+// The part that has byte `lo`, if any does.
+piece_at := proc(list: *[]Piece, lo: u64) -> ?Piece {
+    for p: in list {
+        if p*.lo <= lo and lo < p*.hi {
+            return p*;
+        }
+    }
+    return null;
+};
+
+// The part `p` of a slot, its bytes from `lo` on, as memory (one that is
+// no variable).
+Split.memory := proc(this: *mut Self, p: Piece, lo: u64) -> Result(AllocError, Place) {
+    return .{ .at = try this.slot(p.to), .off = i64.bitcast(lo - p.lo) };
+};
+
+Split.rewrite := proc(this: *mut Self, b: u32) -> Result(AllocError) {
+    f := this*.f;
+    this*.out = .{ };
+    if b == 0 {
+        for p: in f*.params.elems {
+            if p*.agg? => agg: and p*.slot != NONE and this*.infos[ix(p*.slot)]*.keep {
+                if this.registers(agg, null)? => regs: {
+                    for k: usize in 0..regs.count {
+                        p*.vals[k] = try f.val(regs.ty(k));
+                    }
+                    try this.to_place(regs, p*.vals, .{ .at = try this.slot(p*.slot), .off = 0 });
+                    p*.slot = NONE;
+                }
+            }
+            if p*.agg? => agg: and p*.slot != NONE and !this*.infos[ix(p*.slot)]*.keep {
+                at := Addr{ .slot = p*.slot };
+                if this.registers(agg, at)? => regs: {
+                    for k: usize in 0..regs.count {
+                        p*.vals[k] = try f.val(regs.ty(k));
+                    }
+                    p*.slot = NONE;
+                    try this.take_apart(regs, p*.vals, at);
+                } else {
+                    // (parts that aren't as the registers hold it: through memory)
+                    given := try f.slot(agg*.size, agg*.alignment);
+                    whole := Place{ .at = try this.slot(given), .off = 0 };
+                    if this.registers(agg, null)? => regs: {
+                        for k: usize in 0..regs.count {
+                            p*.vals[k] = try f.val(regs.ty(k));
+                        }
+                        p*.slot = NONE;
+                        try this.to_place(regs, p*.vals, whole);
+                    } else {
+                        p*.slot = given;
+                    }
+                    try this.from_memory(at, whole, agg*.size);
+                }
+            }
+        }
+    }
+    for each: in f*.blocks.elems[ix(b)]*.insts.elems {
+        i := each*;
+        switch i.op {
+            .load do {
+                if this.parted(i.a)? => at: {
+                    lo := u64.bitcast(at.off + i.imm);
+                    p := piece_at(this.pieces(at), lo)?;
+                    size := u64.from(ir.ty_size(f.ty(i.dst), 8));
+                    if p.ty != .none and size == p.hi - p.lo {
+                        try this.get_into(p.to, i.dst);
+                    } else if p.ty != .none {
+                        number := try this.read(p, lo, size);
+                        try this.emit(.{ .op = .bits, .dst = i.dst, .a = number });
+                    } else {
+                        from := try this.memory(p, lo);
+                        try this.emit(.{ .op = .load, .dst = i.dst, .a = from.at, .imm = from.off });
+                    }
+                    continue;
+                }
+            }
+            .store do {
+                if this.parted(i.a)? => at: {
+                    lo := u64.bitcast(at.off + i.imm);
+                    p := piece_at(this.pieces(at), lo)?;
+                    if p.ty != .none {
+                        try this.write(p, lo, u64.from(ir.ty_size(f.ty(i.b), 8)), i.b);
+                    } else {
+                        try this.store(try this.memory(p, lo), i.b);
+                    }
+                    continue;
+                }
+            }
+            .copy do {
+                to := this.parted(i.a);
+                from := this.parted(i.b);
+                if from? => y: {
+                    if to? => x: {
+                        try this.between(x, y, u64.bitcast(i.imm));
+                    } else {
+                        try this.to_memory(.{ .at = i.a, .off = 0 }, y, u64.bitcast(i.imm));
+                    }
+                    continue;
+                }
+                if to? => x: {
+                    try this.from_memory(x, .{ .at = i.b, .off = 0 }, u64.bitcast(i.imm));
+                    continue;
+                }
+                if number_of(i.imm)? => ty: and i.flags == 0 {
+                    v := try f.val(ty);
+                    try this.emit(.{ .op = .load, .dst = v, .a = i.b });
+                    try this.emit(.{ .op = .store, .a = i.a, .b = v });
+                    continue;
+                }
+            }
+            .fill do {
+                if this.parted(i.a)? => at: {
+                    lo := u64.bitcast(at.off);
+                    hi := lo + u64.bitcast(i.imm);
+                    byte := u64.bitcast(i.imm2) & 0xFF;
+                    for p: in this.pieces(at) {
+                        if p*.hi <= lo or p*.lo >= hi {
+                            continue;
+                        }
+                        from := std.math.max(p*.lo, lo);
+                        end := std.math.min(p*.hi, hi);
+                        if p*.ty != .none and from == p*.lo and end == p*.hi {
+                            try this.set(p*.to, try this.const_of(p*.ty, i64.bitcast(repeated(byte, p*.hi - p*.lo))));
+                        } else if p*.ty != .none {
+                            while from < end {
+                                n := low_part(end - from);
+                                try this.write(p*, from, n, try this.const_of(word(n), i64.bitcast(repeated(byte, n))));
+                                from += n;
+                            }
+                        } else {
+                            to := try this.address(try this.memory(p*, from));
+                            try this.emit(.{ .op = .fill, .a = to, .imm = i64.bitcast(end - from), .imm2 = i.imm2 });
+                        }
+                    }
+                    continue;
+                }
+            }
+            .call do {
+                try this.call(i);
+                continue;
+            }
+            else { }
+        }
+        try this.emit(i);
+    }
+    blk := f*.blocks.elems[ix(b)];
+    if f*.ret_agg? => agg: and blk*.term.ret => v: and this.parted(v)? => at: {
+        if this.registers(agg, at)? => regs: {
+            blk*.rets = try this.put_together(regs, at);
+            blk*.term = .{ .ret = NONE };
+        } else {
+            blk*.term = .{ .ret = try this.in_memory(agg, at) };
+        }
+    }
+    if f*.ret_agg? => agg: and blk*.term.ret => v: and v != NONE and this.registers(agg, null)? => regs: {
+        blk*.rets = try this.from_place(regs, .{ .at = v, .off = 0 });
+        blk*.term = .{ .ret = NONE };
+    }
+    blk*.insts = this*.out;
+    return .ok;
+};
+
+// The integer of `size` bytes.
+number_of := proc(size: i64) -> ?ir.Ty {
+    switch size {
+        1 do { return .i8 }
+        2 do { return .i16 }
+        4 do { return .i32 }
+        8 do { return .i64 }
+        else { return null }
+    }
+};
+
+// `size` bytes `byte` (8 at most: a wider value has them twice).
+repeated := proc(byte: u64, size: u64) -> u64 {
+    all := byte * 0x0101_0101_0101_0101;
+    if size >= 8 {
+        return all;
+    }
+    return all & ((u64.from(1) << u6.truncate(size * 8)) - 1);
+};
+
+Split.call := proc(this: *mut Self, i: ir.Inst) -> Result(AllocError) {
+    c := i.call?;
+    for arg: in c*.args {
+        if arg*.agg? => agg: and this.parted(arg*.val)? => at: {
+            if this.registers(agg, at)? => regs: {
+                arg*.vals = try this.put_together(regs, at);
+                arg*.val = NONE;
+            } else if !this*.m*.windows and !this*.m*.aarch64 and x64.classify(agg).memory {
+                arg*.parts = try this.parts_of(at, agg*.size);
+                arg*.val = NONE;
+            } else {
+                arg*.val = try this.in_memory(agg, at);
+            }
+        }
+        if arg*.agg? => agg: and arg*.val != NONE and this.registers(agg, null)? => regs: {
+            arg*.vals = try this.from_place(regs, .{ .at = arg*.val, .off = 0 });
+            arg*.val = NONE;
+        }
+    }
+    if this.parted(c*.ret_to)? => at: {
+        agg := c*.ret_agg?;
+        if this.registers(agg, at)? => regs: {
+            for k: usize in 0..regs.count {
+                c*.rets[k] = try this*.f.val(regs.ty(k));
+            }
+            c*.ret_to = NONE;
+            try this.emit(i);
+            return this.take_apart(regs, c*.rets, at);
+        }
+        c*.ret_to = try this.slot(try this*.f.slot(agg*.size, agg*.alignment));
+        kept := c*.ret_to;
+        if this.registers(agg, null)? => regs: {
+            try this.into_place(i, regs, kept);
+        } else {
+            try this.emit(i);
+        }
+        return this.from_memory(at, .{ .at = kept, .off = 0 }, agg*.size);
+    }
+    if c*.ret_to != NONE and this.registers(c*.ret_agg?, null)? => regs: {
+        return this.into_place(i, regs, c*.ret_to);
+    }
+    return this.emit(i);
+};
+
+// The call `i`, its result in registers, stored at `to`.
+Split.into_place := proc(this: *mut Self, i: ir.Inst, regs: Regs, to: Val) -> Result(AllocError) {
+    c := i.call?;
+    for k: usize in 0..regs.count {
+        c*.rets[k] = try this*.f.val(regs.ty(k));
+    }
+    c*.ret_to = NONE;
+    try this.emit(i);
+    return this.to_place(regs, c*.rets, .{ .at = to, .off = 0 });
+};
+
+// The parts at `at`, in a slot of their own: its address.
+Split.in_memory := proc(this: *mut Self, agg: *ir.Agg, at: Addr) -> Result(AllocError, Val) {
+    to := try this.slot(try this*.f.slot(agg*.size, agg*.alignment));
+    try this.to_memory(.{ .at = to, .off = 0 }, at, agg*.size);
+    return to;
+};
+
+// The parts at `at`, `n` bytes, as values.
+Split.parts_of := proc(this: *mut Self, at: Addr, n: u64) -> Result(AllocError, *mut []ir.ArgPart) {
+    out: List(ir.ArgPart) = .{ };
+    start := u64.bitcast(at.off);
+    for p: in this.pieces(at) {
+        lo := std.math.max(p*.lo, start);
+        hi := std.math.min(p*.hi, start + n);
+        if p*.ty != .none and lo == p*.lo and hi == p*.hi {
+            try out mut&.append(this*.a, .{ .off = lo - start, .val = try this.get(p*.to, p*.ty) });
+            continue;
+        }
+        while lo < hi {
+            size := low_part(hi - lo);
+            v := try this.read(p*, lo, size) if p*.ty != .none else try this.load(word(size), try this.memory(p*, lo));
+            try out mut&.append(this*.a, .{ .off = lo - start, .val = v });
+            lo += size;
+        }
+    }
+    return out.elems;
+};
+
+// The `n` bytes of the parts at `at` written to memory.
+Split.to_memory := proc(this: *mut Self, to: Place, at: Addr, n: u64) -> Result(AllocError) {
+    start := u64.bitcast(at.off);
+    for p: in this.pieces(at) {
+        lo := std.math.max(p*.lo, start);
+        hi := std.math.min(p*.hi, start + n);
+        if lo >= hi {
+            continue;
+        }
+        there := Place{ .at = to.at, .off = to.off + i64.bitcast(lo - start) };
+        if p*.ty != .none and hi - lo == p*.hi - p*.lo {
+            try this.store(there, try this.get(p*.to, p*.ty));
+        } else if p*.ty != .none {
+            while lo < hi {
+                n := low_part(hi - lo);
+                try this.store(.{ .at = to.at, .off = to.off + i64.bitcast(lo - start) }, try this.read(p*, lo, n));
+                lo += n;
+            }
+        } else {
+            from := try this.address(try this.memory(p*, lo));
+            try this.emit(.{ .op = .copy, .a = try this.address(there), .b = from, .imm = i64.bitcast(hi - lo) });
+        }
+    }
+    return .ok;
+};
+
+// And read from it.
+Split.from_memory := proc(this: *mut Self, at: Addr, from: Place, n: u64) -> Result(AllocError) {
+    start := u64.bitcast(at.off);
+    for p: in this.pieces(at) {
+        lo := std.math.max(p*.lo, start);
+        hi := std.math.min(p*.hi, start + n);
+        if lo >= hi {
+            continue;
+        }
+        there := Place{ .at = from.at, .off = from.off + i64.bitcast(lo - start) };
+        if p*.ty != .none and hi - lo == p*.hi - p*.lo {
+            try this.set(p*.to, try this.load(p*.ty, there));
+        } else if p*.ty != .none {
+            while lo < hi {
+                n := low_part(hi - lo);
+                try this.write(p*, lo, n, try this.load(word(n), .{ .at = from.at, .off = from.off + i64.bitcast(lo - start) }));
+                lo += n;
+            }
+        } else {
+            to := try this.address(try this.memory(p*, lo));
+            try this.emit(.{ .op = .copy, .a = to, .b = try this.address(there), .imm = i64.bitcast(hi - lo) });
+        }
+    }
+    return .ok;
+};
+
+// From the parts at `y` to those at `x`, `n` bytes. (What `y` has no part
+// for, nothing reads.)
+Split.between := proc(this: *mut Self, x: Addr, y: Addr, n: u64) -> Result(AllocError) {
+    start := u64.bitcast(y.off);
+    for p: in this.pieces(y) {
+        lo := std.math.max(p*.lo, start);
+        hi := std.math.min(p*.hi, start + n);
+        if lo >= hi {
+            continue;
+        }
+        there := lo - start + u64.bitcast(x.off);
+        q := piece_at(this.pieces(x), there)? orelse continue;
+        if p*.ty != .none or q.ty != .none {
+            // (`word`s, unless both hold just these bytes)
+            whole := hi - lo == p*.hi - p*.lo and hi - lo == q.hi - q.lo;
+            while lo < hi {
+                n := hi - lo if whole else low_part(hi - lo);
+                v := NONE;
+                if p*.ty != .none {
+                    v = try this.get(p*.to, p*.ty) if whole else try this.read(p*, lo, n);
+                } else {
+                    v = try this.load(q.ty if whole else word(n), try this.memory(p*, lo));
+                }
+                if q.ty != .none {
+                    try this.write(q, there, n, v);
+                } else {
+                    try this.store(try this.memory(q, there), v);
+                }
+                lo += n;
+                there += n;
+            }
+        } else {
+            to := try this.address(try this.memory(q, there));
+            from := try this.address(try this.memory(p*, lo));
+            try this.emit(.{ .op = .copy, .a = to, .b = from, .imm = i64.bitcast(hi - lo) });
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ aggregates in registers
+
+// The registers an aggregate is passed or returned in: how many, the
+// bytes in each, and whether it is a vector register.
+Regs := struct { count: usize, bytes: [2]u64, float: [2]bool };
+
+Regs.ty := proc(self: Self, k: usize) -> ir.Ty {
+    if self.float[k] {
+        return .f32 if self.bytes[k] == 4 else .f64 if self.bytes[k] == 8 else .f128;
+    }
+    return .i64;
+};
+
+// The registers aggregate `agg` goes in, when its parts at `at` can be
+// put together there and taken apart again.
+// (`at` null: its bytes are in memory together).
+Split.registers := proc(this: *Self, agg: *ir.Agg, at: ?Addr) -> ?Regs {
+    if this*.m*.windows or this*.m*.aarch64 {
+        return null;
+    }
+    how := x64.classify(agg);
+    if how.memory {
+        return null;
+    }
+    out := Regs{ .count = usize.from(how.count), .bytes = [8, 8], .float = [false, false] };
+    for k: usize in 0..out.count {
+        if how.classes[k] == .sseup {
+            // (a vector: all of it in the one before)
+            out.count = 1;
+            out.bytes[0] = 16;
+            return out if at == null else null;
+        }
+        if how.classes[k] != .int and how.classes[k] != .sse {
+            return null;
+        }
+        out.bytes[k] = std.math.min(agg*.size - 8 * u64.from(k), 8);
+        // (a few f16: bytes, that go in a vector register)
+        out.float[k] = how.classes[k] == .sse and (out.bytes[k] == 4 or out.bytes[k] == 8);
+        parts := at? orelse continue;
+        lo := u64.bitcast(parts.off) + 8 * u64.from(k);
+        for p: in this.pieces(parts) {
+            if p*.hi <= lo or p*.lo >= lo + out.bytes[k] {
+                continue;
+            }
+            if p*.ty == .none or p*.lo < lo or p*.hi > lo + out.bytes[k] or p*.hi - p*.lo > 8 {
+                return null;
+            }
+            if out.float[k] and (p*.lo != lo or p*.hi - p*.lo != out.bytes[k] or out.bytes[k] < 4) {
+                return null;
+            }
+        }
+    }
+    return out;
+};
+
+// What goes in each register, from memory, and back.
+Split.from_place := proc(this: *mut Self, regs: Regs, at: Place) -> Result(AllocError, [2]Val) {
+    out: [2]Val = [NONE, NONE];
+    for k: usize in 0..regs.count {
+        there := Place{ .at = at.at, .off = at.off + 8 * i64.bitcast(u64.from(k)) };
+        out[k] = try this.load(regs.ty(k), there) if regs.float[k] else try this.load_bytes(there, regs.bytes[k]);
+    }
+    return out;
+};
+
+Split.to_place := proc(this: *mut Self, regs: Regs, vals: [2]Val, at: Place) -> Result(AllocError) {
+    for k: usize in 0..regs.count {
+        there := Place{ .at = at.at, .off = at.off + 8 * i64.bitcast(u64.from(k)) };
+        if regs.float[k] {
+            try this.store(there, vals[k]);
+        } else {
+            try this.store_bytes(there, regs.bytes[k], vals[k]);
+        }
+    }
+    return .ok;
+};
+
+// `n` bytes (1 to 8) in the low bytes of an i64, the others 0.
+Split.load_bytes := proc(this: *mut Self, at: Place, n: u64) -> Result(AllocError, Val) {
+    low := low_part(n);
+    v := try this.load(word(low), at);
+    if low == 8 {
+        return v;
+    }
+    v = try this.op(.zext, .i64, v);
+    if low == n {
+        return v;
+    }
+    rest := try this.load_bytes(.{ .at = at.at, .off = at.off + i64.bitcast(low) }, n - low);
+    return this.op(.bor, .i64, v, try this.op(.shl, .i64, rest, try this.const_of(.i64, i64.bitcast(low * 8))));
+};
+
+Split.store_bytes := proc(this: *mut Self, at: Place, n: u64, v: Val) -> Result(AllocError) {
+    low := low_part(n);
+    if low == 8 {
+        return this.store(at, v);
+    }
+    try this.store(at, try this.op(.trunc, word(low), v));
+    if low == n {
+        return .ok;
+    }
+    rest := try this.op(.shr, .i64, v, try this.const_of(.i64, i64.bitcast(low * 8)));
+    return this.store_bytes(.{ .at = at.at, .off = at.off + i64.bitcast(low) }, n - low, rest);
+};
+
+// The most of `n` bytes one load takes.
+low_part := proc(n: u64) -> u64 {
+    if n >= 8 {
+        return 8;
+    }
+    if n >= 4 {
+        return 4;
+    }
+    return 2 if n >= 2 else 1;
+};
+
+// What goes in each register, from the parts at `at`.
+Split.put_together := proc(this: *mut Self, regs: Regs, at: Addr) -> Result(AllocError, [2]Val) {
+    out: [2]Val = [NONE, NONE];
+    for k: usize in 0..regs.count {
+        lo := u64.bitcast(at.off) + 8 * u64.from(k);
+        all := NONE;
+        for p: in this.pieces(at) {
+            if p*.hi <= lo or p*.lo >= lo + regs.bytes[k] {
+                continue;
+            }
+            if regs.float[k] {
+                all = try this.get(p*.to, regs.ty(k));
+                break;
+            }
+            size := p*.hi - p*.lo;
+            v := try this.get(p*.to, p*.ty if size == 8 and !ir.is_float(p*.ty) else word(size));
+            if p*.lo == lo and size == regs.bytes[k] {
+                all = v;
+                break;
+            }
+            v = try this.op(.zext, .i64, v);
+            if p*.lo != lo {
+                v = try this.op(.shl, .i64, v, try this.const_of(.i64, i64.bitcast((p*.lo - lo) * 8)));
+            }
+            all = v if all == NONE else try this.op(.bor, .i64, all, v);
+        }
+        out[k] = all if all != NONE else try this.const_of(regs.ty(k), 0);
+    }
+    return out;
+};
+
+// The parts at `at`, from the registers.
+Split.take_apart := proc(this: *mut Self, regs: Regs, vals: [2]Val, at: Addr) -> Result(AllocError) {
+    for k: usize in 0..regs.count {
+        lo := u64.bitcast(at.off) + 8 * u64.from(k);
+        for p: in this.pieces(at) {
+            if p*.hi <= lo or p*.lo >= lo + regs.bytes[k] {
+                continue;
+            }
+            v := vals[k];
+            if !regs.float[k] {
+                if p*.lo != lo {
+                    v = try this.op(.shr, .i64, v, try this.const_of(.i64, i64.bitcast((p*.lo - lo) * 8)));
+                }
+                if p*.hi - p*.lo < 8 {
+                    v = try this.op(.trunc, word(p*.hi - p*.lo), v);
+                }
+            }
+            try this.set(p*.to, v);
+        }
+    }
+    return .ok;
+};
