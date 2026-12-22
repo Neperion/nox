@@ -10,3 +10,7 @@
   variable each time, and passing on an error reads one. They are the
   program image's own thread-local data now, a few loads away, in debug
   builds too: optimized, counting words went from 120 to 29 ms.
+- **Over-aligned `static.thread` variables are aligned on Windows.** With a
+  gcc that uses Windows' own thread-local data (16 and later), one aligned
+  to more than 16 bytes lay wherever Windows put the thread's data when Nox
+  linked the program itself. Nox's linker says what alignment it needs now.
