@@ -1251,7 +1251,8 @@ f-strings, which are known at compile time when everything in them is:
 
 `main := proc()`, `proc() -> Result(E)` or `proc(argv: *[]*[]u8)` (the
 arguments as bytes: a program can be given any). When `main`
-returns an `err`, it is printed and the exit code is 1. `nox test` runs
+returns an `err`, it is printed (not on a chip, whose program would then
+hold the code that formats it) and the exit code is 1. `nox test` runs
 every top-level procedure whose name starts with `test` (and takes no
 parameters); `--filter TEXT` runs only those whose name contains TEXT. A
 test fails when it returns an `err`, or when it leaves allocations of
