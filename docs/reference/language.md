@@ -1500,7 +1500,8 @@ shade := proc.fragment(photo: *gpu.Texture2d(f32), smooth: *gpu.Sampler, corner:
   beside each other all have to get there: after an `if` or in a loop that
   some of them leave, the GPU gives anything (NVIDIA's gives 0). So it is
   with a `sample` that isn't given its level: take the color before the
-  `if`, or say the level.
+  `if`, or say the level. On Direct3D 12, NVIDIA's gives 0 even for a slope
+  taken before an `if` when only code in it uses it: use it outside too.
 
 Else they are as kernels are: the same procedures and types, errors where
 something can't run there, and the CPU's checks in debug and safe builds.
