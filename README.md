@@ -15,9 +15,10 @@
 
 Nox is a low-level programming language for the places C goes: operating
 systems, microcontrollers, games, tools, and libraries other languages call.
-Debug builds on x86-64 Linux go straight to machine code; everything else
-compiles through C, so Nox runs wherever a C compiler does. Its compiler is
-written in Nox.
+Debug builds on common systems, and optimized ones for x86-64 Linux and
+Windows (`-O safe`), go straight to machine code; everything else compiles
+through C, so Nox runs wherever a C compiler does. Its compiler is written
+in Nox.
 
 ```nox
 std := import("std.nox");
