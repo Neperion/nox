@@ -1718,6 +1718,10 @@ static NOX_UNUSED void nox_check_vec_len(size_t len, size_t want, const char *lo
 typedef struct { } nox_zptr;
 static NOX_UNUSED _Alignas(16) char nox_zst[1];
 
+/* What a table of procedures has where nothing in the program reads it
+   (compiler/entries.nox): never called. */
+static NOX_UNUSED NOX_COLD void nox_unread(void) { __builtin_trap(); }
+
 /* Error return trace (debug and safe builds): where an error was returned,
    then each `try` that passed it on. An error handled without `try` drops
    what its call recorded. (`--backend native`: lib/std/start/runtime.nox's
