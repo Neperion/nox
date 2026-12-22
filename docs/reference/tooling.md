@@ -752,7 +752,8 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   fails when a function the program imports isn't given.
 - **GPU**: a program reaches the GPU through a graphics API's C header,
   as C does; the shaders are the API's own language, compiled by it while
-  the program runs. `examples/gpu/compute.nox` runs a compute shader
+  the program runs, or kernels written in Nox, which the compiler turns
+  into WGSL ([GPU kernels](language.md#gpu-kernels)). `examples/gpu/compute.nox` runs a compute shader
   written in WGSL (`compute.wgsl`, read with `builtin.read_file`) through
   WebGPU, with wgpu-native (on Vulkan, Metal or Direct3D 12):
 
