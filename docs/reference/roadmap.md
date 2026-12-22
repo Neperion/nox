@@ -512,7 +512,8 @@ The redesigned middle: the larger part of the work.
       change, as debug builds do (2026-12-22).
     - [x] `-O small` and `-O fast` on x86-64 as good as through C
       (2026-12-22): what nothing reads isn't written, blocks that end
-      alike share their end, shorter instructions.
+      alike share their end, shorter instructions. `-O fast` is built so by
+      default on x86-64, as decided; `-O small` isn't yet.
   - [x] Stage 5: no libc, with an own linker (2026-12-13). What
     native code leaves to procedures (128-bit
     division, `f128`, `f16` and `f80` conversions, `%` of floats) is Nox
