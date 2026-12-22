@@ -437,8 +437,8 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 
 The native code generator (`--backend native`: `build`, `run`, `test`
 and `stack`, for x86-64 Linux and Windows and AArch64 Linux and macOS
-so far, and the default there for `-O debug`, for x86-64 for `-O safe`
-and `-O fast` too, `driver.backend_for`)
+so far, and the default there for every mode but `-O small`,
+`driver.backend_for`)
 makes machine code itself, without the C compiler. It is built in stages
 (roadmap, "After self-hosting"). Stage 2 made every procedure of the
 suite and of the compiler machine code; stage 3 made that code as fast
@@ -799,12 +799,11 @@ its own linker.
   assembly on each CPU that has one (C's `sqrt` would set `errno` through
   the C library), and the checker folds it with `ctfloat`'s exact
   `Float.sqrt`.
-- **Optimized builds.** `-O safe` and `-O fast` on x86-64 Linux and
-  Windows, and `--backend native` with any optimized mode, keep every
-  procedure's intermediate form until the last is lowered
-  (`Native.make_later`), then optimize them together, each after those it
-  calls (`opt_program.nox`), so that what is inlined is what is
-  left of the callee; those that call each other in a circle never take
+- **Optimized builds.** `-O safe` and `-O fast`, and `--backend native`
+  with `-O small`, keep every procedure's intermediate form until the last
+  is lowered (`Native.make_later`), then optimize them together, each
+  after those it calls (`opt_program.nox`), so that what is inlined is
+  what is left of the callee; those that call each other in a circle never take
   one of the circle in. What nothing calls any more isn't in the program
   (`Program.drop_unused`). A thread takes a procedure whose callees are
   all done, of those the one the most work still waits for
