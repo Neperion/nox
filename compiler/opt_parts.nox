@@ -1,0 +1,355 @@
+// Loads of several numbers at once that are only taken apart again: a load
+// for each instead (opt.nox).
+//
+// A struct of two f32s is copied as 8 bytes, and passed in one register. A
+// procedure that is inlined, or a copy whose fields are used, takes the two
+// out of it by shifts, or by moving the bytes of a vector down. Where
+// nothing asks for all of it, each number is loaded where it is.
+//
+// And a number that is only asked for as a float of its size (or, a float,
+// as an integer) is one from the start: when it is loaded, or goes around a
+// loop from call to call. It stays in one kind of register then.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { apart }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// What a value is of a load (`of`: its value): the bytes from `off` on, as
+// far as the type goes (`high`: 4 of them, and zeros above).
+Part := struct { of: Val = NONE, off: u32 = 0, high: bool = false };
+
+// The load of `ty` at `off` bytes from where `of` is loaded.
+One := struct { of: Val, off: u32, ty: ir.Ty, v: Val };
+
+Parts := struct {
+    f: *mut ir.Func,
+    parts: *mut []Part,              // by value
+    whole: *mut []bool,              // loads something asks for as they are
+    counts: *mut []u32,              // the shifts there are, by value (0: none)
+};
+
+// Whether anything was.
+apart := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    loads := false;
+    parts := false;
+    others := false;
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            loads = loads or is_wide_load(f, i);
+            parts = parts or i*.op == .trunc and f.ty(i*.dst) == .i32 or i*.op == .bits and f.ty(i*.dst) == .v128;
+            others = others or i*.op == .bits and other_of(f.ty(i*.a)) == f.ty(i*.dst);
+        }
+    }
+    changed := loads and parts and try loads_apart(a, g);
+    if others {
+        // (each looked at, whatever the first says)
+        changed = (try retype_phis(a, g)) or changed;
+        changed = (try retype(a, g)) or changed;
+    }
+    return changed;
+};
+
+loads_apart := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    n := f*.vals.elems.len;
+    s := Parts{ .f = f, .parts = try filled(Part, a, n, .{ }), .whole = try filled(bool, a, n, false), .counts = try filled(u32, a, n, 0) };
+    this := s mut&;
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.op == .iconst and i*.imm == 32 {
+                this*.counts[ix(i*.dst)]* = 32;
+            }
+        }
+    }
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems {
+            if is_wide_load(f, i) {
+                this*.parts[ix(i*.dst)]* = .{ .of = i*.dst };
+            }
+            if this.part_of(i)? => p: {
+                this*.parts[ix(i*.dst)]* = p;
+            } else {
+                opt_graph.each_use(i, asked, this);
+            }
+        }
+        opt_graph.each_end_use(blk, asked, this);
+    }
+    // (what comes from the block itself is known by now)
+    for b: in g*.order.elems {
+        for phi: in f*.blocks.elems[ix(b*)]*.phis.elems {
+            for v: in phi*.ins {
+                asked(this, v);
+            }
+        }
+    }
+    // the numbers asked for of each of the others
+    list: List(One) = .{ };
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if this.number(i)? => p: {
+                found := false;
+                for x: in list.elems {
+                    found = found or x*.of == p.of and x*.off == p.off and x*.ty == f.ty(i*.dst);
+                }
+                if !found {
+                    try list mut&.append(a, .{ .of = p.of, .off = p.off, .ty = f.ty(i*.dst), .v = NONE });
+                }
+            }
+        }
+    }
+    if list.elems.len == 0 {
+        return false;
+    }
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        out: List(ir.Inst) = .{ };
+        try out mut&.reserve(f*.a, blk*.insts.elems.len + 8);
+        for i: in blk*.insts.elems {
+            if is_wide_load(f, i) and !this*.whole[ix(i*.dst)]* {
+                for x: in list.elems {
+                    if x*.of == i*.dst {
+                        one := i*;
+                        one.dst = try f.val(x*.ty);
+                        one.imm += i64.from(x*.off);
+                        x*.v = one.dst;
+                        try out mut&.append(f*.a, one);
+                    }
+                }
+                continue;
+            }
+            if this.number(i)? => p: {
+                for x: in list.elems {
+                    if x*.of == p.of and x*.off == p.off and x*.ty == f.ty(i*.dst) {
+                        try out mut&.append(f*.a, .{ .op = .mov, .dst = i*.dst, .a = x*.v });
+                        break;
+                    }
+                }
+                continue;
+            }
+            if this.part_of(i)? => p: and !this*.whole[ix(p.of)]* {
+                continue;                            // (only on the way to one)
+            }
+            try out mut&.append(f*.a, i*);
+        }
+        blk*.insts = out;
+    }
+    return true;
+};
+
+// The same for numbers that go around a loop, or come from several blocks:
+// phis only asked for as another type, one of whose values is of that type.
+retype_phis := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    n := f*.vals.elems.len;
+    s := Types{ .f = f, .ty = try filled(ir.Ty, a, n, .none), .as_is = try filled(bool, a, n, false) };
+    this := s mut&;
+    from := try filled(Val, a, n, NONE);     // by result of a `.bits`: what it is of
+    is_phi := try filled(bool, a, n, false);
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems {
+            if i*.op == .bits and other_of(f.ty(i*.a)) == f.ty(i*.dst) and f.ty(i*.dst) != .none {
+                from[ix(i*.dst)]* = i*.a;
+                this*.ty[ix(i*.a)]* = f.ty(i*.dst);
+            } else {
+                opt_graph.each_use(i, used_as_is, this);
+            }
+        }
+        for phi: in blk*.phis.elems {
+            is_phi[ix(phi*.dst)]* = true;
+        }
+        opt_graph.each_end_use(blk, used_as_is, this);
+    }
+    // whether one is worth it: asked for as the other type, given as it too
+    for b: in g*.order.elems {
+        for phi: in f*.blocks.elems[ix(b*)]*.phis.elems {
+            to := this*.ty[ix(phi*.dst)]*;
+            given := false;
+            for v: in phi*.ins {
+                given = given or from[ix(v*)]* != NONE;
+            }
+            if to == .none or !given {
+                this*.as_is[ix(phi*.dst)]* = true;
+            }
+        }
+    }
+    // (one that another asks for as it is stays so)
+    again := true;
+    while again {
+        again = false;
+        for b: in g*.order.elems {
+            for phi: in f*.blocks.elems[ix(b*)]*.phis.elems {
+                if this*.as_is[ix(phi*.dst)]* {
+                    for v: in phi*.ins {
+                        again = again or !this*.as_is[ix(v*)]*;
+                        this*.as_is[ix(v*)]* = true;
+                    }
+                }
+            }
+        }
+    }
+    any := false;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for phi: in blk*.phis.elems {
+            if this*.as_is[ix(phi*.dst)]* {
+                continue;
+            }
+            to := this*.ty[ix(phi*.dst)]*;
+            for v: in phi*.ins, p: in g*.preds.elems[ix(b*)]*.elems {
+                if is_phi[ix(v*)]* and !this*.as_is[ix(v*)]* {
+                    continue;
+                }
+                if from[ix(v*)]* != NONE {
+                    v* = from[ix(v*)]*;
+                    continue;
+                }
+                was := v*;
+                v* = try f.val(to);
+                try f*.blocks.elems[ix(p*)]*.insts mut&.append(f*.a, .{ .op = .bits, .dst = v*, .a = was });
+            }
+            any = true;
+        }
+    }
+    // (what asked for the other type finds it as it is)
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for phi: in blk*.phis.elems {
+            if !this*.as_is[ix(phi*.dst)]* {
+                f*.vals.elems[ix(phi*.dst)]* = this*.ty[ix(phi*.dst)]*;
+            }
+        }
+        for i: in blk*.insts.elems {
+            if i*.op == .bits and f.ty(i*.a) == f.ty(i*.dst) {
+                i*.op = .mov;
+            }
+        }
+    }
+    return any;
+};
+
+// The other type of numbers as wide as `ty`.
+other_of := proc(ty: ir.Ty) -> ir.Ty {
+    switch ty {
+        .i32 do { return .f32 }
+        .i64 do { return .f64 }
+        .f32 do { return .i32 }
+        .f64 do { return .i64 }
+        else { return .none }
+    }
+};
+
+// Loads of a number only asked for as another type of its size: of that
+// one.
+retype := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    n := f*.vals.elems.len;
+    s := Types{ .f = f, .ty = try filled(ir.Ty, a, n, .none), .as_is = try filled(bool, a, n, false) };
+    this := s mut&;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems {
+            if i*.op == .bits and ir.ty_size(f.ty(i*.dst), 8) == ir.ty_size(f.ty(i*.a), 8) {
+                ty := this*.ty[ix(i*.a)];
+                this*.as_is[ix(i*.a)]* = this*.as_is[ix(i*.a)]* or ty* != .none and ty* != f.ty(i*.dst);
+                ty* = f.ty(i*.dst);
+            } else {
+                opt_graph.each_use(i, used_as_is, this);
+            }
+        }
+        for phi: in blk*.phis.elems {
+            for v: in phi*.ins {
+                used_as_is(this, v);
+            }
+        }
+        opt_graph.each_end_use(blk, used_as_is, this);
+    }
+    any := false;
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.op == .load and i*.flags == 0 and !this*.as_is[ix(i*.dst)]* and this*.ty[ix(i*.dst)]* != .none {
+                f*.vals.elems[ix(i*.dst)]* = this*.ty[ix(i*.dst)]*;
+                any = true;
+            }
+        }
+    }
+    return any;
+};
+
+Types := struct {
+    f: *mut ir.Func,
+    ty: *mut []ir.Ty,                // by value: the one it is asked for as
+    as_is: *mut []bool,              // or as it is, or as several
+};
+
+used_as_is := proc(s: *mut Types, v: *mut Val) {
+    s*.as_is[ix(v*)]* = true;
+};
+
+is_wide_load := proc(f: *ir.Func, i: *ir.Inst) -> bool {
+    return i*.op == .load and i*.flags == 0 and (f.ty(i*.dst) == .i64 or f.ty(i*.dst) == .f64);
+};
+
+// (One of the numbers may be asked for.)
+asked := proc(s: *mut Parts, v: *mut Val) {
+    if ix(v*) < s*.parts.len and s*.parts[ix(v*)]*.of != NONE and ir.ty_size(s*.f.ty(v*), 8) != 4 {
+        s*.whole[ix(s*.parts[ix(v*)]*.of)]* = true;
+    }
+};
+
+// What `i` makes, if it is only some bytes of a load.
+Parts.part_of := proc(this: *Self, i: *ir.Inst) -> ?Part {
+    if i*.dst == NONE or i*.a == NONE or ix(i*.a) >= this*.parts.len {
+        return null;
+    }
+    from := this*.parts[ix(i*.a)]*;
+    if from.of == NONE {
+        return null;
+    }
+    to := this*.f.ty(i*.dst);
+    had := this*.f.ty(i*.a);
+    switch i*.op {
+        .bits, .mov do {
+            if from.high {
+                return null;
+            }
+            if ir.ty_size(to, 8) == ir.ty_size(had, 8) or to == .v128 or had == .v128 and (to == .f32 or to == .i32) {
+                return from;
+            }
+        }
+        .trunc do {
+            if to == .i32 and had == .i64 {
+                return Part{ .of = from.of, .off = from.off };
+            }
+        }
+        .shr do {
+            if had == .i64 and from.off == 0 and !from.high and this*.counts[ix(i*.b)]* == 32 {
+                return Part{ .of = from.of, .off = 4, .high = true };
+            }
+        }
+        .vec do {
+            if ir.vec_op(i) == .down and i*.imm2 == 4 and from.off == 0 {
+                return Part{ .of = from.of, .off = 4 };
+            }
+        }
+        else { }
+    }
+    return null;
+};
+
+// The same where that is one of the numbers, 4 bytes. (An i32 on the way to
+// an f32 is dropped later, if nothing else asks for it.)
+Parts.number := proc(this: *Self, i: *ir.Inst) -> ?Part {
+    p := this.part_of(i)? orelse return null;
+    return p if !this*.whole[ix(p.of)]* and ir.ty_size(this*.f.ty(i*.dst), 8) == 4 else null;
+};

@@ -127,6 +127,7 @@ open document.
 | `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
 | `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
+| `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
 | `opt_unread.nox`, `opt_tails.nox` | writes to locals that nothing reads left out, copies cut down to what is read of them, a local copied into another as that one; with `-O small`, blocks that end alike made to share their end |
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
 | `opt_keep.nox` | what the optimizer made of each procedure of a program, and its machine code, kept in the cache's `optimized/` and found there by what they were made of (`Keep.find`) |
@@ -836,6 +837,18 @@ its own linker.
   its address away. A loop that always does the same few turns becomes
   those turns, one after the other (`opt_unroll.nox`). The inner loops go
   first, as the ones around them may be on vectors then (`opt.loops`).
+  Once the loops are what they stay, what does the same to numbers side by
+  side is one instruction on a vector too (`opt_lanes.nox`): from the
+  stores of up to four of them back (or from where they are put together,
+  as two `f32`s are to be passed in one register), as far as each is made
+  as the next one. Two operands trade places, a sum becomes a difference
+  of the number with its sign turned, and what lies in another order is
+  put in this one, where that makes them alike; the rest is put together
+  from the numbers, and all of it is only done where it takes fewer
+  instructions than before (`Lanes.worth`).
+  A `Vec` of 16 bytes is one value from the start (`Lower.by_vectors`),
+  and a local that holds one stays in a vector register, though its
+  numbers are read, or written one by one (`opt_slots.nox`, `Wide`).
   Where nothing but addresses asks for the counter of a loop, those that
   the processor hasn't got in its loads and stores (an array of structs,
   the rows of a table) are variables of the loop instead, which go up by a
@@ -869,8 +882,9 @@ its own linker.
   processor has: an operand shifted, turned or extended in the
   instruction that uses it, a product added or subtracted in one,
   `csel` and its kin, a bit tested and branched on. Loads and stores next to each other become `ldp` and
-  `stp` as they are written (`Enc.paired`). Floats no instruction holds
-  lie behind the procedure's code (`Enc.literal`). On Linux a frame of
+  `stp` as they are written (`Enc.paired`). Floats and vectors no
+  instruction holds lie behind the procedure's code (`Enc.literal`; on
+  x86-64 too, where that is all but 0: `Asm.literal`). On Linux a frame of
   up to 504 bytes has the frame record at its bottom, so that one `stp`
   makes the frame and one `ldp` ends it (`Gen.under`); the call frame
   rules of the object say so for each procedure (`elf.Frame.rules`).

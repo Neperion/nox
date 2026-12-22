@@ -24,7 +24,7 @@ Graph := opt_graph.Graph;
 ix := opt_graph.ix;
 filled := opt_graph.filled;
 
-export { simplify, drop_dead }
+export { simplify, drop_dead, commutes }
 
 Val := ir.Val;
 NONE := ir.NONE;
@@ -1020,6 +1020,13 @@ Values.make := proc(this: *mut Self, op0: ir.Op, ty: ir.Ty, a0: Val, b0: Val = N
         if (try this.converted(op, ty, a))? => v: {
             return v;
         }
+    } else if is_real(this.ty(a)) and this.ty(b) == this.ty(a) {
+        if commutes(op) and this.real(a) != null and this.real(b) == null {
+            (a, b) = (b, a);
+        }
+        if (try this.simpler_real(op, ty, a, b))? => v: {
+            return v;
+        }
     }
     key := Key{ .op = ir.Op.tag_of(op), .ty = ir.Ty.tag_of(ty), .a = a, .b = b };
     if this*.seen&.get(key)? => v: {
@@ -1157,6 +1164,82 @@ Values.may_fold := proc(this: *Self, v: Val) -> bool {
     }
     r := this*.ranges.elems[ix(v)]*;
     return r.hi != most_of(bits_of(d*.ty)) or r.lo != 0 or d*.op == .iconst or d*.op == .bor or d*.op == .shl or d*.op == .shr or d*.op == .band or d*.op == .zext or d*.op == .sext or d*.op == .trunc;
+};
+
+is_real := proc(ty: ir.Ty) -> bool {
+    return ty == .f32 or ty == .f64;
+};
+
+// The bits of `v`, if it is a constant f32 or f64.
+Values.real := proc(this: *Self, v: Val) -> ?u64 {
+    d := this*.defs.elems[ix(v)];
+    return u64.bitcast(d*.imm) & most_of(32 if d*.ty == .f32 else 64) if d*.op == .fconst and is_real(d*.ty) else null;
+};
+
+// The f32 or f64 whose bits are `n`.
+Values.real_of := proc(this: *mut Self, ty: ir.Ty, n: u64) -> Result(AllocError, Val) {
+    return this.at_start(.fconst, ty, i64.bitcast(n), 0);
+};
+
+// `op` of two f32s or f64s that are known, or of one and a number that
+// makes it something simpler.
+Values.simpler_real := proc(this: *mut Self, op: ir.Op, ty: ir.Ty, a: Val, b: Val) -> Result(AllocError, ?Val) {
+    from := this.ty(a);
+    n := this.real(b)? orelse return null;
+    if this.real(a)? => m: {
+        if is_real(ty) {
+            made := real_folded(f32, u32, op, m, n) if ty == .f32 else real_folded(f64, u64, op, m, n);
+            return try this.real_of(ty, made?) if made != null else null;
+        }
+        yes := real_compared(f32, u32, op, m, n) if from == .f32 else real_compared(f64, u64, op, m, n);
+        return try this.const_of(ty, u64.from(yes?)) if yes != null else null;
+    }
+    one: u64 = 0x3F80_0000 if from == .f32 else 0x3FF0_0000_0000_0000;
+    zero := n & most_of(31 if from == .f32 else 63) == 0;
+    if (op == .fmul or op == .fdiv) and n == one or zero and op == (.fsub if n == 0 else .fadd) {
+        // (nothing but -0 added to a number leaves -0 as it is)
+        return a;
+    }
+    if op == .fdiv {
+        // by a power of two: a product, if what that takes is exact too
+        low: u32 = 23 if from == .f32 else 52;
+        most: u64 = 254 if from == .f32 else 2046;
+        up := n >> u6.truncate(low) & (most + 1);
+        if n & most_of(low) == 0 and up > 0 and up < most {
+            sign := n & ~most_of(31 if from == .f32 else 63);
+            return try this.make(.fmul, ty, a, try this.real_of(from, sign | most - up << u6.truncate(low)));
+        }
+    }
+    return null;
+};
+
+// `op` of the floats (T) with the bits `x` and `y`; null for no number.
+real_folded := proc(T: type, U: type, op: ir.Op, x: u64, y: u64) -> ?u64 {
+    p := T.bitcast(U.truncate(x));
+    q := T.bitcast(U.truncate(y));
+    n: T = 0;
+    switch op {
+        .fadd do { n = p + q }
+        .fsub do { n = p - q }
+        .fmul do { n = p * q }
+        .fdiv do { n = p / q }
+        else { return null }
+    }
+    return u64.from(U.bitcast(n)) if n == n else null;
+};
+
+real_compared := proc(T: type, U: type, op: ir.Op, x: u64, y: u64) -> ?bool {
+    p := T.bitcast(U.truncate(x));
+    q := T.bitcast(U.truncate(y));
+    switch op {
+        .feq do { return p == q }
+        .fne do { return p != q }
+        .flt do { return p < q }
+        .fle do { return p <= q }
+        .fgt do { return p > q }
+        .fge do { return p >= q }
+        else { return null }
+    }
 };
 
 // What two operands of at most 64 bits come to, if that is something
@@ -1758,6 +1841,167 @@ Values.simpler_compare := proc(this: *mut Self, op: ir.Op, a: Val, b: Val) -> Re
     return null;
 };
 
+// ------------------------------------------------------------ vectors
+
+// Where the `size` bytes that are `off` bytes into `v0` come from: another
+// vector, and how far into it, or a number that is just those bytes.
+Values.lane := proc(this: *Self, v0: Val, off0: u32, size: u32) -> (Val, u32) {
+    v := v0;
+    off := off0;
+    for _ in 0..16 {
+        d := this*.defs.elems[ix(v)]*;
+        if this.ty(v) != .v128 {
+            // (a number taken out of a vector)
+            if d.op != .bits or this.ty(this.find(d.a)) != .v128 or ir.ty_size(this.ty(v), 8) != size {
+                break;
+            }
+            v = this.find(d.a);
+            continue;
+        }
+        if d.op == .bits or d.op == .splat {
+            p := this.find(d.a);
+            if ir.ty_size(this.ty(p), 8) != size or off % size != 0 or d.op == .bits and off != 0 {
+                break;
+            }
+            off = 0;
+            v = p;
+            continue;
+        }
+        if d.op != .vec {
+            break;
+        }
+        op := ir.vec_op_in(d.imm);
+        width := u32.truncate(u64.bitcast(d.imm & 0xFF));
+        if op == .down and off + u32.truncate(u64.bitcast(d.imm2)) + size <= 16 {
+            off += u32.truncate(u64.bitcast(d.imm2));
+            v = this.find(d.a);
+        } else if op == .turn and off % 4 + size <= 4 {
+            off = u32.truncate(u64.bitcast(d.imm2) >> u6.truncate(off / 4 * 2) & 3) * 4 + off % 4;
+            v = this.find(d.a);
+        } else if op == .pair and size == 8 and off % 8 == 0 {
+            v = this.find(d.a) if off == 0 else this.find(d.b);
+            off = 0;
+        } else if op == .low and off % width + size <= width {
+            k := off / width;
+            v = this.find(d.a) if k % 2 == 0 else this.find(d.b);
+            off = k / 2 * width + off % width;
+        } else {
+            break;
+        }
+    }
+    return (v, off);
+};
+
+// The same for 8 bytes, which may be two numbers of 4 each.
+Values.half := proc(this: *Self, v: Val, off: u32) -> (Val, u32) {
+    (all:, there:) = this.lane(v, off, 8);
+    if this.ty(all) != .v128 or this*.defs.elems[ix(all)]*.op != .vec {
+        return (all, there);
+    }
+    (x:, at:) = this.lane(all, there, 4);
+    (y:, next:) = this.lane(all, there + 4, 4);
+    if x == y and this.ty(x) == .v128 and next == at + 4 {
+        return (x, at);
+    }
+    return (all, there);
+};
+
+// `v`, its bytes `off` places down.
+Values.moved_down := proc(this: *mut Self, v: Val, off: u32) -> Result(AllocError, Val) {
+    return this.vector(.{ .op = .vec, .imm = ir.vec_code(.down, 1), .imm2 = i64.from(off), .a = v });
+};
+
+// The vector `like` makes, which may be there already.
+Values.vector := proc(this: *mut Self, like: ir.Inst) -> Result(AllocError, Val) {
+    i := like;
+    key := Key{ .op = ir.Op.tag_of(i.op), .ty = ir.Ty.tag_of(.v128), .a = i.a, .b = i.b, .c = i.c, .imm = i.imm, .imm2 = i.imm2 };
+    if this*.seen&.get(key)? => v: {
+        return v;
+    }
+    i.dst = try this.fresh(.v128);
+    try this*.out mut&.append(this*.f*.a, i);
+    this.note(i.dst, i&, this*.block);
+    try this.remember(key, i.dst);
+    return i.dst;
+};
+
+// Something simpler that is what `i`, an operation on vectors, makes, if
+// there is; `i` itself may become simpler. (The parts of a vector put
+// together again are it, or its numbers in another order.)
+Values.simpler_vector := proc(this: *mut Self, i: *mut ir.Inst) -> Result(AllocError, ?Val) {
+    op := ir.vec_op(i);
+    if op == .down {
+        // (once for all)
+        d := this*.defs.elems[ix(i*.a)]*;
+        if d.op == .vec and ir.vec_op_in(d.imm) == .down and d.imm2 + i*.imm2 < 16 {
+            i*.a = this.find(d.a);
+            i*.imm2 += d.imm2;
+        }
+        return null;
+    }
+    if op != .low {
+        return null;
+    }
+    if ir.vec_size(i) == 4 {
+        // two constants: one of 8 bytes
+        (x:, at:) = this.lane(i*.a, 0, 4);
+        (y:, next:) = this.lane(i*.b, 0, 4);
+        if at == 0 and next == 0 and this.known_bits(x)? => p: and this.known_bits(y)? => q: {
+            all := try this.const_of(.i64, (p & 0xFFFF_FFFF) | q << 32);
+            return try this.make(.bits, .v128, all);
+        }
+        return null;
+    }
+    if ir.vec_size(i) != 8 {
+        return null;
+    }
+    (x:, at:) = this.half(i*.a, 0);
+    (y:, next:) = this.half(i*.b, 0);
+    if x == y and this.ty(x) == .v128 and at == 0 and next == 8 {
+        return x;
+    }
+    if this.ty(x) != .v128 and this.ty(y) != .v128 {
+        if x == y {
+            return try this.vector(.{ .op = .splat, .a = x });
+        }
+        return try this.vector(.{ .op = .vec, .imm = ir.vec_code(.pair, 8), .a = x, .b = y });
+    }
+    if this.ty(x) != .v128 {
+        return null;
+    }
+    // four numbers of 4 bytes, out of one vector
+    from := NONE;
+    order: i64 = 0;
+    for k: u32 in 0..4 {
+        (v:, off:) = this.lane(i*.a if k < 2 else i*.b, k % 2 * 4, 4);
+        if this.undefined(v) {
+            order |= i64.from(k) << u6.truncate(2 * k);
+            continue;                        // (any does)
+        }
+        if from != NONE and v != from or off % 4 != 0 {
+            return null;
+        }
+        from = v;
+        order |= i64.from(off / 4) << u6.truncate(2 * k);
+    }
+    if from == NONE {
+        return null;
+    }
+    if this.ty(from) != .v128 {
+        return try this.vector(.{ .op = .splat, .a = from });
+    }
+    if order == 0b11_10_01_00 {
+        return from;
+    }
+    return try this.vector(.{ .op = .vec, .imm = ir.vec_code(.turn, 4), .imm2 = order, .a = from });
+};
+
+// The bits of `v`, a constant of 4 bytes.
+Values.known_bits := proc(this: *Self, v: Val) -> ?u64 {
+    d := this*.defs.elems[ix(v)]*;
+    return u64.bitcast(d.imm) if (d.op == .iconst or d.op == .fconst) and ir.ty_size(this.ty(v), 8) == 4 else null;
+};
+
 // The same for one operand.
 Values.converted := proc(this: *mut Self, op: ir.Op, ty: ir.Ty, a: Val) -> Result(AllocError, ?Val) {
     from := this.ty(a);
@@ -1770,13 +2014,58 @@ Values.converted := proc(this: *mut Self, op: ir.Op, ty: ir.Ty, a: Val) -> Resul
         if from == ty {
             return a;
         }
-        if d.op == .bits and ir.ty_size(this.ty(p), 8) == ir.ty_size(ty, 8) {
+        if ty == .v128 {
+            // (a number out of a vector, and what is there above it)
+            return p if d.op == .bits and this.ty(p) == .v128 else null;
+        }
+        if from == .v128 {
+            size := ir.ty_size(ty, 8);
+            (v:, off:) = this.lane(a, 0, size);
+            if v == a {
+                return null;
+            }
+            if this.ty(v) != .v128 {
+                return v if this.ty(v) == ty else try this.make(.bits, ty, v);
+            }
+            if off != 0 {
+                if d.op == .vec and ir.vec_op_in(d.imm) == .down and p == v and d.imm2 == i64.from(off) {
+                    return null;
+                }
+                v = try this.moved_down(v, off);
+            }
+            return try this.make(.bits, ty, v);
+        }
+        if d.op == .bits and (ir.ty_size(this.ty(p), 8) == ir.ty_size(ty, 8) or this.ty(p) == .v128) {
             return try this.make(.bits, ty, p);
         }
-        if small(from) and small(ty) and this.konst(a)? => n: and bits_of(from) == bits_of(ty) {
-            return try this.const_of(ty, n);
+        if small(ty) or is_real(ty) {
+            n := (this.konst(a) if small(from) else this.real(a))? orelse return null;
+            if ir.ty_size(from, 8) == ir.ty_size(ty, 8) {
+                return try this.const_of(ty, n) if small(ty) else try this.real_of(ty, n);
+            }
         }
         return null;
+    }
+    if is_real(ty) {
+        // (of a number that is known)
+        if small(from) and (op == .s2f or op == .u2f) and this.konst(a)? => n: {
+            m := signed_of(n, bits_of(from));
+            if ty == .f32 {
+                return try this.real_of(ty, u32.bitcast(f32.from(m) if op == .s2f else f32.from(n)));
+            }
+            return try this.real_of(ty, u64.bitcast(f64.from(m) if op == .s2f else f64.from(n)));
+        }
+        if this.real(a)? => n: {
+            if op == .fneg {
+                return try this.real_of(ty, n ^ (0x8000_0000 if ty == .f32 else 0x8000_0000_0000_0000));
+            }
+            if op == .fext and from == .f32 and ty == .f64 and f32.bitcast(u32.truncate(n)) == f32.bitcast(u32.truncate(n)) {
+                return try this.real_of(ty, u64.bitcast(f64.from(f32.bitcast(u32.truncate(n)))));
+            }
+        }
+        if op == .fneg and d.op == .fneg {
+            return p;
+        }
     }
     if op == .u2f and small(from) and this.range(a).hi <= most_of(bits_of(from) - 1) {
         return try this.make(.s2f, ty, a);
@@ -2823,12 +3112,18 @@ Values.inst := proc(this: *mut Self, old: *ir.Inst) -> Result(AllocError) {
             i.a = this.find(i.a);
             i.b = NONE if i.b == NONE else this.find(i.b);
             i.c = NONE if i.c == NONE else this.find(i.c);
+            if i.op == .vec and i.c == NONE and (try this.simpler_vector(i mut&))? => v: {
+                this.is(i.dst, v);
+                this*.changed = true;
+                return .ok;
+            }
             key := Key{ .op = ir.Op.tag_of(i.op), .ty = ir.Ty.tag_of(.v128), .a = i.a, .b = i.b, .c = i.c, .imm = i.imm, .imm2 = i.imm2 };
             if this*.seen&.get(key)? => v: {
                 this.is(i.dst, v);
                 return .ok;
             }
             try this*.out mut&.append(a, i);
+            this.note(i.dst, i&, this*.block);
             return this.remember(key, i.dst);
         }
         .add_ovf_s, .add_ovf_u, .sub_ovf_s, .sub_ovf_u, .mul_ovf_s, .mul_ovf_u do { return this.checked(i&) }
@@ -2840,6 +3135,24 @@ Values.inst := proc(this: *mut Self, old: *ir.Inst) -> Result(AllocError) {
             ty := this.ty(i.dst);
             if i.flags == 0 {
                 for h: in this*.held.elems {
+                    if h*.base == at.base and h*.size == 0 and h*.ty == .v128 and ty != .v128 and ir.ty_size(ty, 8) <= 8 and at.off >= h*.off and at.off + i64.from(ir.ty_size(ty, 8)) <= h*.off + 16 {
+                        // (one number of a vector that is there)
+                        from := this.find(h*.val);
+                        if at.off != h*.off {
+                            from = try this.moved_down(from, u32.truncate(u64.bitcast(at.off - h*.off)));
+                        }
+                        this.is(i.dst, try this.make(.bits, ty, from, NONE, i.dst));
+                        this*.changed = true;
+                        return .ok;
+                    }
+                    if h*.base == at.base and h*.size == 0 and small(ty) and small(h*.ty) and at.off > h*.off and at.off + i64.from(ir.ty_size(ty, 8)) <= h*.off + i64.from(ir.ty_size(h*.ty, 8)) {
+                        // (some bytes of a number that is known)
+                        if this.konst(this.find(h*.val))? => n: {
+                            this.is(i.dst, try this.const_of(ty, n >> u6.truncate(u64.bitcast(at.off - h*.off) * 8) & most_of(bits_of(ty))));
+                            this*.changed = true;
+                            return .ok;
+                        }
+                    }
                     if h*.base == at.base and h*.off == at.off and h*.size == 0 {
                         held := this.ty(h*.val);
                         if held == ty {
@@ -2861,8 +3174,8 @@ Values.inst := proc(this: *mut Self, old: *ir.Inst) -> Result(AllocError) {
                         }
                     }
                 }
-                if small(ty) and this.all_of(at, u64.from(ir.ty_size(ty, 8))) == 0 {
-                    this.is(i.dst, try this.at_start(.iconst, ty, 0, 0, i.dst));
+                if small(ty) and this.all_of(at, u64.from(ir.ty_size(ty, 8)))? => byte: {
+                    this.is(i.dst, try this.const_of(ty, u64.from(byte) * 0x0101_0101_0101_0101 & most_of(bits_of(ty))));
                     this*.changed = true;
                     return .ok;
                 }
