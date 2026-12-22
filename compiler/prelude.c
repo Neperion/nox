@@ -593,6 +593,19 @@ static long double nox_fmodl(long double x, long double y) {
 #define NOX_THREAD_AT(x) (x)
 #endif
 
+/* `--backend native` for Windows: this thread's own `x`, thread-local data of
+   the program's image, whose symbol is the image's first copy of it (the
+   compiler may keep `_Thread_local` elsewhere: gcc 13 emulates it). */
+#if defined(_WIN32) && defined(__x86_64__)
+static inline void *nox_own_thread(const void *x) {
+    extern const uintptr_t _tls_used[];          /* (the image's TLS directory: first, where that copy starts) */
+    extern unsigned int _tls_index;
+    char **blocks;
+    __asm__("movq %%gs:0x58, %0" : "=r"(blocks));
+    return blocks[_tls_index] + ((uintptr_t)x - _tls_used[0]);
+}
+#endif
+
 /* std.libc.environment on Windows: the C runtime's `_environ`, which
    <stdlib.h> spells for the runtime the C compiler links with (the
    Universal C Runtime's `__p__environ()`, msvcrt's `_environ` variable:
