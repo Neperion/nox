@@ -802,8 +802,11 @@ its own linker.
   calls (`opt_program.nox`), so that what is inlined is what is
   left of the callee; those that call each other in a circle never take
   one of the circle in. What nothing calls any more isn't in the program
-  (`Program.drop_unused`). The threads take the procedures in that order,
-  and what comes out is the same whichever does what. For one procedure
+  (`Program.drop_unused`). A thread takes a procedure whose callees are
+  all done, of those the one the most work still waits for
+  (`Program.ready`), so that a long chain of calls is begun early and
+  others go on beside it; what comes out is the same whichever thread
+  does what. For one procedure
   (`opt.simplify`), its locals become values (each made once, `ir.Phi`
   where paths meet), and the passes over the values, the blocks and the
   loops go round while that may find more, at most four times. (What is
