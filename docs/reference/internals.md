@@ -268,12 +268,14 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 - **C names that stay put.** No name in the C is numbered in the order
   the compiler met things, so that an edit renames nothing outside what
   it changed: a type's number is a hash of what it is (its kind, name and
-  module, and its fields' types two levels down, `Gen.type_number`), a
-  string literal's, an f-string's and a constant object's of their
-  contents, an instance of a generic procedure's (or a method of an
-  instance of a type function, or a procedure literal) of its module,
-  name, place and compile-time arguments (`Gen.proc_key`), and a
-  temporary's counts within its procedure. Two things that come out
+  module, and for one that isn't declared at the top level of its module
+  its fields' types two levels down, `Gen.type_number`), a string
+  literal's, an f-string's and a constant object's of their contents, an
+  instance of a generic procedure's (or a method of an instance of a type
+  function, or a procedure literal) of its declaration (module, name and,
+  in a body, its place there: `Gen.declaration_key`, never a line of the
+  file) and compile-time arguments (`Gen.proc_key`), and a temporary's
+  counts within its procedure. Two things that come out
   alike take the next number. A procedure declared at the top level is
   `f_` and its name, a method `f_`, its type's name and its own
   (`f_Checker_expr`).
@@ -309,6 +311,22 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   loop, so gcc can still inline them. The driver's `compile_units` runs
   one C compiler per core, the largest file first, and keeps each object
   in the cache, so a file whose C is unchanged isn't compiled again.
+- **Small files after an edit.** gcc takes about 10 s to optimize one of
+  those files, so in an optimized build an edit should change as little
+  C as possible. A procedure whose C isn't what it was at the last build
+  (`c-units/` has a hash of each one's) moves to a file of edited ones,
+  with those around it in its module (`move_edited`, 128 KB at most, and
+  only when no more than that changed): the first edit compiles the file
+  it leaves again, too, the next ones only the small file. When that is
+  full (256 KB) it stays as it is, and another starts. A line added
+  moves everything below it, so the places that checks, `try` and
+  `builtin.caller_location()` name (`"src/main.nox:3:7"`) aren't in the
+  procedures' C but in one more C file, a table for each declaration
+  (`place_tables`: `nox_at_N[2]`, all rows as wide): only that file, which
+  has no code, changes. `-O small` keeps them where they are, as a
+  table holds the places of checks gcc removes, too. And everything a
+  file declares or defines is written in the order of the names, so
+  what the generator comes to in another order is the same C.
 - **Numbers C may lack.** An integer stored in 128 bits (`u128`, `i128`,
   `u100`...) never meets a C operator: the generated C calls the
   prelude's `nox_u128_add`, `nox_i128_lt`, `nox_u128_from_f64`...
