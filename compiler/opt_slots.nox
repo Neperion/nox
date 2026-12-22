@@ -23,7 +23,7 @@ Graph := opt_graph.Graph;
 ix := opt_graph.ix;
 filled := opt_graph.filled;
 
-export { split }
+export { split, stored_result }
 
 Val := ir.Val;
 NONE := ir.NONE;
@@ -109,6 +109,34 @@ split := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError, 
     }
     try opt_vars.promote(a, g, s.vars.elems);
     return true;
+};
+
+// A result that goes in the caller's memory, written there by the procedure
+// itself: its address is a parameter like others, and each `ret` a copy to
+// it. (So a result made in a slot, then copied, is written there at once.)
+stored_result := proc(a: Allocator, g: *mut Graph) -> Result(AllocError) {
+    f := g*.f;
+    agg := f*.ret_agg? orelse return .ok;
+    if !x64.classify(agg).memory {
+        return .ok;
+    }
+    to := try f.val(.ptr);
+    params: List(ir.Param) = .{ };
+    try params mut&.append(a, .{ .val = to });
+    try params mut&.extend(a, f*.params.elems);
+    f*.params = params;
+    f*.result = agg;
+    f*.ret_agg = null;
+    f*.ret = .ptr;
+    for b: in f*.blocks.elems {
+        if b*.term.ret => v: {
+            if v != NONE {
+                try b*.insts mut&.append(a, .{ .op = .copy, .a = to, .b = v, .imm = i64.bitcast(agg*.size) });
+            }
+            b*.term = .{ .ret = to };
+        }
+    }
+    return .ok;
 };
 
 // ------------------------------------------------------------ what each slot is used for
@@ -209,6 +237,9 @@ Split.scan := proc(this: *mut Self, i: *mut ir.Inst) -> Result(AllocError) {
                 }
                 for v: in arg*.vals& {
                     this.escape(v*);
+                }
+                for p: in arg*.parts {
+                    this.escape(p*.val);
                 }
             }
             if c*.ret_to != NONE {
@@ -370,7 +401,10 @@ Split.carry := proc(this: *mut Self, x: *mut Info, at_x: u64, y: *mut Info, at_y
 };
 
 // Parts for the bytes from `lo` to `hi` that no load or store names, but
-// a block takes: words, as big as their place allows.
+// a block takes. A small number next to them grows over them, as far as a
+// word of 8 bytes goes: `{ tag: u8, value: u64 }` is copied as two words,
+// and so written and read (a load of 8 bytes that were stored apart waits
+// for the stores). The others are words, as big as their place allows.
 Split.fill_gaps := proc(this: *mut Self, info: *mut Info, lo: u64, hi: u64) -> Result(AllocError, bool) {
     changed := false;
     at := lo;
@@ -387,6 +421,21 @@ Split.fill_gaps := proc(this: *mut Self, info: *mut Info, lo: u64, hi: u64) -> R
             }
             end = std.math.min(hi, info*.pieces.elems[k]*.lo);
         }
+        if k > 0 and grown(info*.pieces.elems[k - 1]*, at, end, true)? => n: {
+            p := info*.pieces.elems[k - 1];
+            p*.ty = .none;
+            p*.hi = p*.lo + n;
+            at = p*.hi;
+            changed = true;
+            continue;
+        }
+        if k < info*.pieces.elems.len and end == info*.pieces.elems[k]*.lo and grown(info*.pieces.elems[k]*, at, end, false)? => n: {
+            p := info*.pieces.elems[k];
+            p*.ty = .none;
+            p*.lo = p*.hi - n;
+            changed = true;
+            continue;
+        }
         size: u64 = 8;
         while at % size != 0 or at + size > end {
             size /= 2;
@@ -396,6 +445,21 @@ Split.fill_gaps := proc(this: *mut Self, info: *mut Info, lo: u64, hi: u64) -> R
         at += size;
     }
     return changed;
+};
+
+// How many bytes part `p` has once it grew into those from `lo` to `hi`
+// next to it (`up`: after it), if it can.
+grown := proc(p: Piece, lo: u64, hi: u64, up: bool) -> ?u64 {
+    had := p.hi - p.lo;
+    if ir.is_float(p.ty) or had >= 8 or (p.hi != lo if up else p.lo != hi) {
+        return null;
+    }
+    for n: u64 in [8, 4, 2] {
+        if n > had and (p.lo % n == 0 and p.lo + n <= hi if up else p.hi % n == 0 and p.hi >= lo + n) {
+            return n;
+        }
+    }
+    return null;
 };
 
 // The integer type of `size` bytes.
@@ -722,6 +786,9 @@ Split.call := proc(this: *mut Self, i: ir.Inst) -> Result(AllocError) {
             if this.registers(agg, at)? => regs: {
                 arg*.vals = try this.put_together(regs, at);
                 arg*.val = NONE;
+            } else if !this*.m*.windows and !this*.m*.aarch64 and x64.classify(agg).memory {
+                arg*.parts = try this.parts_of(at, agg*.size);
+                arg*.val = NONE;
             } else {
                 arg*.val = try this.in_memory(agg, at);
             }
@@ -772,6 +839,27 @@ Split.in_memory := proc(this: *mut Self, agg: *ir.Agg, at: Addr) -> Result(Alloc
     to := try this.slot(try this*.f.slot(agg*.size, agg*.alignment));
     try this.to_memory(.{ .at = to, .off = 0 }, at, agg*.size);
     return to;
+};
+
+// The parts at `at`, `n` bytes, as values.
+Split.parts_of := proc(this: *mut Self, at: Addr, n: u64) -> Result(AllocError, *mut []ir.ArgPart) {
+    out: List(ir.ArgPart) = .{ };
+    start := u64.bitcast(at.off);
+    for p: in this.pieces(at) {
+        lo := std.math.max(p*.lo, start);
+        hi := std.math.min(p*.hi, start + n);
+        if p*.ty != .none and lo == p*.lo and hi == p*.hi {
+            try out mut&.append(this*.a, .{ .off = lo - start, .val = try this.get(p*.to, p*.ty) });
+            continue;
+        }
+        while lo < hi {
+            size := low_part(hi - lo);
+            v := try this.read(p*, lo, size) if p*.ty != .none else try this.load(word(size), try this.memory(p*, lo));
+            try out mut&.append(this*.a, .{ .off = lo - start, .val = v });
+            lo += size;
+        }
+    }
+    return out.elems;
 };
 
 // The `n` bytes of the parts at `at` written to memory.
