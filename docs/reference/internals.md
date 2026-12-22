@@ -127,9 +127,10 @@ open document.
 | `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
 | `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
+| `opt_unread.nox`, `opt_tails.nox` | writes to locals that nothing reads left out, copies cut down to what is read of them, a local copied into another as that one; with `-O small`, blocks that end alike made to share their end |
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
 | `opt_keep.nox` | what the optimizer made of each procedure of a program, and its machine code, kept in the cache's `optimized/` and found there by what they were made of (`Keep.find`) |
-| `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory), the registers, the instructions |
+| `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory, numbers changed in memory), the registers, the instructions |
 | `opt_a64.nox`, `a64_opt.nox` | the same for AArch64, with the same `opt_regs.nox`: the last shape (addresses with a shifted index, operands shifted or extended, products added), the instructions |
 | `opt_shape.nox` | what the last shapes of both share: a branch on `x or y` as two, a comparison right before the branch that asks about it, a division and its remainder as one |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
@@ -813,6 +814,9 @@ its own linker.
   values compared: that is what removes the checks of `-O safe`. (What is
   known of a value is known where it is: in a loop, not of what it was
   the last time around, `Values.into_phi`.)
+  Last, `opt_unread.nox` goes through what is still kept in memory from
+  the end back: a write that nothing reads before the next one goes, and
+  a copy of a struct becomes one of the part that is read.
   A small procedure that calls itself takes itself in, a few times over
   (`inline_itself`). On x86-64, a loop over arrays gets another in
   front of it that does several turns at once on vectors of 16 bytes
@@ -824,6 +828,16 @@ its own linker.
   that calls nothing and needs no place in memory has no frame, and a
   last call is a jump (`Gen.tails`), so neither shows its caller in
   `builtin.call_stack`; C at `-O3` does the same.
+  In a frame, what is named most often lies nearest to `rbp`
+  (`lay_out_frame`), where an address takes one byte. A value of 8 or 32
+  bits keeps what is above it in its register unless something asks for
+  that to be 0 (`find_loose`), and one that only the next instruction uses
+  stays in `rax` for it (`find_passed`).
+  `-O small` is the same with other choices: only what is shorter than its
+  call is inlined, loops aren't repeated or aligned, blocks that end alike
+  share that end (`opt_tails.nox`), a division stays one unless its
+  product is shorter, arguments are pushed, and a procedure has one place
+  where it returns.
   On Windows calls keep `rsi`, `rdi` and `xmm6` to `xmm15` as well
   (`x64_opt.nox`, `machine_win`), which a procedure that uses them saves
   at the top of its frame, pushed or stored, as its unwinding table says

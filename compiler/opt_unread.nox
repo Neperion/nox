@@ -1,0 +1,1088 @@
+// What is written to memory for nothing, and structs copied for nothing:
+//
+//   a write nothing reads before it is written again, or before the
+//   procedure returns, goes away: a struct filled with zeroes and then its
+//   fields, a temporary written after the last call that could look at it;
+//   of a fill or a copy, what is read stays;
+//   two slots, one copied to (a part of) the other, become one if what is
+//   in one is never needed any more when the other is written: then the
+//   copy was the only thing between them. So a struct a call returns is
+//   written where it is kept, one the procedure returns where its caller
+//   wants it.
+//
+// Both ask, at every write, which bytes of the slots are read later as they
+// are then (`now`, a bit for each byte): found from the end of each block,
+// from what the blocks after it need (`needs`). Of other memory only what
+// one path to the end of a block says is known (`over`).
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { unread }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// Bytes `lo` up to `hi` from `base`: the start of a slot or a symbol, or
+// the address a value is, which is somewhere `within` a slot or a symbol,
+// if that is known. (The memory the caller has for the result counts as a
+// slot, the one after the last: Unread.result.)
+Range := struct { base: Root, lo: i64, hi: i64, within: Root };
+Root := struct { kind: Kind, k: u32 = 0 };
+Kind := union { slot:, sym:, value: };
+
+// How far from its start anything is.
+FAR: i64 = 0x1000_0000_0000;
+// The most ranges of other memory kept in mind.
+MOST: usize = 48;
+// The size of the largest slot whose bytes are.
+LARGEST: u64 = 4096;
+// The most words of `needs`.
+ROOM: usize = 0x10_0000;
+// How many times over the procedure is looked at.
+ROUNDS: usize = 3;
+
+// A copy that goes away if the slot `part` becomes `whole` from byte `off`.
+Pair := struct { whole: u32, part: u32, off: i64, clash: bool = false, nexts: [2]u32 = [NONE, NONE] };
+
+Unread := struct {
+    a: Allocator,
+    f: *mut ir.Func,
+    g: *Graph,
+    defs: *mut []Def,
+    result: Val = NONE,              // the address of the memory the result goes in
+    slots: usize,                    // how many there are, with that
+    escapes: *mut []bool,            // those whose address goes anywhere but to a load, a store or a copy
+    fixed: *mut []bool,              // those that are where they are: a parameter, the result
+    // the first bit of each in `now` (NONE: it has none), first of those
+    // that `needs` has bits for, in `shared` words
+    first: *mut []u32,
+    shared: usize = 0,
+    words: usize = 0,
+    needs: *mut []u64 = std.mem.empty(u64),      // by block: what is read from its start on
+    outside: *mut []u64 = std.mem.empty(u64),    // the slots that escape
+    now: *mut []u64 = std.mem.empty(u64),
+    over: List(Range) = .{ },        // what isn't read as it is, of other memory
+    overs: *mut []?*[]Range = std.mem.empty(?*[]Range),
+    spare: List(Range) = .{ },
+    pairs: List(Pair) = .{ },
+    heads: *mut []u32,               // the first pair each slot is in
+    out: List(ir.Inst) = .{ },
+    changed: bool = false,
+};
+
+// What makes a value that is an address: a slot, a symbol, or another
+// address (`k`) and a number (`part`: and any number).
+Def := struct { op: DefOp = .other, k: u32 = 0, off: i64 = 0 };
+DefOp := union { other:, slot:, sym:, add:, part:, number: };
+
+// Takes out what is written for nothing in `g`'s procedure, in memory from
+// `a`: whether there was any.
+unread := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    writes: usize = 0;
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            writes += usize.from(i*.op == .store or i*.op == .fill or i*.op == .copy);
+        }
+    }
+    if writes == 0 {
+        return false;
+    }
+    any := false;
+    for round: usize in 0..ROUNDS {
+        if !try once(a, g) {
+            break;
+        }
+        any = true;
+    }
+    return any;
+};
+
+once := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    n := f*.slots.elems.len + 1;
+    s := Unread{
+        .a = a,
+        .f = f,
+        .g = g,
+        .defs = try filled(Def, a, f*.vals.elems.len, .{ }),
+        .slots = n,
+        .escapes = try filled(bool, a, n, false),
+        .fixed = try filled(bool, a, n, false),
+        .first = try filled(u32, a, n, NONE),
+        .heads = try filled(u32, a, n, NONE),
+    };
+    this := s mut&;
+    if f*.result != null {
+        this*.result = f*.params.elems[0]*.val;
+    }
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            this.define(i);
+        }
+    }
+    this.find_escapes();
+    try this.number();
+    try this.find_needs();
+    try this.find_pairs();
+    this*.overs = try filled(?*[]Range, a, f*.blocks.elems.len, null);
+    k := g*.order.elems.len;
+    while k > 0 {
+        k -= 1;
+        b := g*.order.elems[k]*;
+        try this.block(b);
+        kept := try a.alloc(Range, this*.over.elems.len);
+        std.mem.copy(kept, this*.over.elems);
+        this*.overs[ix(b)]* = kept;
+    }
+    try this.unite();
+    return this*.changed;
+};
+
+Unread.define := proc(this: *mut Self, i: *ir.Inst) {
+    if i*.dst == NONE {
+        return;
+    }
+    d := this*.defs[ix(i*.dst)];
+    f := this*.f;
+    switch i*.op {
+        .slot do { d* = .{ .op = .slot, .k = u32.truncate(i*.imm) } }
+        .sym do { d* = .{ .op = .sym, .k = u32.truncate(i*.imm), .off = i*.imm2 } }
+        .iconst do {
+            if f.ty(i*.dst) != .ptr {
+                d* = .{ .op = .number, .off = i*.imm };
+            }
+        }
+        .mov, .bits do {
+            if f.ty(i*.dst) == .ptr and f.ty(i*.a) == .ptr {
+                d* = .{ .op = .add, .k = i*.a };
+            }
+        }
+        .add, .sub do {
+            if f.ty(i*.dst) != .ptr or f.ty(i*.a) != .ptr or f.ty(i*.b) == .ptr {
+                return;
+            }
+            n := this*.defs[ix(i*.b)];
+            if i*.op == .add and n*.op == .number and n*.off > -0x4000_0000 and n*.off < 0x4000_0000 {
+                d* = .{ .op = .add, .k = i*.a, .off = n*.off };
+            } else {
+                d* = .{ .op = .part, .k = i*.a };
+            }
+        }
+        else { }
+    }
+};
+
+// The `size` bytes (0: any number) at `off` from address `v`.
+Unread.range := proc(this: *Self, v0: Val, off0: i64, size: u64) -> Range {
+    v := v0;
+    off := off0;
+    base := Root{ .kind = .value };
+    within := base;
+    whole := true;                           // (only numbers were added so far)
+    for step: usize in 0..64 {
+        d := this*.defs[ix(v)];
+        if whole {
+            base.k = v;
+        }
+        if d*.op == .add {
+            v = d*.k;
+            if whole {
+                off += d*.off;
+            }
+        } else if d*.op == .part {
+            v = d*.k;
+            whole = false;
+        } else {
+            if d*.op == .slot or d*.op == .sym or v == this*.result {
+                within = .{ .kind = .sym if d*.op == .sym else .slot, .k = d*.k if v != this*.result else u32.truncate(this*.slots - 1) };
+                if whole {
+                    base = within;
+                    off += d*.off;
+                }
+            }
+            break;
+        }
+    }
+    if size == 0 or size > 0x4000_0000 {
+        return .{ .base = base, .lo = -FAR, .hi = FAR, .within = within };
+    }
+    return .{ .base = base, .lo = off, .hi = off + i64.bitcast(size), .within = within };
+};
+
+Unread.size_of := proc(this: *Self, k: usize) -> u64 {
+    return this*.f*.slots.elems[k]*.size if k + 1 < this*.slots else this*.f*.result?*.size if this*.f*.result != null else 0;
+};
+
+// Notes the slots whose address goes anywhere but to a load, a store, a
+// copy, or an aggregate passed or returned by value.
+Unread.find_escapes := proc(this: *mut Self) {
+    f := this*.f;
+    for p: in f*.params.elems {
+        if p*.slot != NONE {
+            this*.fixed[ix(p*.slot)]* = true;
+        }
+    }
+    this*.fixed[this*.slots - 1]* = true;
+    for each: in f*.assemblies.elems {
+        this*.fixed[ix(each*.save)]* = true;
+        this*.escapes[ix(each*.save)]* = true;
+    }
+    for b: in this*.g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems {
+            switch i*.op {
+                .load do { }
+                .store do { escaping(this, i*.b mut&) }
+                .copy, .fill, .move do { }
+                .mov, .bits, .add, .sub do {
+                    // (an address made from another one: Def)
+                    if this*.defs[ix(i*.dst)]*.op == .other {
+                        escaping(this, i*.a mut&);
+                    }
+                    escaping(this, i*.b mut&);
+                }
+                .call do {
+                    c := i*.call?;
+                    if c*.callee != NONE {
+                        escaping(this, c*.callee mut&);
+                    }
+                    for arg: in c*.args {
+                        if arg*.agg == null {
+                            escaping(this, arg*.val mut&);
+                        }
+                        for v: in arg*.vals mut& {
+                            escaping(this, v);
+                        }
+                        for p: in arg*.parts {
+                            escaping(this, p*.val mut&);
+                        }
+                    }
+                }
+                else { opt_graph.each_use(i, escaping, this) }
+            }
+        }
+        for phi: in blk*.phis.elems {
+            for v: in phi*.ins {
+                escaping(this, v);
+            }
+        }
+        if blk*.term.ret => v: and (v == this*.result or f*.ret_agg != null and blk*.rets[0] == NONE) {
+            continue;
+        }
+        opt_graph.each_end_use(blk, escaping, this);
+    }
+};
+
+// Whether `v` may be an address in a slot (most values aren't, and
+// Unread.range takes longer).
+Unread.named := proc.inline(this: *Self, v: Val) -> bool {
+    op := this*.defs[ix(v)]*.op;
+    return op == .slot or op == .add or op == .part;
+};
+
+escaping := proc(this: *mut Unread, v: *mut Val) {
+    if v* == NONE or !this.named(v*) {
+        return;
+    }
+    r := this.range(v*, 0, 1);
+    if r.within.kind == .slot {
+        this*.escapes[ix(r.within.k)]* = true;
+    }
+};
+
+// ------------------------------------------------------------ bits
+
+Naming := struct { this: *Unread, named: *mut []u32, many: *mut []bool, b: u32 = 0 };
+names := proc(s: *mut Naming, v: *mut Val) {
+    if !s*.this.named(v*) {
+        return;
+    }
+    r := s*.this.range(v*, 0, 1);
+    if r.within.kind == .slot {
+        k := ix(r.within.k);
+        s*.many[k]* = s*.many[k]* or s*.named[k]* != NONE and s*.named[k]* != s*.b;
+        s*.named[k]* = s*.b;
+    }
+};
+
+// Gives each slot its bits: one that only a single block names, outside
+// of any loop, needs none of what goes from block to block.
+Unread.number := proc(this: *mut Self) -> Result(AllocError) {
+    f := this*.f;
+    named := try filled(u32, this*.a, this*.slots, NONE);        // the block that names it
+    many := try filled(bool, this*.a, this*.slots, false);
+    see := Naming{ .this = this, .named = named, .many = many };
+    for b: in this*.g*.order.elems {
+        see.b = b*;
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            opt_graph.each_use(i, names, see mut&);
+        }
+        opt_graph.each_end_use(f*.blocks.elems[ix(b*)], names, see mut&);
+    }
+    bits: u64 = 0;
+    for pass: usize in 0..2 {
+        for k: usize in 0..this*.slots {
+            size := this.size_of(k);
+            if size == 0 or size > LARGEST {
+                continue;
+            }
+            own := !many[k]* and !this*.escapes[k]* and !this*.fixed[k]* and (named[k]* == NONE or this*.g*.loops[ix(named[k]*)]* == 0);
+            if own == (pass == 1) {
+                this*.first[k]* = u32.truncate(bits);
+                bits += size;
+            }
+        }
+        bits = (bits + 63) / 64 * 64;
+        if pass == 0 {
+            this*.shared = usize.truncate(bits / 64);
+        }
+        if bits > 0x4000_0000 or this*.shared * f*.blocks.elems.len > ROOM {
+            // (too much to keep: none has any)
+            for v: in this*.first {
+                v* = NONE;
+            }
+            bits = 0;
+            this*.shared = 0;
+            break;
+        }
+    }
+    this*.words = usize.truncate(bits / 64);
+    this*.now = try filled(u64, this*.a, this*.words, 0);
+    this*.outside = try filled(u64, this*.a, this*.words, 0);
+    for k: usize in 0..this*.slots {
+        if this*.escapes[k]* and this*.first[k]* != NONE {
+            set_bits(this*.outside, this*.first[k]*, this*.first[k]* + u32.truncate(this.size_of(k)));
+        }
+    }
+    return .ok;
+};
+
+// Which bits of word `w` are among bits `lo` up to `hi`.
+mask_in := proc(w: usize, lo: u32, hi: u32) -> u64 {
+    from := u64.from(w) * 64;
+    m := u64.max;
+    if u64.from(lo) > from {
+        m &= u64.max << u6.truncate(u64.from(lo) - from);
+    }
+    if u64.from(hi) < from + 64 {
+        m &= ~(u64.max << u6.truncate(u64.from(hi) - from));
+    }
+    return m;
+};
+
+set_bits := proc(in_: *mut []u64, lo: u32, hi: u32) {
+    if lo < hi {
+        for w: usize in usize.from(lo / 64)..usize.from((hi - 1) / 64) + 1 {
+            in_[w]* |= mask_in(w, lo, hi);
+        }
+    }
+};
+
+clear_bits := proc(in_: *mut []u64, lo: u32, hi: u32) {
+    if lo < hi {
+        for w: usize in usize.from(lo / 64)..usize.from((hi - 1) / 64) + 1 {
+            in_[w]* &= ~mask_in(w, lo, hi);
+        }
+    }
+};
+
+any_bits := proc(in_: *[]u64, lo: u32, hi: u32) -> bool {
+    if lo < hi {
+        for w: usize in usize.from(lo / 64)..usize.from((hi - 1) / 64) + 1 {
+            if in_[w]* & mask_in(w, lo, hi) != 0 {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+// The bits of `r`, a range in a slot; `lo` == `hi` == NONE if it has none.
+Bits := struct { lo: u32, hi: u32 };
+Unread.bits := proc(this: *Self, r: Range) -> Bits {
+    k := ix(r.within.k);
+    first := this*.first[k]*;
+    if first == NONE {
+        return .{ .lo = NONE, .hi = NONE };
+    }
+    size := i64.bitcast(this.size_of(k));
+    if r.base.kind != .slot {
+        // (somewhere in it)
+        return .{ .lo = first, .hi = first + u32.truncate(size) };
+    }
+    lo := std.math.min(std.math.max(r.lo, 0), size);
+    hi := std.math.max(std.math.min(r.hi, size), lo);
+    return .{ .lo = first + u32.truncate(lo), .hi = first + u32.truncate(hi) };
+};
+
+// What each block needs of the slots from its start on.
+Unread.find_needs := proc(this: *mut Self) -> Result(AllocError) {
+    if this*.shared == 0 {
+        return .ok;
+    }
+    f := this*.f;
+    n := this*.shared;
+    order := this*.g*.order.elems;
+    this*.needs = try filled(u64, this*.a, n * f*.blocks.elems.len, 0);
+    written := try filled(u64, this*.a, n * f*.blocks.elems.len, 0);      // (before anything of it is read)
+    w := try filled(u64, this*.a, this*.words, 0);
+    for b: in order {
+        std.mem.set(this*.now, 0);
+        std.mem.set(w, 0);
+        blk := f*.blocks.elems[ix(b*)];
+        if blk*.term == .ret {
+            this.returns(blk);
+        }
+        k := blk*.insts.elems.len;
+        while k > 0 {
+            k -= 1;
+            i := blk*.insts.elems[k];
+            r := this.writes(i);
+            if r != null and r?.base.kind == .slot {
+                s := this.bits(r?);
+                if s.lo != NONE {
+                    clear_bits(this*.now, s.lo, s.hi);
+                    set_bits(w, s.lo, s.hi);
+                }
+            }
+            this.reads(i);
+        }
+        std.mem.copy(this*.needs[ix(b*) * n..ix(b*) * n + n], this*.now[..n]);
+        std.mem.copy(written[ix(b*) * n..ix(b*) * n + n], w[..n]);
+    }
+    pair: [2]u32 = undefined;
+    changed := true;
+    while changed {
+        changed = false;
+        k := order.len;
+        while k > 0 {
+            k -= 1;
+            b := ix(order[k]*);
+            mine := this*.needs[b * n..b * n + n];
+            over := written[b * n..b * n + n];
+            for t: in opt_graph.targets(f*.blocks.elems[b]*.term, pair mut&) {
+                theirs := this*.needs[ix(t*) * n..ix(t*) * n + n];
+                for m: in mine, y: in theirs, z: in over {
+                    more := y* & ~z* & ~m*;
+                    if more != 0 {
+                        m* |= more;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// What a `ret` at the end of `blk` reads.
+Unread.returns := proc(this: *mut Self, blk: *ir.Block) {
+    if this*.result != NONE {
+        k := this*.slots - 1;
+        if this*.first[k]* != NONE {
+            set_bits(this*.now, this*.first[k]*, this*.first[k]* + u32.truncate(this.size_of(k)));
+        }
+    }
+    if this*.f*.ret_agg? => g: and blk*.term.ret => v: and v != NONE and blk*.rets[0] == NONE {
+        this.read(this.range(v, 0, g*.size));
+    }
+};
+
+Unread.read := proc(this: *mut Self, r: Range) {
+    if r.within.kind == .slot {
+        s := this.bits(r);
+        if s.lo != NONE {
+            set_bits(this*.now, s.lo, s.hi);
+        }
+    } else if r.within.kind == .value {
+        this.outside_reads();
+    }
+};
+
+// Code elsewhere runs, or reads through an address from there.
+Unread.outside_reads := proc(this: *mut Self) {
+    for w: in this*.now, o: in this*.outside {
+        w* |= o*;
+    }
+};
+
+// The memory instruction `i` writes, if it is known: of a call, where its
+// result goes.
+Unread.writes := proc(this: *Self, i: *ir.Inst) -> ?Range {
+    switch i*.op {
+        .store do {
+            if i*.flags == 0 {
+                return this.range(i*.a, i*.imm, u64.from(ir.ty_size(this*.f.ty(i*.b), 8)));
+            }
+        }
+        .fill, .copy do {
+            if i*.imm > 0 {
+                return this.range(i*.a, 0, u64.bitcast(i*.imm));
+            }
+        }
+        .call do {
+            if i*.call? => c: and c*.ret_agg? => agg: and c*.ret_to != NONE {
+                return this.range(c*.ret_to, 0, agg*.size);
+            }
+        }
+        else { }
+    }
+    return null;
+};
+
+// Notes what instruction `i` reads of the slots.
+Unread.reads := proc(this: *mut Self, i: *ir.Inst) {
+    switch i*.op {
+        .load do {
+            this.read(this.range(i*.a, i*.imm, u64.from(ir.ty_size(this*.f.ty(i*.dst), 8))));
+            if i*.flags != 0 {
+                this.outside_reads();
+            }
+        }
+        .copy, .move do { this.read(this.range(i*.b, 0, u64.bitcast(i*.imm) if i*.op == .copy else 0)) }
+        .call do {
+            this.outside_reads();
+            for arg: in i*.call?*.args {
+                if arg*.agg? => agg: and arg*.val != NONE {
+                    this.read(this.range(arg*.val, 0, agg*.size));
+                }
+            }
+        }
+        .assembly do { std.mem.set(this*.now, u64.max) }
+        .store do {
+            if i*.flags != 0 {
+                this.outside_reads();
+            }
+        }
+        .fill, .line do { }
+        else {
+            if !opt_graph.pure(i) {
+                this.outside_reads();
+            }
+        }
+    }
+};
+
+// ------------------------------------------------------------ other memory
+
+// Whether two ranges may share a byte.
+Unread.meet := proc(this: *Self, p: Range, q: Range) -> bool {
+    if p.base == q.base {
+        return p.lo < q.hi and q.lo < p.hi;
+    }
+    if p.within.kind == .value or q.within.kind == .value {
+        // (a slot whose address goes nowhere is reached by its own address alone)
+        for r: in [p.within, q.within] {
+            if r.kind == .slot {
+                return this*.escapes[ix(r.k)]*;
+            }
+        }
+        return true;
+    }
+    return p.within == q.within;
+};
+
+// Whether nothing reads `r` as it is, by what `over` says.
+is_over := proc(over: *[]Range, r: Range) -> bool {
+    lo := r.lo;
+    for step: usize in 0..8 {
+        was := lo;
+        for p: in over {
+            if p*.base == r.base and p*.lo <= lo and p*.hi > lo {
+                lo = p*.hi;
+            }
+        }
+        if lo >= r.hi {
+            return true;
+        }
+        if lo == was {
+            break;
+        }
+    }
+    return false;
+};
+
+// `r` is written here: what was in it isn't read. (Joined to what it
+// touches.)
+Unread.written := proc(this: *mut Self, r: Range) -> Result(AllocError) {
+    if r.lo == -FAR {
+        return .ok;
+    }
+    all := r;
+    over := this*.over mut&;
+    kept: usize = 0;
+    for p: in over*.elems {
+        if p*.base == r.base and p*.lo <= all.hi and p*.hi >= all.lo {
+            all.lo = std.math.min(all.lo, p*.lo);
+            all.hi = std.math.max(all.hi, p*.hi);
+            continue;
+        }
+        over*.elems[kept]* = p*;
+        kept += 1;
+    }
+    over.truncate(kept);
+    if kept >= MOST {
+        over.remove_range(0, MOST / 4);
+    }
+    return over.append(this*.a, all);
+};
+
+// `r` is read here.
+Unread.is_read := proc(this: *mut Self, r: Range) -> Result(AllocError) {
+    over := this*.over mut&;
+    this*.spare mut&.truncate(0);
+    kept: usize = 0;
+    for p: in over*.elems {
+        if !this.meet(p*, r) {
+            over*.elems[kept]* = p*;
+            kept += 1;
+            continue;
+        }
+        if p*.base == r.base {
+            // (what is before and after it still isn't)
+            if p*.lo < r.lo {
+                try this*.spare mut&.append(this*.a, .{ .base = p*.base, .lo = p*.lo, .hi = r.lo, .within = p*.within });
+            }
+            if p*.hi > r.hi {
+                try this*.spare mut&.append(this*.a, .{ .base = p*.base, .lo = r.hi, .hi = p*.hi, .within = p*.within });
+            }
+        }
+    }
+    over.truncate(kept);
+    return over.extend(this*.a, this*.spare.elems);
+};
+
+// Code elsewhere runs here, and may read what it has the address of.
+Unread.elsewhere := proc(this: *mut Self) {
+    over := this*.over mut&;
+    kept: usize = 0;
+    for p: in over*.elems {
+        if p*.within.kind == .slot and !this*.escapes[ix(p*.within.k)]* {
+            over*.elems[kept]* = p*;
+            kept += 1;
+        }
+    }
+    over.truncate(kept);
+};
+
+// What instruction `i` reads of it.
+Unread.reads_other := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    switch i*.op {
+        .load do {
+            if i*.flags != 0 {
+                this.elsewhere();
+            }
+            return this.is_read(this.range(i*.a, i*.imm, u64.from(ir.ty_size(this*.f.ty(i*.dst), 8))));
+        }
+        .copy do { return this.is_read(this.range(i*.b, 0, u64.bitcast(i*.imm))) }
+        .move do { return this.is_read(this.range(i*.b, 0, 0)) }
+        .call do {
+            this.elsewhere();
+            for arg: in i*.call?*.args {
+                if arg*.agg? => agg: and arg*.val != NONE {
+                    try this.is_read(this.range(arg*.val, 0, agg*.size));
+                }
+            }
+        }
+        .assembly do { this*.over mut&.truncate(0) }
+        .store do {
+            if i*.flags != 0 {
+                this.elsewhere();
+            }
+        }
+        .fill, .line do { }
+        else {
+            if !opt_graph.pure(i) {
+                this.elsewhere();
+            }
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ pairs
+
+// The copies between two slots that could be one.
+Unread.find_pairs := proc(this: *mut Self) -> Result(AllocError) {
+    f := this*.f;
+    for b: in this*.g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.op != .copy or i*.imm <= 0 or this*.pairs.elems.len >= 2000 {
+                continue;
+            }
+            to := this.range(i*.a, 0, u64.bitcast(i*.imm));
+            from := this.range(i*.b, 0, u64.bitcast(i*.imm));
+            if to.base.kind != .slot or from.base.kind != .slot or to.base.k == from.base.k {
+                continue;
+            }
+            off := to.lo - from.lo;
+            p := Pair{ .whole = to.base.k, .part = from.base.k, .off = off };
+            if !this.fits(p) {
+                p = .{ .whole = from.base.k, .part = to.base.k, .off = -off };
+                if !this.fits(p) {
+                    continue;
+                }
+            }
+            k := this*.heads[ix(p.whole)]*;
+            known := false;
+            while k != NONE and !known {
+                q := this*.pairs.elems[ix(k)];
+                known = q*.whole == p.whole and q*.part == p.part and q*.off == p.off;
+                k = q*.nexts[0 if q*.whole == p.whole else 1];
+            }
+            if known {
+                continue;
+            }
+            p.nexts = [this*.heads[ix(p.whole)]*, this*.heads[ix(p.part)]*];
+            n := u32.truncate(this*.pairs.elems.len);
+            this*.heads[ix(p.whole)]* = n;
+            this*.heads[ix(p.part)]* = n;
+            try this*.pairs mut&.append(this*.a, p);
+        }
+    }
+    return .ok;
+};
+
+// Whether `part` could be where `p` says in `whole`.
+Unread.fits := proc(this: *Self, p: Pair) -> bool {
+    w := ix(p.whole);
+    k := ix(p.part);
+    if this*.fixed[k]* or this*.first[w]* == NONE or this*.first[k]* == NONE or p.off < 0 or u64.bitcast(p.off) + this.size_of(k) > this.size_of(w) {
+        return false;
+    }
+    alignment := this*.f*.slots.elems[k]*.alignment;
+    theirs := this*.f*.slots.elems[w]*.alignment if w + 1 < this*.slots else this*.f*.result?*.alignment;
+    return alignment <= 16 and u64.bitcast(p.off) % u64.from(std.math.max(alignment, 1)) == 0 and (alignment <= theirs or !this*.fixed[w]*);
+};
+
+// `r` is written: the pairs of which the other slot is needed there as it
+// is (by what comes later, `now`; or by `read`, what the instruction
+// itself reads), but for the copy `i` between them.
+Unread.clashes := proc(this: *mut Self, r: Range, read: ?Range, i: *ir.Inst) {
+    if r.within.kind != .slot {
+        if r.within.kind == .value {
+            this.any_clashes();
+        }
+        return;
+    }
+    k := r.within.k;
+    at := this*.heads[ix(k)]*;
+    while at != NONE {
+        p := this*.pairs.elems[ix(at)];
+        whole := p*.whole == k;
+        at = p*.nexts[0 if whole else 1];
+        if p*.clash {
+            continue;
+        }
+        other := p*.part if whole else p*.whole;
+        off := p*.off if whole else -p*.off;         // (from where it is in this one to where in the other)
+        theirs := Range{ .base = .{ .kind = .slot, .k = other }, .within = .{ .kind = .slot, .k = other }, .lo = r.lo - off, .hi = r.hi - off };
+        if r.base.kind != .slot {
+            theirs.lo = -off;
+            theirs.hi = i64.bitcast(this.size_of(ix(k))) - off;
+        }
+        if i*.op == .copy and read != null and read? == theirs {
+            continue;                                // (it goes away with them)
+        }
+        s := this.bits(theirs);
+        p*.clash = any_bits(this*.now, s.lo, s.hi) or i*.op == .call and any_bits(this*.outside, s.lo, s.hi);
+        if read? => from: and from.within == theirs.within {
+            t := this.bits(from);
+            p*.clash = p*.clash or t.lo < s.hi and s.lo < t.hi;
+        }
+    }
+};
+
+// Any slot that escapes may be written.
+Unread.any_clashes := proc(this: *mut Self) {
+    for p: in this*.pairs.elems {
+        if p*.clash {
+            continue;
+        }
+        for k: in [p*.whole, p*.part], n: usize in 0.. {
+            if this*.escapes[ix(k)]* {
+                other := p*.part if n == 0 else p*.whole;
+                first := this*.first[ix(other)]*;
+                lo := first + (u32.truncate(u64.bitcast(p*.off)) if n == 1 else 0);
+                p*.clash = p*.clash or any_bits(this*.now, lo, lo + u32.truncate(this.size_of(ix(p*.part))));
+            }
+        }
+    }
+};
+
+// Makes one slot of each pair that can be (one pair of each slot: the
+// others are looked at again).
+Unread.unite := proc(this: *mut Self) -> Result(AllocError) {
+    f := this*.f;
+    united := try filled(?Pair, this*.a, this*.slots, null);
+    used := try filled(bool, this*.a, this*.slots, false);
+    bases := try filled(Val, this*.a, this*.slots, NONE);
+    any := false;
+    before: List(ir.Inst) = .{ };
+    for p: in this*.pairs.elems {
+        w := ix(p*.whole);
+        k := ix(p*.part);
+        if p*.clash or used[w]* or used[k]* {
+            continue;
+        }
+        used[w]* = true;
+        used[k]* = true;
+        united[k]* = p*;
+        any = true;
+        base := this*.result;
+        if w + 1 < this*.slots {
+            base = try f.val(.ptr);
+            try before mut&.append(f*.a, .{ .op = .slot, .dst = base, .imm = i64.from(p*.whole) });
+            f*.slots.elems[w]*.alignment = std.math.max(f*.slots.elems[w]*.alignment, f*.slots.elems[k]*.alignment);
+        }
+        if p*.off != 0 {
+            off := try f.val(.i64);
+            try before mut&.append(f*.a, .{ .op = .iconst, .dst = off, .imm = p*.off });
+            at := try f.val(.ptr);
+            try before mut&.append(f*.a, .{ .op = .add, .dst = at, .a = base, .b = off });
+            base = at;
+        }
+        bases[k]* = base;
+        f*.slots.elems[k]* = .{ .size = 0, .alignment = 1 };
+    }
+    if !any {
+        return .ok;
+    }
+    this*.changed = true;
+    for b: in this*.g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.op == .slot and united[usize.truncate(u64.bitcast(i*.imm))]* != null {
+                i* = .{ .op = .mov, .dst = i*.dst, .a = bases[usize.truncate(u64.bitcast(i*.imm))]* };
+            }
+        }
+    }
+    entry := f*.blocks.elems[0];
+    try before mut&.extend(f*.a, entry*.insts.elems);
+    entry*.insts = before;
+    return .ok;
+};
+
+// ------------------------------------------------------------ a block
+
+// What isn't read as it is after block `blk`: by none of those it goes to.
+Unread.at_end := proc(this: *mut Self, blk: *ir.Block) -> Result(AllocError) {
+    std.mem.set(this*.now, 0);
+    this*.over mut&.truncate(0);
+    if blk*.term == .ret {
+        this.returns(blk);
+        return .ok;
+    }
+    pair: [2]u32 = undefined;
+    first := true;
+    unknown := false;
+    for t: in opt_graph.targets(blk*.term, pair mut&) {
+        if this*.shared > 0 {
+            for m: in this*.now[..this*.shared], y: in this*.needs[ix(t*) * this*.shared..ix(t*) * this*.shared + this*.shared] {
+                m* |= y*;
+            }
+        }
+        if this*.overs[ix(t*)]* == null {
+            unknown = true;                      // (a way back)
+            continue;
+        }
+        other := this*.overs[ix(t*)]*?;
+        if first {
+            first = false;
+            try this*.over mut&.extend(this*.a, other);
+            continue;
+        }
+        both := this*.spare mut&;
+        both.truncate(0);
+        for r: in this*.over.elems {
+            if is_over(other, r*) {
+                try both.append(this*.a, r*);
+            }
+        }
+        for r: in other {
+            if is_over(this*.over.elems, r*) {
+                try both.append(this*.a, r*);
+            }
+        }
+        this*.over mut&.truncate(0);
+        try this*.over mut&.extend(this*.a, both*.elems[..std.math.min(both*.elems.len, MOST)]);
+    }
+    if unknown {
+        this*.over mut&.truncate(0);
+    }
+    return .ok;
+};
+
+// Whether nothing reads `r`, which is written here, as it is.
+Unread.is_dead := proc(this: *Self, r: Range) -> bool {
+    if r.within.kind == .slot and this*.first[ix(r.within.k)]* != NONE {
+        s := this.bits(r);
+        return !any_bits(this*.now, s.lo, s.hi);
+    }
+    return is_over(this*.over.elems, r);
+};
+
+// About how many instructions it takes to write `n` bytes.
+cost := proc(n: i64) -> i64 {
+    rest := n % 16;
+    more: i64 = 0 if rest == 0 else 1 if rest == 8 or rest == 4 else 2;
+    return n / 16 + more;
+};
+
+PIECES := 8;
+
+Unread.block := proc(this: *mut Self, b: u32) -> Result(AllocError) {
+    f := this*.f;
+    blk := f*.blocks.elems[ix(b)];
+    insts := blk*.insts.elems;
+    try this.at_end(blk);
+    out := this*.out mut&;                   // (the last first)
+    out.truncate(0);
+    gone := false;
+    k := insts.len;
+    while k > 0 {
+        k -= 1;
+        i := insts[k];
+        r := this.writes(i);
+        if r? => all: and i*.op != .call {
+            from: ?Range = null;
+            if i*.op == .copy {
+                from = this.range(i*.b, 0, u64.bitcast(i*.imm));
+            }
+            if this.is_dead(all) or from != null and from? == all {
+                gone = true;
+                continue;
+            }
+            // (`lo` up to `hi` of what a fill or a copy writes)
+            pieces: [PIECES]struct { lo: i64, hi: i64 } = undefined;
+            count: usize = 1;
+            size := all.hi - all.lo;
+            pieces[0] = .{ .lo = 0, .hi = size };
+            if i*.op != .store and size > 8 and size <= 256 and (all.within.kind != .slot or all.base.kind == .slot) {
+                count = 0;
+                total: i64 = 0;
+                at: i64 = 0;
+                while at < size and count <= PIECES {
+                    end := std.math.min(at + 8, size);
+                    if !this.is_dead(.{ .base = all.base, .within = all.within, .lo = all.lo + at, .hi = all.lo + end }) {
+                        if count > 0 and pieces[count - 1].hi == at {
+                            pieces[count - 1].hi = end;
+                        } else {
+                            if count < PIECES {
+                                pieces[count] = .{ .lo = at, .hi = end };
+                            }
+                            count += 1;
+                        }
+                    }
+                    at = end;
+                }
+                for p: in pieces&[..std.math.min(count, PIECES)] {
+                    total += cost(p*.hi - p*.lo);
+                }
+                if count > PIECES or count == 0 or total > cost(size) {
+                    count = 1;
+                    pieces[0] = .{ .lo = 0, .hi = size };
+                }
+            }
+            for p: in pieces&[..count] {
+                part := Range{ .base = all.base, .within = all.within, .lo = all.lo + p*.lo, .hi = all.lo + p*.hi };
+                source := from;
+                if from? => s: {
+                    source = .{ .base = s.base, .within = s.within, .lo = s.lo + p*.lo, .hi = s.lo + p*.hi };
+                }
+                this.clashes(part, source, i);
+            }
+            if all.base.kind == .slot and this*.first[ix(all.base.k)]* != NONE {
+                s := this.bits(all);
+                clear_bits(this*.now, s.lo, s.hi);
+            } else if all.within.kind != .slot or all.base.kind == .slot {
+                try this.written(all);
+            }
+            if count > 1 or pieces[0].lo > 0 or pieces[0].hi < size {
+                gone = true;
+                n := count;
+                while n > 0 {
+                    n -= 1;
+                    p := pieces[n];
+                    new := i*;
+                    new.imm = p.hi - p.lo;
+                    adds: [2]ir.Inst = undefined;
+                    if p.lo > 0 {
+                        off := try f.val(.i64);
+                        for v: in [new.a mut&, new.b mut&], add: in adds mut& {
+                            if v* != NONE {
+                                to := try f.val(.ptr);
+                                add* = .{ .op = .add, .dst = to, .a = v*, .b = off };
+                                v* = to;
+                            }
+                        }
+                        try out.append(f*.a, new);
+                        for add: in adds&, v: in [new.a, new.b] {
+                            if v != NONE {
+                                try out.append(f*.a, add*);
+                            }
+                        }
+                        try out.append(f*.a, .{ .op = .iconst, .dst = off, .imm = p.lo });
+                    } else {
+                        try out.append(f*.a, new);
+                    }
+                    if from? => s: {
+                        source := Range{ .base = s.base, .within = s.within, .lo = s.lo + p.lo, .hi = s.lo + p.hi };
+                        this.read(source);
+                        try this.is_read(source);
+                    }
+                }
+                continue;
+            }
+        } else if r? => all: {
+            this.clashes(all, null, i);
+            this.any_clashes();
+            if all.base.kind == .slot {
+                s := this.bits(all);
+                if s.lo != NONE {
+                    clear_bits(this*.now, s.lo, s.hi);
+                }
+            }
+        } else if !opt_graph.pure(i) and i*.op != .line and (i*.op != .load or i*.flags != 0) {
+            this.any_clashes();
+            if i*.op == .move {
+                this.clashes(this.range(i*.a, 0, 0), this.range(i*.b, 0, 0), i);
+            }
+        }
+        this.reads(i);
+        try this.reads_other(i);
+        try out.append(f*.a, i*);
+    }
+    if b == 0 {
+        // (the parameters are there before anything)
+        for p: in f*.params.elems {
+            if p*.slot != NONE {
+                this.clashes(this.range_of(p*.slot), null, NOTHING&);
+            }
+        }
+    }
+    if gone {
+        this*.changed = true;
+        list := blk*.insts mut&;
+        list.truncate(0);
+        n := out*.elems.len;
+        while n > 0 {
+            n -= 1;
+            try list.append(f*.a, out*.elems[n]*);
+        }
+    }
+    return .ok;
+};
+
+NOTHING := ir.Inst{ .op = .line };
+
+// All of slot `k`.
+Unread.range_of := proc(this: *Self, k: u32) -> Range {
+    root := Root{ .kind = .slot, .k = k };
+    return .{ .base = root, .within = root, .lo = 0, .hi = i64.bitcast(this.size_of(ix(k))) };
+};

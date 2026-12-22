@@ -505,10 +505,14 @@ The redesigned middle: the larger part of the work.
       folds most of its calls together). Loops over arrays use vectors as
       gcc's do (fill, xor, `y[i] += a * x[i]`), with bounds checks too,
       which keep gcc from it.
-    - [ ] The register allocator and the passes of x86-64 for AArch64 and
-      Windows too.
-    - [ ] An optimized build that keeps the procedures an edit didn't
-      change, as debug builds do.
+    - [x] Windows and AArch64 with the same passes and registers
+      (2026-12-22), and `-O safe`'s default on x86-64 Windows, as decided.
+      Loops on vectors are x86-64's alone so far.
+    - [x] An optimized build that keeps the procedures an edit didn't
+      change, as debug builds do (2026-12-22).
+    - [x] `-O small` and `-O fast` on x86-64 as good as through C
+      (2026-12-22): what nothing reads isn't written, blocks that end
+      alike share their end, shorter instructions.
   - [x] Stage 5: no libc, with an own linker (2026-12-13). What
     native code leaves to procedures (128-bit
     division, `f128`, `f16` and `f80` conversions, `%` of floats) is Nox
