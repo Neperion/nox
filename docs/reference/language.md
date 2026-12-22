@@ -1328,7 +1328,8 @@ wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
   reads, `*mut []T` one it writes too, `*T` and `*mut T` a buffer of one
   value. A struct in a buffer has the layout it has on the CPU, so both
   use the same type. A buffer can't hold a `bool`, a `usize` (32 bits on
-  the GPU) or a union whose tag isn't a `u32` (`union.tag(u32)`).
+  the GPU), a union whose tag isn't a `u32` (`union.tag(u32)`) or one with
+  payloads.
 - **Ids**: a parameter of type `builtin.gpu.Ids` takes no binding. It has
   the invocation's `global` id in the grid, its `local` one in the
   workgroup and that as a number (`local_index`), the workgroup's
@@ -1345,32 +1346,36 @@ wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
 **What a kernel can use.** Most of the language, in the kernel and in any
 procedure it calls, the library's included (`std.math`, `std.math.vec`):
 `u32`, `i32`, `f32`, `f16`, `bool`, `usize`, vectors of 2 to 4 items,
-arrays, structs, tuples, optionals, unions without payloads, generic
+arrays, structs, tuples, optionals, unions, `Result` and `try`, generic
 procedures, pointers and slices given to procedures, `if`, `switch`,
-loops, constants. What it can't is an error where it is written, with the
-calls that lead there, and every kernel of the program's files is checked,
-used or not:
+loops, labels, `defer`, constants. What it can't is an error where it is
+written, with the calls that lead there, and every kernel of the program's
+files is checked, used or not:
 
 - the GPU has none: integers and floats of 8, 16 (but `f16`) and 64 bits,
-  text, the heap, `static` variables, recursion, procedure values. A
-  number without a type is a `f64` if it has a point (`x := 0.5;`): write
-  `x: f32 = 0.5`;
-- not yet: unions with payloads (so `Result` and `try`), `defer`, labels,
-  pointers in structs, a pointer as a result, a pointer to one of two
-  places (`p := a if x else b;`), a procedure that uses the locals around
-  it.
+  text, the heap, `static` variables, recursion, procedure values,
+  `union.raw`. A number without a type is a `f64` if it has a point
+  (`x := 0.5;`): write `x: f32 = 0.5`;
+- not yet: pointers in structs, a pointer as a result, a pointer to one of
+  two places (`p := a if x else b;`), a procedure that uses the locals
+  around it.
+
+A union with payloads takes more memory there than on the CPU: WGSL can't
+lay one payload over another, so it is a struct of the tag and a member for
+each type its variants hold (variants that hold the same type share one).
 
 **Checks.** In debug and safe builds a kernel has the CPU's checks: an
 index out of bounds, an integer overflow, a division by zero, a shift too
-large, a null unwrapped, `assert`, `panic`. An invocation that fails one
-writes nothing more to buffers and workgroup memory, and the first to fail
-leaves its kernel, its id and which check it was in a buffer that the
-library reads (the gpu library's `device.kernel_fault(s)`), with the
-check's file and line. The others go on. It also leaves its loops, but
-not in a kernel with a barrier, which all of a workgroup must reach: there
-an endless loop stays endless. `-O fast` and `-O small` leave the checks
-out, and so does `builtin.set_runtime_safety(false)` at the top of a file
-for its procedures.
+large, a null unwrapped, a union read as another variant, `assert`,
+`panic`. An invocation that fails one writes nothing more to buffers and
+workgroup memory, and the first to fail leaves its kernel, its id and which
+check it was in a buffer that the library reads (the gpu library's
+`device.kernel_fault(s)`), with the check's file and line. The others go
+on. It also leaves its loops, but not in a kernel with a barrier, which all
+of a workgroup must reach: there an endless loop stays endless. `-O fast`
+and `-O small` leave the checks out, and so does
+`builtin.set_runtime_safety(false)` at the top of a file for its
+procedures.
 
 ## Builtins (`builtin.nox`)
 
