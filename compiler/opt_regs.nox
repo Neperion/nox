@@ -1,0 +1,788 @@
+// Where each value of an optimized procedure is kept (opt.nox): the
+// register allocator for code worth more time than regalloc.nox takes.
+//
+// A value lives from where it is made to its last uses, with holes: the
+// blocks it isn't needed in. A phi and the values that go to it share one
+// place when they don't live at the same time, so that going around a
+// loop moves nothing. Then registers are given out by what they save: the
+// values used most for how long they live choose first, each a register
+// that nothing it lives with has (every register has a map of the
+// positions it is taken at); what is left when none is free stays in the
+// frame. A call takes the registers it doesn't keep at its position, so
+// a value that lives across one gets one that calls keep.
+//
+// Constants and addresses of slots and symbols have no place: they are
+// made where they are used (regalloc.nox, Loc).
+//
+// Positions: each instruction has four. It reads its operands at the
+// first, uses registers of its own at the two in the middle (Effect), and
+// makes its values at the last.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+ra := import("regalloc.nox");
+opt_graph := import("opt_graph.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { Machine, Effect, Wanted, Placing, place, FLOATS }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// The registers a target gives out: integer ones by number, in the order
+// it prefers, those calls keep last (`kept`: a mask of them), and vector
+// ones; what an instruction does to them; and the registers the values of
+// calls and of the procedure's parameters are passed in.
+Machine := struct {
+    ints: *[]u8,
+    kept: u32,
+    floats: *[]u8,
+    effect: *proc(f: *ir.Func, i: *ir.Inst) -> Effect,
+    wanted: *proc(a: Allocator, f: *ir.Func, call: ?*ir.Call, out: *mut List(Wanted)) -> Result(AllocError),
+};
+
+// The registers an instruction uses for itself (vector ones from bit
+// FLOATS on): what it reads may be in them, unless it uses them before it
+// has read everything (`before`), and then what it makes isn't either.
+Effect := struct { taken: u32 = 0, before: bool = false };
+FLOATS: u8 = 16;
+
+Wanted := struct { v: Val, reg: u8 };
+
+Placing := struct {
+    locs: *mut []ra.Loc,
+    used: *[]u8,                     // the registers given out that calls keep
+    reads: *[]u32,
+    order: *[]u32,                   // the blocks in the order they are laid out
+    at: *[]u64,                      // for a value in the frame: its place among the `room` bytes
+    room: u64,
+};
+
+// Positions `from` up to `to`.
+Span := struct { from: u32, to: u32 };
+
+Use := struct { block: u32, at: u32, next: u32 };
+
+// Values that share a place.
+Web := struct { spans: List(Span) = .{ }, weight: f32 = 0, up: u32 = NONE, hints: u32 = NONE };
+
+// Something a web would like: the register `reg`, or the one of web
+// `web`.
+Hint := struct { web: u32, reg: u8, weight: f32, next: u32 };
+
+Regs := struct {
+    a: Allocator,
+    g: *mut Graph,
+    f: *mut ir.Func,
+    m: *Machine,
+    order: *[]u32,
+    first: *mut []u32,               // each block's first position
+    end: *mut []u32,                 // and where the next starts
+    often: *mut []f32,               // how often it runs, as a guess
+    uses: List(Use) = .{ },
+    use_of: *mut []u32,              // the last use noted of each value
+    def_at: *mut []u32,
+    def_in: *mut []u32,
+    weight: *mut []f32,
+    reads: *mut []u32,
+    web_of: *mut []u32,
+    webs: List(Web) = .{ },
+    hints: List(Hint) = .{ },
+    locs: *mut []ra.Loc,
+    taken: *mut []*mut []u64,        // by register: the positions it is taken at
+    mark: *mut []u32,                // (Regs.live)
+    upto: *mut []u32,
+    seen: List(u32) = .{ },
+    todo: List(u32) = .{ },
+    opened: u32 = 0,                 // the registers calls keep that are given out
+};
+
+place := proc(a: Allocator, g: *mut Graph, m: *ir.Module, machine: *Machine) -> Result(AllocError, Placing) {
+    f := g*.f;
+    n := f*.vals.elems.len;
+    nb := f*.blocks.elems.len;
+    r := Regs{
+        .a = a,
+        .g = g,
+        .f = f,
+        .m = machine,
+        .order = try laid_out(a, g),
+        .first = try filled(u32, a, nb, 0),
+        .end = try filled(u32, a, nb, 0),
+        .often = try filled(f32, a, nb, 0),
+        .use_of = try filled(u32, a, n, NONE),
+        .def_at = try filled(u32, a, n, NONE),
+        .def_in = try filled(u32, a, n, NONE),
+        .weight = try filled(f32, a, n, 0),
+        .reads = try filled(u32, a, n, 0),
+        .web_of = try filled(u32, a, n, NONE),
+        .locs = try filled(ra.Loc, a, n, .frame),
+        .taken = try a.alloc(*mut []u64, 32),
+        .mark = try filled(u32, a, nb, 0),
+        .upto = try filled(u32, a, nb, 0),
+    };
+    this := r mut&;
+    this.remade(m);
+    // the positions
+    at: u32 = 4;
+    for b: in this*.order {
+        k := ix(b*);
+        this*.first[k]* = at;
+        at += 4 * u32.truncate(f*.blocks.elems[k]*.insts.elems.len + 2);     // (the phis' moves, the end)
+        this*.end[k]* = at;
+        depth := std.math.min(g*.loops[k]*, 6);
+        often: f32 = 1;
+        for d: u32 in 0..depth {
+            often *= 10;
+        }
+        this*.often[k]* = often;
+    }
+    words := usize.from(at) / 64 + 1;
+    for t: in this*.taken, k: usize in 0.. {
+        t* = try filled(u64, a, words if this.gives(u8.truncate(k)) else 0, 0);
+    }
+    try this.scan();
+    for v: usize in 0..n {
+        if this*.def_at[v]* != NONE and this*.locs[v]* == .frame {
+            try this.live(u32.truncate(v));
+        }
+    }
+    try this.share();
+    try this.wants();
+    try this.give();
+    used: List(u8) = .{ };
+    for reg: in machine*.ints {
+        if this*.opened >> u5.truncate(reg*) & 1 != 0 {
+            try used mut&.append(a, reg*);
+        }
+    }
+    places := try filled(u64, a, n, 0);
+    room := try this.frame(places);
+    return Placing{ .locs = this*.locs, .used = used.elems, .reads = this*.reads, .order = this*.order, .at = places, .room = room };
+};
+
+// Whether register `k` is given out.
+Regs.gives := proc(this: *Self, k: u8) -> bool {
+    for reg: in this*.m*.ints {
+        if reg* == k {
+            return true;
+        }
+    }
+    for reg: in this*.m*.floats {
+        if reg* + FLOATS == k {
+            return true;
+        }
+    }
+    return false;
+};
+
+is_whole := proc(t: ir.Ty) -> bool {
+    return t == .i8 or t == .i16 or t == .i32 or t == .i64 or t == .ptr;
+};
+
+is_real := proc(t: ir.Ty) -> bool {
+    return t == .f32 or t == .f64;
+};
+
+// The values made where they are used.
+Regs.remade := proc(this: *mut Self, m: *ir.Module) {
+    f := this*.f;
+    for b: in this*.g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            switch i*.op {
+                .iconst, .fconst do {
+                    if is_whole(f.ty(i*.dst)) or is_real(f.ty(i*.dst)) {
+                        this*.locs[ix(i*.dst)]* = .{ .konst = i*.imm };
+                    }
+                }
+                .slot do { this*.locs[ix(i*.dst)]* = .{ .slot = .{ .slot = u32.truncate(i*.imm), .offset = 0 } } }
+                .sym do {
+                    if m*.syms.elems[usize.truncate(i*.imm)]*.kind != .tls and i*.imm2 >= -0x8000_0000 and i*.imm2 < 0x8000_0000 {
+                        this*.locs[ix(i*.dst)]* = .{ .sym = .{ .sym = u32.truncate(i*.imm), .offset = i*.imm2 } };
+                    }
+                }
+                .add do {
+                    // (some way into one)
+                    n := this*.locs[ix(i*.b)]*.konst orelse continue;
+                    if n < -0x100_0000 or n > 0x100_0000 {
+                        continue;
+                    }
+                    switch this*.locs[ix(i*.a)]* {
+                        .slot => at: do { this*.locs[ix(i*.dst)]* = .{ .slot = .{ .slot = at.slot, .offset = at.offset + n } } }
+                        .sym => at: do {
+                            if at.offset + n >= -0x8000_0000 and at.offset + n < 0x8000_0000 {
+                                this*.locs[ix(i*.dst)]* = .{ .sym = .{ .sym = at.sym, .offset = at.offset + n } };
+                            }
+                        }
+                        else { }
+                    }
+                }
+                else { }
+            }
+        }
+    }
+};
+
+// ------------------------------------------------------------ the order of the blocks
+
+// The blocks in the order their code is written: each loop in one piece,
+// with its test at the end where it has one at its start, and what ends
+// in a panic behind everything else.
+laid_out := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, *mut []u32) {
+    f := g*.f;
+    nb := f*.blocks.elems.len;
+    cold := try filled(bool, a, nb, false);
+    pair: [2]u32 = undefined;
+    k := g*.order.elems.len;
+    while k > 0 {
+        k -= 1;
+        b := g*.order.elems[k]*;
+        blk := f*.blocks.elems[ix(b)];
+        if blk*.term == .unreachable {
+            cold[ix(b)]* = true;
+            continue;
+        }
+        to := opt_graph.targets(blk*.term, pair mut&);
+        all := to.len > 0;
+        for t: in to {
+            all = all and cold[ix(t*)]* and g*.at[ix(t*)]* > g*.at[ix(b)]*;
+        }
+        cold[ix(b)]* = all;
+    }
+    // what each loop has, in order: blocks, and loops by their heads
+    has := try filled(List(u32), a, nb + 1, .{ });
+    for b: in g*.order.elems {
+        if cold[ix(b*)]* and b* != 0 {
+            continue;
+        }
+        h := g*.inner[ix(b*)]*;
+        if h == b* {
+            up := g*.outer[ix(b*)]*;
+            try has[nb if up == NONE else ix(up)].append(a, b* | LOOP);
+        }
+        try has[nb if h == NONE else ix(h)].append(a, b*);
+    }
+    out: List(u32) = .{ };
+    try lay(a, g, has, nb, out mut&);
+    for b: in g*.order.elems {
+        if cold[ix(b*)]* and b* != 0 {
+            try out mut&.append(a, b*);
+        }
+    }
+    return out.elems;
+};
+
+LOOP: u32 = 0x8000_0000;
+
+lay := proc(a: Allocator, g: *Graph, has: *[]List(u32), which: usize, out: *mut List(u32)) -> Result(AllocError) {
+    for item: in has[which]*.elems {
+        if item* & LOOP == 0 {
+            try out.append(a, item*);
+            continue;
+        }
+        h := item* & ~LOOP;
+        start := out*.elems.len;
+        try lay(a, g, has, ix(h), out);
+        n := out*.elems.len;
+        if n - start < 2 or out*.elems[start]* != h or h == 0 {
+            continue;
+        }
+        // (`while` tests at its start: at the end, a turn takes one jump)
+        br := g*.f*.blocks.elems[ix(h)]*.term.branch orelse continue;
+        leaves := !inside(g, br.yes, h) or !inside(g, br.no, h);
+        last := g*.f*.blocks.elems[ix(out*.elems[n - 1]*)]*.term.jump orelse NONE;
+        if leaves and last == h {
+            for j: in start + 1..n {
+                out*.elems[j - 1]* = out*.elems[j]*;
+            }
+            out*.elems[n - 1]* = h;
+        }
+    }
+    return .ok;
+};
+
+// Whether block `b` is in the loop of head `h`.
+inside := proc(g: *Graph, b: u32, h: u32) -> bool {
+    at := g*.inner[ix(b)]*;
+    while at != NONE {
+        if at == h {
+            return true;
+        }
+        at = g*.outer[ix(at)]*;
+    }
+    return false;
+};
+
+// ------------------------------------------------------------ where values live
+
+Noting := struct { this: *mut Regs, block: u32, at: u32, failed: bool = false };
+
+note_use := proc(n: *mut Noting, v: *mut Val) {
+    t := n*.this;
+    k := ix(v*);
+    t*.reads[k]* += 1;
+    t*.weight[k]* += t*.often[ix(n*.block)]*;
+    if t*.uses mut&.append(t*.a, .{ .block = n*.block, .at = n*.at, .next = t*.use_of[k]* }) != .ok {
+        n*.failed = true;
+        return;
+    }
+    t*.use_of[k]* = u32.truncate(t*.uses.elems.len - 1);
+};
+
+note_def := proc(n: *mut Noting, v: Val) {
+    t := n*.this;
+    t*.def_at[ix(v)]* = n*.at + 3;
+    t*.def_in[ix(v)]* = n*.block;
+    t*.weight[ix(v)]* += t*.often[ix(n*.block)]*;
+};
+
+// Notes where each value is made and used, and what each instruction does
+// to the registers.
+Regs.scan := proc(this: *mut Self) -> Result(AllocError) {
+    f := this*.f;
+    n := Noting{ .this = this, .block = 0, .at = 0 };
+    for p: in f*.params.elems {
+        for v: in [p*.val, p*.vals[0], p*.vals[1]] {
+            if v != NONE {
+                note_def(n mut&, v);
+            }
+        }
+    }
+    pair: [2]u32 = undefined;
+    for b: in this*.order {
+        blk := f*.blocks.elems[ix(b*)];
+        n.block = b*;
+        n.at = this*.first[ix(b*)]*;
+        for phi: in blk*.phis.elems {
+            this*.def_at[ix(phi*.dst)]* = n.at;
+            this*.def_in[ix(phi*.dst)]* = b*;
+        }
+        for i: in blk*.insts.elems {
+            opt_graph.each_use(i, note_use, n mut&);
+            opt_graph.each_def(i, note_def, n mut&);
+            e := this*.m*.effect*(f, i);
+            if e.taken != 0 {
+                from := n.at if e.before else n.at + 1;
+                to := n.at + 4 if e.before else n.at + 3;
+                for reg: u8 in 0..32 {
+                    if e.taken >> u5.truncate(reg) & 1 != 0 and this*.taken[reg]*.len > 0 {
+                        take(this*.taken[reg]*, .{ .from = from, .to = to });
+                    }
+                }
+            }
+            n.at += 4;
+        }
+        // the moves to the phis of the block after it
+        to := opt_graph.targets(blk*.term, pair mut&);
+        if to.len == 1 {
+            next := f*.blocks.elems[ix(to[0]*)];
+            if next*.phis.elems.len > 0 {
+                k := this*.g.pred(b*, to[0]*);
+                for phi: in next*.phis.elems {
+                    note_use(n mut&, phi*.ins[k]);
+                    this*.weight[ix(phi*.dst)]* += this*.often[ix(b*)]*;
+                }
+            }
+        }
+        n.at += 4;
+        opt_graph.each_end_use(blk, note_use, n mut&);
+    }
+    if n.failed {
+        return .out_of_memory;
+    }
+    return .ok;
+};
+
+take := proc(map: *mut []u64, s: Span) {
+    k := s.from;
+    while k < s.to {
+        // (a word at a time)
+        bit := k % 64;
+        n := std.math.min(64 - bit, s.to - k);
+        mask: u64 = u64.max if n == 64 else ((u64.from(1) << u6.truncate(n)) - 1) << u6.truncate(bit);
+        map[ix(k / 64)]* |= mask;
+        k += n;
+    }
+};
+
+is_free := proc(map: *[]u64, spans: *[]Span) -> bool {
+    for s: in spans {
+        k := s*.from;
+        while k < s*.to {
+            bit := k % 64;
+            n := std.math.min(64 - bit, s*.to - k);
+            mask: u64 = u64.max if n == 64 else ((u64.from(1) << u6.truncate(n)) - 1) << u6.truncate(bit);
+            if map[ix(k / 64)]* & mask != 0 {
+                return false;
+            }
+            k += n;
+        }
+    }
+    return true;
+};
+
+// Where value `v` lives, as a web of its own: from its uses back to
+// where it is made.
+Regs.live := proc(this: *mut Self, v: Val) -> Result(AllocError) {
+    a := this*.a;
+    g := this*.g;
+    w := Web{ .weight = this*.weight[ix(v)]* };
+    home := this*.def_in[ix(v)]*;
+    from := this*.def_at[ix(v)]*;
+    phi := from == this*.first[ix(home)]*;
+    last := from + 1;                        // where it ends in the block that makes it
+    todo := this*.todo mut&;
+    this*.seen mut&.truncate(0);             // the other blocks it lives in, up to `upto`
+    mark := v + 1;
+    u := this*.use_of[ix(v)]*;
+    while u != NONE {
+        use := this*.uses.elems[ix(u)];
+        k := ix(use*.block);
+        if use*.block == home and use*.at >= from {
+            last = std.math.max(last, use*.at + 1);
+        } else if this*.mark[k]* == mark {
+            this*.upto[k]* = std.math.max(this*.upto[k]*, use*.at + 1);
+        } else {
+            this*.mark[k]* = mark;
+            this*.upto[k]* = use*.at + 1;
+            try this*.seen mut&.append(a, use*.block);
+            try todo.append(a, use*.block);
+        }
+        u = use*.next;
+    }
+    while todo.pop()? => b: {
+        for p: in g*.preds.elems[ix(b)]*.elems {
+            k := ix(p*);
+            if p* == home {
+                last = this*.end[k]*;
+                continue;
+            }
+            this*.upto[k]* = this*.end[k]*;
+            if this*.mark[k]* != mark {
+                this*.mark[k]* = mark;
+                try this*.seen mut&.append(a, p*);
+                try todo.append(a, p*);
+            }
+        }
+    }
+    try w.spans mut&.append(a, .{ .from = from, .to = last });
+    for b: in this*.seen.elems {
+        try w.spans mut&.append(a, .{ .from = this*.first[ix(b*)]*, .to = this*.upto[ix(b*)]* });
+    }
+    if phi {
+        // (made by the moves at the end of each block before)
+        for p: in g*.preds.elems[ix(home)]*.elems {
+            end := this*.end[ix(p*)]*;
+            try w.spans mut&.append(a, .{ .from = end - 5, .to = end });
+        }
+    }
+    w.spans.elems = joined(w.spans.elems);
+    this*.web_of[ix(v)]* = u32.truncate(this*.webs.elems.len);
+    return this*.webs mut&.append(a, w);
+};
+
+// Spans in order, those that touch joined.
+joined := proc(list: *mut []Span) -> *mut []Span {
+    std.sort.sort_by(list, proc(x: Span, y: Span) -> bool {
+        return x.from < y.from;
+    });
+    n: usize = 0;
+    for s: in list {
+        if n > 0 and s*.from <= list[n - 1]*.to {
+            list[n - 1]*.to = std.math.max(list[n - 1]*.to, s*.to);
+        } else {
+            list[n]* = s*;
+            n += 1;
+        }
+    }
+    return list[0..n];
+};
+
+// ------------------------------------------------------------ values that share a place
+
+Regs.web := proc(this: *Self, v: Val) -> u32 {
+    w := this*.web_of[ix(v)]*;
+    if w == NONE {
+        return NONE;
+    }
+    while this*.webs.elems[ix(w)]*.up != NONE {
+        w = this*.webs.elems[ix(w)]*.up;
+    }
+    return w;
+};
+
+apart := proc(x: *[]Span, y: *[]Span) -> bool {
+    j: usize = 0;
+    k: usize = 0;
+    while j < x.len and k < y.len {
+        if x[j]*.to <= y[k]*.from {
+            j += 1;
+        } else if y[k]*.to <= x[j]*.from {
+            k += 1;
+        } else {
+            return false;
+        }
+    }
+    return true;
+};
+
+Pair := struct { x: Val, y: Val, weight: f32 };
+
+// Phis share the place of what goes to them, those that run most first.
+Regs.share := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    f := this*.f;
+    pairs: List(Pair) = .{ };
+    for b: in this*.order {
+        blk := f*.blocks.elems[ix(b*)];
+        for phi: in blk*.phis.elems {
+            for p: in this*.g*.preds.elems[ix(b*)]*.elems, v: in phi*.ins {
+                try pairs mut&.append(a, .{ .x = phi*.dst, .y = v*, .weight = this*.often[ix(p*)]* });
+            }
+        }
+    }
+    std.sort.sort_by(pairs.elems, proc(x: Pair, y: Pair) -> bool {
+        return x.weight > y.weight or x.weight == y.weight and (x.x < y.x or x.x == y.x and x.y < y.y);
+    });
+    for p: in pairs.elems {
+        x := this.web(p*.x);
+        y := this.web(p*.y);
+        if x == NONE or y == NONE or x == y {
+            continue;
+        }
+        p1 := this*.webs.elems[ix(x)];
+        p2 := this*.webs.elems[ix(y)];
+        if !apart(p1*.spans.elems, p2*.spans.elems) {
+            continue;
+        }
+        all: List(Span) = .{ };
+        try all mut&.reserve(a, p1*.spans.elems.len + p2*.spans.elems.len);
+        try all mut&.extend(a, p1*.spans.elems);
+        try all mut&.extend(a, p2*.spans.elems);
+        all.elems = joined(all.elems);
+        p1*.spans = all;
+        p1*.weight += p2*.weight;
+        p2*.up = x;
+        p2*.spans = .{ };
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ registers
+
+Regs.hint := proc(this: *mut Self, v: Val, reg: u8, other: Val, weight: f32) -> Result(AllocError) {
+    if v == NONE {
+        return .ok;
+    }
+    w := this.web(v);
+    o := NONE if other == NONE else this.web(other);
+    if w == NONE or w == o or other != NONE and o == NONE {
+        return .ok;
+    }
+    web := this*.webs.elems[ix(w)];
+    try this*.hints mut&.append(this*.a, .{ .web = o, .reg = reg, .weight = weight, .next = web*.hints });
+    web*.hints = u32.truncate(this*.hints.elems.len - 1);
+    return .ok;
+};
+
+// What each web would like: the register a call takes or gives a value
+// in, and the one of the value it is copied from.
+Regs.wants := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    f := this*.f;
+    list: List(Wanted) = .{ };
+    try this*.m*.wanted*(a, f, null, list mut&);
+    for w: in list.elems {
+        try this.hint(w*.v, w*.reg, NONE, 1);
+    }
+    for b: in this*.order {
+        blk := f*.blocks.elems[ix(b*)];
+        often := this*.often[ix(b*)]*;
+        for i: in blk*.insts.elems {
+            if i*.call? => c: {
+                list mut&.truncate(0);
+                try this*.m*.wanted*(a, f, c, list mut&);
+                for w: in list.elems {
+                    try this.hint(w*.v, w*.reg, NONE, often);
+                }
+                continue;
+            }
+            if i*.dst != NONE and i*.a != NONE and i*.op != .load {
+                try this.hint(i*.dst, 0, i*.a, often);
+                try this.hint(i*.a, 0, i*.dst, often);
+                if i*.b != NONE and (i*.op == .add or i*.op == .mul or i*.op == .band or i*.op == .bor or i*.op == .bxor or i*.op == .fadd or i*.op == .fmul) {
+                    try this.hint(i*.dst, 0, i*.b, often / 2);
+                    try this.hint(i*.b, 0, i*.dst, often / 2);
+                }
+            }
+        }
+        for phi: in blk*.phis.elems {
+            for p: in this*.g*.preds.elems[ix(b*)]*.elems, v: in phi*.ins {
+                try this.hint(phi*.dst, 0, v*, this*.often[ix(p*)]*);
+                try this.hint(v*, 0, phi*.dst, this*.often[ix(p*)]*);
+            }
+        }
+    }
+    return .ok;
+};
+
+Turn := struct { web: u32, worth: f32 };
+
+// Gives out the registers, to the webs they save most first.
+Regs.give := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    f := this*.f;
+    n := this*.webs.elems.len;
+    given := try filled(u8, a, n, NO_REG);
+    kinds := try filled(ir.Ty, a, n, .none);
+    for v: usize in 0..this*.web_of.len {
+        w := this.web(u32.truncate(v));
+        if w != NONE {
+            kinds[ix(w)]* = f*.vals.elems[v]*;
+        }
+    }
+    turns: List(Turn) = .{ };
+    for w: in this*.webs.elems, k: usize in 0.. {
+        if w*.up != NONE or !is_whole(kinds[k]*) and !is_real(kinds[k]*) {
+            continue;
+        }
+        long: u32 = 0;
+        for s: in w*.spans.elems {
+            long += s*.to - s*.from;
+        }
+        try turns mut&.append(a, .{ .web = u32.truncate(k), .worth = w*.weight / f32.from(long + 8) });
+    }
+    std.sort.sort_by(turns.elems, proc(x: Turn, y: Turn) -> bool {
+        return x.worth > y.worth or x.worth == y.worth and x.web < y.web;
+    });
+    like: [32]f32 = undefined;
+    for t: in turns.elems {
+        w := this*.webs.elems[ix(t*.web)];
+        whole := is_whole(kinds[ix(t*.web)]*);
+        list := this*.m*.ints if whole else this*.m*.floats;
+        base: u8 = 0 if whole else FLOATS;
+        for l: in like mut& {
+            l* = 0;
+        }
+        h := w*.hints;
+        while h != NONE {
+            hint := this*.hints.elems[ix(h)];
+            reg := hint*.reg;
+            if hint*.web != NONE {
+                other := hint*.web;
+                while this*.webs.elems[ix(other)]*.up != NONE {
+                    other = this*.webs.elems[ix(other)]*.up;
+                }
+                reg = given[ix(other)]*;
+            }
+            if reg != NO_REG {
+                like[reg] += hint*.weight;
+            }
+            h = hint*.next;
+        }
+        best := NO_REG;
+        most: f32 = -1;
+        for r: in list {
+            reg := r* + base;
+            much := like[reg];
+            if whole and this*.m*.kept >> u5.truncate(r*) & 1 != 0 and this*.opened >> u5.truncate(r*) & 1 == 0 {
+                // (it has to be saved and restored)
+                if w*.weight <= 2.5 {
+                    continue;
+                }
+                much -= 1;
+            }
+            if best != NO_REG and much <= most {
+                continue;
+            }
+            if is_free(this*.taken[reg]*, w*.spans.elems) {
+                best = reg;
+                most = much;
+            }
+        }
+        if best == NO_REG {
+            continue;
+        }
+        given[ix(t*.web)]* = best;
+        for s: in w*.spans.elems {
+            take(this*.taken[best]*, s*);
+        }
+        if whole and this*.m*.kept >> u5.truncate(best) & 1 != 0 {
+            this*.opened |= u32.from(1) << u5.truncate(best);
+        }
+    }
+    for v: usize in 0..this*.web_of.len {
+        w := this.web(u32.truncate(v));
+        if w != NONE and given[ix(w)]* != NO_REG {
+            reg := given[ix(w)]*;
+            this*.locs[v]* = .{ .reg = reg } if reg < FLOATS else .{ .xmm = reg - FLOATS };
+        }
+    }
+    return .ok;
+};
+
+NO_REG: u8 = 0xFF;
+
+// ------------------------------------------------------------ the frame
+
+Hull := struct { web: u32, from: u32, to: u32, size: u64 };
+
+// Places in the frame for the webs without a register, each used again
+// once what is there has ended; how many bytes they take.
+Regs.frame := proc(this: *mut Self, places: *mut []u64) -> Result(AllocError, u64) {
+    a := this*.a;
+    n := this*.webs.elems.len;
+    list: List(Hull) = .{ };
+    done := try filled(bool, a, n, false);
+    for v: usize in 0..this*.web_of.len {
+        w := this.web(u32.truncate(v));
+        if w == NONE or this*.locs[v]* != .frame or done[ix(w)]* {
+            continue;
+        }
+        done[ix(w)]* = true;
+        spans := this*.webs.elems[ix(w)]*.spans.elems;
+        try list mut&.append(a, .{ .web = w, .from = spans[0]*.from, .to = spans[spans.len - 1]*.to, .size = 16 if ir.ty_size(this*.f*.vals.elems[v]*, 8) == 16 else 8 });
+    }
+    std.sort.sort_by(list.elems, proc(x: Hull, y: Hull) -> bool {
+        return x.from < y.from or x.from == y.from and x.web < y.web;
+    });
+    at := try filled(u64, a, n, 0);
+    room: u64 = 0;
+    busy: List(Hull) = .{ };                 // (`web`: its place / 8)
+    free: List(u32) = .{ };                  // places of 8 bytes
+    wide: List(u32) = .{ };                  // and of 16
+    for h: in list.elems {
+        k: usize = 0;
+        while k < busy.elems.len {
+            if busy.elems[k]*.to <= h*.from {
+                b := busy mut&.swap_remove(k);
+                if b.size == 16 {
+                    try wide mut&.append(a, b.web);
+                } else {
+                    try free mut&.append(a, b.web);
+                }
+            } else {
+                k += 1;
+            }
+        }
+        spot := (free mut&.pop() if h*.size == 8 else wide mut&.pop())? orelse NONE;
+        if spot == NONE {
+            if h*.size == 16 {
+                room = (room + 15) / 16 * 16;
+            }
+            spot = u32.truncate(room / 8);
+            room += h*.size;
+        }
+        at[ix(h*.web)]* = u64.from(spot) * 8;
+        try busy mut&.append(a, .{ .web = spot, .from = h*.from, .to = h*.to, .size = h*.size });
+    }
+    for v: usize in 0..this*.web_of.len {
+        w := this.web(u32.truncate(v));
+        if w != NONE {
+            places[v]* = at[ix(w)]*;
+        }
+    }
+    return (room + 15) / 16 * 16;
+};
