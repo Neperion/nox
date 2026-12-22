@@ -285,7 +285,11 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   run-time values becomes a static formatting function (`nox_fsN`) and a
   struct of its values (`struct nox_fenvN`), one for the f-strings whose
   C is alike; the formatting itself is the Nox code of
-  `lib/builtin/format.nox`.
+  `lib/builtin/format.nox`. A value goes to its `write` with the
+  specifier parsed; text and plain integers without one go to
+  `write_bytes`, `write_signed` and `write_unsigned`
+  (`Gen.plain_writer`), so that a program that writes nothing else has
+  none of the code for the rest.
 - **What a table names and nothing reads.** A program has the procedures
   it reaches from `main`, and the constant of an interface (`VTable{
   .read = file_read&, ... }`) names all of its procedures: a program that
