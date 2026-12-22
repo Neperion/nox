@@ -85,10 +85,10 @@ when it adds a string or a global). In an optimized build, a procedure
 that was edited and those around it move to a small C file of their own:
 the first edit there compiles the file they were in again, the next ones
 only the small one. On four cores a terminal editor of 3,000 lines
-builds with `-O safe` in 2.0 s instead of the 4.6 s one file takes, and
+builds with `-O safe` in 1.6 s instead of the 4.2 s one file takes, and
 in 0.7 s after an edit. The compiler (109,000 lines) builds with `-O
-safe` in 48 s instead of 170 s, in 3 to 10 s after a first edit in a
-procedure, and in 3.3 s after the next ones; a 350,000-line program's
+safe` in 43 s, in 3 to 9 s after a first edit in a procedure, and in
+2.7 s after the next ones; a 350,000-line program's
 debug build through C takes 15 s instead of 51 s, and 4.4 s after a
 one-line edit. A procedure that no other file names stays `static` in
 its own, and an optimized build copies into a file the small procedures
