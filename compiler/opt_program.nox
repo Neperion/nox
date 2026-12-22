@@ -1,9 +1,10 @@
 // The procedures of a program optimized together: each after those it
 // calls, so that what it takes in their place is what is left of them
 // (opt_inline.nox). The threads that do it (lower.nox, Native.make_later)
-// take the next in that order; one whose callees aren't done yet waits
-// for them. What comes out is the same whichever thread does what: those
-// that call each other in a circle never take one of the circle in.
+// take one whose callees are all done, of those the one the most work
+// still waits for: a long chain of calls is begun early, and other chains
+// go on beside it. What comes out is the same whichever thread does what:
+// those that call each other in a circle never take one of the circle in.
 std := import("std.nox");
 using std.prelude;
 ir := import("ir.nox");
@@ -26,16 +27,62 @@ Program := struct {
     m: *ir.Module,
     bodies: *mut []?*mut Body,       // by symbol
     order: *mut []*mut Body,         // each after those it calls
-    needs: *mut []*[]u32,            // for each, the ones it calls it may take in: their ranks
-    done: *mut []bool,
+    asked: *mut []*[]u32,            // for each, the ones that call it and may take it in: their ranks
+    left: *mut []u32,                // for each, how many of those it calls aren't done
+    above: *mut []usize,             // for each, how much there is to do until the last that waits for it is done, itself included
+    ready: Ready,                    // those with none left: to be taken
+    taken: usize = 0,
     failed: bool = false,            // out of memory
     trace: u32 = NONE,               // the procedure that notes where an error came from
-    next: std.atomic.Value(usize) = .{ .raw = 0 },
     lock: std.thread.Mutex = undefined,      // (where there are no threads, nothing is locked and nothing waits)
-    more: std.thread.Condition = undefined,  // another is done
+    more: std.thread.Condition = undefined,  // more are ready, or all are taken
     waiting: u32 = 0,                // the threads that wait for that
     keep: ?*mut opt_keep.Keep = null,        // what the last build made of them
     most: u32 = NONE,                // only the first ones (NOX_OPT_MOST=n: finding the procedure the optimizer gets wrong)
+};
+
+// The procedures that can be taken (their ranks), as a heap: the one with
+// the most above it first, and of two alike the one that comes first in
+// the order.
+Ready := struct {
+    items: *mut []u32,               // (room for all)
+    len: usize = 0,
+};
+
+Ready.before := proc(above: *[]usize, x: u32, y: u32) -> bool {
+    p := above[ix(x)]*;
+    q := above[ix(y)]*;
+    return p > q or p == q and x < y;
+};
+
+Ready.put := proc(this: *mut Self, above: *[]usize, item: u32) {
+    k := this*.len;
+    this*.len += 1;
+    while k > 0 and Self.before(above, item, this*.items[(k - 1) / 2]*) {
+        this*.items[k]* = this*.items[(k - 1) / 2]*;
+        k = (k - 1) / 2;
+    }
+    this*.items[k]* = item;
+};
+
+Ready.take := proc(this: *mut Self, above: *[]usize) -> u32 {
+    first := this*.items[0]*;
+    this*.len -= 1;
+    item := this*.items[this*.len]*;
+    k: usize = 0;
+    while 2 * k + 1 < this*.len {
+        below := 2 * k + 1;
+        if below + 1 < this*.len and Self.before(above, this*.items[below + 1]*, this*.items[below]*) {
+            below += 1;
+        }
+        if !Self.before(above, this*.items[below]*, item) {
+            break;
+        }
+        this*.items[k]* = this*.items[below]*;
+        k = below;
+    }
+    this*.items[k]* = item;
+    return first;
 };
 
 // The program made of procedures `list`, in memory from `a`.
@@ -46,8 +93,10 @@ Program.new := proc(a: Allocator, m: *ir.Module, list: *[]*mut ir.Func, keep: ?*
         .m = m,
         .bodies = try filled(?*mut Body, a, m*.syms.elems.len, null),
         .order = try a.alloc(*mut Body, n),
-        .needs = try filled(*[]u32, a, n, []&),
-        .done = try filled(bool, a, n, false),
+        .asked = try filled(*[]u32, a, n, []&),
+        .left = try filled(u32, a, n, 0),
+        .above = try filled(usize, a, n, 0),
+        .ready = .{ .items = try a.alloc(u32, n) },
     };
     if std.thread.has_threads {
         p*.lock = std.thread.Mutex.new();
@@ -152,14 +201,31 @@ Program.sort := proc(this: *mut Self, a: Allocator, list: *[]*mut ir.Func, calls
             }
         }
     }
+    asked := try filled(List(u32), a, this*.order.len, .{ });
     for body: in this*.order, k: usize in 0.. {
-        needs: List(u32) = .{ };
         for t: in calls[ix(body**.f*.sym)]*.elems {
             if circle[ix(t*)]* != circle[ix(body**.f*.sym)]* {
-                try needs mut&.append(a, this*.bodies[ix(t*)]*?*.rank);
+                try asked[ix(this*.bodies[ix(t*)]*?*.rank)].append(a, u32.truncate(k));
+                this*.left[k]* += 1;
             }
         }
-        this*.needs[k]* = needs.elems;
+    }
+    // (those that call it come later in the order, so theirs is known)
+    for k: usize in 0..this*.order.len by -1 {
+        this*.asked[k]* = asked[k]*.elems;
+        most: usize = 0;
+        for caller: in asked[k]*.elems {
+            most = std.math.max(most, this*.above[ix(caller*)]*);
+        }
+        for b: in this*.order[k]**.f*.blocks.elems {
+            most += b*.insts.elems.len;
+        }
+        this*.above[k]* = most + 1;
+    }
+    for left: in this*.left, k: usize in 0.. {
+        if left* == 0 {
+            this*.ready mut&.put(this*.above, u32.truncate(k));
+        }
     }
     return .ok;
 };
@@ -169,19 +235,22 @@ Program.sort := proc(this: *mut Self, a: Allocator, list: *[]*mut ir.Func, calls
 Program.work := proc(this: *mut Self, a: Allocator) {
     scratch := std.heap.ArenaAllocator.new(memory.allocator);
     defer scratch mut&.drop();
-    while true {
-        k := this*.next mut&.fetch_add(1, .relaxed);
-        if k >= this*.order.len {
-            return;
+    if std.thread.has_threads {
+        this*.lock mut&.lock();
+    }
+    while this*.taken < this*.order.len {
+        // (only where other threads are at work)
+        if std.thread.has_threads and this*.ready.len == 0 {
+            this*.waiting += 1;
+            this*.more mut&.wait(this*.lock mut&);
+            this*.waiting -= 1;
+            continue;
         }
+        k := ix(this*.ready mut&.take(this*.above));
+        this*.taken += 1;
         if std.thread.has_threads {
-            this*.lock mut&.lock();
-            for need: in this*.needs[k]* {
-                while !this*.done[ix(need*)]* {
-                    this*.waiting += 1;
-                    this*.more mut&.wait(this*.lock mut&);
-                    this*.waiting -= 1;
-                }
+            if this*.taken == this*.order.len and this*.waiting > 0 {
+                this*.more mut&.broadcast();
             }
             this*.lock mut&.unlock();
         }
@@ -190,14 +259,20 @@ Program.work := proc(this: *mut Self, a: Allocator) {
         if std.thread.has_threads {
             this*.lock mut&.lock();
         }
-        this*.done[k]* = true;
         this*.failed = this*.failed or !made;
-        if std.thread.has_threads {
-            if this*.waiting > 0 {
-                this*.more mut&.broadcast();
+        for caller: in this*.asked[k]* {
+            this*.left[ix(caller*)]* -= 1;
+            if this*.left[ix(caller*)]* == 0 {
+                this*.ready mut&.put(this*.above, caller*);
             }
-            this*.lock mut&.unlock();
         }
+        // (this thread takes one itself)
+        if std.thread.has_threads and this*.waiting > 0 and this*.ready.len > 1 {
+            this*.more mut&.broadcast();
+        }
+    }
+    if std.thread.has_threads {
+        this*.lock mut&.unlock();
     }
 };
 
