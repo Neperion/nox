@@ -761,6 +761,12 @@ its own linker.
   library's text changed) every body is checked. The pairs of a generic
   procedure's instances are kept even when its module is checked again:
   the body that made the instance may not be.
+- **C procedures declared by hand.** One must agree with every header the
+  program's own files import (`Checker.check_externs`), wherever that is.
+  The record keeps those the bodies used (`Plan.externs`); when a file
+  checked again imports a header, they are compared with it too
+  (`Plan.externs_clash`), and if one disagrees every body is checked, to
+  say what a whole check says.
 - **x86-64.** `x64.nox` saves the registers it gives values in the
   prologue and computes in the others (`rax`, `rcx`, `rdx`...). A compare, or an
   overflow check, that ends its block's work sets the flags the branch
