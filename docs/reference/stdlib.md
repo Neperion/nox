@@ -262,7 +262,7 @@ frees what it holds. There is no `init` or `deinit`.
   random bytes: `getrandom` on Linux, `getentropy`, `rand_s` on Windows, the host's on
   wasm32-freestanding), `can_execute(path)`, `set_modified(path, ns)`
   (when the file last changed, as `Stat.modified` gives it: nanoseconds
-  since 1970, whole seconds on Windows). For programs that talk to
+  since 1970; Windows is told the whole seconds of it). For programs that talk to
   each other on one machine: `EventFd` (`new()`, `signal()` from any
   thread, `take()` the count and clear it, `handle` readable while it
   isn't 0, to wait on in a loop: an eventfd on Linux, a pipe on macOS and
