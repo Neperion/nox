@@ -127,6 +127,7 @@ open document.
 | `opt_graph.nox` | a procedure's blocks as a graph: what comes before each, dominators, loops, how often each runs (`Graph.guess`) |
 | `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
+| `opt_early.nox`, `opt_same.nox` | loads that a loop repeats made once before it; which procedures only give a value, and calls of them that ask the same as one before |
 | `opt_checks.nox`, `opt_copy.nox` | the checks of a loop done once before it, and a copy of the loop without them; the blocks of a loop copied, for that and for `opt_unroll.nox` |
 | `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
@@ -835,6 +836,23 @@ its own linker.
   one whose result is added to something or multiplied with it, if it
   makes no other. A small procedure that still calls itself takes itself
   in, a few times over (`inline_itself`).
+  One that writes nothing but its own locals, reads nothing else that can
+  change and calls only others like it gives the same for the same
+  arguments (`opt_same.nox`, `ir.SAME`), so a second such call isn't
+  made. For `fib(n - 1) + fib(n - 2)` that matters once `fib(n - 1)` is
+  taken in, as it asks for `fib(n - 2)` as well: such a procedure takes
+  itself in one level at a time for as long as that saves a call.
+  What a loop reads from the same place each turn is read once before it
+  and stays in a register (`opt_early.nox`): a field that nothing in the
+  loop writes, one that each turn changes (`this.at += 1`, which still
+  stores it), and an item the turn before wrote (`to[i - 1]` where it
+  writes `to[i]`). Each block leaves what it knows to be in memory
+  (`Values.held`); at the head of a loop, the address is worked out as it
+  is on each way there, and a load is made before the loop if the way
+  around it has the value. `to[i - 1]` and `to[i]` are known as different
+  memory for that, as one is that far from the other whatever `i` is
+  (`Values.item`). The same goes for a call as above that only some of
+  the ways to a block have made.
   The checks that are left in a loop of `-O safe` often ask about a number
   that changes by the same each turn (`x[i - 1]`, `m[row * width + k]`),
   or whether a sum of small numbers got too large. If none of them can

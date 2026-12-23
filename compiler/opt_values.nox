@@ -19,14 +19,16 @@
 std := import("std.nox");
 using std.prelude;
 ir := import("ir.nox");
+opt_early := import("opt_early.nox");
 opt_graph := import("opt_graph.nox");
+opt_same := import("opt_same.nox");
 Graph := opt_graph.Graph;
 ix := opt_graph.ix;
 turned := opt_graph.turned;
 opposite := opt_graph.opposite;
 filled := opt_graph.filled;
 
-export { simplify, Values, drop_dead, commutes, is_compare, opposite, within, Within }
+export { simplify, Early, Values, Place, Written, PHI, drop_dead, commutes, is_compare, opposite, within, Within }
 
 Val := ir.Val;
 NONE := ir.NONE;
@@ -60,7 +62,7 @@ Root := struct { kind: RootKind, k: u32 = 0, off: i64 = 0, known: bool = true };
 RootKind := union { slot:, sym:, unknown: };
 
 // Something to put back when a block's subtree is done.
-Undo := union { entry: u32, range: struct { v: Val, old: Range }, known: struct { v: Val, old: Val } };
+Undo := union { entry: u32, call:, range: struct { v: Val, old: Range }, known: struct { v: Val, old: Val } };
 
 // Expressions by what makes them: the last ones added of each bucket
 // first, so that those of a block's subtree can be taken off again. (As
@@ -82,6 +84,7 @@ Values := struct {
     seen: Table,                     // the expressions computed on every way here
     fixed: Table,                    // the constants and addresses in `consts`
     undo: List(Undo) = .{ },
+    calls: List(ir.Inst) = .{ },     // the calls made on every way here that give the same again (opt_same.nox)
     consts: List(ir.Inst) = .{ },    // constants and addresses, made at the start of the procedure
     out: List(ir.Inst) = .{ },       // the block being written again
     block: u32 = 0,
@@ -98,10 +101,21 @@ Values := struct {
     changed: bool = false,
     starts: List(Start) = .{ },      // the loops where something in memory was forgotten,
     counters: List(Counter) = .{ },  // and the values that change in one (Values.know_more)
+    asked: List(opt_early.Asked) = .{ },     // the loads that may be made before their blocks (opt_early.nox)
+    asks: *mut [][2]u32 = std.mem.empty([2]u32),     // and which are each block's: from, to
+    early: bool = false,             // whether any was
+    idle: bool = false,              // there is none, which is all that was asked
 };
 
-// Rewrites `g`'s procedure: what was found out on the way.
-simplify := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError, *mut Values) {
+// Which loads are made before their blocks, where some of the ways there
+// know them: none; those at the head of a loop only if the address is the
+// same each turn (a loop that reads two numbers side by side in each turn
+// is made of vectors better as it is); or all.
+Early := union { none:, some:, all: };
+
+// Rewrites `g`'s procedure: what was found out on the way. (`alone`: only
+// if there are such loads.)
+simplify := proc(a: Allocator, m: *ir.Module, g: *mut Graph, early: Early = .none, alone: bool = false) -> Result(AllocError, *mut Values) {
     f := g*.f;
     n := f*.vals.elems.len;
     buckets: usize = 64;
@@ -177,6 +191,13 @@ simplify := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocErro
     this*.block = 0;
     try this.find_escapes();
     try this.find_written();
+    if early != .none {
+        try opt_early.ask(this, early == .all);
+        if alone and this*.asked.elems.len == 0 {
+            this*.idle = true;
+            return this;
+        }
+    }
     marks: List(usize) = .{ };
     for b: in g*.walk.elems {
         while marks.elems.len > ix(g*.depth[ix(b*)]*) {
@@ -189,6 +210,9 @@ simplify := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocErro
         first := f*.blocks.elems[0];
         try this*.consts mut&.extend(f*.a, first*.insts.elems);
         first*.insts = this*.consts;
+    }
+    if this*.asked.elems.len > 0 {
+        this*.early = try opt_early.settle(this);
     }
     return this;
 };
@@ -247,6 +271,7 @@ Values.leave := proc(this: *mut Self, mark: usize) {
                 last := (this*.seen.entries mut&.pop())?;
                 this*.seen.heads[ix(bucket)]* = last.next;
             }
+            .call do { _ = this*.calls mut&.pop() }
             .range => r: do { this*.ranges.elems[ix(r.v)]* = r.old }
             .known => k: do { this*.known.elems[ix(k.v)]* = k.old }
         }
@@ -2722,17 +2747,58 @@ Values.overlap := proc(this: *Self, x: Place, p: Root, y: Place, q: Root) -> boo
         if q.kind == .slot {
             return this*.escapes[ix(q.k)]*;
         }
-        return true;
-    }
-    if p.kind != q.kind or p.k != q.k {
+    } else if p.kind != q.kind or p.k != q.k {
         return false;
     }
-    if !p.known or !q.known or x.size == 0 or y.size == 0 {
+    if x.size == 0 or y.size == 0 {
         return true;
     }
-    a := p.off + x.off;
-    b := q.off + y.off;
-    return a < b + i64.bitcast(y.size) and b < a + i64.bitcast(x.size);
+    a := x.off;
+    b := y.off;
+    if p.kind != .unknown and p.known and q.known {
+        a += p.off;
+        b += q.off;
+    } else {
+        // (`to[i - 1]` is that far from `to[i]`)
+        v := this.item(x.base)? orelse return true;
+        w := this.item(y.base)? orelse return true;
+        if v.of != w.of or v.index != w.index or v.size != w.size {
+            return true;
+        }
+        a = i64.wrapping.add(a, v.off);
+        b = i64.wrapping.add(b, w.off);
+    }
+    far := i64.wrapping.sub(a, b);
+    return far < i64.bitcast(y.size) and far > -i64.bitcast(x.size);
+};
+
+// An address as that of item `index` of `of`, items of `size` bytes, and
+// `off` bytes more.
+Item := struct { of: Val, index: Val, size: i64, off: i64 };
+
+Values.item := proc(this: *Self, base: Val) -> ?Item {
+    d := this*.defs.elems[ix(this.find(base))]*;
+    if d.op != .add or d.ty != .ptr or d.b == NONE {
+        return null;
+    }
+    at := this*.defs.elems[ix(this.find(d.b))]*;
+    out := Item{ .of = this.find(d.a), .index = this.find(d.b), .size = 1, .off = 0 };
+    if at.op == .shl or at.op == .mul {
+        n := i64.bitcast(this.konst(this.find(at.b))? orelse return null);
+        if n < 0 or n > 0xFFFF or at.op == .shl and n > 16 {
+            return null;
+        }
+        out.size = n if at.op == .mul else i64.from(1) << u6.truncate(u64.bitcast(n));
+        out.index = this.find(at.a);
+        at = this*.defs.elems[ix(out.index)]*;
+    }
+    if at.op == .add and at.ty == .i64 {
+        if this.konst(this.find(at.b))? => n: {
+            out.off = i64.wrapping.mul(i64.bitcast(n), out.size);
+            out.index = this.find(at.a);
+        }
+    }
+    return out;
 };
 
 // Notes the slots whose address goes anywhere but to a load, a store, a
@@ -2808,7 +2874,8 @@ Values.writes := proc(this: *Self, i: *ir.Inst, w: *mut Written) -> Result(Alloc
         .copy, .fill do { try w*.at mut&.append(this*.a, sized(this.split_address(i*.a, 0), u64.bitcast(i*.imm))) }
         .move do { try w*.at mut&.append(this*.a, .{ .base = this.find(i*.a), .off = 0, .size = 0 }) }
         .call do {
-            w*.all = true;
+            // (`w` may have what others write already)
+            w*.all = w*.all or i*.flags & ir.SAME == 0;
             if i*.call?*.ret_to != NONE {
                 try w*.at mut&.append(this*.a, .{ .base = this.find(i*.call?*.ret_to), .off = 0, .size = i*.call?*.ret_agg?*.size });
             }
@@ -3174,6 +3241,9 @@ Values.visit := proc(this: *mut Self, b: u32) -> Result(AllocError) {
     try this*.out mut&.reserve(f*.a, old.elems.len);
     for i: in old.elems {
         try this.inst(i);
+    }
+    if this*.asked.elems.len > 0 {
+        try opt_early.answer(this);
     }
     blk*.insts = this*.out;
     // its end
@@ -3610,6 +3680,16 @@ Values.inst := proc(this: *mut Self, old: *ir.Inst) -> Result(AllocError) {
         }
         .copy, .fill, .move, .call, .xchg, .fetch_add, .cmpxchg, .fence, .assembly, .trap, .pause, .frame do {
             opt_graph.each_use(i mut&, resolved, this);
+            if i.op == .call and opt_same.simple(i&) {
+                v := this.called(i.call?);
+                if v != NONE {
+                    this.is(i.dst, v);
+                    this*.changed = true;
+                    return .ok;
+                }
+                try this*.calls mut&.append(this*.a, i);
+                try this*.undo mut&.append(this*.a, .call);
+            }
             w := Written{ };
             blank: ?Held = null;
             if i.op == .fill and i.imm > 0 {
@@ -3644,6 +3724,16 @@ Values.inst := proc(this: *mut Self, old: *ir.Inst) -> Result(AllocError) {
         this*.changed = this*.changed or last*.op != i.op or last*.a != i.a or last*.b != i.b;
     }
     return .ok;
+};
+
+// What call `c` gives, if one like it was made on every way here; else NONE.
+Values.called := proc(this: *Self, c: *ir.Call) -> Val {
+    for i: in this*.calls.elems {
+        if opt_same.alike(i*.call?, c) {
+            return this.find(i*.dst);
+        }
+    }
+    return NONE;
 };
 
 // ------------------------------------------------------------ what nothing uses
