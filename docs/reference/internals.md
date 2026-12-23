@@ -1139,10 +1139,11 @@ its own linker.
   place names (a literal's, a constant's: `DataHow.single`) is copied
   into the unit that names it; and the names `Gen.unique` numbered in
   the order they were asked for are given again in the order of where
-  they are declared (`Native.final_names`: module, line, column; a
-  number is skipped when that name is another's own, as `open_2` beside
-  two procedures named `open`; a constant by its symbol's name, not by
-  the C of its value). `NOX_LOWER_LAST_FIRST=1`
+  they are declared (`Native.final_names`: module, line, column, and for a
+  body's `static` the procedure it is in, as each instance of a generic one
+  has its own; a number is skipped when that name is another's own, as
+  `open_2` beside two procedures named `open`; a constant by its symbol's
+  name, not by the C of its value). `NOX_LOWER_LAST_FIRST=1`
   lowers in another order, to check that; `NOX_UNITS=0` makes one
   object. The units are laid out on every core. A program with the C
   library (`ir.Module.libc`) is made of units too: a C
