@@ -140,7 +140,8 @@ open document.
 | `opt_choose.nox` | branches that only choose a value as that choice, without a jump; two branches that ask whether a number is in a range as one |
 | `opt_unread.nox`, `opt_tails.nox` | writes to locals that nothing reads left out, copies cut down to what is read of them, a local copied into another as that one; with `-O small`, blocks that end alike made to share their end |
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
-| `opt_keep.nox` | what the optimizer made of each procedure of a program, and its machine code, kept in the cache's `optimized/` and found there by what they were made of (`Keep.find`) |
+| `opt_keep.nox` | what the optimizer made of each procedure, and its machine code, kept by unit in the cache's `optimized/` and found there by what they were made of (`Keep.find`); what a caller can tell of an optimized procedure, as a number (`Keep.tell`) |
+| `opt_units.nox` | whether a unit an earlier build kept is right in this optimized program, whose other procedures decide what became of its own (`round`) |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory, numbers changed in memory), the registers, the instructions |
 | `opt_a64.nox`, `a64_opt.nox` | the same for AArch64, with the same `opt_regs.nox`: the last shape (addresses with a shifted index, operands shifted or extended, products added), the instructions |
 | `opt_shape.nox` | what the last shapes of both share: a branch on `x or y` as two, a comparison right before the branch that asks about it, a division and its remainder as one |
@@ -1058,32 +1059,48 @@ its own linker.
   What making a procedure's machine code takes in memory the next one on
   that thread uses again (`make_some`), so the compiler builds itself in
   1.5 GB.
-- **Optimized builds after an edit.** An optimized build reuses lowered
-  procedures as a debug build does (above), but takes only their
-  intermediate form: what becomes of it depends on what is inlined into
-  it. That is kept apart, in a file for each program and mode in the
-  cache's `optimized/` (`opt_keep.nox`): for each procedure its optimized
-  form, if a call may be replaced by it, and its machine code with its
-  relocations, unless every call was. It is found by a hash (`Keep.find`)
-  of its form before it was optimized, as it is kept (below), and of the optimized form of each
-  procedure it calls that could take the place of the call, with what
-  decides whether it does (its size, whether it is called once). Both
-  name symbols and the places of failed checks by numbers, which move
-  with every edit, so in what is hashed and what is kept they are
-  numbered in the order the procedure first names them (`forms.Refs`), with
-  what the machine code depends on beside them: whether a symbol is
-  reached directly, a function or data, and what a small constant holds.
-  Both kinds of files keep a form as the same bytes (`forms.write`), so a
-  procedure taken from `lowered/` brings the hash of its form with it
-  (`ir.Func.kept`), and how often it calls each other one: its form is
-  read only if the optimizer has to make it again (`reuse.read_kept`). So an edit makes again the
-  procedure it is in, and a caller only if it could take in what changed.
-  Of the 19,267 procedures of the compiler, one edited in `opt_values.nox`
-  leaves 19,200 as they were, and the build after it takes 0.7 s instead
-  of 4.8 s. The program is the same, byte for byte, as one built without
-  a cache (`tests/run.nox`, `Case.edited_again`). `NOX_REUSE_REPORT=1`
-  says how many were as they were. A program built with `-O safe` is one
-  object, not one for each module.
+- **Optimized builds after an edit.** An optimized program is made of
+  units, and a build takes those an edit leaves as they were whole, as a
+  debug build does (below). What becomes of an optimized procedure also
+  depends on those it calls, and on who calls it. So the graph kept with
+  a unit says of each of its procedures (`whole.Opt`) how often it was
+  called (once, or more), whether the program still needed it after its
+  calls were replaced, which procedures it called as it was lowered and
+  what it could tell of them (`Keep.tell`: the size, whether it only
+  gives a value, and its body if that may take the place of a call), and
+  what it names now. Once every procedure that must be is lowered, those
+  and the ones in the units are one graph, in which only the first are
+  optimized: where one calls a procedure of a unit, what became of that
+  is read from the cache (`Round.stub`). Then each unit is asked whether
+  all this still holds (`opt_units.nox`). One where it doesn't is given
+  up: its procedures are lowered after all, and the rest is asked again,
+  until none is given up. After an edit of one of its procedures the
+  compiler takes 197 of its 202 units whole and optimizes 14 of its
+  20,334 procedures, and that build takes 0.16 s instead of 3.7 s.
+  A build that comes to a procedure in a unit it doesn't take still finds
+  most of what it needs. The cache's `optimized/` has a file for each unit
+  (`opt_keep.nox`): for each procedure its optimized form, if a call may
+  be replaced by it, and its machine code with its relocations, unless
+  every call was. It is found by a hash (`Keep.find`) of its form before
+  it was optimized, as it is kept (below), and of what it could tell of
+  those it calls. Both name symbols and the places of failed checks by
+  numbers, which move with every edit, so in what is hashed and what is
+  kept they are numbered in the order the procedure first names them
+  (`forms.Refs`), with what the machine code depends on beside them:
+  whether a symbol is reached directly, a function or data, and what a
+  small constant holds. Both kinds of files keep a form as the same bytes
+  (`forms.write`), so a procedure taken from `lowered/` brings the hash of
+  its form with it (`ir.Func.kept`), and how often it calls each other
+  one: its form is read only if the optimizer has to make it again
+  (`reuse.read_kept`).
+  The optimizer compares the places of failed checks, and literals, so in
+  an optimized program the same place and the same literal is there once
+  (`Native.place_once`, `Native.literal_once`), in whatever order the
+  procedures that name them were lowered. The program is the same, byte
+  for byte, as one built without a cache (`tests/run.nox`,
+  `Case.edited_again` and `Case.taken_again`). `NOX_REUSE_REPORT=1` says
+  how many procedures were as they were, how many units were taken whole,
+  and why the others weren't.
 - **Seeing what it does.** `NOX_NATIVE_REPORT=1` prints how many
   procedures became machine code and why any others didn't;
   `NOX_DUMP_IR=1` prints the intermediate form of each one that did,
@@ -1326,7 +1343,8 @@ its own linker.
   procedure must ask of these too (`Native.reaches`: std.testing's hooks,
   `Gen.testing_hook`), not only of those with a name in the build. A
   build that has much to keep (a first one) does it in a copy of the
-  compiler (`apart.keep`), while it compiles the C and links.
+  compiler (`apart.keep`), while it compiles the C and links; that one
+  makes two more, and each keeps the next unit that none of them has.
 - **Lowering apart.** A native build with a cache whose program's own
   modules have nothing kept yet (at least 256 KiB of their source: a
   first build, a cleared cache) has them lowered in copies of the
