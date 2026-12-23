@@ -127,6 +127,7 @@ open document.
 | `opt_graph.nox` | a procedure's blocks as a graph: what comes before each, dominators, loops, how often each runs (`Graph.guess`) |
 | `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
+| `opt_checks.nox`, `opt_copy.nox` | the checks of a loop done once before it, and a copy of the loop without them; the blocks of a loop copied, for that and for `opt_unroll.nox` |
 | `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
 | `opt_choose.nox` | branches that only choose a value as that choice, without a jump; two branches that ask whether a number is in a range as one |
@@ -436,8 +437,8 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 
 The native code generator (`--backend native`: `build`, `run`, `test`
 and `stack`, for x86-64 Linux and Windows and AArch64 Linux and macOS
-so far, and the default there for `-O debug`, for x86-64 for `-O safe`
-and `-O fast` too, `driver.backend_for`)
+so far, and the default there for every mode but `-O small`,
+`driver.backend_for`)
 makes machine code itself, without the C compiler. It is built in stages
 (roadmap, "After self-hosting"). Stage 2 made every procedure of the
 suite and of the compiler machine code; stage 3 made that code as fast
@@ -798,12 +799,11 @@ its own linker.
   assembly on each CPU that has one (C's `sqrt` would set `errno` through
   the C library), and the checker folds it with `ctfloat`'s exact
   `Float.sqrt`.
-- **Optimized builds.** `-O safe` and `-O fast` on x86-64 Linux and
-  Windows, and `--backend native` with any optimized mode, keep every
-  procedure's intermediate form until the last is lowered
-  (`Native.make_later`), then optimize them together, each after those it
-  calls (`opt_program.nox`), so that what is inlined is what is
-  left of the callee; those that call each other in a circle never take
+- **Optimized builds.** `-O safe` and `-O fast`, and `--backend native`
+  with `-O small`, keep every procedure's intermediate form until the last
+  is lowered (`Native.make_later`), then optimize them together, each
+  after those it calls (`opt_program.nox`), so that what is inlined is
+  what is left of the callee; those that call each other in a circle never take
   one of the circle in. What nothing calls any more isn't in the program
   (`Program.drop_unused`). A thread takes a procedure whose callees are
   all done, of those the one the most work still waits for
@@ -834,24 +834,33 @@ its own linker.
   another turn of a loop (`opt_turns.nox`); in a build without checks also
   one whose result is added to something or multiplied with it, if it
   makes no other. A small procedure that still calls itself takes itself
-  in, a few times over (`inline_itself`). A loop over arrays gets another
-  in front of it that does several turns at once on vectors of 16 bytes
-  (`opt_vector.nox`; what it does with them has a name in the intermediate
-  form, `ir.VecOp`, and each processor's instructions for it), as many as
-  are sure to come before any of its ways out, a failed bounds check too;
-  the loop as it was does the rest, if there is any. Such a loop may
-  choose between values (`and`, `or` and `else if` become one mask), add
-  up what it reads or look for the largest, and have items of several
-  sizes: it does as many turns at once as its smallest items fit in a
-  vector. Over structs, it works on their numbers as they lie if all are
-  treated alike (`p.at += p.speed * dt`), and otherwise sorts those of
-  several structs by field and puts what it writes back in their order
-  (`Vectors.part` and `between`; `ld2` to `ld4` on AArch64). That
-  nothing is written where another array is read is made sure of before it
-  starts (`Vectors.build`), unless they are different variables; the
-  memory a procedure's result goes to is its own until the procedure gives
-  its address away. A loop that always does the same few turns becomes
-  those turns, one after the other (`opt_unroll.nox`). The inner loops go
+  in, a few times over (`inline_itself`).
+  The checks that are left in a loop of `-O safe` often ask about a number
+  that changes by the same each turn (`x[i - 1]`, `m[row * width + k]`),
+  or whether a sum of small numbers got too large. If none of them can
+  fail in the first turn and in the last, none does in between, so that is
+  asked before the loop, and a copy of it without those checks does the
+  work (`opt_checks.nox`). Otherwise the loop as it was does: it stops at
+  the turn, the place and the message it always did, with what came before
+  done. It is placed behind the rest like a panic (`ir.Block.rare`).
+  A loop over arrays gets another in front of it that does several turns
+  at once on vectors of 16 bytes (`opt_vector.nox`; what it does with
+  them has a name in the intermediate form, `ir.VecOp`, and each
+  processor's instructions for it), as many as are sure to come before
+  any of its ways out, a failed bounds check too; the loop as it was does
+  the rest, if there is any. Such a loop may choose between values
+  (`and`, `or` and `else if` become one mask), add up what it reads or
+  look for the largest, and have items of several sizes: it does as many
+  turns at once as its smallest items fit in a vector. Over structs, it
+  works on their numbers as they lie if all are treated alike (`p.at +=
+  p.speed * dt`), and otherwise sorts those of several structs by field
+  and puts what it writes back in their order (`Vectors.part` and
+  `between`; `ld2` to `ld4` on AArch64). That nothing is written where
+  another array is read is made sure of before it starts
+  (`Vectors.build`), unless they are different variables; the memory a
+  procedure's result goes to is its own until the procedure gives its
+  address away. A loop that always does the same few turns becomes those
+  turns, one after the other (`opt_unroll.nox`). The inner loops go
   first, as the ones around them may be on vectors then (`opt.loops`).
   Once the loops are what they stay, what does the same to numbers side by
   side is one instruction on a vector too (`opt_lanes.nox`): from the

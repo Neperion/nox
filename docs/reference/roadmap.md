@@ -513,6 +513,8 @@ The redesigned middle: the larger part of the work.
       (2026-12-22): what nothing reads isn't written, blocks that end
       alike share their end, shorter instructions. `-O fast` is built so by
       default on x86-64, as decided; `-O small` isn't yet.
+    - [x] `-O safe` and `-O fast` so by default on AArch64 Linux and macOS
+      too, as decided (2026-12-23).
   - [x] Stage 5: no libc, with an own linker (2026-12-13). What
     native code leaves to procedures (128-bit
     division, `f128`, `f16` and `f80` conversions, `%` of floats) is Nox
