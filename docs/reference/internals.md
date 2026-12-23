@@ -118,6 +118,7 @@ open document.
 | `forms.nox` | the intermediate form of a procedure as bytes, for the cache's `lowered/` and `optimized/` (`write`, `read`): it names symbols and the places of failed checks by the order it first names them (`Refs`), so the same form is the same bytes in every build, and has the same hash (`Kept`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
+| `units_ahead.nox` | what the last build of a program used after its check, read on other threads while the next one checks: the units of machine code it kept, and the C headers its lowering asked for |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame, and which temporaries share one there (`share`); not for optimized code, which `opt_regs.nox` does |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention or Windows' |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
@@ -715,9 +716,10 @@ its own linker.
   shows its text: `Store.shows_of`). The object of a literal whose
   address is taken is kept by its bytes, and the constant bytes it
   points at, when it names no symbol (`Lower.literal_data`): a field's
-  default (`[]&`) is another body's node. An instance a request made earlier in the
-  same procedure (a field's default calling `mem.empty(T)`) is looked
-  for when that step comes (`Step.later`). Each kept procedure keeps its
+  default (`[]&`) is another body's node. The check of such a default is
+  not asked again (`reuse.unheard`): all it changes is which instances
+  there are, and one it calls (`mem.empty(T)`) is made when the step
+  that names it comes (`Step.later`). Each kept procedure keeps its
   machine code too, once made (`keep_code`: the code, its relocations
   against the procedure's own symbols and places, its lines, its
   variables' locations and its unwind information), and a build that
@@ -1187,6 +1189,21 @@ its own linker.
   (`Program.hand_out_known`, the longest first), not as each import is
   met, and read once, for the record's comparison too
   (`Program.handed_out`).
+
+- **Read while the check runs.** What a build uses after its check is
+  mostly what the last build of the program used: a list of it is kept
+  beside the program's record (`units_ahead.keep`). When the check
+  starts, the threads that parsed the files read the units on that list
+  (`units_ahead.start`: their graphs and objects), and when one is
+  needed only whether what its procedures see is as it was is left to
+  ask (`whole.open`). A unit or a header no thread has begun is read
+  where it is needed (`modules.Job`). The C headers of the record are
+  translated and parsed there too, from the text the cache keeps
+  (`Program.hand_out_header`); `import_header` takes one if this build's
+  text is the same. What a header shows is the hash of that text, so
+  that a unit which depends on one doesn't have it translated
+  (`Program.header_hash`). The threads end before the process is copied,
+  or once the units are laid out.
 
 - **The library known to every program.** The first build of a program
   has no record. What a record says of the library's files doesn't
