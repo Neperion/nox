@@ -1,0 +1,687 @@
+// Loads and calls whose value is known on some of the ways to a block: part
+// of the optimizer (opt.nox).
+//
+// A load goes away where every way to it leaves the value in a register
+// (opt_values.nox). Where only some do, it is made on the others instead,
+// at the end of the blocks they come from, and the block starts with a phi
+// of what each way brings. At the head of a loop, that is a load before
+// the loop in place of one each turn: of a field nothing in the loop
+// writes, of one the turn before stored (`this*.at += 1`), or of the
+// element that turn computed (`to[i] = to[i - 1] + x[i]`).
+//
+// A load is only made on a way that comes to the one there was: nothing
+// before that in its block writes there or may leave. What address it is
+// on such a way is what makes the address, done once more with the values
+// the phis have from there (`Values`, at the end of each block).
+//
+// A call that gives the same for the same arguments (opt_same.nox) is like
+// a load from an address nobody writes to.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_blocks := import("opt_blocks.nox");
+opt_graph := import("opt_graph.nox");
+opt_same := import("opt_same.nox");
+opt_values := import("opt_values.nox");
+Graph := opt_graph.Graph;
+Values := opt_values.Values;
+Place := opt_values.Place;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { Asked, may_be, ask, answer, settle }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// A load of block `block`: what it gives on the way from each block before
+// that one, NONE where nothing has it, and the address there (its base
+// NONE: not known). Or a call, and the same call there (null: not known).
+Asked := struct { block: u32, dst: Val, ty: ir.Ty, base: Val = NONE, off: i64 = 0, from: *[]u32, vals: *mut []Val, at: *mut []Place, call: ?*mut ir.Call = null, calls: *mut []?*mut ir.Call = std.mem.empty(?*mut ir.Call) };
+
+// The most loads of a block looked at, and the most blocks before it.
+MOST: usize = 12;
+MOST_WAYS: usize = 8;
+
+// The most operations that make an address done again.
+DEEP: u32 = 5;
+
+// Whether there may be such loads, at a look (`ask` finds out): a loop
+// that calls nothing and starts with one, of what the loop doesn't write or
+// also stores itself.
+may_be := proc(a: Allocator, g: *mut Graph, moving: bool) -> Result(AllocError, bool) {
+    if calls_twice(g) {
+        return true;
+    }
+    if !g.has_loops() {
+        return false;
+    }
+    f := g*.f;
+    // (how many loads and stores there are in each loop, too many if there
+    // is a call)
+    count := try filled(u32, a, f*.blocks.elems.len, 0);
+    for b: in g*.order.elems {
+        h := g*.inner[ix(b*)]*;
+        if h == NONE or count[ix(h)]* > LOTS {
+            continue;
+        }
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if leaves(i) {
+                // (nor then a loop around this one)
+                while h != NONE {
+                    count[ix(h)]* = LOTS + 1;
+                    h = g*.outer[ix(h)]*;
+                }
+                break;
+            }
+            count[ix(h)]* += u32.from(i*.op == .load or i*.op == .store);
+        }
+    }
+    defs: *mut []Line = std.mem.empty(Line);
+    for b: in g*.order.elems {
+        if g*.inner[ix(b*)]* != b* or count[ix(b*)]* > LOTS {
+            continue;
+        }
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.op != .load or i*.flags != 0 or i*.c != NONE {
+                continue;
+            }
+            if defs.len == 0 {
+                defs = try lines(a, g);
+            }
+            if plain(g, defs, b*, i, moving) {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+LOTS: u32 = 64;
+
+// Whether a loop, or a block others meet in, starts with a call that gives
+// the same again, and there is another of that procedure.
+calls_twice := proc(g: *mut Graph) -> bool {
+    f := g*.f;
+    for b: in g*.order.elems {
+        if g*.preds.elems[ix(b*)]*.elems.len < 2 {
+            continue;
+        }
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if opt_same.simple(i) {
+                if g*.inner[ix(b*)]* == b* {
+                    return true;
+                }
+                for other: in g*.order.elems {
+                    for j: in f*.blocks.elems[ix(other*)]*.insts.elems {
+                        if j != i and j*.flags & ir.SAME != 0 and j*.op == .call and j*.call?*.sym == i*.call?*.sym {
+                            return true;
+                        }
+                    }
+                }
+                break;
+            }
+            if leaves(i) {
+                break;
+            }
+        }
+    }
+    return false;
+};
+
+// A number: `times` that of value `v`, and `off`. Or an address: that much
+// from `base` (which block `block` makes; `own`: that of a slot or a
+// symbol).
+Line := struct { base: Val = NONE, v: Val = NONE, times: i64 = 0, off: i64 = 0, block: u32 = NONE, own: bool = false };
+
+lines := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, *mut []Line) {
+    f := g*.f;
+    out := try a.alloc(Line, f*.vals.elems.len);
+    for l: in out, ty: in f*.vals.elems, v: u32 in 0.. {
+        l* = .{ .base = v } if ty* == .ptr else .{ .v = v, .times = 1 };
+    }
+    for b: in g*.order.elems {
+        for phi: in f*.blocks.elems[ix(b*)]*.phis.elems {
+            out[ix(phi*.dst)]*.block = b*;
+        }
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.dst == NONE {
+                continue;
+            }
+            d := out[ix(i*.dst)];
+            d*.block = b*;
+            switch i*.op {
+                .slot, .sym do { d*.own = true }
+                .iconst do {
+                    if d*.base == NONE {
+                        d* = .{ .off = i*.imm, .block = b* };
+                    }
+                }
+                .add do {
+                    x := out[ix(i*.a)]*;
+                    y := out[ix(i*.b)]*;
+                    if y.base == NONE and (x.v == NONE or y.v == NONE) {
+                        d* = .{ .base = x.base, .v = y.v if x.v == NONE else x.v, .times = x.times + y.times, .off = i64.wrapping.add(x.off, y.off), .block = b* if x.base == NONE else x.block, .own = x.own };
+                    }
+                }
+                .shl, .mul do {
+                    x := out[ix(i*.a)]*;
+                    y := out[ix(i*.b)]*;
+                    if x.base == NONE and y.base == NONE and y.v == NONE and y.off >= 0 and y.off < 0x1_0000 and (i*.op == .mul or y.off < 16) {
+                        n := y.off if i*.op == .mul else i64.from(1) << u6.truncate(u64.bitcast(y.off));
+                        d* = .{ .v = x.v, .times = i64.wrapping.mul(x.times, n), .off = i64.wrapping.mul(x.off, n), .block = b* };
+                    }
+                }
+                else { }
+            }
+        }
+    }
+    return out;
+};
+
+// The address load or store `i` is at.
+place := proc(defs: *[]Line, i: *ir.Inst) -> Line {
+    l := defs[ix(i*.a)]*;
+    l.off = i64.wrapping.add(l.off, i*.imm);
+    return l;
+};
+
+// How many bytes it is of.
+size_of := proc(f: *ir.Func, i: *ir.Inst) -> i64 {
+    return i64.from(ir.ty_size(f*.vals.elems[ix(i*.dst if i*.op == .load else i*.b)]*, 8));
+};
+
+// Whether load `i` at the head `h` of a loop may be one.
+plain := proc(g: *mut Graph, defs: *[]Line, h: u32, i: *ir.Inst, moving: bool) -> bool {
+    f := g*.f;
+    at := place(defs, i);
+    size := size_of(f, i);
+    // how much further it is in the next turn
+    step: i64 = 0;
+    for phi: in f*.blocks.elems[ix(h)]*.phis.elems {
+        if phi*.dst != at.base and phi*.dst != at.v {
+            continue;
+        }
+        for v: in phi*.ins {
+            l := defs[ix(v*)]*;
+            if phi*.dst == at.base and l.base == at.base and l.v == NONE {
+                step = l.off;
+            } else if phi*.dst == at.v and l.v == at.v and l.times == 1 and l.base == NONE {
+                step = i64.wrapping.mul(l.off, at.times);
+            }
+        }
+        if step == 0 {
+            return false;
+        }
+    }
+    if step != 0 and !moving or step == 0 and (made_in(g, at.block, h) or at.v != NONE and made_in(g, defs[ix(at.v)]*.block, h)) {
+        return false;
+    }
+    fine := step == 0;
+    for b: in g*.order.elems {
+        if !(g.within(b*, h)) {
+            continue;
+        }
+        for s: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if s*.op == .copy or s*.op == .move or s*.op == .fill {
+                fine = fine and (at.own or defs[ix(s*.a)]*.own);
+            }
+            if s*.op != .store and (step == 0 or s*.op != .load) {
+                continue;
+            }
+            to := place(defs, s);
+            if to.base != at.base {
+                fine = fine and (at.own or to.own);
+            } else if to.v != at.v or to.times != at.times {
+                fine = false;
+            } else if to.off == i64.wrapping.add(at.off, step) and size_of(f, s) == size {
+                return true;
+            } else {
+                fine = fine and (to.off >= at.off + size or at.off >= to.off + size_of(f, s));
+            }
+        }
+    }
+    return fine;
+};
+
+made_in := proc(g: *mut Graph, b: u32, h: u32) -> bool {
+    return b != NONE and g.within(b, h);
+};
+
+// Whether `i` may write anything, or not come back.
+leaves := proc(i: *ir.Inst) -> bool {
+    return !(opt_graph.pure(i) or i*.flags == 0 and (i*.op == .load or i*.op == .store or i*.op == .copy or i*.op == .move or i*.op == .fill) or i*.op == .line);
+};
+
+// Notes the loads that may be made before their blocks. (`moving`: also
+// those at the head of a loop whose address is another each turn.)
+ask := proc(this: *mut Values, moving: bool) -> Result(AllocError) {
+    g := this*.g;
+    f := this*.f;
+    a := this*.a;
+    this*.asks = try filled([2]u32, a, f*.blocks.elems.len, [0, 0]);
+    cold := try g.cold_blocks(a);
+    written: List(Place) = .{ };
+    for b: in g*.order.elems {
+        preds := g*.preds.elems[ix(b*)]*.elems;
+        blk := f*.blocks.elems[ix(b*)];
+        if b* == 0 or preds.len < 2 or preds.len > MOST_WAYS or cold[ix(b*)]* {
+            continue;
+        }
+        loads := blk*.loop_head and !this*.written[ix(b*)]*.all;
+        written mut&.truncate(0);
+        first := this*.asked.elems.len;
+        for i: in blk*.insts.elems {
+            if opt_same.simple(i) {
+                if can_repeat(this, b*, i*.call?) {
+                    try this*.asked mut&.append(a, .{
+                        .block = b*,
+                        .dst = i*.dst,
+                        .ty = this.ty(i*.dst),
+                        .from = try a.dupe(preds),
+                        .vals = try filled(Val, a, preds.len, NONE),
+                        .at = std.mem.empty(Place),
+                        .call = i*.call,
+                        .calls = try filled(?*mut ir.Call, a, preds.len, null),
+                    });
+                }
+                break;                       // (it may not come back)
+            }
+            if i*.op == .load and i*.flags == 0 and i*.c == NONE {
+                if !loads {
+                    continue;
+                }
+                at := Place{ .base = i*.a, .off = i*.imm, .size = u64.from(ir.ty_size(this.ty(i*.dst), 8)) };
+                if this*.asked.elems.len - first >= MOST {
+                    break;
+                }
+                if !(may_repeat(this, b*, i*.a, moving or !blk*.loop_head, DEEP)) or hidden(this, at, written.elems) or !(kept(this, b*, at)) {
+                    continue;
+                }
+                try this*.asked mut&.append(a, .{
+                    .block = b*,
+                    .dst = i*.dst,
+                    .ty = this.ty(i*.dst),
+                    .base = i*.a,
+                    .off = i*.imm,
+                    .from = try a.dupe(preds),
+                    .vals = try filled(Val, a, preds.len, NONE),
+                    .at = try filled(Place, a, preds.len, .{ .base = NONE, .off = 0, .size = 0 }),
+                });
+                continue;
+            }
+            if leaves(i) {
+                break;
+            }
+            w := opt_values.Written{ };
+            try this.writes(i, w mut&);
+            try written mut&.extend(a, w.at.elems);
+        }
+        this*.asks[ix(b*)]* = [u32.truncate(first), u32.truncate(this*.asked.elems.len)];
+    }
+    return .ok;
+};
+
+// Whether one of `written` may be part of what is at `at`.
+hidden := proc(this: *mut Values, at: Place, written: *[]Place) -> bool {
+    root := this.root(at.base);
+    for w: in written {
+        if this.overlap(at, root, w*, this.root(w*.base)) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Whether the loop of head `h` may leave the value at `at` in a register: it
+// writes nothing there, or just that.
+kept := proc(this: *mut Values, h: u32, at: Place) -> bool {
+    if this*.defs.elems[ix(at.base)]*.block == h {
+        return true;
+    }
+    root := this.root(at.base);
+    one := this.split_address(at.base, at.off);
+    over := false;
+    for w: in this*.written[ix(h)]*.at.elems {
+        if w*.base == one.base and w*.off == one.off and w*.size == at.size {
+            return true;
+        }
+        over = over or this.overlap(at, root, w*, this.root(w*.base));
+    }
+    return !over;
+};
+
+// Whether what makes the arguments of call `c` of block `b` can be.
+can_repeat := proc(this: *mut Values, b: u32, c: *ir.Call) -> bool {
+    for arg: in c*.args {
+        for v: in [arg*.val, arg*.vals[0], arg*.vals[1], arg*.vals[2], arg*.vals[3]] {
+            if v != NONE and !(may_repeat(this, b, v, true, DEEP)) {
+                return false;
+            }
+        }
+    }
+    return true;
+};
+
+// Whether what makes `v` can be done at the end of the blocks before `b`.
+may_repeat := proc(this: *mut Values, b: u32, v: Val, moving: bool, deep: u32) -> bool {
+    d := this*.defs.elems[ix(v)]*;
+    if d.block != b {
+        return true;
+    }
+    if d.op == .load {
+        return true;                     // (if that load is: `there`)
+    }
+    if d.imm2 == opt_values.PHI and d.op == .call {
+        return moving;
+    }
+    return deep > 0 and repeats(d.op) and may_repeat(this, b, d.a, moving, deep - 1) and (d.b == NONE or may_repeat(this, b, d.b, moving, deep - 1));
+};
+
+repeats := proc(op: ir.Op) -> bool {
+    switch op {
+        .add, .sub, .mul, .shl, .shr, .sar, .band, .bor, .bxor, .zext, .sext, .trunc, .bits do { return true }
+        else { return false }
+    }
+};
+
+// What `v`, read in block `t`, is on the way there from this block, whose
+// end this is and which is number `n` before `t`; NONE if that isn't known.
+there := proc(this: *mut Values, t: u32, n: usize, v0: Val, deep: u32) -> Result(AllocError, Val) {
+    v := this.was(v0);
+    d := this*.defs.elems[ix(v)]*;
+    if d.block != t {
+        return this.find(v);
+    }
+    if d.imm2 == opt_values.PHI and d.op == .call {
+        for phi: in this*.f*.blocks.elems[ix(t)]*.phis.elems {
+            if phi*.dst == v {
+                return this.find(phi*.ins[n]*);
+            }
+        }
+        return NONE;
+    }
+    if d.op == .load {
+        (first:, end:) = span(this, t);
+        for q: in this*.asked.elems[first..end] {
+            if q*.dst == v {
+                return q*.vals[way(q, this*.block)]*;
+            }
+        }
+        return NONE;
+    }
+    if deep == 0 or !repeats(d.op) {
+        return NONE;
+    }
+    x := try there(this, t, n, d.a, deep - 1);
+    if x == NONE {
+        return NONE;
+    }
+    y := NONE;
+    if d.b != NONE {
+        y = try there(this, t, n, d.b, deep - 1);
+        if y == NONE {
+            return NONE;
+        }
+    }
+    return this.make(d.op, d.ty, x, y);
+};
+
+span := proc(this: *Values, t: u32) -> (usize, usize) {
+    s := this*.asks[ix(t)]*;
+    return (usize.from(s[0]), usize.from(s[1]));
+};
+
+way := proc(q: *Asked, p: u32) -> usize {
+    for b: in q*.from, k: usize in 0.. {
+        if b* == p {
+            return k;
+        }
+    }
+    std.panic("the optimizer: a way to a block that wasn't there");
+};
+
+// At the end of the block looked at: what the loads of the blocks after it
+// are, coming from here.
+answer := proc(this: *mut Values) -> Result(AllocError) {
+    p := this*.block;
+    pair: [2]u32 = undefined;
+    to := opt_graph.targets(this*.f*.blocks.elems[ix(p)]*.term, pair mut&);
+    for t: in to, k: usize in 0.. {
+        (first:, end:) = span(this, t*);
+        if first == end or opt_graph.has(to[0..k], t*) {
+            continue;
+        }
+        n := this*.g.pred(p, t*);
+        for j: in first..end {
+            q := this*.asked.elems[j]*;
+            if q.call? => c: {
+                if (try call_there(this, t*, n, c))? => same: {
+                    q.calls[way(q&, p)]* = same;
+                    q.vals[way(q&, p)]* = this.called(same);
+                }
+                continue;
+            }
+            base := try there(this, t*, n, q.base, DEEP);
+            if base == NONE {
+                continue;
+            }
+            at := this.split_address(base, q.off);
+            q.at[way(q&, p)]* = at;
+            for h: in this*.held.elems {
+                if h*.base == at.base and h*.off == at.off and h*.size == 0 and this.ty(h*.val) == q.ty {
+                    q.vals[way(q&, p)]* = this.find(h*.val);
+                    break;
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// Call `c` of block `t` as it is on the way there from this block; null if
+// that isn't known.
+call_there := proc(this: *mut Values, t: u32, n: usize, c: *ir.Call) -> Result(AllocError, ?*mut ir.Call) {
+    a := this*.f*.a;
+    same := try a.create(ir.Call);
+    same* = c*;
+    same*.args = try a.dupe(c*.args);
+    for arg: in same*.args {
+        if arg*.val != NONE {
+            arg*.val = try there(this, t, n, arg*.val, DEEP);
+            if arg*.val == NONE and arg*.vals[0] == NONE {
+                return null;
+            }
+        }
+        for v: in arg*.vals mut& {
+            if v* != NONE {
+                v* = try there(this, t, n, v*, DEEP);
+                if v* == NONE {
+                    return null;
+                }
+            }
+        }
+    }
+    return same;
+};
+
+// Makes the loads where they are missing, if that is worth it; whether it
+// was for any.
+settle := proc(this: *mut Values) -> Result(AllocError, bool) {
+    g := this*.g;
+    f := this*.f;
+    any := false;
+    splits: List([2]u32) = .{ };         // (a new block, and the one before it)
+    for q: in this*.asked.elems {
+        blk := f*.blocks.elems[ix(q*.block)];
+        list := g*.preds.elems[ix(q*.block)];
+        if list*.elems.len < 2 {
+            continue;
+        }
+        // (it may be gone, or be another's value now)
+        k: usize = 0;
+        while k < blk*.insts.elems.len and !(blk*.insts.elems[k]*.dst == q*.dst and blk*.insts.elems[k]*.op == (.load if q*.call == null else .call)) {
+            k += 1;
+        }
+        if k == blk*.insts.elems.len {
+            continue;
+        }
+        got: usize = 0;
+        fine := true;
+        for p0: in list*.elems {
+            p := came_from(splits.elems, p0*);
+            n := way(q, p);
+            if q*.vals[n]* == NONE and q*.call == null and q*.at[n]*.base != NONE and blk*.loop_head and g*.at[ix(p)]* >= g*.at[ix(q*.block)]* {
+                q*.vals[n]* = try around(this, q, p, q*.at[n]*, splits.elems);
+            }
+            if q*.vals[n]* != NONE {
+                got += 1;
+            } else {
+                // (a load each turn, in place of one each turn, is no gain)
+                fine = fine and (q*.at[n]*.base != NONE if q*.call == null else q*.calls[n]* != null) and !(blk*.loop_head and g*.at[ix(p)]* >= g*.at[ix(q*.block)]*);
+            }
+        }
+        if !fine or got == 0 or list*.elems.len - got > (1 if this*.m*.small else 2) {
+            continue;
+        }
+        ins := try f*.a.alloc(Val, list*.elems.len);
+        for n: usize in 0..ins.len {
+            p := list*.elems[n]*;
+            w := way(q, came_from(splits.elems, p));
+            v := q*.vals[w]*;
+            if v == NONE {
+                if !(f*.blocks.elems[ix(p)]*.term.jump => _) {
+                    new := try between(this, p, q*.block, n);
+                    try splits mut&.append(this*.a, [new, p]);
+                    p = new;
+                    list = g*.preds.elems[ix(q*.block)];
+                    blk = f*.blocks.elems[ix(q*.block)];
+                }
+                v = try f.val(q*.ty);
+                i := ir.Inst{ .op = .load, .dst = v };
+                if q*.call == null {
+                    i.a = q*.at[w]*.base;
+                    i.imm = q*.at[w]*.off;
+                } else {
+                    i.op = .call;
+                    i.flags = ir.SAME;
+                    i.call = q*.calls[w]*;
+                }
+                try f*.blocks.elems[ix(p)]*.insts mut&.append(f*.a, i);
+            }
+            ins[n]* = v;
+        }
+        _ = blk*.insts mut&.remove(k);
+        try blk*.phis mut&.append(f*.a, .{ .dst = q*.dst, .ins = ins });
+        any = true;
+    }
+    if splits.elems.len > 0 {
+        try g.arrange();
+    }
+    return any;
+};
+
+// What load `q` at the head of a loop is in the next turn, coming from
+// block `last` of the loop, where the ways through it leave different
+// values at `at` (`if x { this*.n += 1; }`): phis of those, if all ways
+// leave one in a register. NONE: some doesn't.
+around := proc(this: *mut Values, q: *Asked, last: u32, at: Place, splits: *[][2]u32) -> Result(AllocError, Val) {
+    if this*.defs.elems[ix(at.base)]*.block == q*.block or this*.g.within(this*.defs.elems[ix(at.base)]*.block, q*.block) {
+        return NONE;                         // (another place each turn)
+    }
+    f := this*.f;
+    g := this*.g;
+    root := this.root(at.base);
+    ways: List((u32, Val)) = .{ };           // (the blocks on the way back to the start, and what is there after each)
+    try ways mut&.append(this*.a, (last, NONE));
+    k: usize = 0;
+    while k < ways.elems.len {
+        b := ways.elems[k]*.0;
+        v := left_by(this, b, at, q*.ty);
+        ways.elems[k]*.1 = v;
+        k += 1;
+        if v != NONE {
+            continue;
+        }
+        if b == q*.block or ways.elems.len > 24 {
+            return NONE;
+        }
+        for i: in f*.blocks.elems[ix(b)]*.insts.elems {
+            w := opt_values.Written{ };
+            try this.writes(i, w mut&);
+            for p: in w.at.elems {
+                if this.overlap(at, root, p*, this.root(p*.base)) {
+                    return NONE;
+                }
+            }
+        }
+        for p0: in g*.preds.elems[ix(b)]*.elems {
+            p := came_from(splits, p0*);
+            known := false;
+            for w: in ways.elems {
+                known = known or w*.0 == p;
+            }
+            if !known {
+                try ways mut&.append(this*.a, (p, NONE));
+            }
+        }
+    }
+    // (a phi in each of those that has none: the next pass takes out what
+    // is the same on all ways)
+    fresh := try this*.a.alloc(bool, ways.elems.len);
+    for w: in ways.elems, new: in fresh {
+        new* = w*.1 == NONE;
+        if new* {
+            w*.1 = try f.val(q*.ty);
+        }
+    }
+    for w: in ways.elems, new: in fresh {
+        if !new* {
+            continue;
+        }
+        list := g*.preds.elems[ix(w*.0)]*.elems;
+        ins := try f*.a.alloc(Val, list.len);
+        for p: in list, v: in ins {
+            for x: in ways.elems {
+                if x*.0 == came_from(splits, p*) {
+                    v* = x*.1;
+                }
+            }
+        }
+        try f*.blocks.elems[ix(w*.0)]*.phis mut&.append(f*.a, .{ .dst = w*.1, .ins = ins });
+    }
+    return ways.elems[0]*.1;
+};
+
+// The value of type `ty` that is at `at` after block `b`, if one is known.
+left_by := proc(this: *mut Values, b: u32, at: Place, ty: ir.Ty) -> Val {
+    base := this.was(at.base);
+    for h: in this*.ends[ix(b)]* {
+        if h*.off == at.off and h*.size == 0 and this.was(h*.base) == base and this.ty(h*.val) == ty {
+            return this.was(h*.val);
+        }
+    }
+    return NONE;
+};
+
+came_from := proc(splits: *[][2]u32, b: u32) -> u32 {
+    for s: in splits {
+        if s*[0] == b {
+            return s*[1];
+        }
+    }
+    return b;
+};
+
+// A new block on the way from `p` to `t`, number `n` of those to it.
+between := proc(this: *mut Values, p: u32, t: u32, n: usize) -> Result(AllocError, u32) {
+    f := this*.f;
+    g := this*.g;
+    b := try f.block();
+    try g.room();
+    f*.blocks.elems[ix(b)]*.term = .{ .jump = t };
+    _ = opt_blocks.retarget(f*.blocks.elems[ix(p)], t, b);
+    g*.preds.elems[ix(t)]*.elems[n]* = b;
+    try g.add_edge(p, b);
+    return b;
+};
