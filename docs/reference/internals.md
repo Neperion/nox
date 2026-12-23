@@ -543,7 +543,8 @@ its own linker.
   doesn't know) stays the C compiler's business: machine code asks a
   procedure of that file where it is (`Native.kept_by_c`,
   `Native.tls_address`). `winapi` and `stdcall` are C's calling convention
-  there. Inline assembly stays C on Windows.
+  there. Around inline assembly `xmm6` to `xmm15`, which calls keep there,
+  are saved too if the text takes them (`Gen.asm_keep`).
 - **AArch64.** For AArch64 Linux (`ir.Module.aarch64`) `a64.nox` makes
   the machine code from the same intermediate form, and `a64_asm.nox`
   encodes it into the buffer, labels and relocations of `x64_asm.nox`
