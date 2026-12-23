@@ -747,7 +747,11 @@ its own linker.
   differs, the intermediate form is read in full and the code made from
   it, as a build that reuses nothing would. The intermediate form is
   written with the code too, on the thread that makes it (`keep_form`),
-  not on the one lowering every procedure.
+  not on the one lowering every procedure. A debug build for a whole
+  program of machine code keeps the code without that form
+  (`code_alone`), which only a relocation that differs would need: the
+  procedure is then lowered again (`still_fits`). Its cache is a quarter
+  smaller for it.
 - **Checked only when changed.** Such a build, `nox check` and the
   language server keep, in the cache's
   `checked/`, what the check found of each of the program's own
@@ -818,7 +822,10 @@ its own linker.
   modules whose bodies it can't skip (a first one, or after a change to
   what many modules see) checks those bodies in copies of the compiler,
   one per core up to 8 (`checks_apart.nox`, `copies.nox`; on Windows in
-  twins of it, below), while its own process checks the declarations. The copies take
+  twins of it, below), while its own process checks the declarations. What
+  each module declares and names (`pieces.read_text`), which every process
+  needs for its keys, is worked out just before, on all cores
+  (`reuse.read_texts`), so that the copies have it. The copies take
   the modules one by one, `main`'s and then the largest first, from a pipe with their
   numbers that all of them read. When none is left, each says through a
   pipe of its own what a build's record says of the modules it checked
