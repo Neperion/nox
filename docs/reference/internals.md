@@ -142,7 +142,9 @@ open document.
 | `opt_shape.nox` | what the last shapes of both share: a branch on `x or y` as two, a comparison right before the branch that asks about it, a division and its remainder as one |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
-| `apart.nox` | a first native build's own modules lowered in copies of the compiler (`lower_apart`, with `fork`), each its share, kept in the cache for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
+| `copies.nox` | copies of the compiler (C's `fork`; Linux and macOS) for work that fills the same tables as it goes, which threads can't share: making and ending them, the pipes between them, and the numbers of the modules to do, which each takes from as it goes (`Work`) |
+| `checks_apart.nox` | the bodies of the program's own modules checked in such copies (`start`, `next`), when many need it, and what each found, told to the build as a record of an earlier check is (`tell`, `take`) |
+| `apart.nox` | a first native build's own modules lowered in such copies (`lower_apart`), in those that checked them if any did (`lower_mine`), each what no other has taken, kept in the cache for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
 | `units.nox` | a program all in machine code as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
@@ -741,6 +743,25 @@ its own linker.
   makes it first. The edit rebuild of the 350,000-line program checks
   one module of 102 (0.42 s instead of 0.72); the compiler's, 1 of 73.
   `nox check` of the compiler after an edit takes 80 ms instead of 560.
+- **Checking apart.** A check with at least 256 KiB of source in the
+  modules whose bodies it can't skip (a first one, or after a change to
+  what many modules see) checks those bodies in copies of the compiler,
+  one per core up to 8 (`checks_apart.nox`, `copies.nox`; on Linux and
+  macOS), while its own process checks the declarations. The copies take
+  the modules one by one, the largest first, from a pipe with their
+  numbers that all of them read. When none is left, each says through a
+  pipe of its own what a build's record says of the modules it checked
+  (`Plan.write_found`): which had nothing said of their bodies, and what
+  those read, imported and showed the lints across the program. The
+  build takes that as it takes an earlier build's record
+  (`Plan.take_found`), so it skips those bodies too, and checks the
+  others itself: an error or a warning is found and shown where a check
+  without copies would. A copy whose answer can't be used (it said
+  something of an instance, or of more than one body can account for)
+  says nothing, and its modules are checked in the build's process. After
+  a check whose lints warned there are no copies, as the lints then read
+  every body. `nox check` of the compiler with an empty cache takes
+  0.49 s instead of 0.78 s.
 - **Lints across the program.** `purple.nox` follows the calls of a
   procedure taking a `Stream`, into other modules and the library;
   `orders.nox` compares the atomic operations of every body. When they
@@ -1204,14 +1225,21 @@ its own linker.
 - **Lowering apart.** A native build with a cache whose program's own
   modules have nothing kept yet (at least 256 KiB of their source: a
   first build, a cleared cache) lowers them in copies of the compiler
-  first, one per core up to 8 (`apart.nox`; on Linux and macOS, with
-  `fork`), and then builds as an edit rebuild does, replaying what they
-  kept. Each copy takes its share of those modules (the biggest first,
-  each to the copy with the least source so far) and lowers every
-  procedure they declare that isn't generic or run while compiling,
+  first, one per core up to 8 (`apart.nox`; on Linux and macOS), and
+  then builds as an edit rebuild does, replaying what they kept. They are
+  the copies that checked those modules, if there were any (above): one
+  that has said what it found goes on with the modules whose bodies it
+  has, then with those the others haven't come to
+  (`copies.Work`: the numbers of the modules each checked are in a pipe
+  that all of them read). It doesn't wait for the build to know the keys
+  they are kept under, which depend on what every body read: it lowers
+  with those it can tell (`Store.guessing`) and changes them to what the
+  build wrote in `lowered/keys-…` before it writes a file
+  (`Store.take_keys`). A copy lowers every
+  procedure its modules declare that isn't generic or run while compiling,
   and what those reach (the library's procedures, generics' instances,
-  procedures inside others), but the procedures declared in the other
-  copies' modules (`Native.apart`, `Gen.write_proc`); it writes no C,
+  procedures inside others), but the procedures declared in the others'
+  modules (`lower.Apart`, `Gen.write_proc`); it writes no C,
   doesn't trim the cache, and keeps its modules' files as usual and
   what it kept of other modules as parts beside their files
   (`reuse.Store.as_part`), which the build adds to those files once the
