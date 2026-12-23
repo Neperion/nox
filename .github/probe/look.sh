@@ -65,6 +65,7 @@ for p in null_pointer stack_overflow thread_stack_overflow fiber_stack_overflow 
 bin/nox run tests/run.nox -- --backend native "programs linked here" 2>&1 | cut -c1-1500 | tail -30
 
 echo "=== suite"
+$R "C files kept" 2>&1 | cut -c1-1500 | tail -10
 $R "builds skipped" 2>&1 | cut -c1-1500 | tail -30
 time $R "tests/" 2>&1 | grep -v ^PASS | cut -c1-600 | tail -80
 grep -rn "linked by the C" /tmp/*.log 2>/dev/null | head
@@ -74,4 +75,5 @@ for i in 1 2 3 4 5; do rm -rf /tmp/nc; NOX_CACHE_DIR=/tmp/nc NOX_TIME=1 /usr/bin
 cat /dev/null > /tmp/edits; N="bin/nox"; $N build compiler/nox.nox -O safe -o bin/nox-s; N=bin/nox-s
 for k in own cc; do [ $k = cc ] && export NOX_LINK=cc; for m in debug safe; do for i in 1 2 3 4 5 6; do echo "// $i $k $m" >> compiler/ir.nox; echo "== $k $m $i"; NOX_TIME=1 NOX_CACHE_DIR=/tmp/nc2 /usr/bin/time $N build compiler/nox.nox -O $m -o /tmp/nx 2>&1 | grep -v "^time:  "; done; ls -la /tmp/nx; /tmp/nx --version; done; done; unset NOX_LINK
 for i in 1 2 3 4 5; do NOX_CACHE_DIR=/tmp/nc4 /usr/bin/time $N build /tmp/tl.nox -o /tmp/tl4; echo "// $i" >> /tmp/tl.nox; done
+for i in 1 2 3 4 5; do NOX_CACHE_DIR=/tmp/nc5 NOX_REUSE_REPORT=1 /usr/bin/time $N build /tmp/wc.nox /tmp/side.c -o /tmp/wc5 2>&1 | grep "C files\|real\|linked"; echo "// $i" >> /tmp/wc.nox; done
 S=$(xcrun --show-sdk-path); head -c 700 $S/usr/lib/libSystem.tbd; ls -la $S/usr/lib/libSystem*

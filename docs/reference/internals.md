@@ -83,8 +83,9 @@ open document.
 | `types.nox` | `Types`: interned types (a `Type` is a pointer, and equal pointers mean the same type; structs, unions and integers are nominal), layouts and niches |
 | `target.nox` | the machine built for (C type sizes, `char`, `long double`, alignment), read from the C compiler's predefined macros or the table of known targets; choosing the C compiler for `--target` |
 | `cheader.nox` | `import("x.h")`: a preprocessed C header translated into Nox source |
-| `ccrun.nox` | runs the C compiler for untranslated messages (`LC_ALL=C`), where the compiler reads what it says |
-| `cache.nox` | the compiler's cache in the user's cache folder: preprocessed C headers, and the objects of the C that stays with `--backend native` (`driver.compiled_c`), each with the files the C compiler read (`-MD`) and where it looked (`-v`), used only while those are unchanged; an entry is a file named by the hash of what made it, written whole, then renamed; using one sets its time (`used`), and once a day the first write removes those unused for five days (`trim`) |
+| `ccrun.nox` | runs the C compiler for untranslated messages (`LC_ALL=C`), where the compiler reads what it says, and several side by side (`Jobs`) |
+| `c_files.nox` | the C and assembly files of the command line: their objects from the cache, or compiled while the program itself is (`begin`, `finish`); what makes one be made again (`nearby`: a header that would be found first) |
+| `cache.nox` | the compiler's cache in the user's cache folder: preprocessed C headers, and the objects of the C that stays with `--backend native` (`driver.compiled_c`) and of the C files of the command line (`c_files.nox`), each with the files the C compiler read (`-MD`) and where it looked (`-v`), used only while those are unchanged; an entry is a file named by the hash of what made it, written whole, then renamed; using one sets its time (`used`), and once a day the first write removes those unused for five days (`trim`) |
 | `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used, the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
 | `uptodate.nox` | skipping a build that would make what it made before, or a `nox check` that would say what it said: `find` names the build (command line, folder, compiler, target, variables) and looks at what its entry in `builds/` says it depended on; `keep` writes the entry once the build succeeds, with the program of `nox run` and `nox test` beside it |
 | **Checking** | |
@@ -159,8 +160,9 @@ open document.
 | `link_a64.nox` | AArch64 for `link.nox`: its relocations' values in its instructions, PLT entries, the instructions a Cortex-A53 may run wrongly |
 | `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too, whose objects of the C library's are kept between builds (`gather_kept`) |
 | `link_pe.nox` | the linker of Windows programs on x86-64 (`program`): the COFF objects of the program, of MinGW's start-up code and of its libraries (import libraries among them) into one PE file, laid out as GNU ld lays it out, with its imports, base relocations, unwinding table, thread-local data, debug information and symbols |
-| `link_macho.nox` | the linker of macOS programs on AArch64 (`program`): the Mach-O objects of the program's machine code and the names other libraries have into one executable as Apple's linker lays it out, with its stubs, chained fixups, unwinding table, symbols and ad-hoc signature |
+| `link_macho.nox` | the linker of macOS programs on AArch64 (`program`): the Mach-O objects of the program's machine code, those of C files and the names other libraries have into one executable as Apple's linker lays it out, with its stubs, chained fixups, unwinding table, symbols and ad-hoc signature |
 | `macos_inputs.nox` | what a macOS program is linked with: the command of Apple's linker from `cc -###` (`plan`), and which of its libraries has each name, from the SDK's `.tbd` files or the library itself (`find`) |
+| `macos_object.nox` | a Mach-O object of the C compiler's (`read`) as the machine code's own are: its sections, symbols, relocations and unwinding entries |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
 | `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors line by line, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
@@ -1557,10 +1559,13 @@ its own linker.
   `-O safe` instead of 0.6 s, and as long in debug mode instead of
   0.22 s.
 
-- **Linking macOS programs itself.** A program for Apple's processors
-  that is all machine code is linked by nox too (`driver.own_macos`,
-  `link_macho.nox`); one with a C file, an object or an option that
-  `macos_inputs.plan` doesn't know, by the C compiler
+- **Linking macOS programs itself.** A program for Apple's processors in
+  machine code is linked by nox too (`driver.own_macos`,
+  `link_macho.nox`), with the objects of its C files
+  (`macos_object.read`: what C has, not Objective-C's or C++'s own); one
+  with an option that `macos_inputs.plan` doesn't know, a static library
+  (`.a`) or an object with debug information (which the program would
+  have to name for the debugger), by the C compiler
   (`NOX_LINK_REPORT=1` says why). The C compiler says once how it would
   link (`cc -###`, kept in `c-links/`): the system's version, the SDK's
   folder and the libraries. A Mac has no files of the system's libraries,
