@@ -18,6 +18,7 @@ main := proc() {
 };
 N
 for m in debug safe fast small; do bin/nox build /tmp/tl.nox -O $m --backend native -o /tmp/tl && /tmp/tl; done
+bin/nox run tests/run.nox -- --backend native "made without compiling C" 2>&1 | tail -5
 for t in thread_kinds threads statics; do [ -f tests/lang/$t.nox ] && bin/nox test tests/lang/$t.nox --backend native; done
 for p in null_pointer stack_overflow thread_stack_overflow fiber_stack_overflow user_panic write_after_free_page; do bin/nox run tests/panics/$p.nox --backend native; echo "exit $?"; done
 $R "tests/panics/" 2>&1 | tail -30

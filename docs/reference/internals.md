@@ -568,8 +568,9 @@ its own linker.
   (its relocations, the call frame rules of `x29` and `x30`). A thread's
   own variable is at a distance from the thread pointer, `tpidr_el0`,
   that the linker writes into two `add`s (`Enc.tls_addr`), a C library's
-  at one read from the global offset table; on macOS and in a shared
-  library it is reached through C (`ir.Module.tls_via_c`).
+  at one read from the global offset table; on macOS the machine code
+  asks a procedure for it (below), and in a shared library for Linux it
+  is reached through C (`ir.Module.tls_via_c`).
   Inline assembly becomes machine code too (`a64.Gen.assembly`): its text
   through `a64_text.nox`, a small assembler of the instructions such text
   has; a procedure whose text has another, or names a symbol, stays C.
@@ -602,7 +603,17 @@ its own linker.
   itself). No debug information yet, and a procedure or global in a
   section of its own stays C (Mach-O names a segment too).
   `tests/lang/c_abi.nox` checks each kind of argument and result against
-  the C compiler, both ways, on every system. `NOX_APPLE_CALLS=1` gives
+  the C compiler, both ways, on every system. A thread's own variable
+  has three parts there, as clang writes it: its first value
+  (`__thread_data`, or `__thread_bss` for zeros), a descriptor of three
+  words in `__thread_vars` (`__tlv_bootstrap`, which the dynamic linker
+  replaces, and where the first value is), and what asks: the procedure
+  in the descriptor's first word, called with the descriptor's address,
+  gives the variable's. It keeps all registers but `x0`, `x16` and
+  `x17`, but the code generator treats it as any call: `macho.nox`
+  writes a procedure of four instructions for each variable
+  (`nox_tls_NAME`, `ir.Data.asks`), so `a64.nox` and the register
+  allocator know nothing of it. `NOX_APPLE_CALLS=1` gives
   a program for AArch64 Linux macOS's calls: the suite runs those that
   need no C under QEMU, optimized, so most of this is tested without a
   Mac.
@@ -1476,7 +1487,7 @@ its own linker.
   this way takes about 50 ms instead of 200 ms, and no object file is
   written for its machine code: its edit rebuild takes 0.55 s instead
   of 0.71 s. `NOX_LINK=cc` links with the C compiler.
-- **No C file with the C library.** On Linux and Windows, a program
+- **No C file with the C library.** A program
   linked with the C library (an executable or a test runner) has its
   `main` in machine code (`driver.starts_itself`, `lower.main_glue`),
   and `lib/std/start/with_c.nox` has the rest of what `prelude.c` would
@@ -1490,8 +1501,9 @@ its own linker.
   assembly is assembled here (`driver.without_c_file`), and the C
   compiler is only asked how it would link, with an empty file in the
   place of the C file's object. `NOX_LINK_REPORT=1` says when a C file
-  is compiled. macOS programs, `--coverage`, `--keep-c` and the
-  sanitizers still have one. The first build of a small program takes
+  is compiled. For macOS, whose programs the C compiler still links,
+  the object of the machine code is then all that it gets.
+  `--coverage`, `--keep-c` and the sanitizers still have a C file. The first build of a small program takes
   94 ms instead of 176 ms this way (for Windows 75 ms instead of
   147 ms).
 - **Linking Windows programs itself.** An x86-64 Windows program in
