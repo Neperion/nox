@@ -119,6 +119,8 @@ open document.
 | `forms.nox` | the intermediate form of a procedure as bytes, for the cache's `lowered/` and `optimized/` (`write`, `read`): it names symbols and the places of failed checks by the order it first names them (`Refs`), so the same form is the same bytes in every build, and has the same hash (`Kept`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`), its declarations (`Plan.settled`), or the bodies of an edited one that the edit left as they were (`Plan.hold`) |
+| `lint_kept.nox` | what the lint found of a file, by its declarations, so that after an edit it reads only what the edit changed: what its top level names, and of each procedure that nothing was said of its text's hash, the names it reads and where its body is (`write`, `find`) |
+| `kept_data.nox` | the data of a program's globals, kept in the cache's `checked/` for the next build of the same program (`open`, `Data.save`), which takes that of a global whose value can't have changed instead of working it out (`lower.Native.kept_global`) |
 | `units_ahead.nox` | what the last build of a program used after its check, read on other threads while the next one checks: the units of machine code it kept, and the C headers its lowering asked for |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame, and which temporaries share one there (`share`); not for optimized code, which `opt_regs.nox` does |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention or Windows' |
@@ -775,6 +777,31 @@ its own linker.
   makes it first. The edit rebuild of the 350,000-line program checks
   one module of 102 (0.42 s instead of 0.72); the compiler's, 1 of 73.
   `nox check` of the compiler after an edit takes 80 ms instead of 560.
+- **An edited file parsed and linted in part.** The record has, for each
+  file the lint said nothing of, a note of each procedure at its top
+  level (`lint_kept.nox`): its text's hash, the names it reads, whether
+  it uses C, where its body is. After an edit, the file is parsed with
+  the bodies of those whose text is still there left for later, as an
+  unchanged file's all are (`parser.parse_edited`), and the lint reads
+  the others only. What it says of the whole file follows from the notes
+  too: whether a declaration or an import is used is asked of the names
+  the procedures read. A procedure is read again when what the lint says
+  of it may depend on the edit: the file's types or a name it reads that
+  the file's top level now has, or has no longer, changed
+  (`Kept.fits`). The program's first file is parsed once
+  (`Program.parses`); only if that fails are its lines tried one by one
+  (`diagnose.repair`).
+- **Globals' data kept.** The bytes of a global declared at a module's
+  top level are kept in `checked/` with what the check found, and the
+  next build of the program takes them when a procedure it reuses names
+  the global: its type and value aren't looked at (`kept_data.nox`). They
+  are what they were if the module's procedures are kept under the same
+  key, and if what the values needed after the check (a file a global of
+  the library reads, a procedure it runs) is as it was. Not kept: one
+  with the address of a procedure or of another global, a thread's, one
+  in a section of its own. The C such a build compiles declares a global
+  or a type of the program only if it names it
+  (`cgen_prog.Gen.make_global`).
 - **Checking apart.** A check with at least 256 KiB of source in the
   modules whose bodies it can't skip (a first one, or after a change to
   what many modules see) checks those bodies in copies of the compiler,
