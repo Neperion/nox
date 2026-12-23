@@ -392,7 +392,10 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   only called (never their address taken) are copied, `static`, into
   each file that calls them, and a larger one (up to 8 KB of C) into the
   one other file that calls it inside a `for` loop, so gcc can still
-  inline them. The driver's `compile_units` runs one C compiler per
+  inline them (1.5 MB in all at most, those called from the file's own
+  procedures first: in a program of small procedures, the file with what
+  calls them all would have a copy of the program). The driver's
+  `compile_units` runs one C compiler per
   core, the largest file first, and keeps each object in the cache, so a
   file whose C is unchanged isn't compiled again. The names each part
   has, where each goes and the files' text are worked out on every core
