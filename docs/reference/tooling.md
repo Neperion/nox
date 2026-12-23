@@ -477,8 +477,8 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   linked by nox too, into one static executable, so no C compiler is
   needed at all (hello world: 56 KB; `NOX_LINK=cc` links it with the C
   compiler instead: 93 KB); one that uses C, nox links with the C
-  library itself, but for macOS, and the C compiler compiles only what
-  is C in it (C files, a header's inline functions). It builds `-O debug`, `-O safe` and
+  library itself (for macOS, when nothing in it is C), and the C compiler
+  compiles only what is C in it (C files, a header's inline functions). It builds `-O debug`, `-O safe` and
   `-O fast` programs for x86-64 Linux, x86-64 Windows, AArch64 Linux and
   macOS on Apple silicon by default (`build`, `run`, `test` and `stack`;
   not with `--sanitize`, whose checks are compiled into the C, and an
@@ -500,8 +500,7 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   compiler is then built in 1.1 s. On x86-64, arithmetic on several
   numbers at once is SSE2's, as every such processor has it: for AVX,
   `--cpu x86-64-v3` (or `native`),
-  through C. On macOS the C compiler still links the program, from one
-  object per module. The machine code is made on every core once the
+  through C. The machine code is made on every core once the
   procedures are lowered. A debug build of the
   compiler (80,000 lines) takes 2.7 s this way on four cores, and 14 s
   through C.

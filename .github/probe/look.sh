@@ -18,11 +18,15 @@ main := proc() {
 N
 for m in debug safe fast small; do bin/nox build /tmp/tl.nox -O $m --backend native -o /tmp/tl-$m && /tmp/tl-$m; echo "exit $?"; codesign --verify --strict --verbose=4 /tmp/tl-$m; done
 otool -l /tmp/tl-debug | grep -A6 "LC_UUID\|LC_BUILD\|LC_MAIN\|LC_LOAD_DYLIB"; codesign -dvvv /tmp/tl-debug; dyld_info -validate_only /tmp/tl-debug; dyld_info -fixups -exports /tmp/tl-debug | tail -40; nm -m /tmp/tl-debug | tail -20; nm /tmp/tl-debug | wc -l
+cp /tmp/tl-debug /tmp/st; strip /tmp/st; echo "strip $?"; codesign -f -s - /tmp/st; echo "codesign $?"; /tmp/st; echo "exit $?"
+cp /tmp/tl-debug /tmp/rp; install_name_tool -add_rpath /tmp/x /tmp/rp; echo "rpath $?"; /tmp/rp; echo "exit $?"
 xcrun objdump --macho --unwind-info /tmp/tl-debug | head -30
 lldb -b -o "breakpoint set -n nox_std_panic" -o run -o bt -o quit bin/nox -- run /tmp/none.nox 2>&1 | tail -8
 R="bin/nox run tests/run.nox -- --backend native"
 bin/nox run tests/run.nox -- --backend native "made without compiling C" 2>&1 | tail -5
 for p in null_pointer stack_overflow thread_stack_overflow fiber_stack_overflow user_panic write_after_free_page; do bin/nox run tests/panics/$p.nox --backend native; echo "exit $?"; done
+bin/nox run tests/run.nox -- --backend native "programs linked here" 2>&1 | cut -c1-1500 | tail -30
+bin/nox run tests/run.nox -- --backend native "again after an edit" 2>&1 | cut -c1-1500 | tail -30
 echo "=== suite"
 time $R "tests/" 2>&1 | grep -v ^PASS | cut -c1-600 | tail -80
 grep -rn "linked by the C" /tmp/*.log 2>/dev/null | head

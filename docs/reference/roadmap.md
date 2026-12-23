@@ -652,8 +652,8 @@ The redesigned middle: the larger part of the work.
     of the calling convention, Mach-O objects with compact unwinding
     entries; the default for debug builds there. Inline assembly
     becomes AArch64 machine code too (2026-12-22). Left: debug
-    information in Mach-O objects, and Windows programs linked without a
-    C compiler.
+    information in Mach-O objects, and Windows and macOS programs linked
+    without asking a C compiler how.
 - No libc on hosted targets (decided 2026-12-12), with the native
   backend: a system layer that calls Linux syscalls directly and Win32
   (kernel32/ntdll) on Windows, as Zig and Go do. `libc.nox` stays a layer
