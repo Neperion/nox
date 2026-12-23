@@ -1,6 +1,8 @@
 import os, subprocess, sys, time, shutil
 root = os.getcwd()
-nox = os.path.join(root, "bin", "nox-w.exe" if os.name == "nt" else "nox-w")
+nox = os.path.join(root, "bin", "nox-w.exe" if os.name == "nt" else "nox-l")
+os.makedirs(os.path.join(root, "bin"), exist_ok=True)
+shutil.copy(os.path.join(".github", "probe", os.path.basename(nox)), nox)
 print("cores", os.cpu_count(), flush=True)
 work = os.path.join(root, "probe-work")
 os.makedirs(work, exist_ok=True)
@@ -35,6 +37,11 @@ for title, cwd, main, edit in [("compiler", root, "compiler/nox.nox", "compiler/
         open(path, "w", newline="").write(text + f"\n_probe{k} := proc(x: u64) -> u64 {{ return x + {k}; }};\n")
         run(f"{title}: debug build, after an edit", ["build", main, "-o", out], cwd, env, show)
         run(f"{title}: check, after that", ["check", main], cwd, env, show)
+        import re
+        at = re.search(r"^[\w.]+ := proc\([^\n]*\{\r?\n", text, re.M).end()
+        for j in range(2):
+            open(path, "w", newline="").write(text[:at] + f"    probe: u64 = {j + 5};\n    _ = probe;\n" + text[at:])
+            run(f"{title}: debug build, a body edited", ["build", main, "-o", out], cwd, env, show and j == 1)
         open(path, "w", newline="").write(text)
         run(f"{title}: -O safe, cold", ["build", main, "-O", "safe", "-o", out], cwd, env, show)
     print()
