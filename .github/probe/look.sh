@@ -1,7 +1,6 @@
 set -x
-sysctl -n hw.ncpu machdep.cpu.brand_string; sw_vers; cc --version; ld -v 2>&1 | head -5
+sysctl -n hw.ncpu machdep.cpu.brand_string; sw_vers
 export NOX_LINK_REPORT=1
-R="bin/nox run tests/run.nox -- --backend native"
 cat > /tmp/tl.nox <<'N'
 std := import("std.nox");
 using std.prelude;
@@ -17,22 +16,20 @@ main := proc() {
     println(f"{x} {mine} {zero[3]} {name}");
 };
 N
-for m in debug safe fast small; do bin/nox build /tmp/tl.nox -O $m --backend native -o /tmp/tl && /tmp/tl; done
+for m in debug safe fast small; do bin/nox build /tmp/tl.nox -O $m --backend native -o /tmp/tl-$m && /tmp/tl-$m; echo "exit $?"; codesign --verify --strict --verbose=4 /tmp/tl-$m; done
+otool -l /tmp/tl-debug | grep -A6 "LC_UUID\|LC_BUILD\|LC_MAIN\|LC_LOAD_DYLIB"; codesign -dvvv /tmp/tl-debug; dyld_info -validate_only /tmp/tl-debug; dyld_info -fixups -exports /tmp/tl-debug | tail -40; nm -m /tmp/tl-debug | tail -20; nm /tmp/tl-debug | wc -l
+xcrun objdump --macho --unwind-info /tmp/tl-debug | head -30
+lldb -b -o "breakpoint set -n nox_std_panic" -o run -o bt -o quit bin/nox -- run /tmp/none.nox 2>&1 | tail -8
+R="bin/nox run tests/run.nox -- --backend native"
 bin/nox run tests/run.nox -- --backend native "made without compiling C" 2>&1 | tail -5
-for t in thread_kinds threads statics; do [ -f tests/lang/$t.nox ] && bin/nox test tests/lang/$t.nox --backend native; done
 for p in null_pointer stack_overflow thread_stack_overflow fiber_stack_overflow user_panic write_after_free_page; do bin/nox run tests/panics/$p.nox --backend native; echo "exit $?"; done
-$R "tests/panics/" 2>&1 | tail -30
-$R "tests/lang/" 2>&1 | grep -v ^PASS | tail -60
-$R "tests/std/" 2>&1 | grep -v ^PASS | tail -40
+echo "=== suite"
+time $R "tests/" 2>&1 | grep -v ^PASS | cut -c1-600 | tail -80
+grep -rn "linked by the C" /tmp/*.log 2>/dev/null | head
 unset NOX_LINK_REPORT
 echo "=== times"
 for i in 1 2 3 4 5; do rm -rf /tmp/nc; NOX_CACHE_DIR=/tmp/nc NOX_TIME=1 /usr/bin/time bin/nox build /tmp/tl.nox -o /tmp/tl 2>&1 | grep -v "^time:  " ; done
-for i in 1 2 3; do NOX_TIME=1 NOX_CACHE_DIR=/tmp/nc2 /usr/bin/time bin/nox build compiler/nox.nox -o /tmp/nx 2>&1 | grep -v "^time:  "; echo "// $i" >> compiler/ir.nox; done
-echo "=== link"
-cc -### /tmp/x.o -o /tmp/x 2>&1 | head; echo 'int main(void){return 0;}' > /tmp/h.c; cc -c /tmp/h.c -o /tmp/h.o; cc -### /tmp/h.o -o /tmp/h
-time cc /tmp/h.o -o /tmp/h
-S=$(xcrun --show-sdk-path); echo $S; ls -la $S/usr/lib/libSystem* $S/usr/lib/system | head -60; head -c 1500 $S/usr/lib/libSystem.tbd; grep -c . $S/usr/lib/libSystem.tbd
-otool -l /tmp/h; codesign -dvvv /tmp/h; dyld_info -fixups -exports -imports /tmp/tl | head -40
-otool -l /tmp/tl | head -200
-echo "=== sample"; gzip -9 < /tmp/h | base64; echo "=== end"
-echo "=== sample2"; bin/nox build /tmp/tl.nox -O small --backend native -o /tmp/tls; ls -la /tmp/tls; gzip -9 < /tmp/tls | base64; echo "=== end"
+cat /dev/null > /tmp/edits; N="bin/nox"; $N build compiler/nox.nox -O safe -o bin/nox-s; N=bin/nox-s
+for k in own cc; do [ $k = cc ] && export NOX_LINK=cc; for m in debug safe; do for i in 1 2 3 4 5 6; do echo "// $i $k $m" >> compiler/ir.nox; echo "== $k $m $i"; NOX_TIME=1 NOX_CACHE_DIR=/tmp/nc2 /usr/bin/time $N build compiler/nox.nox -O $m -o /tmp/nx 2>&1 | grep -v "^time:  "; done; ls -la /tmp/nx; /tmp/nx --version; done; done; unset NOX_LINK
+for i in 1 2 3 4 5; do NOX_CACHE_DIR=/tmp/nc4 /usr/bin/time $N build /tmp/tl.nox -o /tmp/tl4; echo "// $i" >> /tmp/tl.nox; done
+S=$(xcrun --show-sdk-path); head -c 700 $S/usr/lib/libSystem.tbd; ls -la $S/usr/lib/libSystem*

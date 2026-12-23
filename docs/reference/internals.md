@@ -157,7 +157,7 @@ open document.
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
 | `link.nox` | the linker of Linux programs on x86-64 and AArch64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
 | `link_a64.nox` | AArch64 for `link.nox`: its relocations' values in its instructions, PLT entries, the instructions a Cortex-A53 may run wrongly |
-| `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too |
+| `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too, whose objects of the C library's are kept between builds (`gather_kept`) |
 | `link_pe.nox` | the linker of Windows programs on x86-64 (`program`): the COFF objects of the program, of MinGW's start-up code and of its libraries (import libraries among them) into one PE file, laid out as GNU ld lays it out, with its imports, base relocations, unwinding table, thread-local data, debug information and symbols |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
@@ -1514,7 +1514,8 @@ its own linker.
   would link (`cc -###`; the options MinGW's gcc passes, `--subsystem`,
   `--stack`); the answer is kept in the cache's `c-links/` by the
   command, the C compiler's own file and `LIBRARY_PATH`, so an edit
-  doesn't start the C compiler at all, and asked for again if the link it names is refused. `coff.read` reads the objects and the members of
+  doesn't start the C compiler at all, and asked for again if the link
+  it names is refused. `coff.read` reads the objects and the members of
   archives that define a symbol still wanted: an import library is an
   archive too, whose members hold the pieces of the import tables
   (`.idata$2` to `$7`), so an import needs nothing special but that
@@ -1533,6 +1534,28 @@ its own linker.
   procedures (`int3`, not `nop`) and the time stamp and check sum of
   the header (0). Rebuilding the compiler for Windows after an edit,
   from Linux, takes about 0.19 s instead of 0.76 s.
+- **What a Windows program takes from the C library, kept.** That is
+  some 190 objects out of 20 archives, the same after nearly every edit.
+  `link_inputs.gather_kept` writes them to one file of the cache's
+  `c-links/`. Its name is a hash of the linker's command and of what the
+  program's own objects show (`link_pe.own`: the names they use and none
+  of them defines, and those they define that others may use), and it
+  lists the files read and the folders searched, each with its size and
+  the time it was changed: one that isn't as it was, and the archives are
+  read again. A program with C files or objects of its own reads them
+  each time. `link_pe.own` finds the definitions of the program's own
+  names before the rest is read, so the linker doesn't look them up
+  again.
+- **Names of the system's in kept machine code.** A procedure for
+  Windows can reach two symbols that its intermediate form doesn't name:
+  `___chkstk_ms` (a frame of a page or more) and `_tls_index`
+  (thread-local data). Kept machine code has numbers of their own for
+  them (`reuse.nox`, `TO_CHKSTK` and `TO_TLS_INDEX`; `opt_keep.nox`,
+  `Keep.system_number`), or none of these procedures could be kept: for
+  the compiler itself 1,850 of 16,700, and their modules' units with
+  them. Rebuilding it after an edit, on Windows, takes 0.16 s with
+  `-O safe` instead of 0.6 s, and as long in debug mode instead of
+  0.22 s.
 
 ## Bootstrapping
 
