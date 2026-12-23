@@ -118,7 +118,7 @@ open document.
 | `forms.nox` | the intermediate form of a procedure as bytes, for the cache's `lowered/` and `optimized/` (`write`, `read`): it names symbols and the places of failed checks by the order it first names them (`Refs`), so the same form is the same bytes in every build, and has the same hash (`Kept`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
-| `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame; not for optimized code, which `opt_regs.nox` does |
+| `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame, and which temporaries share one there (`share`); not for optimized code, which `opt_regs.nox` does |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention or Windows' |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
 | `a64.nox` | the intermediate form to AArch64 machine code, with the AAPCS64 calling convention (Linux) and Apple's variant of it (macOS) |
@@ -608,6 +608,22 @@ its own linker.
   around calls;
   when none is free, the range that ends last goes to the frame. Locals
   stay in their slots for now.
+- **Debug code kept short.** A procedure that isn't optimized is made by
+  `x64.nox`, instruction after instruction, but in few bytes: a program
+  with less code links, loads and runs faster. Its arithmetic, loads,
+  stores and small copies are written by what an optimized one uses
+  (`x64_opt.quick`), in the registers their values are in. Its blocks
+  are in the order they were written in (`Func.in_order`), so that most
+  go on in the next one, those that only jump have no code
+  (`Gen.goes`), and it has one end, on the line of its `}`, that every
+  `return` jumps to (`Gen.leave`). Temporaries whose addresses go
+  nowhere share a place in the frame when one is done with before the
+  other is written (`regalloc.share`; a variable has its own,
+  `Slot.own`, where a debugger finds it), and the places reached most
+  for their size are nearest to `rbp` (`Gen.nearest`), where an
+  instruction names them with 1 byte and not 4. A copy goes 8 bytes at
+  a time: one load of 16 bytes waits when two stores wrote them just
+  before.
 - **On every core.** Lowering is one thread's work: it asks the
   checker's types and the C backend's names, which change as it goes.
   Making the machine code of a lowered procedure needs only its
