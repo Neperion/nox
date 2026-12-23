@@ -1,0 +1,208 @@
+// Copies of this process (C's `fork`), for work on every core that
+// threads can't share: the checker and the lowering fill the same tables
+// as they go. A copy starts with all this process has made so far, and
+// what it finds goes back as bytes: through a pipe (checks_apart.nox) or
+// a file of the cache (apart.nox).
+std := import("std.nox");
+using std.prelude;
+modules := import("modules.nox");
+builtin := import("builtin");
+c := import("c");
+
+export { can_copy, copy, in_copy, silence, leave, stop, wait, Pipe, make_pipe, read_all, write_all, MOST, queue_of, write_numbers, by_size, Work }
+
+posix_unistd := import("unistd.h");
+
+// Whether this system makes copies of a process: Linux and macOS.
+can_copy := builtin.target.os == .linux or builtin.target.os == .macos;
+
+// Linux without the C library: std.os.linux's `fork`.
+bare_linux := builtin.target.os == .linux and !builtin.target.libc;
+
+static copied: bool = false;
+
+// Whether this process is such a copy.
+in_copy := proc() -> bool {
+    return copied;
+};
+
+// A copy of this process: 0 in the copy, its id here; null if none was
+// made.
+copy := proc() -> ?usize {
+    made: ?usize = null;
+    if bare_linux {
+        id := std.os.linux.fork();
+        if std.os.linux.error_of(id) == null {
+            made = id;
+        }
+    } else if can_copy {
+        id := posix_unistd.fork();
+        if id >= 0 {
+            made = usize.from(id);
+        }
+    }
+    copied = copied or made == 0;
+    return made;
+};
+
+// From now on this copy writes nothing to stdout and stderr: what it has
+// to say, the process it is a copy of says too.
+silence := proc() {
+    if can_copy {
+        none := std.os.open("/dev/null"&, .{ .write = true }).ok orelse return;
+        for stream: in [c.int.from(1), c.int.from(2)] {
+            if builtin.target.os == .linux {
+                _ = std.os.linux.dup3(none, stream, 0);
+            } else {
+                _ = posix_unistd.dup2(none, stream);
+            }
+        }
+        std.os.close(none);
+    }
+};
+
+// Ends copy `id` at once.
+stop := proc(id: usize) {
+    if can_copy {
+        _ = std.os.kill(.{ .id = id }, false);
+        wait(id);
+    }
+};
+
+// Waits until copy `id` has ended.
+wait := proc(id: usize) {
+    if can_copy {
+        _ = std.os.wait(.{ .id = id });
+    }
+};
+
+// Ends a copy at once: not C's `exit`, which would flush what this
+// process had buffered before the copy was made, a second time.
+leave := proc() -> builtin.Never {
+    if bare_linux {
+        std.os.linux.exit_group(0);
+    } else if can_copy {
+        posix_unistd._exit(0);
+    }
+    std.os.exit(0);
+};
+
+// ------------------------------------------------------------ pipes
+
+// The two ends of a pipe.
+Pipe := struct { read: std.os.Handle, write: std.os.Handle };
+
+// A pipe, for a copy to write into; null if none was made.
+make_pipe := proc() -> ?Pipe {
+    if builtin.target.os == .linux {
+        ends: [2]c.int = [-1, -1];
+        if std.os.linux.error_of(std.os.linux.pipe2(ends mut&, std.os.linux.O.CLOEXEC)) != null {
+            return null;
+        }
+        return Pipe{ .read = ends[0], .write = ends[1] };
+    } else if can_copy {
+        ends: [2]c.int = [-1, -1];
+        if posix_unistd.pipe(ends mut&[0..].ptr) != 0 {
+            return null;
+        }
+        return Pipe{ .read = ends[0], .write = ends[1] };
+    }
+    return null;
+};
+
+// All that comes out of the read end of a pipe, until every write end of
+// it is closed.
+read_all := proc(a: Allocator, from: std.os.Handle) -> Result(AllocError, *[]u8) {
+    out: List(u8) = .{ };
+    while true {
+        try out mut&.reserve(a, 64 * 1024);
+        len := out.elems.len;
+        n := std.os.read(from, out.elems.ptr[len..out.capacity]).ok orelse break;
+        if n == 0 {
+            break;
+        }
+        out.elems = out.elems.ptr[0..len + n];
+    }
+    return out.elems;
+};
+
+// Writes all of `bytes` into the write end of a pipe: false if it broke.
+write_all := proc(to: std.os.Handle, bytes: *[]u8) -> bool {
+    at: usize = 0;
+    while at < bytes.len {
+        at += std.os.write(to, bytes[at..]).ok orelse return false;
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ work
+
+// Which modules copies of this process work on, taken as they go, so
+// that they end at about the same time: `list` is the same in each, and
+// the numbers of the modules to do come out of `queues`, the pipes this
+// copy takes from, one after the other.
+Work := struct { list: *[]*mut modules.Module, queues: *[]std.os.Handle, at: usize = 0 };
+
+// The next module this copy works on.
+Work.next := proc(this: *mut Self) -> ?*mut modules.Module {
+    while this*.at < this*.queues.len {
+        if read_number(this*.queues[this*.at]*)? => k: {
+            return this*.list[usize.from(k)]*;
+        }
+        this*.at += 1;
+    }
+    return null;
+};
+
+// The most modules worked on: their numbers fit in a pipe, which nobody
+// has to read for all of them to be written.
+MOST: usize = 8192;
+
+// A pipe with the numbers from 0 to `count`, for copies made later to
+// take; null if none was made.
+queue_of := proc(a: Allocator, count: usize) -> Result(AllocError, ?std.os.Handle) {
+    pipe := make_pipe()? orelse return null;
+    list: List(u32) = .{ };
+    for k: in 0..std.math.min(count, MOST) {
+        try list mut&.append(a, u32.truncate(k));
+    }
+    if try write_numbers(a, pipe.write, list.elems) {
+        return pipe.read;
+    }
+    std.os.close(pipe.read);
+    return null;
+};
+
+// Writes `list` into a pipe and closes that end: false if it broke.
+write_numbers := proc(a: Allocator, to: std.os.Handle, list: *[]u32) -> Result(AllocError, bool) {
+    bytes: List(u8) = .{ };
+    for k: in list {
+        try bytes mut&.extend(a, k*.to_bytes(.little)&);
+    }
+    went := write_all(to, bytes.elems);
+    std.os.close(to);
+    return went;
+};
+
+// One of the numbers in a pipe that several copies read from, each number
+// by one of them; null at the end.
+read_number := proc(from: std.os.Handle) -> ?u32 {
+    bytes: [4]u8 = undefined;
+    at: usize = 0;
+    while at < 4 {
+        n := std.os.read(from, bytes mut&[at..]).ok orelse return null;
+        if n == 0 {
+            return null;
+        }
+        at += n;
+    }
+    return u32.read(bytes&[..], .little);
+};
+
+// Sorts modules by their source, the largest first (the same ones are in
+// the same order).
+by_size := proc(list: *mut []*mut modules.Module) {
+    std.sort.sort_by(list, proc(x: *mut modules.Module, y: *mut modules.Module) -> bool {
+        return x*.source.len > y*.source.len or (x*.source.len == y*.source.len and x*.path.order(y*.path) == .less);
+    });
+};
