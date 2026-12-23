@@ -1530,7 +1530,10 @@ top has the full list), on all the processors at once (`-j N` for fewer):
   `bin/nox lsp`);
 - `tests/std/` compiled for Windows and its C checked by clang;
 - every file of `lib/` and `compiler/` checked, every procedure in it,
-  whether something calls it or not.
+  whether something calls it or not;
+- how the time grows: a program eight times as long, in which each
+  procedure has thousands of statements, may not take 25 times as long
+  to check or build.
 
 A test file's first comment lines can set `// mode: fast`,
 `// link: x.c y.s`, and for a `main` ending in an error, `// exit: 1` and
