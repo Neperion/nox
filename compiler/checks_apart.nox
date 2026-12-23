@@ -12,8 +12,12 @@
 //
 // For a native build the copies then go on, as this process does, to
 // lower the modules they checked, whose bodies they have (apart.nox).
+//
+// Where the system makes no copies, twins of this process (twins.nox)
+// come to `start` too, and are copies from there on.
 std := import("std.nox");
 using std.prelude;
+cache_mod := import("cache.nox");
 check := import("check.nox");
 copying := import("copies.nox");
 decls := import("decls.nox");
@@ -21,12 +25,13 @@ inputs := import("inputs.nox");
 modules := import("modules.nox");
 phases := import("phases.nox");
 reuse := import("reuse.nox");
+twins := import("twins.nox");
 unchanged := import("unchanged.nox");
 builtin := import("builtin");
 
 using copying;
 
-export { Mine, start, next, tell, take, stop }
+export { Mine, start, start_early, tell_early, dismiss, take_files, next, tell, take, stop }
 
 // Below this much source in the modules to check, copies cost more than
 // they save (an edit rebuild, a small program).
@@ -49,10 +54,10 @@ Mine := struct {
     checked: *[]std.os.Handle,
     say_checked: std.os.Handle,
     lowered: std.os.Handle,
-    loaded: usize,
-    imports: usize,
-    before: ?inputs.Record,
-    timer: std.time.Timer,
+    loaded: usize = 0,
+    imports: usize = 0,
+    before: ?inputs.Record = null,
+    timer: std.time.Timer = undefined,
 };
 
 // Makes copies to check the modules `plan` doesn't skip, if there is
@@ -60,22 +65,19 @@ Mine := struct {
 // for each of `threads`, which go on to lower them if `goes_on`
 // (`plan.copies`). It returns in each copy too: what it is.
 start := proc(a: Allocator, plan: *mut unchanged.Plan, program: *mut modules.Program, threads: usize, goes_on: bool) -> Result(AllocError, ?*mut Mine) {
-    if can_copy {
+    if twins.me()? => twin: {
+        return try join(a, plan, program, twin);
+    }
+    if copies_made() or twins_made() {
         return make_copies(a, plan, program, threads, goes_on);
     }
     return null;
 };
 
-make_copies := proc(a: Allocator, plan: *mut unchanged.Plan, program: *mut modules.Program, threads: usize, goes_on: bool) -> Result(AllocError, ?*mut Mine) {
-    count := std.math.min(threads, MOST_COPIES);
-    forced := false;                    // NOX_APART=n: n copies, whatever the size (0: none), as in apart.nox
-    if std.os.getenv("NOX_APART"&)? => text: and usize.parse(text).ok => given: {
-        count = std.math.min(given, MOST_COPIES);
-        forced = true;
-    }
-    if count < 1 or count < 2 and !forced or plan*.matched and !plan*.lints_quiet {
-        return null;                    // (the lints warned last time: they read every body)
-    }
+// The modules `plan` doesn't skip, the largest first, but the one with
+// `main` before them all: the build starts with it (parts.nox). And how
+// much source they are.
+to_check := proc(a: Allocator, plan: *mut unchanged.Plan, program: *mut modules.Program) -> Result(AllocError, (*mut []*mut modules.Module, usize)) {
     list: List(*mut modules.Module) = .{ };
     total: usize = 0;
     for m: in program*.modules.elems, k: usize in 0.. {
@@ -85,11 +87,7 @@ make_copies := proc(a: Allocator, plan: *mut unchanged.Plan, program: *mut modul
         try list mut&.append(a, m*);
         total += plan.unknown(m*);
     }
-    if list.elems.len == 0 or total < MIN_SOURCE and !forced {
-        return null;
-    }
     by_size(list.elems);
-    // (but the one with `main` before them all: the build starts with it, parts.nox)
     for m: in list.elems, k: usize in 0.. {
         if m* == program*.modules.elems[0]* {
             for j: in 0..k {
@@ -100,72 +98,274 @@ make_copies := proc(a: Allocator, plan: *mut unchanged.Plan, program: *mut modul
             break;
         }
     }
-    queue := (try queue_of(a, list.elems.len))? orelse return null;
-    // each copy's pipes: what it says, the end of its wait, and the
-    // numbers of the modules it checked
-    pipes: List([3]Pipe) = .{ };
-    for _ in 0..std.math.min(count, list.elems.len) {
+    return (list.elems, total);
+};
+
+// What twins have to have loaded too: the modules loaded before the lint
+// and `list`, by their texts.
+program_hash := proc(plan: *unchanged.Plan, program: *modules.Program, list: *[]*mut modules.Module) -> u64 {
+    h: u64 = 0;
+    for m: in program*.modules.elems[0..plan*.planned] {
+        h = std.hash.mix(std.hash.mix(h ^ std.hash.bytes(m**.path)) ^ (m**.hash? orelse 0));
+    }
+    for m: in list {
+        h = std.hash.mix(h ^ std.hash.bytes(m**.path));
+    }
+    return h;
+};
+
+// How many copies there are to be for so many threads, and whether that is
+// so whatever the size (NOX_APART=n: n copies, 0: none, as in apart.nox).
+how_many := proc(threads: usize) -> (usize, bool) {
+    if asked()? => given: {
+        return (std.math.min(given, MOST_COPIES), true);
+    }
+    return (std.math.min(threads, MOST_COPIES), false);
+};
+
+// What this process and the copies tell each other through: the numbers
+// of the modules to check; what the copies lowered; and for each copy what
+// it says, the end of its wait, and the numbers of the modules it checked.
+Lines := struct {
+    queue: Pipe,
+    lowers: Pipe,
+    each: *[][3]Pipe,
+    checked: *[]std.os.Handle,           // the read ends of the last ones, for every copy
+    claims: ?Claims = null,
+    twins: *[]?usize = []&,              // those started
+    name: ?u64 = null,                   // what they were told already (tell_files)
+    files: *[]u8 = []&,                  // and the file they read then
+};
+
+make_lines := proc(a: Allocator, count: usize) -> Result(AllocError, ?*mut Lines) {
+    each: List([3]Pipe) = .{ };
+    checked: List(std.os.Handle) = .{ };
+    for _ in 0..count {
         three: [3]Pipe = [make_pipe()? orelse break, make_pipe()? orelse break, make_pipe()? orelse break];
-        try pipes mut&.append(a, three);
+        try each mut&.append(a, three);
+        try checked mut&.append(a, three[2].read);
     }
-    lowers := make_pipe()? orelse return null;
-    plan*.claims = Claims.new();
-    plan*.keys_file = try f"keys-{std.random.os.next()#016x}".allocate(a);
-    checked := try a.alloc(std.os.Handle, pipes.elems.len);
-    for p: in pipes.elems, h: in checked {
-        h* = p*[2].read;
+    lines := try a.create(Lines);
+    lines* = .{ .queue = make_pipe()? orelse return null, .lowers = make_pipe()? orelse return null, .each = each.elems, .checked = checked.elems };
+    return lines;
+};
+
+// Starts `count` twins, which wait to be told what they are for (or that
+// they aren't needed: dismiss).
+start_twins := proc(a: Allocator, count: usize) -> Result(AllocError, ?*mut Lines) {
+    lines := (try make_lines(a, count))? orelse return null;
+    table: ?usize = null;
+    if Claims.shared()? => both: {
+        lines*.claims = both.0;
+        table = both.1;
     }
-    if program*.ahead? => ahead: {
-        ahead.settle();
+    ids: List(?usize) = .{ };
+    for p: in lines*.each, k: usize in 0.. {
+        // (in the order `join` takes them)
+        handed: List(std.os.Handle) = .{ };
+        try handed mut&.extend(a, [p*[1].read, p*[0].write, p*[2].write, lines*.lowers.write, lines*.queue.read]&[..]);
+        try handed mut&.extend(a, lines*.checked);
+        try ids mut&.append(a, try twins.start(a, k, handed.elems, table));
     }
-    made: List(unchanged.Copy) = .{ };
-    for p: in pipes.elems, k: usize in 0.. {
-        id := copy();
-        if id == 0 {
-            std.os.close(p*[0].read);
-            std.os.close(lowers.read);
-            for other: in pipes.elems, j: usize in 0.. {
-                std.os.close(other*[1].write);
-                if j != k {
-                    std.os.close(other*[0].write);      // (its end is seen when that copy ends, however it does)
-                    std.os.close(other*[2].write);
-                }
-            }
-            program*.ahead = null;      // (the threads are the other process's)
-            if program*.cache? => kept: {
-                kept*.trimmed = true;   // (and it trims the cache)
-            }
-            mine := try a.create(Mine);
-            mine* = .{ .k = k, .work = .{ .list = list.elems, .queues = try a.dupe([queue]&[..]) }, .to = p*[0].write, .goes_on = goes_on, .keys = p*[1].read, .checked = checked, .say_checked = p*[2].write, .lowered = lowers.write, .loaded = program*.modules.elems.len, .imports = program*.imports.elems.len, .before = null, .timer = std.time.Timer.start(std.Stream.blocking()) };
-            if inputs.current()? => record: {
-                mine*.before = record*;
-                record*.files = .{ };   // (from here on: what this copy reads)
-                record*.looked = .{ };
-                record*.stamps = .{ };
-                record*.headers = .{ };
-            }
-            plan*.apart = true;
-            return mine;
-        }
-        if id == null {
-            std.os.close(p*[0].read);
+    lines*.twins = ids.elems;
+    return lines;
+};
+
+// Twins started while the program was still being loaded, as they take a
+// while to be there: once there was enough of it.
+static early: ?*mut Lines = null;
+
+start_early := proc(program: *mut modules.Program) -> Result(AllocError) {
+    dismiss();
+    count := how_many(std.thread.cpu_count());
+    if count.0 > 1 {
+        early = try start_twins(program*.a, count.0);
+    }
+    return .ok;
+};
+
+// Once the program is loaded: they begin to load it too.
+tell_early := proc(a: Allocator, program: *mut modules.Program) -> Result(AllocError) {
+    if early? => lines: {
+        try tell_files(a, program, lines);
+    }
+    return .ok;
+};
+
+// Tells the twins where the bodies of the files loaded are (take_files).
+tell_files := proc(a: Allocator, program: *mut modules.Program, lines: *mut Lines) -> Result(AllocError) {
+    name := std.random.os.next();
+    lines*.name = name;
+    if program*.cache? => kept: {
+        try kept.write("checked"&, try files_file(a, name), try unchanged.files_of(a, program));
+        lines*.files = try files_path(a, kept, name);
+    }
+    for p: in lines*.each {
+        _ = twins.say_name(p*[1].write, name);
+    }
+    return .ok;
+};
+
+// Lets the twins started early go: they aren't needed.
+dismiss := proc() {
+    if early? => lines: {
+        early = null;
+        forget(lines*.files);
+        for p: in lines*.each {
             std.os.close(p*[1].write);
-        } else {
-            try made mut&.append(a, .{ .id = id?, .from = p*[0].read, .to = p*[1].write });
         }
-        std.os.close(p*[0].write);
     }
-    for p: in pipes.elems {
+};
+
+make_copies := proc(a: Allocator, plan: *mut unchanged.Plan, program: *mut modules.Program, threads: usize, goes_on: bool) -> Result(AllocError, ?*mut Mine) {
+    count := how_many(threads);
+    if count.0 < 1 or count.0 < 2 and !count.1 or plan*.matched and !plan*.lints_quiet {
+        dismiss();
+        return null;                    // (the lints warned last time: they read every body)
+    }
+    list: (*mut []*mut modules.Module, usize) = try to_check(a, plan, program);
+    if list.0.len == 0 or list.1 < MIN_SOURCE and !count.1 {
+        dismiss();
+        return null;
+    }
+    lines := early;
+    early = null;
+    if lines == null {
+        most := std.math.min(count.0, list.0.len);
+        if twins_made() {
+            lines = try start_twins(a, most);
+        } else {
+            lines = try make_lines(a, most);
+        }
+    }
+    l := lines? orelse return null;
+    if !(try write_numbers(a, l*.queue.write, (try numbers_to(a, list.0.len)).elems)) {
+        return null;
+    }
+    if twins_made() and l*.name == null {
+        try tell_files(a, program, l);
+    }
+    name := l*.name? orelse std.random.os.next();
+    plan*.keys_file = try keys_file(a, name);
+    plan*.lowers = l*.lowers.read;
+    plan*.checks = list.0;
+    made: List(unchanged.Copy) = .{ };
+    if twins_made() {
+        plan*.claims = l*.claims;
+        plan*.twins_file = l*.files;
+        word := twins.Word{ .program = program_hash(plan, program, list.0), .goes_on = goes_on, .libc = program*.types*.target.libc };
+        for p: in l*.each, id: in l*.twins {
+            _ = word.say(p*[1].write);
+            if id*? => started: {
+                try made mut&.append(a, .{ .id = started, .from = p*[0].read, .to = p*[1].write });
+            }
+        }
+    } else {
+        plan*.claims = Claims.new();
+        if program*.ahead? => ahead: {
+            ahead.settle();
+        }
+        for p: in l*.each, k: usize in 0.. {
+            id := copy();
+            if id == 0 {
+                std.os.close(l*.lowers.read);
+                for other: in l*.each, j: usize in 0.. {
+                    std.os.close(other*[0].read);
+                    std.os.close(other*[1].write);
+                    if j != k {
+                        std.os.close(other*[0].write);      // (its end is seen when that copy ends, however it does)
+                        std.os.close(other*[2].write);
+                    }
+                }
+                program*.ahead = null;      // (the threads are the other process's)
+                return try begin(a, plan, program, .{ .k = k, .work = .{ .list = list.0, .queues = try a.dupe([l*.queue.read]&[..]) }, .to = p*[0].write, .goes_on = goes_on, .keys = p*[1].read, .checked = l*.checked, .say_checked = p*[2].write, .lowered = l*.lowers.write });
+            }
+            if id? => started: {
+                try made mut&.append(a, .{ .id = started, .from = p*[0].read, .to = p*[1].write });
+            }
+        }
+    }
+    for p: in l*.each {
+        std.os.close(p*[0].write);
         std.os.close(p*[1].read);
         std.os.close(p*[2].read);
         std.os.close(p*[2].write);
     }
-    std.os.close(queue);
-    std.os.close(lowers.write);
+    std.os.close(l*.queue.read);
+    std.os.close(l*.lowers.write);
     plan*.copies = made.elems;
-    plan*.lowers = lowers.read;
-    plan*.checks = list.elems;
     return null;
+};
+
+// (whatever its number: the table of keys is read once)
+keys_file := proc(a: Allocator, name: u64) -> Result(AllocError, *[]u8) {
+    return f"keys-{name#016x}".allocate(a);
+};
+
+files_file := proc(a: Allocator, name: u64) -> Result(AllocError, *[]u8) {
+    return f"files-{name#016x}".allocate(a);
+};
+
+files_path := proc(a: Allocator, kept: *cache_mod.Cache, name: u64) -> Result(AllocError, *[]u8) {
+    return std.path.join(a, [kept*.dir, "checked"&, try files_file(a, name)]&[..]);
+};
+
+forget := proc(path: *[]u8) {
+    if path.len > 0 {
+        _ = std.fs.delete_file(std.Stream.blocking(), path);
+    }
+};
+
+// In a copy, before it checks, with what it was handed: what it is.
+begin := proc(a: Allocator, plan: *mut unchanged.Plan, program: *mut modules.Program, handed: Mine) -> Result(AllocError, *mut Mine) {
+    if program*.cache? => kept: {
+        kept*.trimmed = true;           // (the other process trims the cache)
+    }
+    mine := try a.create(Mine);
+    mine* = handed;
+    mine*.loaded = program*.modules.elems.len;
+    mine*.imports = program*.imports.elems.len;
+    mine*.timer = std.time.Timer.start(std.Stream.blocking());
+    if inputs.current()? => record: {
+        mine*.before = record*;
+        record*.files = .{ };           // (from here on: what this copy reads)
+        record*.looked = .{ };
+        record*.stamps = .{ };
+        record*.headers = .{ };
+    }
+    plan*.apart = true;
+    return mine;
+};
+
+// In a twin, before it loads the program, once the process that started
+// it has: where the bodies of its files are, to parse only what is read of
+// them.
+take_files := proc(a: Allocator, program: *mut modules.Program) -> Result(AllocError) {
+    name := twins.name()? orelse leave();
+    kept := program*.cache? orelse leave();
+    bytes: *[]u8 = std.fs.read_file(std.Stream.blocking(), a, try files_path(a, kept, name)).ok orelse leave();
+    if !try unchanged.take_files(a, program, bytes) {
+        leave();
+    }
+    return .ok;
+};
+
+// In a twin, once it has loaded what the process that started it had: a
+// copy from here on, if that is the same.
+join := proc(a: Allocator, plan: *mut unchanged.Plan, program: *mut modules.Program, twin: *twins.Twin) -> Result(AllocError, *mut Mine) {
+    word := twins.word()? orelse leave();
+    pipes := twin*.pipes;
+    list: (*mut []*mut modules.Module, usize) = try to_check(a, plan, program);
+    if pipes.len < 5 or word.program != program_hash(plan, program, list.0) {
+        leave();                        // (a file changed meanwhile: its modules are checked by the other process)
+    }
+    joined();
+    phases.release();
+    plan*.keys_file = try keys_file(a, twins.name()? orelse leave());
+    if twin*.claims? => table: {
+        plan*.claims = Claims.handed(table)? orelse leave();
+    }
+    return begin(a, plan, program, .{ .k = twin*.k, .work = .{ .list = list.0, .queues = try a.dupe(pipes[4..5]) }, .to = pipes[1]*, .goes_on = word.goes_on, .keys = pipes[0]*, .checked = pipes[5..], .say_checked = pipes[2]*, .lowered = pipes[3]* });
 };
 
 // In a copy: the next module to check.
@@ -302,6 +502,7 @@ take := proc(a: Allocator, plan: *mut unchanged.Plan, program: *mut modules.Prog
             try parts mut&.append(a, found);
         }
     }
+    forget(plan*.twins_file);           // (every twin has read it)
     try plan.take_found(program, parts.elems);
     if !goes_on {
         for one: in plan*.copies {
@@ -324,5 +525,6 @@ stop := proc(plan: *mut unchanged.Plan) {
         std.os.close(one*.to);
         copying.stop(one*.id);
     }
+    forget(plan*.twins_file);
     plan*.copies = []&;
 };

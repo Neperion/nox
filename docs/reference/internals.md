@@ -543,7 +543,8 @@ its own linker.
   doesn't know) stays the C compiler's business: machine code asks a
   procedure of that file where it is (`Native.kept_by_c`,
   `Native.tls_address`). `winapi` and `stdcall` are C's calling convention
-  there. Inline assembly stays C on Windows.
+  there. Around inline assembly `xmm6` to `xmm15`, which calls keep there,
+  are saved too if the text takes them (`Gen.asm_keep`).
 - **AArch64.** For AArch64 Linux (`ir.Module.aarch64`) `a64.nox` makes
   the machine code from the same intermediate form, and `a64_asm.nox`
   encodes it into the buffer, labels and relocations of `x64_asm.nox`
@@ -661,7 +662,10 @@ its own linker.
   freed with the batch once its code is in the object
   (`Native.take_back`, `Native.flush`), so a build holds two batches' at
   a time (the one being lowered, the one whose code the threads make):
-  the 350,000-line program needs 0.9 GB instead of 1.85 GB. What outlives the procedure is copied where
+  the 350,000-line program needs 0.9 GB instead of 1.85 GB. An optimized
+  program is one batch: there, what asking again uses for each procedure
+  kept from the last build is freed before the next (`Native.asks_from`).
+  What outlives the procedure is copied where
   it is kept: a symbol's name (`ir.Module.sym`), a constant's bytes
   (`Native.data`), a note for `NOX_NATIVE_REPORT`, the debug lines and
   names (`Native.place`).
@@ -809,8 +813,8 @@ its own linker.
 - **Checking apart.** A check with at least 256 KiB of source in the
   modules whose bodies it can't skip (a first one, or after a change to
   what many modules see) checks those bodies in copies of the compiler,
-  one per core up to 8 (`checks_apart.nox`, `copies.nox`; on Linux and
-  macOS), while its own process checks the declarations. The copies take
+  one per core up to 8 (`checks_apart.nox`, `copies.nox`; on Windows in
+  twins of it, below), while its own process checks the declarations. The copies take
   the modules one by one, `main`'s and then the largest first, from a pipe with their
   numbers that all of them read. When none is left, each says through a
   pipe of its own what a build's record says of the modules it checked
@@ -825,6 +829,24 @@ its own linker.
   a check whose lints warned there are no copies, as the lints then read
   every body. `nox check` of the compiler with an empty cache takes
   0.49 s instead of 0.78 s.
+- **Twins.** Windows has no `fork`. There the compiler starts processes
+  with its own command line instead (`twins.nox`), which load the program
+  themselves and are from then on what copies are elsewhere. They are
+  started while the program is still being loaded, once its files are 256
+  KiB of source that no earlier build knows (`Program.much`), so that they
+  are there when it is. Then they are told, through a pipe, of a file
+  `checked/files-…` that says where the bodies of all files are, and leave
+  those out while they parse (as an edit rebuild does); each body is
+  parsed by the twin that checks it. Once the compiler knows what there is
+  to check, it says so with a hash of the files it loaded (`twins.Word`).
+  A twin that loaded other texts (a file was saved in between) ends, and
+  so does one that is told nothing, as after a syntax error: what it would
+  have checked is checked in the compiler's own process. Pipes and the
+  table of claims are inherited handles, and a twin inherits no others;
+  their numbers are in its environment (`NOX_TWIN`). `NOX_APART=nt` makes
+  n twins on Linux too, which the tests compare with copies. A first build
+  of the compiler takes 1.65 s on Linux with twins, 1.54 s with copies and
+  2.55 s with neither (4 cores).
 - **Lints across the program.** `purple.nox` follows the calls of a
   procedure taking a `Stream`, into other modules and the library;
   `orders.nox` compares the atomic operations of every body. When they
@@ -908,7 +930,14 @@ its own linker.
   all done, of those the one the most work still waits for
   (`Program.ready`), so that a long chain of calls is begun early and
   others go on beside it; what comes out is the same whichever thread
-  does what. For one procedure
+  does what. An optimized form takes dozens of times the memory of its
+  machine code, so few stay (`Program.goes`): if no call can take a
+  procedure in, its machine code is made at once, by the same thread
+  (`make_at_once`); if a single call names it, only the bytes the cache
+  gets of its form are left, which that call reads (`Keep.opened`); the
+  others, small, stay in just the room they take (`Graph.pack`). The
+  350,000-line program needs 0.5 GB with `-O safe`, and needed 2.2 GB
+  when all stayed. For one procedure
   (`opt.simplify`), its locals become values (each made once, `ir.Phi`
   where paths meet), and the passes over the values, the blocks and the
   loops go round while that may find more, at most four times. (What is
@@ -1351,8 +1380,8 @@ its own linker.
 - **Lowering apart.** A native build with a cache whose program's own
   modules have nothing kept yet (at least 256 KiB of their source: a
   first build, a cleared cache) has them lowered in copies of the
-  compiler, one per core up to 8 (`apart.nox`; on Linux and macOS), and
-  builds as an edit rebuild does, replaying what they lowered. They are
+  compiler, one per core up to 8 (`apart.nox`; on Windows only in the
+  twins that checked them), and builds as an edit rebuild does, replaying what they lowered. They are
   the copies that checked those modules, if there were any (above): one
   that has said what it found goes on with the modules whose bodies it
   has, then with those the others haven't come to
@@ -1523,7 +1552,10 @@ top has the full list), on all the processors at once (`-j N` for fewer):
   `bin/nox lsp`);
 - `tests/std/` compiled for Windows and its C checked by clang;
 - every file of `lib/` and `compiler/` checked, every procedure in it,
-  whether something calls it or not.
+  whether something calls it or not;
+- how the time grows: a program eight times as long, in which each
+  procedure has thousands of statements, may not take 25 times as long
+  to check or build.
 
 A test file's first comment lines can set `// mode: fast`,
 `// link: x.c y.s`, and for a `main` ending in an error, `// exit: 1` and
