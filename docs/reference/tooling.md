@@ -476,9 +476,10 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   function, C or assembly file or `-l` library) is then assembled and
   linked by nox too, into one static executable, so no C compiler is
   needed at all (hello world: 56 KB; `NOX_LINK=cc` links it with the C
-  compiler instead: 93 KB); in one that uses C, the C compiler compiles
-  what stays C (the runtime, `prelude.c`) and, but for macOS, nox links
-  it with the C library itself. It builds `-O debug`, `-O safe` and
+  compiler instead: 93 KB); one that uses C, nox links with the C
+  library itself, but for macOS, and the C compiler compiles only what
+  is C in it (C files, a header's inline functions; on macOS the
+  runtime, `prelude.c`, too). It builds `-O debug`, `-O safe` and
   `-O fast` programs for x86-64 Linux, x86-64 Windows, AArch64 Linux and
   macOS on Apple silicon by default (`build`, `run`, `test` and `stack`;
   not with `--sanitize`, whose checks are compiled into the C, and an

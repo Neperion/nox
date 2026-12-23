@@ -1,0 +1,230 @@
+// What prelude.c has for the C file of a program that is linked with the
+// C library, for one whose code is all machine code, so that no C is
+// compiled for it (compiler/driver.nox loads this file then; without_c.nox
+// is the same for a program without the C library): the crash handler of
+// debug and safe builds, and the C functions std calls. The C library's
+// start-up code calls the program's `main`, machine code too
+// (compiler/lower.nox, main_glue), which calls `begin` first.
+builtin := import("builtin");
+c := import("c");
+libc := import("../libc.nox");
+builtin.set_runtime_safety(false);
+
+export { begin }        // (the rest are C functions)
+
+checked := builtin.mode == .debug or builtin.mode == .safe;
+windows := builtin.target.os == .windows;
+
+// First in `main`: the crash handler, for the first thread.
+begin := proc() {
+    if checked {
+        here: u8 = 0;
+        if windows {
+            windows_thread_init();
+            _ = SetUnhandledExceptionFilter(on_windows_crash&);
+        } else {
+            limit: RLimit = undefined;
+            if getrlimit(RLIMIT_STACK, limit mut&) == 0 and limit.current != RLIM_INFINITY {
+                stack_size = usize.truncate(limit.current);
+            }
+            thread_init(usize.from(here&));
+            sa := SigAction{ .handler = on_crash&, .flags = c.int.bitcast(u32.from(SA_SIGINFO | SA_ONSTACK | SA_NODEFER)) };
+            _ = sigaction(SIGSEGV, sa&, null);
+            _ = sigaction(SIGBUS, sa&, null);
+        }
+    }
+};
+
+// Called first by every thread std.thread starts, and by each fiber's
+// (std.stream.Evented): the crash handler's stack for that thread.
+extern nox_rt_thread_start := proc() {
+    if checked {
+        here: u8 = 0;
+        if windows {
+            windows_thread_init();
+        } else {
+            thread_init(usize.from(here&));
+        }
+    }
+};
+
+// std.stream.Evented, switching fibers: the guard page below the stack
+// that runs next (none: 0), so that a fault there is a stack overflow.
+extern nox_rt_fiber_guard := proc(at: ?[*mut]u8, size: usize) {
+    if checked and !windows {
+        guard_at = usize.from(at);
+        guard_size = size;
+    }
+};
+
+// std.panic while it prints a panic (the printing failed): stops at once,
+// without flushing or running what std asked to run at the end, which
+// may be what failed.
+extern nox_rt_panic_again := proc() -> builtin.Never {
+    write_text("panic: another panic while printing one\n"&);
+    _Exit(c.int.from(builtin.panic_exit_code()));
+};
+
+extern _Exit: proc(code: c.int) -> builtin.Never;
+
+write_text := proc(s: *str) {
+    write_all(s.ptr, s.len);
+};
+
+write_all := proc(bytes: [*]u8, length: usize) {
+    done: usize = 0;
+    while done < length {
+        n := libc.write(2, bytes + done, libc.byte_count(length - done));
+        if n <= 0 {
+            return;
+        }
+        done += usize.from(n);
+    }
+};
+
+// `KIND at address 0x...`, and the end of the program as a panic's: what
+// std and C's stdio hold is written (`exit`).
+report := proc(kind: *str, at: usize) -> builtin.Never {
+    text: [96]u8 = undefined;
+    n: usize = 0;
+    for b: in kind {
+        text[n] = b*;
+        n += 1;
+    }
+    for b: in " at address 0x"& {
+        text[n] = b*;
+        n += 1;
+    }
+    digits: u6 = 1;
+    while digits < 16 and at >> (4 * digits) != 0 {
+        digits += 1;
+    }
+    while digits > 0 {
+        digits -= 1;
+        text[n] = "0123456789abcdef"&.ptr[at >> (4 * digits) & 15]*;
+        n += 1;
+    }
+    text[n] = '\n';
+    write_all(text&[0..n + 1].ptr, n + 1);
+    libc.exit(c.int.from(builtin.panic_exit_code()));
+};
+
+// ------------------------------------------------------------ crashes: Linux
+
+// A bad memory access or a stack overflow ends the program as a panic
+// does. The handler runs on a stack of its own, one per thread, so that
+// it works after an overflow.
+static.thread stack_top: usize = 0;      // near the top of this thread's stack
+static stack_size: usize = 0;            // the first thread's, and the default of the others (0: not known)
+static.thread guard_at: usize = 0;       // the running fiber's guard page
+static.thread guard_size: usize = 0;
+static crashing: u32 = 0;
+ALTERNATE := 65536;
+static.thread alternate: [ALTERNATE]u8 = undefined;
+
+SIGBUS := 7;
+SIGSEGV := 11;
+SA_SIGINFO := 4;
+SA_ONSTACK := 0x08000000;
+SA_NODEFER := 0x40000000;
+RLIMIT_STACK := 3;
+RLIM_INFINITY: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+FAULT_AT: usize = 16;                    // `si_addr` in a siginfo_t
+
+RLimit := struct.ordered { current: u64, most: u64 };
+SigStack := struct.ordered { sp: usize, flags: c.int = 0, size: usize };
+SigAction := struct.ordered {
+    handler: *proc(signal: c.int, info: [*]u8, context: [*]u8),
+    mask: [16]u64 = [0].repeat(16),
+    flags: c.int,
+    restorer: usize = 0,
+};
+
+extern getrlimit: proc(resource: c.int, limit: *mut RLimit) -> c.int;
+extern sigaltstack: proc(stack: *SigStack, old: ?*mut SigStack) -> c.int;
+extern sigaction: proc(number: c.int, action: *SigAction, old: ?*mut SigAction) -> c.int;
+
+thread_init := proc(top: usize) {
+    stack_top = top;
+    ss := SigStack{ .sp = usize.from(alternate&), .size = ALTERNATE };
+    _ = sigaltstack(ss&, null);
+};
+
+on_crash := proc(signal: c.int, info: [*]u8, context: [*]u8) {
+    if builtin.atomic_rmw(crashing mut&, .xchg, 1, .seq_cst) != 0 {
+        _Exit(c.int.from(builtin.panic_exit_code()));      // crashed again while reporting
+    }
+    at := (*usize).from(usize.from(info) + FAULT_AT)*;
+    // a fault just below the stack (in its guard page) is an overflow
+    overflow := stack_size != 0 and at < stack_top and stack_top - at <= stack_size + 65536;
+    if at >= guard_at and at - guard_at < guard_size {
+        overflow = true;                 // a fiber's
+    }
+    if overflow {
+        write_text("panic: stack overflow\n"&);
+        libc.exit(c.int.from(builtin.panic_exit_code()));
+    }
+    report("panic: bus error"& if signal == SIGBUS else "panic: segmentation fault"&, at);
+};
+
+// ------------------------------------------------------------ crashes: Windows
+
+ExceptionRecord := struct.ordered { code: u32, flags: u32, next: ?*u8, address: usize, count: u32, info: [15]usize };
+ExceptionPointers := struct.ordered { record: *ExceptionRecord, context: *u8 };
+Filter := *proc(e: *ExceptionPointers) -> c.long;
+STACK_OVERFLOW: u32 = 0xC000_00FD;
+ACCESS_VIOLATION: u32 = 0xC000_0005;
+
+extern SetUnhandledExceptionFilter: proc(filter: Filter) -> ?*u8;
+extern SetThreadStackGuarantee: proc(size: *mut u32) -> c.int;
+
+// Room for the handler after an overflow.
+windows_thread_init := proc() {
+    reserve: u32 = 65536;
+    _ = SetThreadStackGuarantee(reserve mut&);
+};
+
+on_windows_crash := proc(e: *ExceptionPointers) -> c.long {
+    code := e*.record*.code;
+    if code != STACK_OVERFLOW and code != ACCESS_VIOLATION {
+        return 0;                        // (EXCEPTION_CONTINUE_SEARCH)
+    }
+    if builtin.atomic_rmw(crashing mut&, .xchg, 1, .seq_cst) != 0 {
+        _Exit(c.int.from(builtin.panic_exit_code()));
+    }
+    if code == STACK_OVERFLOW {
+        write_text("panic: stack overflow\n"&);
+        libc.exit(c.int.from(builtin.panic_exit_code()));
+    }
+    report("panic: segmentation fault"&, e*.record*.info[1]);
+};
+
+// ------------------------------------------------------------ Valgrind
+
+// std.heap.DebugAllocator's marks of memory the program may not touch
+// (freed), may write but not read yet (undefined) or may use again
+// (defined), for Valgrind's memcheck when it runs the program.
+extern nox_rt_mark_freed := proc(p: [*mut]u8, n: usize) {
+    tell_valgrind(0, p, n);
+};
+
+extern nox_rt_mark_undefined := proc(p: [*mut]u8, n: usize) {
+    tell_valgrind(1, p, n);
+};
+
+extern nox_rt_mark_defined := proc(p: [*mut]u8, n: usize) {
+    tell_valgrind(2, p, n);
+};
+
+// A request to Valgrind (its `memcheck.h`): instructions that change
+// nothing, which it knows when it runs them.
+tell_valgrind := proc.inline(what: usize, p: [*mut]u8, n: usize) {
+    if checked and builtin.target.os == .linux {
+        request: [6]usize = [0x4D43_0000 + what, usize.from(p), n, 0, 0, 0];
+        if builtin.target.arch == .x86_64 {
+            _ = builtin.assemble("rolq $3, %rdi\nrolq $13, %rdi\nrolq $61, %rdi\nrolq $51, %rdi\nxchgq %rbx, %rbx", .{ .rax = usize.from(request&), .rdx = usize.from(0) }, struct { rdx: usize });
+        } else if builtin.target.arch == .aarch64 {
+            _ = builtin.assemble("ror x12, x12, #3\nror x12, x12, #13\nror x12, x12, #51\nror x12, x12, #61\norr x10, x10, x10", .{ .x4 = usize.from(request&), .x3 = usize.from(0) }, struct { x3: usize });
+        }
+    }
+};

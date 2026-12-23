@@ -1502,7 +1502,9 @@ static NOX_UNUSED void nox_crash_init(void *stack_top) { (void)stack_top; }
 #endif
 /* std.stream.Evented, switching fibers: the guard page below the stack
    that runs next (none: 0), for the crash handler */
-#if NOX_ONCE
+#if defined(NOX_OWN_START)
+/* lib/std/start/with_c.nox's */
+#elif NOX_ONCE
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
@@ -1522,7 +1524,9 @@ void nox_rt_fiber_guard(void *at, size_t size);
    the crash handler's stack for that thread */
 /* std.panic while it prints a panic (the printing failed): stops at once,
    without flushing or atexit procedures, which may be what failed */
-#if NOX_ONCE
+#if defined(NOX_OWN_START)
+/* lib/std/start/with_c.nox's */
+#elif NOX_ONCE
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
@@ -1538,7 +1542,9 @@ NOX_NORETURN void nox_rt_panic_again(void) {
 NOX_NORETURN void nox_rt_panic_again(void);
 #endif
 
-#if NOX_ONCE
+#if defined(NOX_OWN_START)
+/* lib/std/start/with_c.nox's */
+#elif NOX_ONCE
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
@@ -1571,7 +1577,9 @@ void __asan_unpoison_memory_region(void const volatile *addr, size_t size);
 #define NOX_VALGRIND 1
 #endif
 #endif
-#if NOX_ONCE
+#if defined(NOX_OWN_START)
+/* lib/std/start/with_c.nox's */
+#elif NOX_ONCE
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
@@ -1587,7 +1595,9 @@ void nox_rt_mark_freed(void *p, size_t n) {
 #else
 void nox_rt_mark_freed(void *p, size_t n);
 #endif
-#if NOX_ONCE
+#if defined(NOX_OWN_START)
+/* lib/std/start/with_c.nox's */
+#elif NOX_ONCE
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
@@ -1603,7 +1613,9 @@ void nox_rt_mark_undefined(void *p, size_t n) {
 #else
 void nox_rt_mark_undefined(void *p, size_t n);
 #endif
-#if NOX_ONCE
+#if defined(NOX_OWN_START)
+/* lib/std/start/with_c.nox's */
+#elif NOX_ONCE
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
