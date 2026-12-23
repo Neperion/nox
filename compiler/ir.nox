@@ -20,6 +20,7 @@
 // arguments as values, or as aggregates in memory with their scalar parts
 // (offset and type), from which a target classifies them.
 std := import("std.nox");
+forms := import("forms.nox");
 using std.prelude;
 
 export {
@@ -56,6 +57,7 @@ export {
     INDEXED,
     APART,
     apart_code,
+    reach,
     FOLDED,
     UPDATES,
     HELD,
@@ -241,6 +243,15 @@ apart_code := proc(k: u32, n: u32, size: u32) -> i64 {
     return i64.from(k) << 16 | i64.from(n) << 8 | i64.from(size);
 };
 
+// How many bytes from a + imm on load or store `i`, of a value of type
+// `ty`, reads or writes.
+reach := proc(i: *Inst, ty: Ty) -> u32 {
+    if i*.op == .load and i*.flags & APART != 0 {
+        return 16 * u32.truncate(u64.bitcast(i*.imm2 >> 16));       // (all the vectors those numbers are in)
+    }
+    return ty_size(ty, 8);
+};
+
 // a load that is no instruction of its own: the one after it, which alone
 // uses its value, reads the memory itself (opt_x64.nox)
 FOLDED: u8 = 32;
@@ -406,8 +417,9 @@ Phi := struct { dst: Val, ins: *mut []Val };
 // as the optimizer sees fit, or as `proc.inline` or `proc.noinline` says.
 Inline := union { auto:, always:, never: };
 
-// Memory of a procedure's frame.
-Slot := struct { size: u64, alignment: u32 };
+// Memory of a procedure's frame. (`own`: a variable's, which shares its
+// place with no other: regalloc.share.)
+Slot := struct { size: u64, alignment: u32, own: bool = false };
 
 // A scalar inside an aggregate: what a target's calling convention looks
 // at to pass the aggregate in registers.
@@ -474,6 +486,7 @@ Func := struct {
     sym: u32,
     file: *str = ""&,        // where it is written (debug information): its module
     line: u32 = 0,           // and line (0: no line information)
+    end: u32 = 0,            // the line of its `}`
     stops: bool = true,      // a debugger stops on its lines (not an f-string's procedure's)
     vars: List(DebugVar) = .{ },     // what a debugger shows of its frame
     debug_ret: u32 = NONE,   // the debug information's type of its result (none: no result)
@@ -487,6 +500,7 @@ Func := struct {
     assemblies: List(Assembly) = .{ },       // its inline assembly (op `assembly`)
     inline: Inline = .auto,
     holds: List(*str) = .{ },        // once optimized, whose bodies took the place of calls in it (Module.told)
+    kept: ?*forms.Kept = null,       // it has none of its parameters, values and blocks yet: an earlier build's cache has them (reuse.read_kept)
 };
 
 // A parameter or local a debugger shows: its name, line, the debug
@@ -501,6 +515,50 @@ Func.val := proc(this: *mut Self, t: Ty) -> Result(AllocError, Val) {
 Func.slot := proc(this: *mut Self, size: u64, alignment: u32) -> Result(AllocError, u32) {
     try this*.slots mut&.append(this*.a, .{ .size = size, .alignment = alignment });
     return u32.truncate(this*.slots.elems.len - 1);
+};
+
+// Puts the blocks in the order `list` (the first block stays first; those
+// it leaves out go last): the order they were written in, not made in, so
+// that most go on in the next one.
+Func.in_order := proc(this: *mut Self, list: *[]u32) -> Result(AllocError) {
+    blocks := this*.blocks.elems;
+    now := try this*.a.alloc(u32, blocks.len);     // each block's new number
+    for n: in now {
+        n* = NONE;
+    }
+    next: u32 = 1;
+    now[0]* = 0;
+    for b: in list {
+        if now[usize.from(b*)]* == NONE {
+            now[usize.from(b*)]* = next;
+            next += 1;
+        }
+    }
+    for n: in now {
+        if n* == NONE {
+            n* = next;
+            next += 1;
+        }
+    }
+    moved := try this*.a.alloc(Block, blocks.len);
+    for b: in blocks, n: in now {
+        to := moved[usize.from(n*)];
+        to* = b*;
+        switch to*.term {
+            .jump => at: do { to*.term = .{ .jump = now[usize.from(at)]* } }
+            .branch => br: do { to*.term = .{ .branch = .{ .cond = br.cond, .yes = now[usize.from(br.yes)]*, .no = now[usize.from(br.no)]* } } }
+            .table => tb: do {
+                ways := try this*.a.alloc(u32, tb.to.len);
+                for at: in tb.to, w: in ways {
+                    w* = now[usize.from(at*)]*;
+                }
+                to*.term = .{ .table = .{ .index = tb.index, .to = ways } };
+            }
+            else { }
+        }
+    }
+    this*.blocks.elems = moved;
+    return .ok;
 };
 
 Func.block := proc(this: *mut Self) -> Result(AllocError, u32) {
@@ -571,7 +629,7 @@ SymKind := union { func:, data:, tls: };
 // (`single`: data only one place names, lower.nox DataHow)
 // (`outside`: a C function's or variable's, which a library may define:
 // Module.near.)
-Sym := struct { name: *str, kind: SymKind, defined: bool = false, local: bool = false, hidden: bool = false, single: bool = false, outside: bool = false };
+Sym := struct { name: *str, kind: SymKind, defined: bool = false, local: bool = false, hidden: bool = false, single: bool = false, changes: bool = false, outside: bool = false };
 
 DataReloc := struct { offset: u64, sym: u32, addend: i64 };
 
@@ -610,6 +668,10 @@ Known.number := proc(this: *Self, off: i64, size: u64) -> ?u64 {
     return n;
 };
 
+// The symbols of `memmove`, `memcpy`, `memset` and `memcmp`, those the
+// program has.
+ByteCalls := struct { move: u32 = NONE, copy: u32 = NONE, set: u32 = NONE, compare: u32 = NONE };
+
 Module := struct {
     a: Allocator,
     ptr_size: u32 = 8,
@@ -627,6 +689,7 @@ Module := struct {
     libc: bool = false,      // and linked with the C library, by the C compiler
     optimize: bool = false,  // its procedures are optimized first (opt.nox)
     known: *mut []?Known = std.mem.empty(?Known),    // and by symbol, the constants whose bytes they may take (Native.find_known)
+    bytes: ByteCalls = .{ },                 // the C library's that the optimizer knows (opt_bytes.nox)
     small: bool = false,                     // `-O small`: few procedures take the place of their calls (opt_inline.nox)
     checked: bool = false,                   // a build with checks: `-O safe`
     dump_optimized: bool = false,    // and written to stderr then (NOX_DUMP_OPT)

@@ -13,6 +13,7 @@
 //   program := Program{ .a = a, .types = types mut&, .lib_dirs = ["lib"&]& };
 //   module := try program mut&.load_file("main.nox"&);
 std := import("std.nox");
+builtin := import("builtin");
 ccrun := import("ccrun.nox");
 as_text := import("text.nox").as_text;
 lossy := import("text.nox").lossy;
@@ -25,6 +26,7 @@ g := import("grammar.nox");
 cheader := import("cheader.nox");
 cache := import("cache.nox");
 inputs := import("inputs.nox");
+lint_kept := import("lint_kept.nox");
 packages := import("packages.nox");
 memory := import("memory.nox");
 
@@ -47,6 +49,7 @@ export {
     Pending,
     Run,
     Ahead,
+    Job,
     UsingItem,
     LoadError,
     Diagnostic,
@@ -282,7 +285,8 @@ Module := struct {
     scope: *mut Scope,
     header: ?*str = null,    // a C header (`stdio.h`): its path is `<stdio.h>`, or the local file's
     regions: *[]A.Region = []&,     // its bodies, for a lazy parse of the same text (parser.parse_noting)
-    hash: ?u64 = null,       // its text's (std.hash.bytes), as the loading found it
+    kept: ?*mut lint_kept.Kept = null,  // an edit of it: its procedures that are as they were
+    hash: ?u64 = null,       // its text's (std.hash.bytes), as the loading found it (a C header's: the C preprocessor's, header_hash)
 };
 
 // `X.name := ...` outside a `with` block, waiting for `X`.
@@ -305,6 +309,7 @@ Program := struct {
     lib_dirs: *[]*str,
     modules: List(*mut Module) = .{ },          // in the order they were loaded
     by_path: std.HashMap(*str, *mut Module) = .{ },     // by Program.key
+    found: std.HashMap(*str, *str) = .{ },      // where an import leads (Program.find_module), by its path from the importing file's folder
     pending: List(Pending) = .{ },
     generic_methods: std.HashMap(*str, *mut List(Generic)) = .{ },
     runs: List(Run) = .{ },
@@ -335,16 +340,96 @@ Program := struct {
     // without a word, so this one likely reads none of their bodies
     // (unchanged.nox)
     lazy: ?*mut A.Lazy = null,
+    headers: std.HashMap(*[]u8, *mut Header) = .{ },    // handed out, by their keys in the cache
     lazy_files: std.HashMap(*str, LazyFile) = .{ },
+    parsed: ?*mut Parsed = null,     // the file to be loaded next (Program.parses)
 };
 
 // A file's text (its hash) as an earlier build parsed it, and its bodies
 // then (parser.parse_noting).
-LazyFile := struct { text: u64, regions: *[]A.Region };
+LazyFile := struct { text: u64, regions: *[]A.Region, notes: *[]u8 = []& };
 
 // The threads that read ahead, and the memory of what they read (kept
 // with the program's).
-Ahead := struct { pool: *mut std.jobs.Pool, shelf: memory.Shelf };
+Ahead := struct {
+    pool: *mut std.jobs.Pool,
+    shelf: memory.Shelf,
+    handed: List(*mut std.jobs.Group) = .{ },       // each file's job
+    running: bool = true,            // the pool's threads are (stop)
+    stopped: u32 = 0,                // 1: what isn't begun won't be (Job.begin)
+};
+
+Ahead.new := proc(a: Allocator, pool: *mut std.jobs.Pool) -> Result(AllocError, *mut Self) {
+    ahead := try a.create(Self);
+    ahead* = .{ .pool = pool, .shelf = memory.Shelf.new() };
+    return ahead;
+};
+
+// Frees what was read, once no thread reads anymore: a file handed out
+// may not be needed after all. (For the language server; the memory of a
+// command goes with it.)
+Ahead.drop := proc(this: *mut Self) {
+    this.settle();
+    this*.shelf mut&.drop();
+};
+
+// Waits for all that was handed out: before this process is copied while
+// the threads go on (copies.nox: a copy has none of them, and would wait
+// for ever).
+Ahead.settle := proc(this: *mut Self) {
+    for group: in this*.handed.elems {
+        this.wait(group*);
+    }
+};
+
+Ahead.wait := proc(this: *mut Self, group: *mut std.jobs.Group) {
+    if this*.running {
+        this*.pool.wait(group);
+    }
+};
+
+// Ends the threads, once they are done with what they have begun.
+Ahead.stop := proc(this: *mut Self) {
+    if this*.running {
+        this*.running = false;
+        builtin.atomic_store(this*.stopped mut&, 1, .relaxed);
+        this*.pool.stop();
+    }
+};
+
+// A piece of work for a thread that this one does itself if it needs it
+// before a thread has begun.
+Job := struct { from: *mut Ahead, begun: u32 = 0, group: std.jobs.Group = .{ } };
+
+// (on a thread) Whether it is to be done here.
+Job.begin := proc(this: *mut Self) -> bool {
+    return builtin.atomic_load(this*.from*.stopped&, .relaxed) == 0 and this.claim();
+};
+
+Job.claim := proc(this: *mut Self) -> bool {
+    return builtin.atomic_rmw(this*.begun mut&, .xchg, 1, .acq_rel) == 0;
+};
+
+// Whether a thread did it, waiting for one that is at it; else no thread
+// will.
+Job.done := proc(this: *mut Self) -> bool {
+    if this.claim() {
+        return false;
+    }
+    this*.from.wait(this*.group mut&);
+    return true;
+};
+
+// A C header translated and parsed on a thread, as the text the cache
+// keeps under a key says.
+Header := struct {
+    job: Job,
+    file: *[]u8,                     // of the cache
+    machine: cheader.Machine,
+    hash: u64 = 0,                   // the text's
+    translated: cheader.Translated = undefined,
+    tree: ?*[]Node = null,           // null: it couldn't be
+};
 
 // A file read and parsed on a thread: `tree` null when either failed
 // (then done again where it is loaded, which says why).
@@ -357,6 +442,7 @@ Parsed := struct {
     lazy: ?*mut A.Lazy = null,       // parsed lazily if its text is as `was` says
     was: ?LazyFile = null,
     regions: *[]A.Region = []&,      // its bodies (parser.parse_noting)
+    kept: ?*mut lint_kept.Kept = null,
 };
 
 // A declaration of a C header whose C symbol isn't its name (`scanf` is
@@ -465,7 +551,32 @@ Program.load_file := proc(this: *mut Self, path: *str) -> Result(LoadError, *mut
 // source with the lines that don't parse blanked out).
 Program.load_text := proc(this: *mut Self, path: *str, source: *str) -> Result(LoadError, *mut Module) {
     full := as_text(try std.path.normalize(this*.a, path));
+    if this*.parsed? => p: and p*.tree? => tree: and p*.bytes.ptr == source.ptr and p*.bytes.len == source.len and p*.full.eq(full) {
+        this*.parsed = null;
+        return this.loaded(full, p*.bytes, tree, p*.regions, p*.hash, p*.kept);
+    }
     return this.load_source(full, source);
+};
+
+// Whether `source` parses, as the file `path`: load_text then takes what
+// was parsed here.
+Program.parses := proc(this: *mut Self, path: *str, source: *str) -> Result(AllocError, bool) {
+    full := as_text(try std.path.normalize(this*.a, path));
+    p := try this*.a.create(Parsed);
+    p* = .{ .full = full, .bytes = source, .hash = std.hash.bytes(source) };
+    noted: List(A.Region) = .{ };
+    switch parse_known(this*.a, source, p*.hash, this*.lazy, this*.lazy_files&.get(full), noted mut&, p*.kept mut&) {
+        .ok => tree: do { p*.tree = tree }
+        .err => e: do {
+            if e.alloc => failure: {
+                return failure;
+            }
+            return false;
+        }
+    }
+    p*.regions = noted.elems;
+    this*.parsed = p;
+    return true;
 };
 
 Program.load := proc(this: *mut Self, full: *str, at: Pos) -> Result(LoadError, *mut Module) {
@@ -474,7 +585,7 @@ Program.load := proc(this: *mut Self, full: *str, at: Pos) -> Result(LoadError, 
         ahead*.pool.wait(p*.group mut&);
         if p*.tree? => tree: {
             try inputs.depend(full, u64.from(p*.bytes.len), p*.hash);
-            return this.loaded(full, p*.bytes, tree, p*.regions, p*.hash);
+            return this.loaded(full, p*.bytes, tree, p*.regions, p*.hash, p*.kept);
         }
     }
     switch std.fs.read_file(std.Stream.blocking(), this*.a, full) {
@@ -494,14 +605,9 @@ Program.load := proc(this: *mut Self, full: *str, at: Pos) -> Result(LoadError, 
 Program.load_source := proc(this: *mut Self, full: *str, source: *[]u8) -> Result(LoadError, *mut Module) {
     tree: *[]Node = undefined;
     noted: List(A.Region) = .{ };
-    lazy: ?*mut A.Lazy = null;
-    skip: *[]A.Region = []&;
+    kept: ?*mut lint_kept.Kept = null;
     hash := std.hash.bytes(source);
-    if this*.lazy? => l: and this*.lazy_files&.get(full)? => was: and hash == was.text {
-        lazy = l;
-        skip = was.regions;
-    }
-    switch parser.parse_noting(this*.a, source, lazy, skip, noted mut&) {
+    switch parse_known(this*.a, source, hash, this*.lazy, this*.lazy_files&.get(full), noted mut&, kept mut&) {
         .ok => t: do { tree = t }
         .err => e: do {
             switch e {
@@ -511,15 +617,35 @@ Program.load_source := proc(this: *mut Self, full: *str, source: *[]u8) -> Resul
             }
         }
     }
-    return this.loaded(full, source, tree, noted.elems, hash);
+    return this.loaded(full, source, tree, noted.elems, hash, kept);
+};
+
+// The file `source`, of which an earlier build left `was` (parsed as it
+// was then, if so): lazily if it is as it was, or what an edit left as it
+// was of it (`kept`).
+parse_known := proc(a: Allocator, source: *[]u8, hash: u64, lazy: ?*mut A.Lazy, was: ?LazyFile, noted: *mut List(A.Region), kept: *mut ?*mut lint_kept.Kept) -> Result(parser.ParseError, *[]Node) {
+    if lazy? => l: and was? => w: {
+        if hash == w.text {
+            return parser.parse_noting(a, source, l, w.regions, noted);
+        }
+        if (try lint_kept.find(a, source, w&))? => found: {
+            if parser.parse_edited(a, source, l, found*.skip, noted)? => tree: and lint_kept.fits(found, tree) {
+                kept* = found;
+                return tree;
+            }
+            noted.clear();
+        }
+    }
+    return parser.parse_noting(a, source, null, []&, noted);
 };
 
 // A file parsed: what it imports handed out to be read ahead, then the
 // file registered.
-Program.loaded := proc(this: *mut Self, full: *str, source: *[]u8, tree: *[]Node, regions: *[]A.Region, hash: u64) -> Result(LoadError, *mut Module) {
+Program.loaded := proc(this: *mut Self, full: *str, source: *[]u8, tree: *[]Node, regions: *[]A.Region, hash: u64, kept: ?*mut lint_kept.Kept) -> Result(LoadError, *mut Module) {
     try this.read_ahead(tree, full);
     m := try this.add_module(full, (*str).from_unchecked(source), tree, null);      // (the lexer checked that it's UTF-8)
     m*.regions = regions;
+    m*.kept = kept;
     m*.hash = hash;
     return m;
 };
@@ -530,7 +656,6 @@ Program.loaded := proc(this: *mut Self, full: *str, source: *[]u8, tree: *[]Node
 // report.
 Program.read_ahead := proc(this: *mut Self, tree: *[]Node, from: *str) -> Result(AllocError) {
     ahead := this*.ahead? orelse return .ok;
-    a := this*.a;
     for st: in tree {
         n: Node = undefined;
         switch st*.kind {
@@ -550,19 +675,79 @@ Program.read_ahead := proc(this: *mut Self, tree: *[]Node, from: *str) -> Result
         if this*.parsing&.contains(full) or this*.by_path&.contains(try this.key(full)) {
             continue;
         }
-        p := try a.create(Parsed);
-        p* = .{ .full = full };
-        if this*.lazy? => lazy: and this*.lazy_files&.get(full)? => was: {
-            p*.lazy = lazy;
-            p*.was = was;
-        }
-        try this*.parsing mut&.put(a, full, p);
-        try ahead*.pool.spawn(p*.group mut&, parse_ahead, (p, ahead*.shelf mut&));
+        try this.hand_out(ahead, full);
     }
     return .ok;
 };
 
-// (on a thread) Reads and parses a file for Program.read_ahead.
+// The file `full` read and parsed on a thread of `ahead`.
+Program.hand_out := proc(this: *mut Self, ahead: *mut Ahead, full: *str) -> Result(AllocError) {
+    p := try this*.a.create(Parsed);
+    p* = .{ .full = full };
+    if this*.lazy? => lazy: and this*.lazy_files&.get(full)? => was: {
+        p*.lazy = lazy;
+        p*.was = was;
+    }
+    try this*.parsing mut&.put(this*.a, full, p);
+    try ahead*.handed mut&.append(this*.a, p*.group mut&);
+    try ahead*.pool.spawn(p*.group mut&, parse_ahead, (p, ahead*.shelf mut&));
+    return .ok;
+};
+
+// The files an earlier build of this program loaded (`lazy_files`), all
+// handed out before the loading: this build most likely loads them too,
+// and finds which only one after the other. (One it doesn't was read for
+// nothing.) Not `root`, the file built: its text is given.
+Program.hand_out_known := proc(this: *mut Self, root: *str) -> Result(AllocError) {
+    ahead := this*.ahead? orelse return .ok;
+    full := as_text(try std.path.normalize(this*.a, root));
+    // the longest first: a long one begun last would be waited for
+    Known := struct { path: *str, len: usize };
+    files: List(Known) = .{ };
+    with it := this*.lazy_files&.iterator() while it mut&.next()? => e: {
+        len: usize = 0;
+        if e.value*.regions.len > 0 {
+            len = usize.from(e.value*.regions[e.value*.regions.len - 1]*.to);
+        }
+        try files mut&.append(this*.a, .{ .path = e.key*, .len = len });
+    }
+    try std.sort.stable_sort_by(this*.a, files.elems, proc(x:, y:) -> { return x.len > y.len or x.len == y.len and x.path.order(y.path) == .less });
+    for f: in files.elems {
+        if !f*.path.eq(full) and !this*.parsing&.contains(f*.path) {
+            try this.hand_out(ahead, f*.path);
+        }
+    }
+    return .ok;
+};
+
+// The size and hash of a file handed out, once read; null if it wasn't
+// handed out, or couldn't be read.
+Program.handed_out := proc(this: *mut Self, full: *str) -> ?FileText {
+    ahead := this*.ahead? orelse return null;
+    p := this*.parsing&.get(full)? orelse return null;
+    ahead*.pool.wait(p*.group mut&);
+    if p*.tree == null {
+        return null;
+    }
+    return FileText{ .size = u64.from(p*.bytes.len), .hash = p*.hash };
+};
+
+// None of the files handed out is used, nor parsed lazily: what the
+// earlier build found doesn't hold (unchanged.nox).
+Program.take_back := proc(this: *mut Self) {
+    if this*.ahead? => ahead: {
+        with it := this*.parsing&.iterator() while it mut&.next()? => e: {
+            ahead*.pool.wait(e.value**.group mut&);
+        }
+    }
+    this*.parsing = .{ };
+    this*.lazy = null;
+    this*.lazy_files = .{ };
+};
+
+FileText := struct { size: u64, hash: u64 };
+
+// (on a thread) Reads and parses a file for Program.hand_out.
 parse_ahead := proc(p: *mut Parsed, shelf: *mut memory.Shelf) {
     arena := shelf.take()? orelse return;
     a := arena.allocator();
@@ -570,13 +755,7 @@ parse_ahead := proc(p: *mut Parsed, shelf: *mut memory.Shelf) {
         p*.bytes = bytes;
         p*.hash = std.hash.bytes(bytes);
         noted: List(A.Region) = .{ };
-        lazy: ?*mut A.Lazy = null;
-        skip: *[]A.Region = []&;
-        if p*.was? => was: and p*.hash == was.text {
-            lazy = p*.lazy;
-            skip = was.regions;
-        }
-        if parser.parse_noting(a, bytes, lazy, skip, noted mut&).ok => tree: {
+        if parse_known(a, bytes, p*.hash, p*.lazy, p*.was, noted mut&, p*.kept mut&).ok => tree: {
             p*.tree = tree;
             p*.regions = noted.elems;
         }
@@ -660,10 +839,12 @@ Program.import_header := proc(this: *mut Self, path: *str, from: *str, at: Pos) 
     if this*.by_path&.get(try this.key(name))? => known: {
         return known;
     }
-    text := try this.preprocess(path, include, at);
-    tgt := this*.types*.target;
-    machine := cheader.Machine{ .windows = tgt.name.ends_with("-windows"&), .sizes = tgt.sizes };
-    translated := try cheader.translate(a, text, machine);
+    (text:, key:) = try this.preprocess(path, include, at);
+    hash := std.hash.bytes(text);
+    if key? => k: and this*.headers&.get(k)? => h: and h*.job mut&.done() and h*.hash == hash and h*.tree? => tree: {
+        return this.header_loaded(name, path, hash, h*.translated, tree);
+    }
+    translated := try cheader.translate(a, text, this.header_machine());
     tree: *[]Node = undefined;
     switch parser.parse(a, translated.source) {
         .ok => t: do { tree = t }
@@ -675,10 +856,21 @@ Program.import_header := proc(this: *mut Self, path: *str, from: *str, at: Pos) 
             }
         }
     }
+    return this.header_loaded(name, path, hash, translated, tree);
+};
+
+Program.header_machine := proc(this: *Self) -> cheader.Machine {
+    tgt := this*.types*.target;
+    return .{ .windows = tgt.name.ends_with("-windows"&), .sizes = tgt.sizes };
+};
+
+Program.header_loaded := proc(this: *mut Self, name: *str, path: *str, hash: u64, translated: cheader.Translated, tree: *[]Node) -> Result(LoadError, *mut Module) {
+    a := this*.a;
     module := try this.add_module(name, (*str).from_unchecked(translated.source), tree, path);     // (the lexer checked it)
+    module*.hash = hash;
     // a header's asm label is the symbol itself, with the target's prefix
     // for C names (macOS: `_accept`); the C names it without (NOX_SYM)
-    prefixed := tgt.name.ends_with("-macos"&);
+    prefixed := this*.types*.target.name.ends_with("-macos"&);
     for sym: in translated.symbols {
         label := sym*.label[1..] if prefixed and sym*.label.starts_with("_"&) else sym*.label;
         try this*.c_symbols mut&.append(a, CSymbol{ .module = module, .name = as_text(sym*.name), .label = as_text(label) });
@@ -686,8 +878,48 @@ Program.import_header := proc(this: *mut Self, path: *str, from: *str, at: Pos) 
     return module;
 };
 
-// The header after the C preprocessor, macros included (`cc -E -dD -P`),
-// kept in the cache for the next build when there is one.
+// The header the cache keeps under `key`, which an earlier build of this
+// program used, translated and parsed on a thread: import_header takes it
+// if this build uses it too and the text is still the same.
+Program.hand_out_header := proc(this: *mut Self, key: *[]u8) -> Result(AllocError) {
+    ahead := this*.ahead? orelse return .ok;
+    kept := this*.cache? orelse return .ok;
+    if ahead*.pool.thread_count() == 0 or this*.headers&.contains(key) {
+        return .ok;
+    }
+    h := try this*.a.create(Header);
+    h* = .{ .job = .{ .from = ahead }, .file = try kept.header_file(key), .machine = this.header_machine() };
+    try this*.headers mut&.put(this*.a, key, h);
+    try ahead*.handed mut&.append(this*.a, h*.job.group mut&);
+    try ahead*.pool.spawn(h*.job.group mut&, translate_ahead, (h,));
+    return .ok;
+};
+
+// (on a thread)
+translate_ahead := proc(h: *mut Header) {
+    if !h*.job mut&.begin() {
+        return;
+    }
+    shelf := h*.job.from*.shelf mut&;
+    arena := shelf.take()? orelse return;
+    a := arena.allocator();
+    if cache.kept_header(a, h*.file).ok => found: and found? => text: {
+        h*.hash = std.hash.bytes(text);
+        if cheader.translate(a, text, h*.machine).ok => translated: {
+            h*.translated = translated;
+            h*.tree = parser.parse(a, translated.source).ok;
+        }
+    }
+    _ = shelf.put(arena);           // (else the next job makes another)
+};
+
+// The hash (Module.hash) the header of the C compiler named `path`
+// (`stdio.h`) has once it is loaded, without translating or parsing it.
+Program.header_hash := proc(this: *mut Self, path: *str) -> Result(LoadError, u64) {
+    (text:, _) = try this.preprocess(path, try f"<{path}>".allocate(this*.a), Pos{ .line = 0, .col = 0 });
+    return std.hash.bytes(text);
+};
+
 // What a header needs before it on macOS: Clang's 128-bit integer names,
 // which its headers use without declaring them (the registers of
 // <ucontext.h>); ucontext behind _XOPEN_SOURCE (with _DARWIN_C_SOURCE, the
@@ -702,9 +934,12 @@ macos_header_prefix := proc(include: *str) -> *str {
     return ""&;
 };
 
-Program.preprocess := proc(this: *mut Self, path: *str, include: *str, at: Pos) -> Result(LoadError, *[]u8) {
+// The header after the C preprocessor, macros included (`cc -E -dD -P`),
+// kept in the cache for the next build when there is one (under the key
+// that comes with it).
+Program.preprocess := proc(this: *mut Self, path: *str, include: *str, at: Pos) -> Result(LoadError, (*[]u8, ?*[]u8)) {
     if !std.os.has_processes {
-        return try this.preprocessed_before(path, at);
+        return (try this.preprocessed_before(path, at), null);
     }
     a := this*.a;
     argv: List(*str) = .{ };
@@ -717,7 +952,7 @@ Program.preprocess := proc(this: *mut Self, path: *str, include: *str, at: Pos) 
     if this*.cache? => c: {
         if (try c.header(argv.elems, input))? => known: {
             switch known {
-                .text => text: do { return text }
+                .text => found: do { return (found.text, found.key) }
                 .missing => message: do { return fail(this*.a, .{ .c_header = .{ .path = path, .message = try lossy(a, message) } }, at) }
             }
         }
@@ -725,7 +960,7 @@ Program.preprocess := proc(this: *mut Self, path: *str, include: *str, at: Pos) 
             if ran.ok {
                 text := try replace_crlf(a, ran.text);
                 try c.keep_header(argv.elems, input, ran, text);
-                return text;
+                return (text, null);
             }
             if (try c.keep_missing(argv.elems, input, ran, preprocessor_error(ran.said)))? => message: {
                 return fail(this*.a, .{ .c_header = .{ .path = path, .message = try lossy(a, message) } }, at);
@@ -736,7 +971,7 @@ Program.preprocess := proc(this: *mut Self, path: *str, include: *str, at: Pos) 
     switch ccrun.run(std.Stream.blocking(), a, argv.elems, .{ .stdin = input }) {
         .ok => r: do {
             if r.term == .{ .exited = 0 } {
-                return try replace_crlf(a, r.stdout);
+                return (try replace_crlf(a, r.stdout), null);
             }
             return fail(this*.a, .{ .c_header = .{ .path = path, .message = try lossy(a, preprocessor_error(r.stderr)) } }, at);
         }
@@ -952,14 +1187,20 @@ Program.find_module := proc(this: *mut Self, path: *str, from: *str, at: Pos) ->
             }
         }
     }
+    beside := as_text(try std.path.join(a, [dir, path]&[..]));
+    if this*.found&.get(beside)? => known: {
+        return known;                           // (each file of the library imports std.nox)
+    }
     candidates: List(*str) = .{ };
-    try candidates mut&.append(a, as_text(try std.path.join(a, [dir, path]&[..])));
+    try candidates mut&.append(a, beside);
     for lib: in this*.lib_dirs {
         try candidates mut&.append(a, as_text(try std.path.join(a, [lib*, path]&[..])));
     }
     for c: in candidates.elems {
         if std.fs.exists(std.Stream.blocking(), c*) {
-            return as_text(try std.path.normalize(a, c*));
+            full := as_text(try std.path.normalize(a, c*));
+            try this*.found mut&.put(a, beside, full);
+            return full;
         }
         try inputs.looked(c*, false);           // (a file there later is taken instead)
     }
