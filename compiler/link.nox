@@ -30,6 +30,7 @@ export {
     Rel,
     LinkError,
     Piece,
+    Names,
     Shared,
     DynDef,
     DynOptions,
@@ -43,6 +44,8 @@ export {
     align_up,
     split,
     fill,
+    crew,
+    dismiss,
     // the ELF numbers the assembler (asm.nox) writes too
     SHT_PROGBITS,
     SHT_NOBITS,
@@ -340,7 +343,6 @@ Def := struct { object: usize, sym: usize };
 GotKey := struct { object: usize, sym: usize, tp: bool };
 
 IMPORT := usize.max - 1;
-UNKNOWN := usize.max - 2;                 // (an import not looked up yet: scan_dynamic)
 
 // The segments, in order: read only, code, written.
 SEG_R: u32 = 0;
@@ -475,12 +477,79 @@ kept := proc(s: *Section, dynamic: bool, debug: bool) -> bool {
     return debug and s*.kind == SHT_PROGBITS and s*.name.starts_with(".debug_"&);     // (and .debug_gdb_scripts)
 };
 
+// The names objects know each other's symbols by, each once, by number: a
+// name is looked up once for each object that has it, whoever asks.
+Names := struct {
+    numbers: std.HashMap(*str, u32) = .{ },
+    list: List(Named) = .{ },
+    of: List(*[]u32) = .{ },     // each object's symbols' numbers, by object (OWN: no name for the others)
+};
+
+// What the passes over an object's relocations look for, found once
+// (Linker.look): most relocations concern nothing but their own place.
+Seen := struct {
+    dynamic: List(At) = .{ },    // those the dynamic linker may have to do with (scan_dynamic)
+    got: List(At) = .{ },        // those of a GOT entry (make_got)
+    asks: List(u32) = .{ },      // the symbols they name (not weakly) that neither an object nor a library defines
+    wrong: ?u32 = null,          // one names this symbol, which the object doesn't have
+    failed: ?AllocError = null,
+};
+
+At := struct { section: u32, rel: u32 };
+
+Named := struct {
+    text: *str,
+    // of the objects noted (Names.note)
+    defined: bool = false,
+    wanted: bool = false,        // one needs it (not weakly) that none before defines
+    // when linking
+    def: ?Def = null,            // its definition for all (Linker.resolve)
+    import: usize = NONE,        // else the shared library's it is (Linker.find_imports)
+};
+
+OWN: u32 = u32.max;
+
+// Notes the names of the next object: what it defines and what it needs.
+Names.note := proc(this: *mut Self, a: Allocator, o: *Object) -> Result(AllocError) {
+    numbers := try a.alloc(u32, o*.syms.elems.len);
+    for s: in o*.syms.elems, k: usize in 0.. {
+        if s*.bind == STB_LOCAL or s*.name.len == 0 {
+            numbers[k]* = OWN;
+            continue;
+        }
+        n := try this.number(a, s*.name);
+        numbers[k]* = n;
+        if s*.section != SHN_UNDEF {
+            this*.list.elems[n]*.defined = true;
+        } else if s*.bind == STB_GLOBAL {
+            this*.list.elems[n]*.wanted = true;
+        }
+    }
+    return this*.of mut&.append(a, numbers);
+};
+
+Names.number := proc(this: *mut Self, a: Allocator, text: *str) -> Result(AllocError, u32) {
+    slot := try this*.numbers mut&.get_or_put(a, text);
+    if !slot.found_existing {
+        slot.value* = u32.truncate(this*.list.elems.len);
+        try this*.list mut&.append(a, .{ .text = text });
+    }
+    return slot.value*;
+};
+
+Names.find := proc(this: *Self, text: *str) -> ?*mut Named {
+    n := this*.numbers&.get(text)? orelse return null;
+    return this*.list.elems[n];
+};
+
 // The linker's state.
 Linker := struct {
     a: Allocator,
     objects: *[]Object,
     outs: List(OutSection) = .{ },
-    globals: std.HashMap(*str, Def) = .{ },
+    names: *mut Names,
+    pool: ?*mut std.jobs.Pool = null,          // the threads to share work between (crew)
+    seen: *mut []Seen = []mut&, // what each object's relocations ask for (Linker.look)
     got: List(GotKey) = .{ },
     got_out: usize = NONE,
     hdr_out: usize = NONE,
@@ -499,7 +568,6 @@ Linker := struct {
     opts: DynOptions = .{ },
     shared: *[]Shared = []&,
     imports: List(Import) = .{ },
-    import_of: std.HashMap(*str, usize) = .{ },
     plt: List(usize) = .{ },     // imports, by PLT entry
     copies: List(usize) = .{ },  // imports copied into the program (a copy each, or one an alias shares)
     dynrels: List(DynRel) = .{ },
@@ -520,11 +588,18 @@ Fix := struct { out: usize, at: u64 };
 
 // The executable made from `objects`, starting at symbol `entry`.
 link := proc(a: Allocator, objects: *[]Object, entry: *str) -> Result(LinkError, *[]u8) {
-    l := Linker{ .a = a, .objects = objects };
+    names := Names{ };
+    for o: in objects {
+        try names mut&.note(a, o);
+    }
+    l := Linker{ .a = a, .objects = objects, .names = names mut& };
     lk := l mut&;
+    lk*.pool = crew(count_relocs(objects));
+    defer dismiss(lk*.pool);
     try lk.find_machine();
     try lk.resolve();
     try lk.place_inputs();
+    try lk.look_all();
     try lk.make_got();
     try lk.count_fdes();
     phnum := try lk.layout();
@@ -536,14 +611,18 @@ link := proc(a: Allocator, objects: *[]Object, entry: *str) -> Result(LinkError,
 
 // The dynamically linked executable made from `objects` (the start-up
 // objects among them, in the order the C compiler links them) and what
-// they take from the `shared` libraries, starting at `_start`.
-link_dynamic := proc(a: Allocator, objects: *[]Object, shared: *[]Shared, opts: DynOptions) -> Result(LinkError, *[]u8) {
-    l := Linker{ .a = a, .objects = objects, .dynamic = true, .opts = opts, .shared = shared, .base = 0 if opts.pie else BASE };
+// they take from the `shared` libraries, starting at `_start`. `names`:
+// the objects' (noted in their order).
+link_dynamic := proc(a: Allocator, objects: *[]Object, names: *mut Names, shared: *[]Shared, opts: DynOptions) -> Result(LinkError, *[]u8) {
+    l := Linker{ .a = a, .objects = objects, .names = names, .dynamic = true, .opts = opts, .shared = shared, .base = 0 if opts.pie else BASE };
     lk := l mut&;
+    lk*.pool = crew(count_relocs(objects));
+    defer dismiss(lk*.pool);
     try lk.find_machine();
     try lk.resolve();
     try lk.find_imports();
     try lk.place_inputs();
+    try lk.look_all();
     try lk.scan_dynamic();
     try lk.make_got();
     try lk.got_dynrels();
@@ -557,6 +636,35 @@ link_dynamic := proc(a: Allocator, objects: *[]Object, shared: *[]Shared, opts: 
     try lk.check_undefined();
     try lk.find_addresses();
     return lk.write("_start"&, phnum);
+};
+
+// Threads for a link of `relocs` relocations, where starting them is
+// worth it (null: this thread does it all).
+crew := proc(relocs: usize) -> ?*mut std.jobs.Pool {
+    if !std.thread.has_threads {
+        return null;
+    }
+    count := std.math.min(std.thread.cpu_count(), relocs / PIECE_RELOCS);
+    if count < 2 {
+        return null;
+    }
+    return std.jobs.Pool.start(std.heap.allocator, .{ .threads = count - 1 }).ok;
+};
+
+dismiss := proc(pool: ?*mut std.jobs.Pool) {
+    if pool? => p: {
+        p.stop();
+    }
+};
+
+count_relocs := proc(objects: *[]Object) -> usize {
+    n: usize = 0;
+    for o: in objects {
+        for s: in o*.sections.elems {
+            n += s*.relocs.elems.len;
+        }
+    }
+    return n;
 };
 
 // The processor the objects are for: one for all of them.
@@ -594,19 +702,35 @@ Linker.resolve := proc(this: *mut Self) -> Result(LinkError) {
             if s*.section == SHN_COMMON {
                 return bad(a, try f"{o*.name}: {s*.name} is a common symbol (C's `int x;` with -fcommon), which this linker doesn't place".allocate(a));
             }
-            if this*.globals&.get(s*.name)? => had: {
+            name := this.named(k, n)?;
+            if name*.def? => had: {
                 old := this*.objects[had.object]*.syms.elems[had.sym];
                 if old*.bind == STB_WEAK and s*.bind == STB_GLOBAL {
-                    try this*.globals mut&.put(a, s*.name, .{ .object = k, .sym = n });
+                    name*.def = Def{ .object = k, .sym = n };
                 } else if old*.bind == STB_GLOBAL and s*.bind == STB_GLOBAL {
                     return bad(a, try f"{s*.name} is defined twice: in {this*.objects[had.object]*.name} and in {o*.name}".allocate(a));
                 }
                 continue;
             }
-            try this*.globals mut&.put(a, s*.name, .{ .object = k, .sym = n });
+            name*.def = Def{ .object = k, .sym = n };
         }
     }
     return .ok;
+};
+
+// What the others know symbol `sym` of object `object` by (null: its own).
+Linker.named := proc(this: *Self, object: usize, sym: usize) -> ?*mut Named {
+    n := this*.names*.of.elems[object]*[sym]*;
+    if n == OWN {
+        return null;
+    }
+    return this*.names*.list.elems[n];
+};
+
+// Its definition for all, if any.
+Linker.def_of := proc(this: *Self, object: usize, sym: usize) -> ?Def {
+    name := this.named(object, sym)? orelse return null;
+    return name*.def;
 };
 
 // Each input section kept in its section of the program, in order of the
@@ -680,30 +804,117 @@ Linker.out_section := proc(this: *mut Self, name: *str, kind: u32, flags: u64) -
     return this*.outs.elems.len - 1;
 };
 
+// Goes through each object's relocations, on every core (Seen).
+Linker.look_all := proc(this: *mut Self) -> Result(LinkError) {
+    a := this*.a;
+    seen := try a.alloc(Seen, this*.objects.len);
+    for s: in seen {
+        s* = .{ };
+    }
+    this*.seen = seen;
+    if this*.pool? => pool: {
+        try pool.each(seen.len, 1, look_some, usize.from(this));
+    } else {
+        look_some(0, seen.len, usize.from(this));
+    }
+    for s: in seen, k: usize in 0.. {
+        if s*.failed? => e: {
+            return .{ .err = .{ .alloc = e } };
+        }
+        if s*.wrong? => sym: {
+            return bad(a, try f"{this*.objects[k]*.name}: a relocation of symbol {sym}, which it doesn't have".allocate(a));
+        }
+    }
+    return .ok;
+};
+
+look_some := proc(start: usize, end: usize, linker: usize) {
+    l := (*mut Linker).from(linker);
+    for k: usize in start..end {
+        if l.look(k).err => e: {
+            l*.seen[k]*.failed = e;
+        }
+    }
+};
+
+// A symbol a relocation may name (look): a library's, or one that nothing
+// defines.
+IMPORTED: u8 = 1;
+ASKED: u8 = 2;
+
+// What object `k`'s relocations ask for. (On a thread.)
+Linker.look := proc(this: *Self, k: usize) -> Result(AllocError) {
+    a := std.heap.allocator;
+    seen := this*.seen[k];
+    o := this*.objects[k];
+    kinds := try a.alloc(u8, o*.syms.elems.len);
+    defer a.free(kinds);
+    for s: in o*.syms.elems, n: usize in 0.. {
+        kinds[n]* = 0;
+        name := this.named(k, n);
+        if name != null and name?*.import != NONE {
+            kinds[n]* = IMPORTED;
+        } else if s*.section == SHN_UNDEF and s*.bind != STB_WEAK and (name == null or name?*.def == null) {
+            kinds[n]* = ASKED;
+        }
+    }
+    for s: in o*.sections.elems, j: usize in 0.. {
+        if s*.out == NONE {
+            continue;
+        }
+        loaded := this*.dynamic and s*.flags & SHF_ALLOC != 0;
+        for r: in s*.relocs.elems, n: usize in 0.. {
+            sym := usize.from(r*.sym);
+            if sym >= kinds.len {
+                seen*.wrong = r*.sym;
+                return .ok;
+            }
+            kind := kinds[sym]*;
+            if kind == ASKED and r*.kind != R_X86_64_NONE and r*.kind != arm.R_NONE {
+                kinds[sym]* = 0;
+                try seen*.asks mut&.append(a, r*.sym);
+            }
+            here := At{ .section = u32.truncate(j), .rel = u32.truncate(n) };
+            switch r*.kind {
+                R_X86_64_PC32, R_X86_64_PLT32, R_X86_64_PC64, arm.R_CALL26, arm.R_JUMP26 do {
+                    if loaded and kind == IMPORTED {
+                        try seen*.dynamic mut&.append(a, here);
+                    }
+                }
+                R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_REX_GOTPCRELX, R_X86_64_GOTTPOFF, arm.R_ADR_GOT_PAGE, arm.R_LD64_GOT_LO12_NC, arm.R_LD64_GOTPAGE_LO15, arm.R_TLSIE_ADR_GOTTPREL_PAGE21, arm.R_TLSIE_LD64_GOTTPREL_LO12_NC, arm.R_TLSDESC_ADR_PAGE21 do {
+                    try seen*.got mut&.append(a, here);
+                }
+                else {
+                    if loaded and (kind == IMPORTED or this*.opts.pie) {
+                        try seen*.dynamic mut&.append(a, here);
+                    }
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
 // The GOT's entries: one for each symbol a GOT relocation names.
 Linker.make_got := proc(this: *mut Self) -> Result(LinkError) {
     for o: in this*.objects, k: usize in 0.. {
-        for s: in o*.sections.elems {
-            if s*.out == NONE {
-                continue;
-            }
-            for r: in s*.relocs.elems {
-                tp := false;
-                switch r*.kind {
-                    R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_REX_GOTPCRELX, arm.R_ADR_GOT_PAGE, arm.R_LD64_GOT_LO12_NC, arm.R_LD64_GOTPAGE_LO15 do { }
-                    R_X86_64_GOTTPOFF, arm.R_TLSIE_ADR_GOTTPREL_PAGE21, arm.R_TLSIE_LD64_GOTTPREL_LO12_NC do { tp = true }
-                    arm.R_TLSDESC_ADR_PAGE21 do {
-                        // (a shared library's variable: arm.descriptor)
-                        if (try this.got_key(k, usize.from(r*.sym), true)).object != IMPORT {
-                            continue;
-                        }
-                        tp = true;
+        for at: in this*.seen[k]*.got.elems {
+            r := o*.sections.elems[at*.section]*.relocs.elems[at*.rel];
+            tp := false;
+            switch r*.kind {
+                R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_REX_GOTPCRELX, arm.R_ADR_GOT_PAGE, arm.R_LD64_GOT_LO12_NC, arm.R_LD64_GOTPAGE_LO15 do { }
+                R_X86_64_GOTTPOFF, arm.R_TLSIE_ADR_GOTTPREL_PAGE21, arm.R_TLSIE_LD64_GOTTPREL_LO12_NC do { tp = true }
+                arm.R_TLSDESC_ADR_PAGE21 do {
+                    // (a shared library's variable: arm.descriptor)
+                    if (try this.got_key(k, usize.from(r*.sym), true)).object != IMPORT {
+                        continue;
                     }
-                    else { continue }
+                    tp = true;
                 }
-                key := try this.got_key(k, usize.from(r*.sym), tp);
-                try this.add_got(key);
+                else { continue }
             }
+            key := try this.got_key(k, usize.from(r*.sym), tp);
+            try this.add_got(key);
         }
     }
     if this*.got.elems.len > 0 {
@@ -718,15 +929,12 @@ Linker.make_got := proc(this: *mut Self) -> Result(LinkError) {
 // A GOT entry's key: the symbol's definition (a global's, wherever it is;
 // a shared library's).
 Linker.got_key := proc(this: *Self, object: usize, sym: usize, tp: bool) -> Result(LinkError, GotKey) {
-    s := this*.objects[object]*.syms.elems[sym];
-    if s*.bind != STB_LOCAL {
-        if this*.globals&.get(s*.name)? => d: {
+    if this.named(object, sym)? => name: {
+        if name*.def? => d: {
             return GotKey{ .object = d.object, .sym = d.sym, .tp = tp };
         }
-        if s*.section == SHN_UNDEF {
-            if this*.import_of&.get(s*.name)? => k: {
-                return GotKey{ .object = IMPORT, .sym = k, .tp = tp };
-            }
+        if name*.import != NONE {
+            return GotKey{ .object = IMPORT, .sym = name*.import, .tp = tp };
         }
     }
     return GotKey{ .object = object, .sym = sym, .tp = tp };
@@ -1142,37 +1350,18 @@ is_c_name := proc(name: *str) -> bool {
 Linker.check_undefined := proc(this: *mut Self) -> Result(LinkError) {
     a := this*.a;
     missing: List(*str) = .{ };
-    looked: List(bool) = .{ };                // (each symbol of an object looked up once)
-    defer looked mut&.drop(a);
-    for o: in this*.objects {
-        looked mut&.truncate(0);
-        try looked mut&.append_n(a, false, o*.syms.elems.len);
-        for s: in o*.sections.elems {
-            if s*.out == NONE {
+    for o: in this*.objects, k: usize in 0.. {
+        for n: in this*.seen[k]*.asks.elems {
+            name := o*.syms.elems[usize.from(n*)]*.name;
+            if this*.specials&.contains(name) {
                 continue;
             }
-            for r: in s*.relocs.elems {
-                if usize.from(r*.sym) >= o*.syms.elems.len {
-                    return bad(a, try f"{o*.name}: a relocation of symbol {r*.sym}, which it doesn't have".allocate(a));
-                }
-                sym := o*.syms.elems[usize.from(r*.sym)];
-                if sym*.section != SHN_UNDEF or sym*.bind == STB_WEAK or r*.kind == R_X86_64_NONE or r*.kind == arm.R_NONE {
-                    continue;
-                }
-                if looked.elems[usize.from(r*.sym)]* {
-                    continue;
-                }
-                looked.elems[usize.from(r*.sym)]* = true;
-                if this*.globals&.contains(sym*.name) or this*.specials&.contains(sym*.name) or this*.import_of&.contains(sym*.name) {
-                    continue;
-                }
-                listed := false;
-                for m: in missing.elems {
-                    listed = listed or m*.eq(sym*.name);
-                }
-                if !listed {
-                    try missing mut&.append(a, sym*.name);
-                }
+            listed := false;
+            for m: in missing.elems {
+                listed = listed or m*.eq(name);
+            }
+            if !listed {
+                try missing mut&.append(a, name);
             }
         }
     }
@@ -1204,22 +1393,21 @@ Linker.find_address := proc(this: *Self, object: usize, sym: usize) -> u64 {
     if s*.section == SHN_ABS {
         return s*.value;
     }
+    d := this.def_of(object, sym);
     if s*.section == SHN_UNDEF {
-        if this*.globals&.get(s*.name)? => d: {
-            return this.address(d.object, d.sym);
+        if d? => other: {
+            return this.address(other.object, other.sym);
         }
         if this*.specials&.get(s*.name)? => v: {
             return v;
         }
-        if this*.import_of&.get(s*.name)? => k: {
-            return this.import_address(k);
+        if this.named(object, sym)? => name: and name*.import != NONE {
+            return this.import_address(name*.import);
         }
         return 0;
     }
-    if s*.bind != STB_LOCAL {
-        if this*.globals&.get(s*.name)? => d: and (d.object != object or d.sym != sym) {
-            return this.address(d.object, d.sym);       // (a weak symbol another object defines)
-        }
+    if d? => other: and (other.object != object or other.sym != sym) {
+        return this.address(other.object, other.sym);     // (a weak symbol another object defines)
     }
     sect := o*.sections.elems[usize.from(s*.section)];
     if sect*.out == NONE {
@@ -1288,7 +1476,7 @@ Linker.relocate := proc(this: *mut Self, file: *mut []u8) -> Result(LinkError) {
         }
         std.mem.set(o*.bytes[filled..], 0);
     }
-    try fill(a, pieces.elems, usize.from(this), apply_piece_a64& if this*.aarch64 else apply_piece&);
+    try fill(a, this*.pool, pieces.elems, usize.from(this), apply_piece_a64& if this*.aarch64 else apply_piece&);
     try this.write_fixes();
     if this*.got_out != NONE {
         g := this*.outs.elems[this*.got_out];
@@ -1322,14 +1510,12 @@ Piece := struct {
     failed: ?LinkError = null,
 };
 
-// The pieces shared out (fill_some): the next taken by whichever thread
-// is free; `apply` applies one's relocations (`linker`: its address, as
-// it gave it).
+// The pieces shared out (fill_some); `apply` applies one's relocations
+// (`linker`: its address, as it gave it).
 Work := struct {
     pieces: *mut []Piece,
     linker: usize,
     apply: *proc(linker: usize, a: Allocator, p: *mut Piece) -> Result(LinkError),
-    next: std.atomic.Value(usize) = .{ .raw = 0 },
 };
 
 PIECE_RELOCS: usize = 8192;
@@ -1343,6 +1529,11 @@ split := proc(a: Allocator, pieces: *mut List(Piece), whole: Piece) -> Result(Al
     relocs := whole.s*.relocs.elems;
     size := whole.s*.bytes.len;
     piece := whole;
+    if relocs.len <= PIECE_RELOCS and size <= PIECE_BYTES {
+        piece.end = size;
+        piece.last = relocs.len;
+        return pieces.append(a, piece);
+    }
     for r: in relocs, k: usize in 0.. {
         if k > 0 and r*.offset < relocs[k - 1]*.offset {
             piece.end = size;
@@ -1371,22 +1562,13 @@ split := proc(a: Allocator, pieces: *mut List(Piece), whole: Piece) -> Result(Al
 };
 
 // Copies the pieces into their places and applies their relocations, on
-// every core.
-fill := proc(a: Allocator, pieces: *mut []Piece, linker: usize, apply: *proc(linker: usize, a: Allocator, p: *mut Piece) -> Result(LinkError)) -> Result(LinkError) {
+// the threads of `pool` too.
+fill := proc(a: Allocator, pool: ?*mut std.jobs.Pool, pieces: *mut []Piece, linker: usize, apply: *proc(linker: usize, a: Allocator, p: *mut Piece) -> Result(LinkError)) -> Result(LinkError) {
     work := Work{ .pieces = pieces, .linker = linker, .apply = apply };
-    threads: List(std.thread.Thread) = .{ };
-    if std.thread.has_threads {
-        count := std.math.min(std.thread.cpu_count(), pieces.len / 4);
-        while threads.elems.len + 1 < count {
-            switch std.thread.Thread.spawn(std.heap.allocator, fill_some, (work mut&,)) {
-                .ok => t: do { try threads mut&.append(a, t) }
-                .err do { break }       // (fewer threads: the others do the rest)
-            }
-        }
-    }
-    fill_some(work mut&);
-    for t: in threads.elems {
-        t*.join();
+    if pool? => p: {
+        try p.each(pieces.len, 1, fill_some, work&);
+    } else {
+        fill_some(0, pieces.len, work&);
     }
     for p: in pieces {
         if p*.failed? => e: {
@@ -1396,16 +1578,11 @@ fill := proc(a: Allocator, pieces: *mut []Piece, linker: usize, apply: *proc(lin
     return .ok;
 };
 
-// Copies and relocates pieces of `work` until none is left (on each
-// thread of fill). A piece's error stays in it: its message made with the
-// allocator for all threads.
-fill_some := proc(work: *mut Work) {
-    while true {
-        k := work*.next mut&.fetch_add(1, .relaxed);
-        if k >= work*.pieces.len {
-            return;
-        }
-        p := work*.pieces[k];
+// Copies and relocates some pieces of `work` (on a thread of fill). A
+// piece's error stays in it: its message made with the allocator for all
+// threads.
+fill_some := proc(start: usize, end: usize, work: *Work) {
+    for p: in work*.pieces[start..end] {
         std.mem.copy(p*.place[p*.start..p*.end], p*.s*.bytes[p*.start..p*.end]);
         applied := work*.apply*(work*.linker, std.heap.allocator, p);
         if applied.err => e: {
@@ -1716,7 +1893,7 @@ Linker.write := proc(this: *mut Self, entry: *str, phnum: u16) -> Result(LinkErr
             if s*.bind == STB_LOCAL or s*.section == SHN_UNDEF or s*.name.len == 0 {
                 continue;
             }
-            d := this*.globals&.get(s*.name)? orelse continue;
+            d := this.def_of(k, n)? orelse continue;
             if d.object != k or d.sym != n {
                 continue;
             }
@@ -1913,15 +2090,21 @@ Linker.write := proc(this: *mut Self, entry: *str, phnum: u16) -> Result(LinkErr
         ph += 56;
     }
     if this*.dynamic and this*.opts.build_id {
-        this.write_build_id(out);
+        try this.write_build_id(out);
     }
     return out;
 };
 
 // The address of the definition of `name` for all, if any.
 Linker.global_address := proc(this: *mut Self, name: *str) -> Result(LinkError, ?u64) {
-    d := this*.globals&.get(name)? orelse return null;
+    n := this*.names.find(name)? orelse return null;
+    d := n*.def? orelse return null;
     return this.address(d.object, d.sym);
+};
+
+Linker.global_defined := proc(this: *Self, name: *str) -> bool {
+    n := this*.names.find(name)? orelse return false;
+    return n*.def != null;
 };
 
 Linker.add_symbol := proc(this: *mut Self, symtab: *mut List(u8), strtab: *mut List(u8), object: usize, sym: usize) -> Result(LinkError) {
@@ -2179,6 +2362,7 @@ read_shared := proc(a: Allocator, name: *str, bytes: *[]u8) -> Result(LinkError,
         }
     }
     lib.versions = versions.elems;
+    try lib.defs mut&.reserve(a, symbols.len / 24);
     k: usize = 1;
     while (k + 1) * 24 <= symbols.len {
         e := symbols[k * 24..(k + 1) * 24];
@@ -2198,10 +2382,14 @@ read_shared := proc(a: Allocator, name: *str, bytes: *[]u8) -> Result(LinkError,
         if versym.len >= (n + 1) * 2 {
             version = u16.read(versym[n * 2..], .little);
         }
-        if version & 0x8000 != 0 or version == 0 or lib.defs&.contains(sym_name) {
+        if version & 0x8000 != 0 or version == 0 {
             continue;                         // (hidden: for programs linked before)
         }
-        try lib.defs mut&.put(a, sym_name, .{ .value = u64.read(e[8..], .little), .size = u64.read(e[16..], .little), .kind = info & 0xF, .bind = bind, .version = version });
+        slot := try lib.defs mut&.get_or_put(a, sym_name);
+        if slot.found_existing {
+            continue;
+        }
+        slot.value* = .{ .value = u64.read(e[8..], .little), .size = u64.read(e[16..], .little), .kind = info & 0xF, .bind = bind, .version = version };
     }
     return lib;
 };
@@ -2232,14 +2420,18 @@ linker_defines := proc(name: *str) -> bool {
 // shared library does: imported, from the first library that defines each.
 Linker.find_imports := proc(this: *mut Self) -> Result(LinkError) {
     a := this*.a;
-    for o: in this*.objects {
-        for s: in o*.syms.elems {
-            if s*.section != SHN_UNDEF or s*.bind == STB_LOCAL or s*.name.len == 0 or this*.globals&.contains(s*.name) {
+    for o: in this*.objects, k: usize in 0.. {
+        for s: in o*.syms.elems, j: usize in 0.. {
+            if s*.section != SHN_UNDEF {
                 continue;
             }
-            if this*.import_of&.get(s*.name)? => k: {
+            name := this.named(k, j)? orelse continue;
+            if name*.def != null {
+                continue;
+            }
+            if name*.import != NONE {
                 if s*.bind != STB_WEAK {
-                    this*.imports.elems[k]*.weak = false;
+                    this*.imports.elems[name*.import]*.weak = false;
                 }
                 continue;
             }
@@ -2248,7 +2440,7 @@ Linker.find_imports := proc(this: *mut Self) -> Result(LinkError) {
             }
             for lib: in this*.shared, n: usize in 0.. {
                 if lib*.defs&.get(s*.name)? => d: {
-                    try this*.import_of mut&.put(a, s*.name, this*.imports.elems.len);
+                    name*.import = this*.imports.elems.len;
                     try this*.imports mut&.append(a, .{ .name = s*.name, .lib = n, .def = d, .weak = s*.bind == STB_WEAK });
                     break;
                 }
@@ -2269,10 +2461,13 @@ Linker.absolute := proc(this: *Self, object: usize, sym: usize) -> bool {
     if s*.section != SHN_UNDEF {
         return false;
     }
-    if this*.globals&.get(s*.name)? => d: {
+    if this.def_of(object, sym)? => d: {
         return this*.objects[d.object]*.syms.elems[d.sym]*.section == SHN_ABS;
     }
-    return !linker_defines(s*.name) and !this*.import_of&.contains(s*.name);
+    if this.named(object, sym)? => name: and name*.import != NONE {
+        return false;
+    }
+    return !linker_defines(s*.name);
 };
 
 // What the dynamic linker is to do, from the relocations of what is
@@ -2283,68 +2478,54 @@ Linker.absolute := proc(this: *Self, object: usize, sym: usize) -> bool {
 // each address of its own.
 Linker.scan_dynamic := proc(this: *mut Self) -> Result(LinkError) {
     a := this*.a;
-    imports: List(usize) = .{ };              // (each symbol's import, looked up once: UNKNOWN before)
-    defer imports mut&.drop(a);
     for o: in this*.objects, k: usize in 0.. {
-        imports mut&.truncate(0);
-        try imports mut&.append_n(a, UNKNOWN, o*.syms.elems.len);
-        for s: in o*.sections.elems {
-            if s*.out == NONE or s*.flags & SHF_ALLOC == 0 {
-                continue;
+        for at: in this*.seen[k]*.dynamic.elems {
+            s := o*.sections.elems[at*.section];
+            fixed := s*.flags & SHF_WRITE == 0; // (nothing for the dynamic linker to write there)
+            r := s*.relocs.elems[at*.rel];
+            n := usize.from(r*.sym);
+            sym := o*.syms.elems[n];
+            imp := NONE;
+            if this.named(k, n)? => name: {
+                imp = name*.import;
             }
-            fixed := s*.flags & SHF_WRITE == 0;     // (nothing for the dynamic linker to write there)
-            for r: in s*.relocs.elems {
-                n := usize.from(r*.sym);
-                if n >= o*.syms.elems.len {
-                    continue;                // (check_undefined says so)
-                }
-                sym := o*.syms.elems[n];
-                imp := imports.elems[n]*;
-                if imp == UNKNOWN {
-                    imp = NONE;
-                    if sym*.section == SHN_UNDEF and sym*.bind != STB_LOCAL and !this*.globals&.contains(sym*.name) {
-                        imp = this*.import_of&.get(sym*.name)? orelse NONE;
+            switch r*.kind {
+                R_X86_64_PLT32, arm.R_CALL26, arm.R_JUMP26 do {
+                    if imp != NONE {
+                        try this.add_plt(imp);
                     }
-                    imports.elems[n]* = imp;
                 }
-                switch r*.kind {
-                    R_X86_64_PLT32, arm.R_CALL26, arm.R_JUMP26 do {
-                        if imp != NONE {
-                            try this.add_plt(imp);
-                        }
-                    }
-                    R_X86_64_PC32, R_X86_64_PC64, R_X86_64_32, R_X86_64_32S, arm.R_PREL32, arm.R_PREL64, arm.R_ABS32, arm.R_ADR_PREL_PG_HI21, arm.R_ADR_PREL_PG_HI21_NC, arm.R_ADR_PREL_LO21, arm.R_ADD_ABS_LO12_NC, arm.R_LDST8_ABS_LO12_NC, arm.R_LDST16_ABS_LO12_NC, arm.R_LDST32_ABS_LO12_NC, arm.R_LDST64_ABS_LO12_NC, arm.R_LDST128_ABS_LO12_NC do {
-                        if imp != NONE {
-                            kind := this*.imports.elems[imp]*.def.kind;
-                            if kind == STT_FUNC or kind == STT_GNU_IFUNC {
-                                if r*.kind == R_X86_64_32 or r*.kind == R_X86_64_32S or (this*.aarch64 and r*.kind != arm.R_PREL32 and r*.kind != arm.R_PREL64) {
-                                    return bad(a, try f"{o*.name}: the address of {sym*.name}, a shared library's procedure, fixed when linking".allocate(a));
-                                }
-                                try this.add_plt(imp);
-                            } else {
-                                try this.add_copy(imp);
+                R_X86_64_PC32, R_X86_64_PC64, R_X86_64_32, R_X86_64_32S, arm.R_PREL32, arm.R_PREL64, arm.R_ABS32, arm.R_ADR_PREL_PG_HI21, arm.R_ADR_PREL_PG_HI21_NC, arm.R_ADR_PREL_LO21, arm.R_ADD_ABS_LO12_NC, arm.R_LDST8_ABS_LO12_NC, arm.R_LDST16_ABS_LO12_NC, arm.R_LDST32_ABS_LO12_NC, arm.R_LDST64_ABS_LO12_NC, arm.R_LDST128_ABS_LO12_NC do {
+                    if imp != NONE {
+                        kind := this*.imports.elems[imp]*.def.kind;
+                        if kind == STT_FUNC or kind == STT_GNU_IFUNC {
+                            if r*.kind == R_X86_64_32 or r*.kind == R_X86_64_32S or (this*.aarch64 and r*.kind != arm.R_PREL32 and r*.kind != arm.R_PREL64) {
+                                return bad(a, try f"{o*.name}: the address of {sym*.name}, a shared library's procedure, fixed when linking".allocate(a));
                             }
-                        } else if this*.opts.pie and (r*.kind == R_X86_64_32 or r*.kind == R_X86_64_32S or r*.kind == arm.R_ABS32) and !this.absolute(k, n) {
-                            return bad(a, try f"{o*.name}: a 32-bit address of {sym*.name} in a program loaded anywhere".allocate(a));
+                            try this.add_plt(imp);
+                        } else {
+                            try this.add_copy(imp);
                         }
+                    } else if this*.opts.pie and (r*.kind == R_X86_64_32 or r*.kind == R_X86_64_32S or r*.kind == arm.R_ABS32) and !this.absolute(k, n) {
+                        return bad(a, try f"{o*.name}: a 32-bit address of {sym*.name} in a program loaded anywhere".allocate(a));
                     }
-                    R_X86_64_64, arm.R_ABS64 do {
-                        if fixed and (imp != NONE or (this*.opts.pie and !this.absolute(k, n))) {
-                            return bad(a, try f"{o*.name}: the address of {sym*.name} in {s*.name}, which isn't written to".allocate(a));
-                        }
-                        if imp != NONE {
-                            try this*.dynrels mut&.append(a, .{ .s = s, .offset = r*.offset, .kind = R_X86_64_64, .import = imp, .addend = r*.addend });
-                        } else if this*.opts.pie and !this.absolute(k, n) {
-                            try this*.dynrels mut&.append(a, .{ .s = s, .offset = r*.offset, .kind = R_X86_64_RELATIVE, .object = k, .sym = n, .addend = r*.addend });
-                        }
-                    }
-                    R_X86_64_TPOFF32, R_X86_64_TPOFF64, arm.R_TLSLE_ADD_TPREL_HI12, arm.R_TLSLE_ADD_TPREL_LO12, arm.R_TLSLE_ADD_TPREL_LO12_NC do {
-                        if imp != NONE {
-                            return bad(a, try f"{o*.name}: {sym*.name}, a shared library's thread-local variable, at an offset fixed when linking".allocate(a));
-                        }
-                    }
-                    else { }
                 }
+                R_X86_64_64, arm.R_ABS64 do {
+                    if fixed and (imp != NONE or (this*.opts.pie and !this.absolute(k, n))) {
+                        return bad(a, try f"{o*.name}: the address of {sym*.name} in {s*.name}, which isn't written to".allocate(a));
+                    }
+                    if imp != NONE {
+                        try this*.dynrels mut&.append(a, .{ .s = s, .offset = r*.offset, .kind = R_X86_64_64, .import = imp, .addend = r*.addend });
+                    } else if this*.opts.pie and !this.absolute(k, n) {
+                        try this*.dynrels mut&.append(a, .{ .s = s, .offset = r*.offset, .kind = R_X86_64_RELATIVE, .object = k, .sym = n, .addend = r*.addend });
+                    }
+                }
+                R_X86_64_TPOFF32, R_X86_64_TPOFF64, arm.R_TLSLE_ADD_TPREL_HI12, arm.R_TLSLE_ADD_TPREL_LO12, arm.R_TLSLE_ADD_TPREL_LO12_NC do {
+                    if imp != NONE {
+                        return bad(a, try f"{o*.name}: {sym*.name}, a shared library's thread-local variable, at an offset fixed when linking".allocate(a));
+                    }
+                }
+                else { }
             }
         }
     }
@@ -2527,8 +2708,8 @@ Linker.make_dynamic := proc(this: *mut Self) -> Result(LinkError) {
     }
     // the program's own symbols a shared library defines or names: given
     // (a library's references come to them, as to a C program's `malloc`)
-    with it := this*.globals&.iterator() while it mut&.next()? => e: {
-        d := e.value*;
+    for name: in this*.names*.list.elems {
+        d := name*.def? orelse continue;
         s := this*.objects[d.object]*.syms.elems[d.sym];
         if s*.other & 3 != 0 or s*.section == SHN_UNDEF {
             continue;                        // (hidden, protected, internal)
@@ -2682,14 +2863,14 @@ Linker.dynamic_entries := proc(this: *mut Self, fill: bool) -> Result(LinkError,
     if this*.opts.runpath.len > 0 {
         try out mut&.append(a, .{ .tag = DT_RUNPATH, .value = u64.from(d.runpath) });
     }
-    if this*.globals&.contains("_init"&) {
+    if this.global_defined("_init"&) {
         v: u64 = 0;
         if fill {
             v = (try this.global_address("_init"&))? orelse 0;
         }
         try out mut&.append(a, .{ .tag = DT_INIT, .value = v });
     }
-    if this*.globals&.contains("_fini"&) {
+    if this.global_defined("_fini"&) {
         v: u64 = 0;
         if fill {
             v = (try this.global_address("_fini"&))? orelse 0;
@@ -3064,7 +3245,7 @@ rela := proc(e: *mut []u8, offset: u64, sym: u64, kind: u32, addend: i64) {
 
 // The build id (`.note.gnu.build-id`): a hash of the whole file, made
 // with the note's own bytes zero.
-Linker.write_build_id := proc(this: *mut Self, file: *mut []u8) {
+Linker.write_build_id := proc(this: *mut Self, file: *mut []u8) -> Result(AllocError) {
     n := this*.outs.elems[this*.dyn.note_out];
     note := file[usize.from(n*.offset)..usize.from(n*.offset + n*.size)];
     u32.from(4).write(note[0..], .little);       // the name's size
@@ -3074,7 +3255,17 @@ Linker.write_build_id := proc(this: *mut Self, file: *mut []u8) {
         note[12 + k]* = b*;
     }
     std.mem.set(note[16..36], 0);
-    h := id_hash(file);
+    // (hashed a mebibyte at a time, on every core)
+    hashes := try this*.a.alloc(u64, file.len / PIECE_BYTES + 1);
+    if this*.pool? => pool: {
+        try pool.each(hashes.len, 1, hash_some, HashWork{ .file = file, .hashes = hashes });
+    } else {
+        hash_some(0, hashes.len, .{ .file = file, .hashes = hashes });
+    }
+    h: u64 = 0;
+    for part: in hashes {
+        h = std.hash.mix(h ^ part*);
+    }
     for k: usize in 0..3 {
         part := std.hash.mix(h ^ u64.from(k));
         bytes: [8]u8 = undefined;
@@ -3085,9 +3276,18 @@ Linker.write_build_id := proc(this: *mut Self, file: *mut []u8) {
             }
         }
     }
+    return .ok;
 };
 
-// A hash of a whole file for its build id: four independent lanes over
+HashWork := struct { file: *[]u8, hashes: *mut []u64 };
+
+hash_some := proc(start: usize, end: usize, work: HashWork) {
+    for k: usize in start..end {
+        work.hashes[k]* = id_hash(work.file[k * PIECE_BYTES..std.math.min((k + 1) * PIECE_BYTES, work.file.len)]);
+    }
+};
+
+// A hash of part of a file for its build id: four independent lanes over
 // each 32 bytes, several times faster than std.hash.bytes's one chain on
 // a file of megabytes.
 id_hash := proc(bytes: *[]u8) -> u64 {

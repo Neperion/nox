@@ -1121,8 +1121,13 @@ its own linker.
   writing a byte of it, then copies and relocates each input straight
   into its place in the file (`Linker.relocate`): in pieces of about
   8,192 relocations or 1 MiB, shared out between threads (`split`,
-  `relocate_some`; a section whose relocations aren't in order of
-  their places is one piece). Only the gaps between sections and
+  `fill_some`; a section whose relocations aren't in order of
+  their places is one piece). The linker looks up a name once for each
+  object that has it, and numbers it (`Names`); which relocations ask
+  for something but a place (a GOT entry, the dynamic linker, a symbol
+  nothing defines) is found once, for the objects on every core
+  (`Linker.look`), with the threads that relocate later (`crew`). Only
+  the gaps between sections and
   inputs are zeroed: each byte of the file is written once. The
   program's code and its relocations grow with `memory.allocator`
   (`Native.place`), whose big blocks the kernel moves rather than
@@ -1160,7 +1165,26 @@ its own linker.
   Windows, where a mapped file can't be replaced), and a replayed
   procedure's symbols, places and debug types are mapped in flat tables
   (`reuse.Numbers`). Whether a build is up to date looks at the sizes of
-  its files before hashing any (`uptodate.same_sizes`).
+  its files before hashing any (`uptodate.same_sizes`), and reads those
+  changed since that build first. The record names the files the program
+  loads: they are handed out to the threads before the first is parsed
+  (`Program.hand_out_known`, the longest first), not as each import is
+  met, and read once, for the record's comparison too
+  (`Program.handed_out`).
+
+- **The library known to every program.** The first build of a program
+  has no record. What a record says of the library's files doesn't
+  depend on the program, so it is also kept by itself, in one file of
+  `checked/` for all programs (`unchanged.Library`: where the bodies
+  are, what each file shows): a program built for the first time parses
+  those files lazily, all of them at once.
+
+- **The C compiler asked once a day.** A build without `--target` is for
+  what the C compiler it finds builds for (`target.query`: `cc -dM -E`).
+  The lines of its answer that matter are kept in the cache's
+  `c-compilers/` by the compiler's path, size and time
+  (`Cache.macros`), for a day: what it builds for may be set in a file
+  of its own. A script's answer isn't kept.
 - **One object per module.** A program all in machine code, for each of
   its targets (`ir.Module.whole`), is linked from units
   (`units.nox`, Native.unit_for): each module's procedures, its
