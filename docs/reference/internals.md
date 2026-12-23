@@ -661,7 +661,10 @@ its own linker.
   freed with the batch once its code is in the object
   (`Native.take_back`, `Native.flush`), so a build holds two batches' at
   a time (the one being lowered, the one whose code the threads make):
-  the 350,000-line program needs 0.9 GB instead of 1.85 GB. What outlives the procedure is copied where
+  the 350,000-line program needs 0.9 GB instead of 1.85 GB. An optimized
+  program is one batch: there, what asking again uses for each procedure
+  kept from the last build is freed before the next (`Native.asks_from`).
+  What outlives the procedure is copied where
   it is kept: a symbol's name (`ir.Module.sym`), a constant's bytes
   (`Native.data`), a note for `NOX_NATIVE_REPORT`, the debug lines and
   names (`Native.place`).
@@ -908,7 +911,14 @@ its own linker.
   all done, of those the one the most work still waits for
   (`Program.ready`), so that a long chain of calls is begun early and
   others go on beside it; what comes out is the same whichever thread
-  does what. For one procedure
+  does what. An optimized form takes dozens of times the memory of its
+  machine code, so few stay (`Program.goes`): if no call can take a
+  procedure in, its machine code is made at once, by the same thread
+  (`make_at_once`); if a single call names it, only the bytes the cache
+  gets of its form are left, which that call reads (`Keep.opened`); the
+  others, small, stay in just the room they take (`Graph.pack`). The
+  350,000-line program needs 0.5 GB with `-O safe`, and needed 2.2 GB
+  when all stayed. For one procedure
   (`opt.simplify`), its locals become values (each made once, `ir.Phi`
   where paths meet), and the passes over the values, the blocks and the
   loops go round while that may find more, at most four times. (What is
