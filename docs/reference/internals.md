@@ -682,7 +682,9 @@ its own linker.
   at the place of the call or literal that leaves it out
   (`Checker.default_at`), and a module with a value that says where it is
   written (`builtin.caller_location()`: `Checker.tell_places`) shows all
-  of its text, as one with a GPU kernel does. An instance's entry holds
+  of its text, as one with a GPU kernel does. (A field's default is only
+  checked where a literal that leaves it out is lowered, after that is
+  told: the procedure isn't kept then, `Checker.told_in`.) An instance's entry holds
   also what the modules its arguments name show, with all their
   declarations (a module may give a type of its own that it doesn't
   show), so it is found only
