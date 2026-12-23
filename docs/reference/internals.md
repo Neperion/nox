@@ -113,7 +113,7 @@ open document.
 | **Native back end** | |
 | `ir.nox` | the native code generator's intermediate form: a procedure is blocks of instructions on numbered values of a machine type (`i8` to `i128`, `f16` to `f128`, `ptr`), stack slots for locals and anything bigger, calls with the scalar parts of each aggregate (for the calling convention) |
 | `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
-| `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), or by the procedure whose body declares it (`Checker.local_type_home`), an instance by its generic procedure and arguments; each description is read back once to check it finds what it describes |
+| `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), or by the procedure whose body declares it (`Checker.local_type_home`), a closure by its procedure and where in it it is, both with that body's text (`Names.body_text`: no other module's key says when it changes), an instance by its generic procedure and arguments, a `with` block's by which of its name in the module it is (`Names.generics_named`); each description is read back once to check it finds what it describes |
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`); the units such a program is made of, kept whole (`Store.keep_unit`), and the parts of `whole.nox`'s graph: what a procedure is (`who_of`, `who_is`) and what it asked of the build (`scan_step`, `ask`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
@@ -674,12 +674,22 @@ its own linker.
   NOX_REUSE_REPORT=1 says what was reused and why the rest wasn't).
   What a procedure may depend on is its module's text, and what the
   modules it sees (imports, theirs, and those attaching to a type of
-  theirs) show: their text without the bodies of the procedures that
+  theirs) show (`reuse.interface_of`): the text of what they export and
+  of what that names in turn, without the bodies of the procedures that
   nothing but a call reads (not run while compiling, not generic, not
-  inline, with a declared result), plus the lines of the declarations
-  whose expressions another module may lower (defaults); editing a
-  body changes only its own module's key. An instance's entry holds
-  also what the modules its arguments name show, so it is found only
+  inline, with a declared result), and not where any of it is. Editing a
+  body, adding a line, or a declaration for the module alone, changes
+  only its own module's key. What is lowered from another module's text
+  names no place there: a default (an argument's, a field's) is checked
+  at the place of the call or literal that leaves it out
+  (`Checker.default_at`), and a module with a value that says where it is
+  written (`builtin.caller_location()`: `Checker.tell_places`) shows all
+  of its text, as one with a GPU kernel does. (A field's default is only
+  checked where a literal that leaves it out is lowered, after that is
+  told: the procedure isn't kept then, `Checker.told_in`.) An instance's entry holds
+  also what the modules its arguments name show, with all their
+  declarations (a module may give a type of its own that it doesn't
+  show), so it is found only
   while they show the same (one the program loaded after the cache was
   opened, `lib/builtin.nox` or a C header first used while lowering,
   shows its text: `Store.shows_of`). The object of a literal whose
@@ -725,9 +735,7 @@ its own linker.
   (`diagnose.sure_of_errors`); otherwise it checks the bodies it skipped
   after all. A check whose files
   start or stop using C skips nothing, and one with an error keeps
-  nothing: the next compares with the last that had none. Lines that are only a comment, or
-  blank, don't count in what a module shows, but where they move a
-  declaration whose expressions another module may lower. A type a type
+  nothing: the next compares with the last that had none. A type a type
   function makes is named without the last arguments that are their
   defaults (`Result(E)`), and a `with` block's method's `Self` is the type
   it is declared for, so that what is made is the same whichever body
@@ -752,6 +760,12 @@ its own linker.
   library's text changed) every body is checked. The pairs of a generic
   procedure's instances are kept even when its module is checked again:
   the body that made the instance may not be.
+- **C procedures declared by hand.** One must agree with every header the
+  program's own files import (`Checker.check_externs`), wherever that is.
+  The record keeps those the bodies used (`Plan.externs`); when a file
+  checked again imports a header, they are compared with it too
+  (`Plan.externs_clash`), and if one disagrees every body is checked, to
+  say what a whole check says.
 - **x86-64.** `x64.nox` saves the registers it gives values in the
   prologue and computes in the others (`rax`, `rcx`, `rdx`...). A compare, or an
   overflow check, that ends its block's work sets the flags the branch

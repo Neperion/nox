@@ -905,7 +905,7 @@ before. Each dependency is one of:
   every project shares it. `.strip = 1` drops the one folder a release
   archive puts everything in. There is no lock file: the hash in
   `build.nox` is the lock, and a download whose bytes differ stops the
-  build.
+  build. Builds that run at the same time may fetch the same package.
 - `.path`: a folder, relative to `build.nox` (for work on a package
   beside the program).
 - `.targets`: one `.url`/`.hash` (and `.strip`) per target, for a native
