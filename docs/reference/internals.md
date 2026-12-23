@@ -144,7 +144,8 @@ open document.
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `copies.nox` | copies of the compiler (C's `fork`; Linux and macOS) for work that fills the same tables as it goes, which threads can't share: making and ending them, the pipes between them, and the numbers of the modules to do, which each takes from as it goes (`Work`) |
 | `checks_apart.nox` | the bodies of the program's own modules checked in such copies (`start`, `next`), when many need it, and what each found, told to the build as a record of an earlier check is (`tell`, `take`) |
-| `apart.nox` | a first native build's own modules lowered in such copies (`lower_apart`), in those that checked them if any did (`lower_mine`), each what no other has taken, kept in the cache for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
+| `apart.nox` | a first native build's own modules lowered in such copies (`lower_apart`), in those that checked them if any did (`lower_mine`), each what no other has taken, for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
+| `parts.nox` | what those copies lower handed over module by module (`Teller`), and the build's process taking it as it comes: which procedures wait for a copy (`Coming`) |
 | `units.nox` | a program all in machine code as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
@@ -750,7 +751,7 @@ its own linker.
   what many modules see) checks those bodies in copies of the compiler,
   one per core up to 8 (`checks_apart.nox`, `copies.nox`; on Linux and
   macOS), while its own process checks the declarations. The copies take
-  the modules one by one, the largest first, from a pipe with their
+  the modules one by one, `main`'s and then the largest first, from a pipe with their
   numbers that all of them read. When none is left, each says through a
   pipe of its own what a build's record says of the modules it checked
   (`Plan.write_found`): which had nothing said of their bodies, and what
@@ -1232,9 +1233,9 @@ its own linker.
   compiler (`apart.keep`), while it compiles the C and links.
 - **Lowering apart.** A native build with a cache whose program's own
   modules have nothing kept yet (at least 256 KiB of their source: a
-  first build, a cleared cache) lowers them in copies of the compiler
-  first, one per core up to 8 (`apart.nox`; on Linux and macOS), and
-  then builds as an edit rebuild does, replaying what they kept. They are
+  first build, a cleared cache) has them lowered in copies of the
+  compiler, one per core up to 8 (`apart.nox`; on Linux and macOS), and
+  builds as an edit rebuild does, replaying what they lowered. They are
   the copies that checked those modules, if there were any (above): one
   that has said what it found goes on with the modules whose bodies it
   has, then with those the others haven't come to
@@ -1242,25 +1243,35 @@ its own linker.
   that all of them read). It doesn't wait for the build to know the keys
   they are kept under, which depend on what every body read: it lowers
   with those it can tell (`Store.guessing`) and changes them to what the
-  build wrote in `lowered/keys-…` before it writes a file
+  build wrote in `lowered/keys-…` before it hands over the first module
   (`Store.take_keys`). A copy lowers every
   procedure its modules declare that isn't generic or run while compiling,
   and what those reach (the library's procedures, generics' instances,
   procedures inside others), but the procedures declared in the others'
-  modules (`lower.Apart`, `Gen.write_proc`); it writes no C,
-  doesn't trim the cache, and keeps its modules' files as usual and
-  what it kept of other modules as parts beside their files
-  (`reuse.Store.as_part`), which the build adds to those files once the
-  copies have ended, what a file has first staying (`Store.take_parts`).
+  modules (`lower.Apart`, `Gen.write_proc`), and what another copy
+  claimed before it, in a table that they share (`copies.Claims`). It
+  writes no C and doesn't trim the cache.
+  A copy that has lowered a module hands over all it lowered since the
+  one before (`parts.Teller`): it writes that to a file
+  (`Store.write_new`) and says so through a pipe. The build doesn't wait
+  for all of them. It starts with `main`, and a procedure of a module
+  still to come, or that a copy claimed and hasn't handed over, waits
+  (`parts.Coming.holds`) while others are replayed, and so does, until
+  the last copy ends, what only the build has come to so far (start-up
+  code, what a global's value names); only when nothing
+  else is left does the build wait for the next module
+  (`Coming.next`). The module with `main` is the first the copies take. The units don't depend on the order their procedures
+  are met in; an optimized program does, so there the build waits right
+  where it needs a procedure, in the order it always has. A procedure no
+  copy kept is lowered in the build's process, and the program is the
+  same as one built without copies (and as an edit rebuild of it).
   A copy can't tell which procedures the program reaches, which only
-  lowering it all finds, so it lowers some the build won't use, and two
-  copies may lower the same library procedure; but the build's process
-  lowers in the same order as before, a procedure no copy kept is
-  lowered there, and the program is the same as one built without
-  copies (and as an edit rebuild of it). A copy stops at its first
-  error and keeps what it lowered before. `NOX_APART=n` makes n copies
-  whatever the size (0: none). The 350,000-line benchmark's first build
-  takes 0.91 s instead of 1.17 s.
+  lowering it all finds, so it lowers some the build won't use: the build
+  goes on to compile the C and link while the last copies end, and takes
+  the rest before it keeps what isn't theirs (`apart.keep`; each writes
+  the files of its own modules). A copy stops at its first
+  error and hands over what it lowered before; a build that fails ends
+  the copies. `NOX_APART=n` makes n copies whatever the size (0: none).
 - **Linking with the C library itself.** A native build of a Linux
   program with the C library (an executable or a test runner, no
   `--lib`, sanitizers, fuzzer or linker script) links
