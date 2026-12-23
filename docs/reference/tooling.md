@@ -928,6 +928,8 @@ a list of strings, relative to the package's folder.
 
 `build`, `run`, `test`, `check` and the other commands that compile
 download what is missing before they start (`fetching NAME: URL`).
+A server that is busy or out of order (429, 500, 502, 503, 504) is asked
+again after one second and after three more.
 `check` and `audit` go on when that fails, as the language server does:
 a `build.nox` that can't be read is an error in it (`nox check
 build.nox`) and where its packages are imported.
