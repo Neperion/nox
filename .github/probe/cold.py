@@ -15,7 +15,7 @@ def run(name, args, cwd, env, show):
     if r.returncode != 0:
         print(r.stderr[-1500:])
     elif show:
-        print("\n".join("      " + l for l in r.stderr.splitlines() if "time:" in l), flush=True)
+        print("\n".join("      " + l for l in r.stderr.splitlines() if "time:" in l or l.startswith("at ")), flush=True)
 ways = [("alone", {"NOX_APART": "0"}), ("twins" if os.name == "nt" else "copies", {})]
 if os.name != "nt":
     ways.append(("twins", {"NOX_TWINS": "1"}))
@@ -28,7 +28,7 @@ for title, cwd, main in [("compiler", root, "compiler/nox.nox"), ("350k lines", 
                 out = os.path.join(work, f"{way}-{what.strip('- ')}.exe")
                 env = dict(more, NOX_CACHE_DIR=cache)
                 if k == 2:
-                    env["NOX_TIME"] = "1"
+                    env["NOX_AT" if what == "check" else "NOX_TIME"] = "1"
                 run(f"{title}: {what}, cold, {way}", [out if a == "OUT" else a for a in args], cwd, env, k == 2)
     for what in ["debug", "O safe"]:
         texts = [open(os.path.join(work, f"{way}-{what}.exe"), "rb").read() for way, _ in ways]
