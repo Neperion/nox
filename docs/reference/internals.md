@@ -128,6 +128,7 @@ open document.
 | `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
 | `opt_early.nox`, `opt_same.nox` | loads that a loop repeats made once before it; which procedures only give a value, and calls of them that ask the same as one before |
+| `opt_bytes.nox` | copies, fills and comparisons of a few bytes, a number known here, as loads and stores instead of a call |
 | `opt_checks.nox`, `opt_copy.nox` | the checks of a loop done once before it, and a copy of the loop without them; the blocks of a loop copied, for that and for `opt_unroll.nox` |
 | `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
@@ -829,9 +830,8 @@ its own linker.
   where paths meet), and the passes over the values, the blocks and the
   loops go round while that may find more, at most four times. (What is
   known of a value is known before the blocks that use it are looked at,
-  so once is enough but in a loop, or after a branch of known outcome is
-  skipped, or once a branch is gone and what it asked for isn't needed:
-  what `opt.pass` returns. For a loop `Values.know_more` asks whether what
+  so once is enough but in a loop, or once a branch is gone and what it
+  asked for isn't needed: what `opt.pass` returns. For a loop `Values.know_more` asks whether what
   comes back to its start changed what is known there: rarely, and a pass
   that finds nothing takes as long as one that does.)
   Small constants are known by their bytes (`Native.find_known`,
@@ -842,6 +842,19 @@ its own linker.
   values compared: that is what removes the checks of `-O safe`. (What is
   known of a value is known where it is: in a loop, not of what it was
   the last time around, `Values.into_phi`.)
+  Where several ways come together at a branch that some of them know the
+  outcome of (`Values.follow`), those go past it, over as many such
+  branches as they know (`opt_blocks.thread`): a name of two letters that
+  isn't `if` isn't asked whether it is `else`, which takes four.
+  A copy, a fill or a comparison of memory of a size known here, up to
+  32 to 128 bytes, is loads, stores and compares of up to 16 bytes each
+  (`opt_bytes.nox`), not a call of `memmove`, `memset` or `memcmp`: so
+  `name.eq("return"&)` compares a length, a number of 4 bytes and one of
+  2, and `std.mem.from_bytes` is a load. The code generator has names for
+  those procedures in `ir.Module.bytes`, and the bytes of strings in
+  `ir.Module.known`. A procedure that is given such a size is taken in
+  where it is a small constant even if it is otherwise a little too large
+  for that (`opt_inline.sizes_of`).
   Last, `opt_unread.nox` goes through what is still kept in memory from
   the end back: a write that nothing reads before the next one goes, and
   a copy of a struct becomes one of the part that is read.
