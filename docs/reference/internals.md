@@ -543,7 +543,8 @@ its own linker.
   doesn't know) stays the C compiler's business: machine code asks a
   procedure of that file where it is (`Native.kept_by_c`,
   `Native.tls_address`). `winapi` and `stdcall` are C's calling convention
-  there. Inline assembly stays C on Windows.
+  there. Around inline assembly `xmm6` to `xmm15`, which calls keep there,
+  are saved too if the text takes them (`Gen.asm_keep`).
 - **AArch64.** For AArch64 Linux (`ir.Module.aarch64`) `a64.nox` makes
   the machine code from the same intermediate form, and `a64_asm.nox`
   encodes it into the buffer, labels and relocations of `x64_asm.nox`
@@ -816,8 +817,8 @@ its own linker.
 - **Checking apart.** A check with at least 256 KiB of source in the
   modules whose bodies it can't skip (a first one, or after a change to
   what many modules see) checks those bodies in copies of the compiler,
-  one per core up to 8 (`checks_apart.nox`, `copies.nox`; on Linux and
-  macOS), while its own process checks the declarations. The copies take
+  one per core up to 8 (`checks_apart.nox`, `copies.nox`; on Windows in
+  twins of it, below), while its own process checks the declarations. The copies take
   the modules one by one, `main`'s and then the largest first, from a pipe with their
   numbers that all of them read. When none is left, each says through a
   pipe of its own what a build's record says of the modules it checked
@@ -832,6 +833,24 @@ its own linker.
   a check whose lints warned there are no copies, as the lints then read
   every body. `nox check` of the compiler with an empty cache takes
   0.49 s instead of 0.78 s.
+- **Twins.** Windows has no `fork`. There the compiler starts processes
+  with its own command line instead (`twins.nox`), which load the program
+  themselves and are from then on what copies are elsewhere. They are
+  started while the program is still being loaded, once its files are 256
+  KiB of source that no earlier build knows (`Program.much`), so that they
+  are there when it is. Then they are told, through a pipe, of a file
+  `checked/files-…` that says where the bodies of all files are, and leave
+  those out while they parse (as an edit rebuild does); each body is
+  parsed by the twin that checks it. Once the compiler knows what there is
+  to check, it says so with a hash of the files it loaded (`twins.Word`).
+  A twin that loaded other texts (a file was saved in between) ends, and
+  so does one that is told nothing, as after a syntax error: what it would
+  have checked is checked in the compiler's own process. Pipes and the
+  table of claims are inherited handles, and a twin inherits no others;
+  their numbers are in its environment (`NOX_TWIN`). `NOX_APART=nt` makes
+  n twins on Linux too, which the tests compare with copies. A first build
+  of the compiler takes 1.65 s on Linux with twins, 1.54 s with copies and
+  2.55 s with neither (4 cores).
 - **Lints across the program.** `purple.nox` follows the calls of a
   procedure taking a `Stream`, into other modules and the library;
   `orders.nox` compares the atomic operations of every body. When they
@@ -1365,8 +1384,8 @@ its own linker.
 - **Lowering apart.** A native build with a cache whose program's own
   modules have nothing kept yet (at least 256 KiB of their source: a
   first build, a cleared cache) has them lowered in copies of the
-  compiler, one per core up to 8 (`apart.nox`; on Linux and macOS), and
-  builds as an edit rebuild does, replaying what they lowered. They are
+  compiler, one per core up to 8 (`apart.nox`; on Windows only in the
+  twins that checked them), and builds as an edit rebuild does, replaying what they lowered. They are
   the copies that checked those modules, if there were any (above): one
   that has said what it found goes on with the modules whose bodies it
   has, then with those the others haven't come to
