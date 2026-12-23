@@ -115,6 +115,7 @@ open document.
 | `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
 | `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), or by the procedure whose body declares it (`Checker.local_type_home`), a closure by its procedure and where in it it is, both with that body's text (`Names.body_text`: no other module's key says when it changes), an instance by its generic procedure and arguments, a `with` block's by which of its name in the module it is (`Names.generics_named`); each description is read back once to check it finds what it describes |
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`); the units such a program is made of, kept whole (`Store.keep_unit`), and the parts of `whole.nox`'s graph: what a procedure is (`who_of`, `who_is`) and what it asked of the build (`scan_step`, `ask`) |
+| `forms.nox` | the intermediate form of a procedure as bytes, for the cache's `lowered/` and `optimized/` (`write`, `read`): it names symbols and the places of failed checks by the order it first names them (`Refs`), so the same form is the same bytes in every build, and has the same hash (`Kept`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`) |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame; not for optimized code, which `opt_regs.nox` does |
@@ -986,18 +987,22 @@ its own linker.
   cache's `optimized/` (`opt_keep.nox`): for each procedure its optimized
   form, if a call may be replaced by it, and its machine code with its
   relocations, unless every call was. It is found by a hash (`Keep.find`)
-  of its form before it was optimized, and of the optimized form of each
+  of its form before it was optimized, as it is kept (below), and of the optimized form of each
   procedure it calls that could take the place of the call, with what
   decides whether it does (its size, whether it is called once). Both
   name symbols and the places of failed checks by numbers, which move
   with every edit, so in what is hashed and what is kept they are
-  numbered in the order the procedure first names them (`Refs`), with
+  numbered in the order the procedure first names them (`forms.Refs`), with
   what the machine code depends on beside them: whether a symbol is
-  reached directly, a function or data, and what a small constant holds. So an edit makes again the
+  reached directly, a function or data, and what a small constant holds.
+  Both kinds of files keep a form as the same bytes (`forms.write`), so a
+  procedure taken from `lowered/` brings the hash of its form with it
+  (`ir.Func.kept`), and how often it calls each other one: its form is
+  read only if the optimizer has to make it again (`reuse.read_kept`). So an edit makes again the
   procedure it is in, and a caller only if it could take in what changed.
   Of the 19,267 procedures of the compiler, one edited in `opt_values.nox`
-  leaves 19,200 as they were, and the build after it takes 1.1 s instead
-  of 4.6 s. The program is the same, byte for byte, as one built without
+  leaves 19,200 as they were, and the build after it takes 0.7 s instead
+  of 4.8 s. The program is the same, byte for byte, as one built without
   a cache (`tests/run.nox`, `Case.edited_again`). `NOX_REUSE_REPORT=1`
   says how many were as they were. A program built with `-O safe` is one
   object, not one for each module.
