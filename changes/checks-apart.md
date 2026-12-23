@@ -1,5 +1,6 @@
 - **First checks on every core.** `nox check` and a build of a large
   program with nothing in the cache yet check it on every core, and a
   native build goes on there to make its code, instead of starting that
-  after the check (on Linux and macOS). The compiler with an empty cache:
-  checked in 0.49 s instead of 0.78 s, built in 1.9 s instead of 2.2 s.
+  after the check, and puts the program together meanwhile (on Linux and
+  macOS). The compiler with an empty cache: checked in 0.49 s instead of
+  0.78 s, built in 1.5 s instead of 2.2 s.

@@ -1,0 +1,293 @@
+// What copies of this process lower, handed over as they go
+// (docs/reference/internals.md, "Lowering apart"): once a copy has
+// lowered a module, with what that reaches, it writes what it keeps of
+// them (reuse.nox) to a file of its own and says so through a pipe
+// (Teller). The process that made the copies meanwhile puts the program
+// together (Gen.drain): a procedure of a module that isn't lowered yet
+// waits for it (Coming.holds), and once nothing else is left to do, this
+// process waits for the next module (Coming.next). It doesn't matter to
+// the program in which order that finds its procedures.
+//
+// Of the library's procedures and of instances, each is lowered by the
+// first copy that comes across it and claims it (copies.nox Claims): it
+// comes with the module that copy lowers then. What no copy kept is
+// lowered here.
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+cgen := import("cgen.nox");
+copying := import("copies.nox");
+decls := import("decls.nox");
+lower := import("lower.nox");
+modules := import("modules.nox");
+reuse := import("reuse.nox");
+
+using copying;
+
+export { Teller, Coming, drop }
+
+// In place of a module's number: what the copy kept since the last one.
+REST: u32 = 0xFFFFFFFF;
+
+// ... and of a file's: it kept nothing new.
+NOTHING: u32 = 0xFFFFFFFF;
+
+// In a copy: how it hands over what it lowers.
+Teller := struct {
+    k: usize,                        // its number
+    to: std.os.Handle,               // the pipe
+    base: *[]u8,                     // what its files are named after
+    store: *mut reuse.Store,
+    n: *mut lower.Native,
+    mine: *std.HashSet(*str) = undefined,        // the modules it lowers: it writes their files itself (Store.only)
+    keys: ?std.os.Handle = null,     // the pipe whose end says that the build knows what the cache keeps modules under (checks_apart.nox)
+    files: u32 = 0,                  // how many it wrote
+    untold: List(u32) = .{ },        // the modules lowered before that was known
+};
+
+// Module `number` was lowered by an earlier build: nothing of it comes.
+Teller.known := proc(this: *mut Self, number: u32) -> bool {
+    return this.say(NOTHING, number);
+};
+
+Teller.say := proc(this: *mut Self, file: u32, number: u32) -> bool {
+    out: [12]u8 = undefined;
+    for part: in [u32.from(this*.k), file, number], j: usize in 0.. {
+        part.write(out mut&[4 * j..4 * j + 4], .little);
+    }
+    return write_all(this*.to, out&);
+};
+
+// Module `number` is lowered, or all of them (null): says so, with
+// what the copy kept since it last did. If that is still kept under
+// guesses, at the next module: only the last one waits.
+Teller.tell := proc(this: *mut Self, number: ?u32) -> Result(AllocError) {
+    a := this*.store*.a;
+    try this*.n.flush();             // (what is kept of a procedure is all there once its machine code is)
+    try this*.untold mut&.append(a, number? orelse REST);
+    s := std.Stream.blocking();
+    if this*.keys? => keys: {
+        path := try std.path.join(a, [this*.store*.dir, this*.base]&[..]);
+        if number == null {
+            _ = read_all(a, keys);
+        } else if !std.fs.exists(s, path) {
+            return .ok;
+        }
+        bytes: *[]u8 = std.fs.read_file(s, a, path).ok orelse leave();
+        if !try this*.store.take_keys(bytes) {
+            leave();
+        }
+        this*.keys = null;
+    }
+    file := NOTHING;
+    bytes := try this*.store.write_new(this*.mine);
+    if bytes.len > 0 {
+        if std.fs.write_file(s, try file_of(a, this*.store*.dir, this*.base, this*.k, this*.files), bytes) != .ok {
+            leave();
+        }
+        file = this*.files;
+        this*.files += 1;
+    }
+    for m: in this*.untold.elems {
+        if !this.say(file, m*) {
+            leave();                 // (nobody listens any more)
+        }
+        file = NOTHING;
+    }
+    this*.untold mut&.truncate(0);
+    return .ok;
+};
+
+file_of := proc(a: Allocator, dir: *[]u8, base: *[]u8, k: usize, n: u32) -> Result(AllocError, *[]u8) {
+    return std.path.join(a, [dir, try f"{base#s}.{k}-{n}".allocate(a)]&[..]);
+};
+
+// In the process that made the copies: what they still have to hand over.
+Coming := struct {
+    from: ?std.os.Handle,            // the pipe; null once every copy ended
+    base: *[]u8,
+    store: *mut reuse.Store,
+    list: *[]*mut modules.Module,    // the modules the copies number
+    left: std.HashSet(*str) = .{ },  // those not lowered yet
+    waiting: std.HashMap(*str, List(*mut decls.ProcDef)) = .{ },     // the procedures that wait for them
+    held: usize = 0,                 // and how many that are
+    ids: *[]usize,                   // the copies
+    in_order: bool,                  // the program depends on the order procedures are written in
+    claims: ?Claims,                 // which copy lowers what isn't a module's own
+    claimed: [MOST_COPIES]List(*mut decls.ProcDef) = undefined,     // the procedures that wait for what each one says next
+    ended: [MOST_COPIES]bool = undefined,        // it has nothing more to say
+    unclaimed: List(*mut decls.ProcDef) = .{ },      // and those that wait for all of them to end
+    asked: std.HashSet(*mut decls.ProcDef) = .{ },       // those that waited so once: if it still isn't there, the copy couldn't keep it
+    waited_ns: u64 = 0,              // how long this process had nothing else to do
+};
+
+Coming.new := proc(store: *mut reuse.Store, from: std.os.Handle, base: *[]u8, list: *[]*mut modules.Module, ids: *[]usize, in_order: bool, claims: ?Claims) -> Result(AllocError, *mut Self) {
+    coming := try store*.a.create(Self);
+    coming* = .{ .from = from, .base = base, .store = store, .list = list, .ids = ids, .in_order = in_order, .claims = claims };
+    for list_of: in coming*.claimed mut&, end: in coming*.ended mut& {
+        list_of* = .{ };
+        end* = false;
+    }
+    for m: in list {
+        _ = try coming*.left mut&.insert(store*.a, m**.path);
+    }
+    return coming;
+};
+
+// Whether `def` has to wait: a copy still lowers the module it is
+// declared in, or claimed it (an instance, one of the library's) and
+// hasn't handed it over. It is given back once that is done (next). An
+// optimized program has its procedures in the order they are written,
+// whatever they are of: this process waits right here then.
+Coming.holds := proc(this: *mut Self, g: *mut cgen.Gen, n: *mut lower.Native, def: *mut decls.ProcDef) -> Result(AllocError, bool) {
+    a := this*.store*.a;
+    if this*.from == null {
+        return false;
+    }
+    path := cgen.module_path(def*.scope);
+    if g.plain_proc(def) != null and modules.in_lib(path) == null {
+        if !this*.left&.contains(path) {
+            return false;
+        }
+        if this*.in_order {
+            try this.wait_for(path, null);
+            return false;
+        }
+        slot := try this*.waiting mut&.get_or_put(a, path);
+        if !slot.found_existing {
+            slot.value* = .{ };
+        }
+        try slot.value* mut&.append(a, def);
+        this*.held += 1;
+        return true;
+    }
+    table := this*.claims? orelse return false;
+    spot := (try n.look_ahead(g, def))? orelse return false;
+    if (try this*.store.find(spot)) != null {
+        return false;
+    }
+    holder := table.holder(spot.claim());
+    if holder == null and !this*.in_order {
+        // (what the build itself names, start-up code and globals' values,
+        // before a copy came to it: it may yet)
+        try this*.unclaimed mut&.append(a, def);
+        this*.held += 1;
+        return true;
+    }
+    k := holder? orelse return false;
+    if k >= MOST_COPIES or this*.ended[k] or !try this*.asked mut&.insert(a, def) {
+        return false;
+    }
+    if this*.in_order {
+        try this.wait_for(null, k);
+        return false;
+    }
+    try this*.claimed[k] mut&.append(a, def);
+    this*.held += 1;
+    return true;
+};
+
+// Waits until module `path` is lowered, or copy `k` said something.
+Coming.wait_for := proc(this: *mut Self, path: ?*str, k: ?usize) -> Result(AllocError) {
+    s := std.Stream.blocking();
+    timer := std.time.Timer.start(s);
+    while this*.from != null {
+        if (try this.hear())? => heard: and k? => wanted: and heard.k == wanted {
+            break;
+        }
+        if path? => wanted: and !this*.left&.contains(wanted) {
+            break;
+        }
+    }
+    this*.waited_ns += timer mut&.lap(s);
+    return .ok;
+};
+
+// Waits until a copy says something that procedures wait for, and adds
+// those to `queue`; false if none wait.
+Coming.next := proc(this: *mut Self, queue: *mut List(*mut decls.ProcDef)) -> Result(AllocError, bool) {
+    a := this*.store*.a;
+    if this*.held == 0 {
+        return false;
+    }
+    before := this*.held;
+    s := std.Stream.blocking();
+    timer := std.time.Timer.start(s);
+    defer this*.waited_ns += timer mut&.lap(s);
+    while this*.held == before {
+        if (try this.hear())? => heard: {
+            try this.give_back(this*.claimed[heard.k] mut&, queue);
+            if heard.path? => path: and this*.waiting&.get(path)? => list0: {
+                list := list0;
+                try this.give_back(list mut&, queue);
+                _ = this*.waiting mut&.remove(path);
+            }
+        } else {
+            // (all have ended: what they haven't lowered is lowered here)
+            with it := this*.waiting&.iterator() while it mut&.next()? => e: {
+                try queue.extend(a, e.value*.elems);
+            }
+            for list: in this*.claimed& {
+                try queue.extend(a, list*.elems);
+            }
+            try queue.extend(a, this*.unclaimed.elems);
+            this*.held = 0;
+        }
+    }
+    return true;
+};
+
+Coming.give_back := proc(this: *mut Self, list: *mut List(*mut decls.ProcDef), queue: *mut List(*mut decls.ProcDef)) -> Result(AllocError) {
+    try queue.extend(this*.store*.a, list*.elems);
+    this*.held -= list*.elems.len;
+    list.truncate(0);
+    return .ok;
+};
+
+// Takes the next thing a copy has to say (null once all have ended):
+// which copy, and the module it lowered, if it is one.
+Heard := struct { k: usize, path: ?*str };
+
+Coming.hear := proc(this: *mut Self) -> Result(AllocError, ?Heard) {
+    from := this*.from? orelse return null;
+    parts: [3]u32 = undefined;
+    for part: in parts mut& {
+        if read_number(from)? => number: {
+            part* = number;
+        } else {
+            std.os.close(from);
+            this*.from = null;
+            // (what the copies were told, checks_apart.nox, is read)
+            _ = std.fs.delete_file(std.Stream.blocking(), try std.path.join(this*.store*.a, [this*.store*.dir, this*.base]&[..]));
+            return null;
+        }
+    }
+    if parts[1] != NOTHING {
+        try this*.store.take_new(try file_of(this*.store*.a, this*.store*.dir, this*.base, usize.from(parts[0]), parts[1]));
+    }
+    k := usize.from(parts[0]);
+    if parts[2] == REST {
+        this*.ended[k] = true;
+        return Heard{ .k = k, .path = null };
+    }
+    path := this*.list[usize.from(parts[2])]**.path;
+    _ = this*.left mut&.remove(path);
+    return Heard{ .k = k, .path = path };
+};
+
+// Takes all that is still to come, until every copy has ended.
+Coming.rest := proc(this: *mut Self) -> Result(AllocError) {
+    while this*.from != null {
+        _ = try this.hear();
+    }
+    return .ok;
+};
+
+// Ends the copies at once: nothing more is wanted of them.
+drop := proc(this: *mut Coming) {
+    for id: in this*.ids {
+        stop(id*);
+    }
+    this*.ids = []&;
+    _ = this.rest();                 // (its files are deleted as they are read)
+};
