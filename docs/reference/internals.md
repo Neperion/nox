@@ -388,29 +388,29 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   the procedures of some modules. In a large program a file has about a
   megabyte of C; in a smaller one a half, a quarter... of that, down to
   32 KB, so that there are 6 to 12 files (hello world has two; a program
-  with less C, or with `-O small` one that isn't large, is one file). A
-  module stays in the file it was in at the last build (the cache keeps
-  where each went, `c-units/`; a module larger than a file goes
-  procedure by procedure), so an edit doesn't move the others, and the
-  files are made afresh only when they grow too uneven. Every file
-  starts with the prelude and then declares only what its C names (found
-  by scanning it for names): the types, the prototypes of other files'
-  procedures (`NOX_LOCAL` is then a hidden symbol rather than `static`,
-  prelude.c's `NOX_UNITS`), the string literals and data it reads. A
-  procedure no other file names is `static`; the helpers (f-strings,
-  equality) and, in an optimized build, the small procedures that are
-  only called (never their address taken) are copied, `static`, into
-  each file that calls them, and a larger one (up to 8 KB of C) into the
-  one other file that calls it inside a `for` loop, so gcc can still
-  inline them (1.5 MB in all at most, those called from the file's own
-  procedures first: in a program of small procedures, the file with what
-  calls them all would have a copy of the program). The driver's
-  `compile_units` runs one C compiler per
-  core, the largest file first, and keeps each object in the cache, so a
-  file whose C is unchanged isn't compiled again. The names each part
-  has, where each goes and the files' text are worked out on every core
-  (`crew.nox`), and the text of the one file isn't put together when
-  there are several (`nox c` still writes it).
+  with less C, or with `-O small` one that isn't large, is one file; so
+  is one for a microcontroller, `splits_c`). A module stays in the file
+  it was in at the last build (the cache keeps where each went,
+  `c-units/`; a module larger than a file goes procedure by procedure),
+  so an edit doesn't move the others, and the files are made afresh only
+  when they grow too uneven. Every file starts with the prelude and then
+  declares only what its C names (found by scanning it for names): the
+  types, the prototypes of other files' procedures (`NOX_LOCAL` is then
+  a hidden symbol rather than `static`, prelude.c's `NOX_UNITS`), the
+  string literals and data it reads. A procedure no other file names is
+  `static`; the helpers (f-strings, equality) and, in an optimized
+  build, the small procedures that are only called (never their address
+  taken) are copied, `static`, into each file that calls them, and a
+  larger one (up to 8 KB of C) into the one other file that calls it
+  inside a `for` loop, so gcc can still inline them (1.5 MB in all at
+  most, those called from the file's own procedures first: in a program
+  of small procedures, the file with what calls them all would have a
+  copy of the program). The driver's `compile_units` runs one C compiler
+  per core, the largest file first, and keeps each object in the cache,
+  so a file whose C is unchanged isn't compiled again. The names each
+  part has, where each goes and the files' text are worked out on every
+  core (`crew.nox`), and the text of the one file isn't put together
+  when there are several (`nox c` still writes it).
 - **Small files after an edit.** gcc takes about 10 s to optimize a
   megabyte of C, so in an optimized build an edit should change as
   little C as possible. A procedure whose C isn't what it was at the

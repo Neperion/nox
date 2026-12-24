@@ -1306,7 +1306,7 @@ NOX_WEAK NOX_NORETURN void nox_rt_panic(const uint8_t *msg, size_t len, const ch
 /* `main` returned (with its exit code): the program's handler, or wait
    forever; on Wasm, back to the host with the code (`nox_wasm_main`) */
 #ifdef __wasm__
-static int nox_wasm_exit_code;
+NOX_SHARED int nox_wasm_exit_code;
 NOX_WEAK void nox_rt_exit(int code) {
     nox_wasm_exit_code = code;
 }
@@ -1800,7 +1800,7 @@ static NOX_UNUSED bool nox_str_eq(nox_str a, nox_str b) {
     return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
 }
 
-#if defined(NOX_FREESTANDING) && defined(NOX_PROGRAM) && defined(__wasm__)
+#if defined(NOX_FREESTANDING) && defined(NOX_PROGRAM) && defined(__wasm__) && NOX_ONCE
 /* WebAssembly without WASI (a page, or any other host; lib/js/nox.js loads
    it): the host calls the export `main`, which runs the program and
    returns main's exit code. */
@@ -1810,7 +1810,7 @@ __attribute__((export_name("main"))) int nox_wasm_main(void) {
     return nox_wasm_exit_code;
 }
 #endif
-#ifdef __wasm__
+#if defined(__wasm__) && NOX_ONCE
 /* More of WebAssembly's memory, in pages of 64 KiB: the number of the
    first new page, or SIZE_MAX (std.heap.wasm_allocator) */
 size_t nox_wasm_memory_grow(size_t pages) {
@@ -1818,7 +1818,7 @@ size_t nox_wasm_memory_grow(size_t pages) {
 }
 #endif
 
-#if defined(NOX_FREESTANDING) && defined(NOX_PROGRAM) && defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M'
+#if defined(NOX_FREESTANDING) && defined(NOX_PROGRAM) && defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M' && NOX_ONCE
 /* Cortex-M start-up. std builds the table of handlers while compiling
    (lib/std/start/cortex_m.nox: `options.interrupts`, in `.vector_table`)
    and points it here. The linker script places `.vector_table` at the
