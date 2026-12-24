@@ -61,6 +61,20 @@ compiler keeps them, `Gen.take_asked`), then again with the answers
 (`Program.stack_known`, by "path:line:col"), measured again until no
 answer grows, and made one last time.
 
+For a microcontroller, whose C is one file, those rounds are the build
+(`driver.in_rounds`): each compiles the program's C with the flags of the
+build and `-fstack-usage` and, beside it, runs the preprocessor whose
+output has the calls, and the object of the last round, whose answers held,
+is the program's (`Built.object`). The second round is begun with the
+first, with the answers that the last build's first round gave (kept in
+the cache by the procedures' names in C, `write_answers`), so an edit that
+changes no answer waits for one C compile, not for three in a row. When
+the first round then gives other answers, that second round is thrown away
+and made again with those: the program never depends on what was built
+before. What is wrong with a program only with the older answers isn't
+told (`driver.guessing`). With `NOX_REUSE_REPORT=1` the build says how
+many rounds it took, and whether the second was begun ahead.
+
 A command runs in one arena (`std.heap.ArenaAllocator`), freed when the
 process ends; the language server keeps one arena per version of each
 open document.
@@ -139,7 +153,7 @@ open document.
 | `opt_early.nox`, `opt_same.nox` | loads that a loop repeats made once before it; which procedures only give a value, and calls of them that ask the same as one before |
 | `opt_bytes.nox` | copies, fills and comparisons of a few bytes, a number known here, as loads and stores instead of a call |
 | `opt_checks.nox`, `opt_copy.nox` | the checks of a loop done once before it, and a copy of the loop without them; the blocks of a loop copied, for that and for `opt_unroll.nox` |
-| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
+| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox`, `opt_wasm.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address; what WebAssembly has of its own |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
 | `opt_choose.nox` | branches that only choose a value as that choice, without a jump; two branches that ask whether a number is in a range as one |
 | `opt_chains.nox` | many tests of one number, one after another, as a jump table |
@@ -1730,11 +1744,30 @@ its own linker.
   M1 of GitHub's the compiler is built again after an edit in 0.12 s
   instead of 0.27 s (`-O safe` 0.12 s instead of 0.25 s).
 
-- **WebAssembly.** The debug build of a program for `wasm32-freestanding`
-  is all machine code or all C (`driver.wasm_target`, `own_wasm`): one
-  with assembly, or with what `lower.nox` leaves to C, is made by Clang
-  as a whole (`NOX_LINK_REPORT=1` says why). The lowering is the one of
-  the other targets, with addresses of 4 bytes (`Module.ptr_size`, 4 also
+- **Kernels.** A program for `x86_64-freestanding` or
+  `aarch64-freestanding` is lowered as a Linux program without the C
+  library is, but that a thread's variables are plain ones
+  (`Module.one_thread`), and that its start is its own: `nox_start`
+  (cgen_prog.nox) is C, with the memcpy, memset and panic hooks of
+  prelude.c that the program may replace, and so is its
+  `builtin.assemble` text. The C compiler compiles that file, which the
+  cache keeps while it is the same. The linker script is GNU ld's (or
+  lld's) to read, but it is run directly (`driver.linked_directly`), with
+  the command that the C compiler says it would run (`cc -###`,
+  `link_inputs.linker`; kept in the cache): Clang has gcc link for it,
+  gcc its `collect2`, and that the linker, 40 ms for the 6 that a small
+  kernel's link takes. When the linker fails, the C compiler links after
+  all, or says what is wrong; `NOX_LINK=cc` has it do so from the start. `driver.ALREADY_SO` are the
+  `--cflag`s that ask nothing of the machine code; any other `-m…`, `-f…`
+  or `-O…` leaves a kernel to C, a debug build too, since such a flag may
+  say what its processor can't do. tests/bare/ runs such programs under
+  Linux.
+
+- **WebAssembly.** A program for `wasm32-freestanding` is all machine
+  code or all C (`driver.wasm_target`, `own_wasm`): one with assembly,
+  or with what `lower.nox` leaves to C, is made by Clang as a whole
+  (`NOX_LINK_REPORT=1` says why). The lowering is the one of the other
+  targets, with addresses of 4 bytes (`Module.ptr_size`, 4 also
   for what `usize` and a slice are made of); `Module.wasm` says where it
   differs. What the C file would have for std is
   `lib/std/start/wasm.nox`.
@@ -1754,6 +1787,18 @@ its own linker.
   parameters and result are passed as Clang passes them (an aggregate
   with a single number in it as that number, any other by its address),
   so exports and imports mean the same through both.
+
+  The optimizer works on addresses of 4 bytes there (`Func.ptr_size`,
+  `Func.word`), and leaves out what WebAssembly hasn't got: vectors, and
+  the steps that fit code to registers. Its own part is `opt_wasm.nox`: a
+  struct with a single number in it is that number from the start, and
+  any other an address, so the passes see through calls as they do on the
+  other targets. `opt_steps.nox` makes more addresses variables of their
+  loop, as no load or store has an index; but the loop ends by one of
+  them only if that is read or written in every turn, as any other could
+  come around all 2^32 addresses to its end early. A load or store adds
+  its offset without wrapping, so one to more than `NEAR` is only part of
+  it where the address is known to be of something (`Gen.reaches`).
 
   Memory has the stack first (1 MB, growing down: a program that needs
   more reaches below 0, a trap), then the data. A procedure's variables

@@ -493,10 +493,11 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   default (`build`, `run`, `test` and `stack`;
   not with `--sanitize`, whose checks are compiled into the C, and an
   optimized one not with `--cpu`, nor with a `--cflag` that tells the C
-  compiler how to optimize, `-m…`, `-f…` or `-O…`); `--backend c` builds
-  them through C instead. The other targets go through C, but for the
-  debug builds of `wasm32-freestanding`, a page's (see "WebAssembly");
-  `--backend native` asks for it in any mode on those four. In an
+  compiler how to optimize, `-m…`, `-f…` or `-O…`, but for those that ask
+  what this code does anyway, such as `-fno-strict-aliasing`), and so the
+  modules of `wasm32-freestanding`, a page's (see "WebAssembly"), and
+  kernels (see "Without an OS"); `--backend c` builds them through C
+  instead. The other targets go through C. In an
   optimized mode Nox's own optimizer then works on the program
   (internals.md, "Optimized builds"): on x86-64, programs run about as fast as through gcc at
   `-O3` (a recursive Fibonacci takes twice as long) and are built eight
@@ -547,6 +548,20 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   ```sh
   nox build blink.nox --target arm-freestanding --cpu cortex-m4 -T board.ld -O small
   ```
+
+  A program for `x86_64-freestanding` or `aarch64-freestanding`, a kernel
+  say, is machine code made by nox itself, as this machine's programs are;
+  the C compiler assembles its `builtin.assemble` text, compiles the few
+  procedures below that C has (`memcpy`, `nox_rt_exit`...) and links it
+  all with the script. The machine code never writes below the stack
+  pointer (the C does unless a `--cflag -mno-red-zone` tells it not to,
+  as x86-64 kernels must), names code and data by their distance, and has
+  its 128-bit division and float conversions from std, not from libgcc.
+  It does use the vector registers, for copies too: a kernel whose
+  interrupts don't save them is built with `--cflag -mno-sse`
+  (`-mgeneral-regs-only` on AArch64). That flag, like any other `-m…`,
+  `-f…` or `-O…` that asks for what this code doesn't do already, leaves
+  the whole program to the C compiler, in debug builds too.
 
   There is no C `main`: the start-up code calls `nox_start`, which calls
   `main` (globals are data, set by the start-up code's copy of `.data`). On a Cortex-M (`--cpu
@@ -709,12 +724,15 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   nox build app.nox --target wasm32-freestanding -O small -o app.wasm
   ```
 
-  In debug mode (the default) nox makes the module itself, without Clang,
-  in a fraction of the time (a page made with the `ui` library: 0.2 s
-  from nothing, 0.04 s after an edit), with its debug information (DWARF,
-  for a browser's debugger) and the names of the procedures; the other
-  modes, and a program with assembly, go through Clang (`--backend c`
-  does in any mode).
+  Nox makes the module itself, without Clang, in a fraction of the time (a
+  page made with the `ui` library: 0.2 s from nothing in any mode, 0.05 s
+  after an edit; `-O small` through Clang takes 4.9 s each time). A debug
+  build has its debug information (DWARF, for a browser's debugger); all
+  but `-O small` have the names of the procedures. Optimized, a program is
+  a little smaller than through Clang and runs about as fast. A program
+  with assembly goes through Clang, as does one with `--backend c`, or
+  with a `--cflag` for Clang's optimizer (`-msimd128`: nox itself writes
+  no vectors).
 
   The host calls its export `main`, which runs `main` and returns its
   exit code; procedures it exports (`extern step := proc(dt: f64) { ... }`)

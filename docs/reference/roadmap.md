@@ -739,10 +739,11 @@ The redesigned middle: the larger part of the work.
      `size_t`, ... as Nox's own types (decided 2026-12-12, as in Zig).
   4. A direct Wasm emitter on the x86-64 backend's IR (no clang or
      wasi-sdk needed), and a WASI system layer without libc. Done
-     (2026-12-24): the debug builds of `wasm32-freestanding`
-     (`compiler/wasm.nox`, `compiler/link_wasm.nox`; a page of `ui`'s is
-     built in 0.2 s, not 1.1, and in 0.04 s after an edit, not 0.3).
-     Left: the optimizer for a machine of 32 bits, then WASI.
+     (2026-12-24): `wasm32-freestanding`, optimized too
+     (`compiler/wasm.nox`, `compiler/opt_wasm.nox`,
+     `compiler/link_wasm.nox`; a page of `ui`'s is built in 0.2 s, not
+     1.1, or with `-O small` 4.9, and in 0.05 s after an edit). Left:
+     vectors (`simd128`), then WASI.
   5. Compute kernels in Nox. The first part is done (2026-12-21):
      `proc.kernel(64)`, `static.group` and `builtin.gpu`, written as WGSL
      by `compiler/wgsl.nox`, so the same kernel runs in a page and on
