@@ -490,7 +490,7 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   library itself, and the C compiler compiles only what is C in it (C
   files, a header's inline functions). It builds the programs for x86-64
   Linux, x86-64 Windows, AArch64 Linux and macOS on Apple silicon by
-  default (`build`, `run`, `test` and `stack`; `-O small` ones for x86-64;
+  default (`build`, `run`, `test` and `stack`;
   not with `--sanitize`, whose checks are compiled into the C, and an
   optimized one not with `--cpu`, nor with a `--cflag` that tells the C
   compiler how to optimize, `-m…`, `-f…` or `-O…`); `--backend c` builds
@@ -505,7 +505,8 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   run about as fast. On AArch64 they are
   built four times faster and more (the compiler in 5 s, not 97), and run
   about as many instructions as gcc's (recursion up to three times as
-  many with `-O safe`). The cache
+  many with `-O safe`); with `-O small` they are up to 4% larger than
+  gcc's (the compiler 14% smaller, hello world 13 KB, not 68). The cache
   keeps what became of each procedure, so after an edit only that
   procedure is optimized again, and those it could be inlined into: the
   compiler is then built in 1.1 s. On x86-64, arithmetic on several
