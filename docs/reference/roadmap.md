@@ -512,7 +512,8 @@ The redesigned middle: the larger part of the work.
     - [x] `-O small` and `-O fast` on x86-64 as good as through C
       (2026-12-22): what nothing reads isn't written, blocks that end
       alike share their end, shorter instructions. `-O fast` is built so by
-      default on x86-64, as decided; `-O small` isn't yet.
+      default on x86-64, as decided, and `-O small` since 2026-12-24, when
+      its programs were as small as through C on average.
     - [x] `-O safe` and `-O fast` so by default on AArch64 Linux and macOS
       too, as decided (2026-12-23).
   - [x] Stage 5: no libc, with an own linker (2026-12-13). What

@@ -485,20 +485,21 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   needed at all (hello world: 56 KB; `NOX_LINK=cc` links it with the C
   compiler instead: 93 KB); one that uses C, nox links with the C
   library itself, and the C compiler compiles only what is C in it (C
-  files, a header's inline functions). It builds `-O debug`, `-O safe` and
-  `-O fast` programs for x86-64 Linux, x86-64 Windows, AArch64 Linux and
-  macOS on Apple silicon by default (`build`, `run`, `test` and `stack`;
+  files, a header's inline functions). It builds the programs for x86-64
+  Linux, x86-64 Windows, AArch64 Linux and macOS on Apple silicon by
+  default (`build`, `run`, `test` and `stack`; `-O small` ones for x86-64;
   not with `--sanitize`, whose checks are compiled into the C, and an
   optimized one not with `--cpu`, nor with a `--cflag` that tells the C
   compiler how to optimize, `-m…`, `-f…` or `-O…`); `--backend c` builds
-  them through C instead. `-O small` and the other targets go through C;
-  `--backend native` asks for it in any mode on those four. In an optimized mode Nox's own
-  optimizer then works on the program (internals.md, "Optimized
-  builds"): on x86-64, programs run about as fast as through gcc at
+  them through C instead. The other targets go through C;
+  `--backend native` asks for it in any mode on those four. In an
+  optimized mode Nox's own optimizer then works on the program
+  (internals.md, "Optimized builds"): on x86-64, programs run about as fast as through gcc at
   `-O3` (a recursive Fibonacci takes twice as long) and are built eight
   to eleven times faster (the compiler, 109,000 lines, in 4.7 s). With
-  `-O small` the compiler is 3% larger than through gcc and small
-  programs up to 22%, and they run in 20% less time. On AArch64 they are
+  `-O small` they are between a third smaller and 5% larger than through
+  gcc at `-Os` (hello world 11 KB, not 17; the compiler 13% smaller) and
+  run about as fast. On AArch64 they are
   built four times faster and more (the compiler in 5 s, not 97), and run
   about as many instructions as gcc's (recursion up to three times as
   many with `-O safe`). The cache
