@@ -503,7 +503,7 @@ its own linker.
   none of them with it. Likewise the procedures the lowering asks for
   rather than calling the C file's helpers (`==` of values in memory:
   `Native.equal_proc`; a `Format` of a string or of a value:
-  `run_str_name`, `format_value_name`) are written at the end
+  `run_str_sym`, `format_value_name`) are written at the end
   (`lower.finish`).
 - **Lowering.** `lower.nox` walks the typed form as the C generator
   does. Each local has a stack slot; numbers and pointers are values
@@ -702,7 +702,9 @@ its own linker.
   question is a request (lower.nox: `reuse.begin`, `heard`, `leave`
   around it): it is recorded with how to find what it named again (a
   procedure, type or global by what it is, `identity.nox`: by its module
-  and name, an instance by its generic procedure and arguments, a type
+  and name, after the namespaces it is in (`gl.ERROR`,
+  `decls.named_in_module`), an instance by its generic procedure and
+  arguments, a type
   a type function made by that function and its arguments; else by its
   place in the list of those its body names, `Walked`), and asked again
   in the same
@@ -1335,7 +1337,10 @@ its own linker.
   (`Program.hand_out_header`); `import_header` takes one if this build's
   text is the same. What a header shows is the hash of that text, so
   that a unit which depends on one doesn't have it translated
-  (`Program.header_hash`). The threads end before the process is copied,
+  (`Program.header_hash`). A header's translation into Nox is kept too
+  (`modules.translate_header`, in `c-headers/` under the hash of the
+  preprocessed text, the target and the compiler): only its Nox text is
+  parsed in the next build. The threads end before the process is copied,
   or once the units are laid out.
 
 - **The library known to every program.** The first build of a program
