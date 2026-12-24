@@ -104,9 +104,12 @@ loop, so the C compiler inlines them as in one file; it can't inline the
 others across files, which makes the compiler built that way about 2.5%
 slower, and those copies make a program of a few thousand lines 10 to
 20% larger. With `-O small`, which is for the smallest program, one is
-several files only from about two megabytes of C on. `--keep-c`,
-`--coverage`, fuzzing, libraries, freestanding and WebAssembly targets,
-and programs that ask `builtin.stack_need` at run time (std.Stream's
+several files only from about two megabytes of C on. A page or a kernel
+is several files like any other program: an `-O fast` page made with the
+`ui` library is built in 2.4 s instead of 10, and after an edit in 0.4 s.
+`--keep-c`,
+`--coverage`, fuzzing, libraries, programs for a microcontroller, and
+programs that ask `builtin.stack_need` at run time (std.Stream's
 evented tasks do) are one file; `NOX_C_UNITS=N` asks for about N files
 of procedures whatever the size (`1`: one).
 
