@@ -67,7 +67,14 @@ remembered too, until it appears. Hello world builds in 0.19 s instead of
 0.46 s. With the native code generator the cache also keeps the object of the C
 that stays beside the machine code (the runtime, the globals' data),
 checked the same way against the headers it read; most edits leave that
-C unchanged, so it is compiled once. The cache is shared by every
+C unchanged, so it is compiled once. So are the C and assembly files
+named on the command line (`nox build app.nox sqlite3.c`): each file's
+object is kept until the file, a header it read, the C compiler or its
+flags change, or a header appears where it would be found first. (Not of
+a file that has the assembler read others, `.incbin`, nor with flags
+that name or make other files, as `-fprofile-use`: it is compiled in
+every build.) Those to compile are compiled side by side, while the Nox
+code is. The cache is shared by every
 project and safe for builds running at the same time. As in Go's build
 cache, an entry not used for five days is removed: once a day, a build
 that writes to the cache looks for them. Deleting the cache costs only
