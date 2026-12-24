@@ -7,3 +7,7 @@
   stack that calls need (`builtin.stack_need`) takes a third of the
   time. A Wayland compositor of 49,000 lines is built again 0.15 seconds
   after an edit instead of 0.26.
+- **A comment put above a type leaves a program that links.** After such an
+  edit a build could end in `no definition of f_write_... to link with`,
+  if the type is in a namespace, attached to another or declared in a
+  procedure, and an f-string prints one.
