@@ -493,10 +493,9 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   default (`build`, `run`, `test` and `stack`;
   not with `--sanitize`, whose checks are compiled into the C, and an
   optimized one not with `--cpu`, nor with a `--cflag` that tells the C
-  compiler how to optimize, `-m…`, `-f…` or `-O…`); `--backend c` builds
-  them through C instead. The other targets go through C, but for the
-  debug builds of `wasm32-freestanding`, a page's (see "WebAssembly");
-  `--backend native` asks for it in any mode on those four. In an
+  compiler how to optimize, `-m…`, `-f…` or `-O…`), and so the modules of
+  `wasm32-freestanding`, a page's (see "WebAssembly"); `--backend c`
+  builds them through C instead. The other targets go through C. In an
   optimized mode Nox's own optimizer then works on the program
   (internals.md, "Optimized builds"): on x86-64, programs run about as fast as through gcc at
   `-O3` (a recursive Fibonacci takes twice as long) and are built eight
@@ -709,12 +708,15 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   nox build app.nox --target wasm32-freestanding -O small -o app.wasm
   ```
 
-  In debug mode (the default) nox makes the module itself, without Clang,
-  in a fraction of the time (a page made with the `ui` library: 0.2 s
-  from nothing, 0.04 s after an edit), with its debug information (DWARF,
-  for a browser's debugger) and the names of the procedures; the other
-  modes, and a program with assembly, go through Clang (`--backend c`
-  does in any mode).
+  Nox makes the module itself, without Clang, in a fraction of the time (a
+  page made with the `ui` library: 0.2 s from nothing in any mode, 0.05 s
+  after an edit; `-O small` through Clang takes 4.9 s each time). A debug
+  build has its debug information (DWARF, for a browser's debugger); all
+  but `-O small` have the names of the procedures. Optimized, a program is
+  a little smaller than through Clang and runs about as fast. A program
+  with assembly goes through Clang, as does one with `--backend c`, or
+  with a `--cflag` for Clang's optimizer (`-msimd128`: nox itself writes
+  no vectors).
 
   The host calls its export `main`, which runs `main` and returns its
   exit code; procedures it exports (`extern step := proc(dt: f64) { ... }`)
