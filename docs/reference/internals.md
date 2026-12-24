@@ -119,6 +119,7 @@ open document.
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what all it names says, `reach.nox`, and what the library's modules it sees show, `interfaces`); the units such a program is made of, kept whole (`Store.keep_unit`), and the parts of `whole.nox`'s graph: what a procedure is (`who_of`, `who_is`) and what it asked of the build (`scan_step`, `ask`) |
 | `pieces.nox` | a module's text by its declarations: which of them the others see (`look`), and a key of each made of its own text and that of those it names (`Look.pieces`), by which a build finds what an edit of the file left as it was |
 | `reach.nox` | what each declaration of the program's own modules says and names, in whichever file (`Reader`, by the text alone; kept in the check record by module), followed from one to the next (`follow`, `Graph.solve`): the keys of the declarations and of the modules by which a later build finds what an edit can't have changed |
+| `looks.nox` | what a declaration or a procedure asked of how types are laid out, kept with what was made of it, and the answers of this build (`Answers`); in a check, for which declarations each question was asked (`by_declaration`) |
 | `forms.nox` | the intermediate form of a procedure as bytes, for the cache's `lowered/` and `optimized/` (`write`, `read`): it names symbols and the places of failed checks by the order it first names them (`Refs`), so the same form is the same bytes in every build, and has the same hash (`Kept`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`), its declarations (`Plan.settled`), or the bodies of an edited one that the edit left as they were (`Plan.hold`) |
@@ -856,6 +857,40 @@ its own linker.
   see of the edited one (`surface`; most change a body), what its text
   names is looked up there and nothing is followed (`again`). Else all
   of it is followed again: 5 ms for a program of 49,000 lines.
+- **Fields followed by name.** A struct declared at a module's top level
+  (a plain one, with a field that surely takes room: a number, a `bool`,
+  an optional or a slice) is followed field by field: who names the
+  struct depends on its `frame` (its text without its fields, and what it
+  is `using`), not on them. So a field added to a type that a whole
+  program passes around has nothing compiled again for its name.
+
+  What the compiler learns of a struct's fields is noted by it, in the
+  type table (`types.Looks`): whoever looks for a field by its name (and
+  finds one or none), or asks for its offset, for the type's size, for
+  all the fields (reflection, `==`, a literal, taking a value apart)
+  says so with `Types.look`, `look_named` or `look_field`, for the
+  procedure being checked or lowered (`Looks.asker`). *Anything new that
+  depends on a struct's fields must do the same.* A look at an optional,
+  a union, an array... is one at every struct it holds by value
+  (`Types.is_open`: whether there is any).
+
+  These questions are kept with what was made of them, and with this
+  build's answers as one number (`looks.nox`): with each declaration in
+  the record of the check (an instance's questions are its users',
+  `by_declaration`), with each kept procedure, with each unit. The next
+  build takes them only if it answers the same; it needn't ask if no
+  field of any struct says something else (`Reach.fields`). The record's
+  are answered last (`Plan.save`): by then the copies that checked the
+  program (below) have told their answers with what they lowered. What a
+  declaration was made of, a constant's value, a type function's
+  instance, is anyone's, so the structs looked at for one
+  (`types.NOBODY`) count whole for whoever names them (`Looks.wholes`).
+  Should code generation be the first to need such a declaration, after
+  the keys were made, nothing it makes then is kept (`Looks.late`).
+
+  The debugger's description of a type (`dwarf.TypeUnit`) says what the
+  type is and how it was laid out; of those in kept units, the ones laid
+  out otherwise now are described again (`lower.Moved`).
 - **An edited file parsed and linted in part.** The record has, for each
   file the lint said nothing of, a note of each procedure at its top
   level (`lint_kept.nox`): its text's hash, the names it reads, whether
@@ -873,14 +908,16 @@ its own linker.
 - **Globals' data kept.** The bytes of a global declared at a module's
   top level are kept in `checked/` with what the check found, and the
   next build of the program takes them when a procedure it reuses names
-  the global: its type and value aren't looked at (`kept_data.nox`). They
-  are what they were if the module's procedures are kept under the same
-  key, and if what the values needed after the check (a file a global of
-  the library reads, a procedure it runs) is as it was. Not kept: one
-  with the address of a procedure or of another global, a thread's, one
-  in a section of its own. The C such a build compiles declares a global
-  or a type of the program only if it names it
-  (`cgen_prog.Gen.make_global`).
+  the global: its type and value aren't looked at (`kept_data.nox`).
+  They are what they were if the module's procedures are kept under the
+  same key, and if what the values needed after the check (a file a
+  global of the library reads, a procedure it runs) is as it was. The
+  key doesn't say how large a struct of the program is: a global that
+  holds one is only taken if no field of any changed
+  (`kept_data.Global.open`). Not kept: one with the address of a
+  procedure or of another global, a thread's, one in a section of its
+  own. The C such a build compiles declares a global or a type of the
+  program only if it names it (`cgen_prog.Gen.make_global`).
 - **Checking apart.** A check with at least 256 KiB of source in the
   modules whose bodies it can't skip (a first one, or after a change to
   what many modules see) checks those bodies in copies of the compiler,
