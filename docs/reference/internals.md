@@ -471,8 +471,9 @@ its own linker.
   other, and the C compiler's linker joins the C and the object. The C
   file keeps the rest of the runtime (`prelude.c`: the crash handler,
   `main`'s start-up), and declares only the procedures of the object
-  that this C names (`Gen.declare_native`). A program that needs no C
-  at all is linked without it (see "Linking it itself" below).
+  that this C names (`Gen.declare_native`). A program whose procedures
+  are all machine code has no C file (see "Linking it itself" and "No C
+  file with the C library" below).
   An f-string's procedure is machine code too (`Lower.format_runner`,
   from the pieces `Gen.format_run_of` lists), written after the first
   procedure that uses it, and shared by all that write the same: it is
@@ -1437,9 +1438,9 @@ its own linker.
 - **Linking with the C library itself.** A native build of a Linux
   program with the C library (an executable or a test runner, no
   `--lib`, sanitizers, fuzzer or linker script) links
-  it with `link.nox` too (`driver.own_dynamic`). The C compiler still
-  compiles the program's small C file (kept by its hash as before), and
-  says how it would link: `cc FLAGS -### c.o -o nox-program LIBS` prints
+  it with `link.nox` too (`driver.own_dynamic`). The C compiler
+  compiles what the program leaves to C, if anything (kept by its hash
+  as before), and says how it would link: `cc FLAGS -### c.o -o nox-program LIBS` prints
   the linker's command (`link_inputs.plan`), whose start-up objects,
   directories, libraries and options the build follows. It understands
   the options GCC and Clang pass on Linux (`-pie`, `-dynamic-linker`,
@@ -1475,16 +1476,33 @@ its own linker.
   this way takes about 50 ms instead of 200 ms, and no object file is
   written for its machine code: its edit rebuild takes 0.55 s instead
   of 0.71 s. `NOX_LINK=cc` links with the C compiler.
+- **No C file with the C library.** On Linux and Windows, a program
+  linked with the C library (an executable or a test runner) has its
+  `main` in machine code (`driver.starts_itself`, `lower.main_glue`),
+  and `lib/std/start/with_c.nox` has the rest of what `prelude.c` would
+  bring: the crash handler, its stack for each thread, the guard pages
+  of fibers, C's `stdio` written out at the end. `Gen.native_file`
+  tells whether something is left to C all the same (`NativeFile.needed`:
+  a procedure the code generator can't make, a C header's inline
+  function): only then is a C file written and compiled
+  (`Built.needs_c`), with `NOX_OWN_START` defined, so that prelude.c
+  leaves out what with_c.nox has. Without one the program's global
+  assembly is assembled here (`driver.without_c_file`), and the C
+  compiler is only asked how it would link, with an empty file in the
+  place of the C file's object. `NOX_LINK_REPORT=1` says when a C file
+  is compiled. macOS programs, `--coverage`, `--keep-c` and the
+  sanitizers still have one. The first build of a small program takes
+  94 ms instead of 176 ms this way (for Windows 75 ms instead of
+  147 ms).
 - **Linking Windows programs itself.** An x86-64 Windows program in
   machine code (an executable or a test runner), built there or on
   another system with MinGW's gcc, is made of units and linked by nox
   too (`driver.own_windows`, `link_pe.nox`). As with the C library on
-  Linux, the C compiler compiles the small C file and says how it would
-  link (`cc -###`; the options MinGW's gcc passes, `--subsystem`,
+  Linux, the C compiler compiles only what is left to C and says how it
+  would link (`cc -###`; the options MinGW's gcc passes, `--subsystem`,
   `--stack`); the answer is kept in the cache's `c-links/` by the
   command, the C compiler's own file and `LIBRARY_PATH`, so an edit
-  that leaves the C file as it was doesn't start the C compiler at all,
-  and asked for again if the link it names is refused. `coff.read` reads the objects and the members of
+  doesn't start the C compiler at all, and asked for again if the link it names is refused. `coff.read` reads the objects and the members of
   archives that define a symbol still wanted: an import library is an
   archive too, whose members hold the pieces of the import tables
   (`.idata$2` to `$7`), so an import needs nothing special but that
