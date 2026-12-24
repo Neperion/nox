@@ -1,0 +1,675 @@
+// The linker of WebAssembly programs: one module from the objects of the
+// native code generator (wasm.nox writes the code of each procedure,
+// elf.nox puts them in objects as for Linux, units.nox keeps those of the
+// files that didn't change).
+//
+// A module has numbers where a machine's program has addresses: of
+// procedures (first those the host gives), of their types, of places in
+// the table through which a procedure is called by its address (from 1
+// on: 0 is null). The types that the code of a procedure needs come after it,
+// and where such a number goes it has room for the largest: each is written
+// here as short as it can be, which WebAssembly allows as nothing in its
+// code says how far something else is. With debug information, which does
+// say it, the code stays as long as it is.
+//
+// Linear memory starts with the stack, which grows down, so that a
+// program that needs more of it than there is reaches below 0 and stops;
+// then the data.
+std := import("std.nox");
+using std.prelude;
+link := import("link.nox");
+wasm := import("wasm.nox");
+as_text := import("text.nox").as_text;
+
+export { program, Options, Export }
+
+// What the host calls: the name it has there, the symbol.
+Export := struct { name: *str, sym: *str };
+
+// `stack`: its bytes. `names`: with the names of the procedures, which a
+// browser shows.
+Options := struct { exports: *[]Export, stack: u64 = 0x10_0000, names: bool = true };
+
+NONE: u32 = 0xFFFF_FFFF;
+PAGE: u64 = 0x1_0000;
+
+MAGIC: [8]u8 = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0];
+
+SECTION_CUSTOM: u8 = 0;
+SECTION_TYPE: u8 = 1;
+SECTION_IMPORT: u8 = 2;
+SECTION_FUNCTION: u8 = 3;
+SECTION_TABLE: u8 = 4;
+SECTION_MEMORY: u8 = 5;
+SECTION_GLOBAL: u8 = 6;
+SECTION_EXPORT: u8 = 7;
+SECTION_ELEMENT: u8 = 9;
+SECTION_CODE: u8 = 10;
+SECTION_DATA: u8 = 11;
+
+FUNCREF: u8 = 0x70;
+
+// What a symbol is: a procedure (its number among those of the objects),
+// one the host gives (its number among those), an address.
+Target := union { missing:, func: u32, import_: u32, data: u64 };
+
+// A procedure: where it is, its relocations (`from` to `to` of its
+// section's), its type's number, where its code is in the module's.
+Func := struct { object: usize, section: usize, at: u64, size: u64, name: *str, from: usize = 0, to: usize = 0, kind: u32 = 0, code: u64 = 0 };
+
+// A procedure the host gives, its type's number (NONE: only its address is
+// taken so far).
+Import := struct { module: *str, name: *str, sym: *str, kind: u32 = NONE };
+
+Place := struct { object: usize, sym: usize };
+
+Linker := struct {
+    a: Allocator,
+    objects: *[]link.Object,
+    funcs: List(Func) = .{ },
+    imports: List(Import) = .{ },
+    types: List(*[]u8) = .{ },
+    type_of: std.HashMap(*str, u32) = .{ },
+    defined: std.HashMap(*str, Place) = .{ },
+    targets: *mut []*mut []Target,       // of each object's symbols
+    addr: *mut []*mut []u64,             // of each object's sections
+    table: List(u32) = .{ },             // the procedures in the table, from 1 on (their numbers in the module)
+    in_table: std.HashMap(u32, u32) = .{ },
+    end: u64 = 0,                        // of the data
+    missing: List(*str) = .{ },
+    wide: bool = false,                  // the code as long as the objects have it, for their debug information
+};
+
+// The module of `objects`.
+program := proc(a: Allocator, objects: *[]link.Object, o: Options) -> Result(link.LinkError, *[]u8) {
+    l := Linker{ .a = a, .objects = objects, .targets = try a.alloc(*mut []Target, objects.len), .addr = try a.alloc(*mut []u64, objects.len) };
+    this := l mut&;
+    try this.define();
+    try this.place(o);
+    try this.resolve();
+    try this.relocations();
+    if this*.missing.elems.len > 0 {
+        text: List(u8) = .{ };
+        try text mut&.extend(a, "no definition of "&);
+        for name: in this*.missing.elems, k: usize in 0.. {
+            if k > 0 {
+                try text mut&.extend(a, ", "&);
+            }
+            try text mut&.extend(a, name*);
+        }
+        return link.LinkError{ .missing = as_text(text.elems) };
+    }
+    return .{ .ok = try this.write(o) };
+};
+
+leb := proc(a: Allocator, out: *mut List(u8), v0: u64) -> Result(AllocError) {
+    v := v0;
+    while v >= 0x80 {
+        try out.append(a, u8.truncate(v) | 0x80);
+        v >>= 7;
+    }
+    return out.append(a, u8.truncate(v));
+};
+
+signed_leb := proc(a: Allocator, out: *mut List(u8), v0: i64) -> Result(AllocError) {
+    v := v0;
+    while v < -0x40 or v >= 0x40 {
+        try out.append(a, u8.truncate(u64.bitcast(v)) | 0x80);
+        v >>= 7;
+    }
+    return out.append(a, u8.truncate(u64.bitcast(v)) & 0x7F);
+};
+
+read_leb := proc(bytes: *[]u8, at: *mut usize) -> u64 {
+    v: u64 = 0;
+    up: u6 = 0;
+    while true {
+        b := bytes[at*]*;
+        at* += 1;
+        v |= u64.from(b & 0x7F) << up;
+        if b < 0x80 {
+            return v;
+        }
+        up += 7;
+    }
+    return v;
+};
+
+// The number of type `text` (wasm.nox, Gen.sig) in the module.
+Linker.kind := proc(this: *mut Self, text: *[]u8) -> Result(AllocError, u32) {
+    if this*.type_of&.get(as_text(text))? => k: {
+        return k;
+    }
+    k := u32.truncate(this*.types.elems.len);
+    try this*.types mut&.append(this*.a, text);
+    try this*.type_of mut&.put(this*.a, as_text(text), k);
+    return k;
+};
+
+// The procedures, and which symbols the objects have for each other.
+Linker.define := proc(this: *mut Self) -> Result(link.LinkError) {
+    for o: in this*.objects, k: usize in 0.. {
+        this*.targets[k]* = try this*.a.alloc(Target, o*.syms.elems.len);
+        for s: in o*.syms.elems, j: usize in 0.. {
+            to := this*.targets[k]*[j];
+            to* = .missing;
+            if s*.section == link.SHN_UNDEF or usize.from(s*.section) >= o*.sections.elems.len {
+                continue;
+            }
+            section := usize.from(s*.section);
+            if s*.kind == link.STT_FUNC {
+                to* = .{ .func = u32.truncate(this*.funcs.elems.len) };
+                try this*.funcs mut&.append(this*.a, .{ .object = k, .section = section, .at = s*.value, .size = s*.size, .name = s*.name });
+            }
+            if s*.bind != link.STB_LOCAL and s*.name.len > 0 {
+                known := this*.defined&.get(s*.name);
+                if known? => first: and s*.bind != link.STB_WEAK {
+                    if this*.objects[first.object]*.syms.elems[first.sym]*.bind != link.STB_WEAK {
+                        return link.LinkError{ .bad = try f"two definitions of {s*.name}".allocate(this*.a) };
+                    }
+                }
+                if known == null or s*.bind != link.STB_WEAK {
+                    try this*.defined mut&.put(this*.a, s*.name, .{ .object = k, .sym = j });
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// Gives the data its addresses: what is only read, what is written, then
+// what starts as zeros.
+Linker.place := proc(this: *mut Self, o: Options) -> Result(AllocError) {
+    at := link.align_up(o.stack, 16);
+    for obj: in this*.objects, k: usize in 0.. {
+        this*.addr[k]* = try this*.a.alloc(u64, obj*.sections.elems.len);
+        for x: in this*.addr[k]* {
+            x* = 0;
+        }
+    }
+    for rank: u32 in 0..3 {
+        for obj: in this*.objects, k: usize in 0.. {
+            for s: in obj*.sections.elems, j: usize in 0.. {
+                if rank_of(s) != rank {
+                    continue;
+                }
+                at = link.align_up(at, std.math.max(s*.alignment, 1));
+                this*.addr[k]*[j]* = at;
+                at += s*.size;
+            }
+        }
+    }
+    this*.end = at;
+    for name: in DEBUG {
+        at = 0;
+        for obj: in this*.objects, k: usize in 0.. {
+            for s: in obj*.sections.elems, j: usize in 0.. {
+                if s*.name.eq(name) {
+                    this*.addr[k]*[j]* = at;     // (in the module's section of that name)
+                    at += s*.size;
+                    this*.wide = true;
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// Where a section goes (3: nowhere).
+rank_of := proc(s: *link.Section) -> u32 {
+    if s*.flags & link.SHF_ALLOC == 0 or s*.flags & link.SHF_EXECINSTR != 0 or s*.size == 0 {
+        return 3;
+    }
+    if s*.kind == link.SHT_NOBITS {
+        return 2;
+    }
+    return 1 if s*.flags & link.SHF_WRITE != 0 else 0;
+};
+
+// What each symbol of each object is.
+Linker.resolve := proc(this: *mut Self) -> Result(AllocError) {
+    by_name: std.HashMap(*str, u32) = .{ };          // what the host gives
+    for o: in this*.objects, k: usize in 0.. {
+        for s: in o*.syms.elems, j: usize in 0.. {
+            to := this*.targets[k]*[j];
+            if to* != .missing {
+                continue;
+            }
+            object := k;
+            sym := j;
+            if s*.section == link.SHN_UNDEF {
+                place := this*.defined&.get(s*.name)? orelse continue;
+                object = place.object;
+                sym = place.sym;
+            }
+            d := this*.objects[object]*.syms.elems[sym];
+            if this*.targets[object]*[sym]*.func => f: {
+                to* = .{ .func = f };
+                continue;
+            }
+            to* = .{ .data = this*.addr[object]*[usize.from(d*.section)]* + d*.value };
+        }
+        for s: in o*.syms.elems, j: usize in 0.. {
+            to := this*.targets[k]*[j];
+            if to* != .missing {
+                continue;
+            }
+            mark := s*.name.index_of_scalar(wasm.IMPORT)? orelse continue;
+            if by_name&.get(s*.name)? => n: {
+                to* = .{ .import_ = n };
+                continue;
+            }
+            n := u32.truncate(this*.imports.elems.len);
+            try this*.imports mut&.append(this*.a, .{ .module = as_text(s*.name[..mark]), .name = as_text(s*.name[mark + 1..]), .sym = s*.name });
+            try by_name mut&.put(this*.a, s*.name, n);
+            to* = .{ .import_ = n };
+        }
+    }
+    return .ok;
+};
+
+// The number in the module of procedure `t`, or NONE.
+Linker.number := proc(this: *Self, t: Target) -> u32 {
+    switch t {
+        .func => k: do { return u32.truncate(this*.imports.elems.len) + k }
+        .import_ => k: do { return k }
+        else { return NONE }
+    }
+};
+
+// The place in the table of the procedure numbered `n`.
+Linker.table_place := proc(this: *mut Self, n: u32) -> Result(AllocError, u32) {
+    if this*.in_table&.get(n)? => k: {
+        return k;
+    }
+    try this*.table mut&.append(this*.a, n);
+    k := u32.truncate(this*.table.elems.len);
+    try this*.in_table mut&.put(this*.a, n, k);
+    return k;
+};
+
+// The types of the procedures, from the start of each and what it says of
+// those it calls; those whose address is taken.
+Linker.relocations := proc(this: *mut Self) -> Result(link.LinkError) {
+    a := this*.a;
+    for f: in this*.funcs.elems {
+        s := this*.objects[f*.object]*.sections.elems[f*.section];
+        f*.from = first_at(s*.relocs.elems, f*.at);
+        n := f*.from;
+        while n < s*.relocs.elems.len and s*.relocs.elems[n]*.offset < f*.at + f*.size {
+            n += 1;
+        }
+        f*.to = n;
+        kinds := try this.kinds(f);
+        f*.kind = kinds[0]*;
+        for r: in s*.relocs.elems[f*.from..f*.to] {
+            t := this*.targets[f*.object]*[usize.from(r*.sym)]*;
+            if t == .missing {
+                try this.miss(this*.objects[f*.object]*.syms.elems[usize.from(r*.sym)]*.name);
+                continue;
+            }
+            if t.import_ => k: and r*.kind == link.R_WASM_CALL {
+                kind := kinds[usize.truncate(u64.bitcast(r*.addend))]*;
+                g := this*.imports.elems[usize.from(k)];
+                if g*.kind != NONE and g*.kind != kind {
+                    return link.LinkError{ .bad = try f"{g*.module}.{g*.name} called with two types".allocate(a) };
+                }
+                g*.kind = kind;
+            }
+            if r*.kind == link.R_WASM_TABLE {
+                _ = try this.table_place(this.number(t));
+            }
+        }
+    }
+    for o: in this*.objects, k: usize in 0.. {
+        for s: in o*.sections.elems {
+            if rank_of(s) == 3 {
+                continue;
+            }
+            for r: in s*.relocs.elems {
+                t := this*.targets[k]*[usize.from(r*.sym)]*;
+                if t == .missing {
+                    try this.miss(o*.syms.elems[usize.from(r*.sym)]*.name);
+                    continue;
+                }
+                n := this.number(t);
+                if n != NONE {
+                    _ = try this.table_place(n);
+                }
+            }
+        }
+    }
+    for g: in this*.imports.elems {
+        if g*.kind == NONE {
+            return link.LinkError{ .bad = try f"the address of {g*.module}.{g*.name}, which nothing calls by its name, is taken".allocate(a) };
+        }
+    }
+    return .ok;
+};
+
+Linker.miss := proc(this: *mut Self, name: *str) -> Result(AllocError) {
+    for n: in this*.missing.elems {
+        if n*.eq(name) {
+            return .ok;
+        }
+    }
+    return this*.missing mut&.append(this*.a, name);
+};
+
+// The first of `relocs` (in the order of their places) from `at` on.
+first_at := proc(relocs: *[]link.Rel, at: u64) -> usize {
+    low: usize = 0;
+    high := relocs.len;
+    while low < high {
+        mid := (low + high) / 2;
+        if relocs[mid]*.offset < at {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return low;
+};
+
+// All that wasm.nox wrote of procedure `f`.
+Linker.written := proc(this: *Self, f: *Func) -> *[]u8 {
+    s := this*.objects[f*.object]*.sections.elems[f*.section];
+    return s*.bytes[usize.truncate(f*.at)..usize.truncate(f*.at + f*.size)];
+};
+
+// The numbers in the module of the types procedure `f` names (its own
+// first).
+Linker.kinds := proc(this: *mut Self, f: *Func) -> Result(AllocError, *[]u32) {
+    bytes := wasm.types_of(this.written(f));
+    at: usize = 0;
+    out := try this*.a.alloc(u32, usize.truncate(read_leb(bytes, at mut&)));
+    for k: in out {
+        from := at;
+        for _ in 0..2 { // (the parameters', the result's)
+            count := usize.truncate(read_leb(bytes, at mut&));
+            at += count;
+        }
+        k* = try this.kind(bytes[from..at]);
+    }
+    return .{ .ok = out };
+};
+
+// ------------------------------------------------------------ writing
+
+// A section of the module: its number, how many bytes, the bytes.
+section := proc(a: Allocator, out: *mut List(u8), k: u8, bytes: *[]u8) -> Result(AllocError) {
+    try out.append(a, k);
+    try leb(a, out, u64.from(bytes.len));
+    return out.extend(a, bytes);
+};
+
+name_bytes := proc(a: Allocator, out: *mut List(u8), name: *str) -> Result(AllocError) {
+    try leb(a, out, u64.from(name.len));
+    return out.extend(a, name);
+};
+
+Linker.write := proc(this: *mut Self, o: Options) -> Result(link.LinkError, *[]u8) {
+    a := this*.a;
+    out: List(u8) = .{ };
+    try out mut&.extend(a, MAGIC&);
+    body: List(u8) = .{ };
+    b := body mut&;
+    // the code first, as it may take the address of a procedure not in the
+    // table yet, or name another type (both are found before: relocations)
+    code := try this.code();
+    // the types
+    try leb(a, b, u64.from(this*.types.elems.len));
+    for t: in this*.types.elems {
+        try b.append(a, 0x60);
+        try b.extend(a, t*);
+    }
+    try section(a, out mut&, SECTION_TYPE, body.elems);
+    if this*.imports.elems.len > 0 {
+        b.truncate(0);
+        try leb(a, b, u64.from(this*.imports.elems.len));
+        for g: in this*.imports.elems {
+            try name_bytes(a, b, g*.module);
+            try name_bytes(a, b, g*.name);
+            try b.append(a, 0);
+            try leb(a, b, u64.from(g*.kind));
+        }
+        try section(a, out mut&, SECTION_IMPORT, body.elems);
+    }
+    b.truncate(0);
+    try leb(a, b, u64.from(this*.funcs.elems.len));
+    for f: in this*.funcs.elems {
+        try leb(a, b, u64.from(f*.kind));
+    }
+    try section(a, out mut&, SECTION_FUNCTION, body.elems);
+    b.truncate(0);
+    try b.append(a, 1);
+    try b.append(a, FUNCREF);
+    try b.append(a, 1);
+    for _ in 0..2 {
+        try leb(a, b, u64.from(this*.table.elems.len) + 1);
+    }
+    try section(a, out mut&, SECTION_TABLE, body.elems);
+    b.truncate(0);
+    try b.append(a, 1);
+    try b.append(a, 0);
+    try leb(a, b, (this*.end + PAGE - 1) / PAGE);
+    try section(a, out mut&, SECTION_MEMORY, body.elems);
+    // `__stack_pointer`
+    b.truncate(0);
+    try b.append(a, 1);
+    try b.append(a, wasm.I32);
+    try b.append(a, 1);
+    try b.append(a, 0x41);
+    try signed_leb(a, b, i64.bitcast(o.stack));
+    try b.append(a, 0x0B);
+    try section(a, out mut&, SECTION_GLOBAL, body.elems);
+    // the exports
+    b.truncate(0);
+    try leb(a, b, u64.from(o.exports.len) + 1);
+    try name_bytes(a, b, "memory"&);
+    try b.append(a, 2);
+    try b.append(a, 0);
+    for e: in o.exports {
+        place := this*.defined&.get(e*.sym)? orelse return link.LinkError{ .missing = try f"no definition of {e*.sym}".allocate(a) };
+        n := this.number(this*.targets[place.object]*[place.sym]*);
+        if n == NONE {
+            return link.LinkError{ .bad = try f"{e*.name}, which the program gives its host, is no procedure".allocate(a) };
+        }
+        try name_bytes(a, b, e*.name);
+        try b.append(a, 0);
+        try leb(a, b, u64.from(n));
+    }
+    try section(a, out mut&, SECTION_EXPORT, body.elems);
+    if this*.table.elems.len > 0 {
+        b.truncate(0);
+        try b.append(a, 1);
+        try b.append(a, 0);
+        try b.append(a, 0x41);
+        try b.append(a, 1);
+        try b.append(a, 0x0B);
+        try leb(a, b, u64.from(this*.table.elems.len));
+        for n: in this*.table.elems {
+            try leb(a, b, u64.from(n*));
+        }
+        try section(a, out mut&, SECTION_ELEMENT, body.elems);
+    }
+    try section(a, out mut&, SECTION_CODE, code);
+    try this.data(out mut&);
+    if this*.wide {
+        try this.debug(out mut&);
+    }
+    if o.names {
+        try this.names(out mut&);
+    }
+    return .{ .ok = out.elems };
+};
+
+// The code of every procedure, the numbers written into it: in as few
+// bytes as each needs, or (`wide`) in the room the code has for them.
+Linker.code := proc(this: *mut Self) -> Result(link.LinkError, *[]u8) {
+    a := this*.a;
+    out: List(u8) = .{ };
+    try leb(a, out mut&, u64.from(this*.funcs.elems.len));
+    one: List(u8) = .{ };
+    number: List(u8) = .{ };
+    for f: in this*.funcs.elems {
+        s := this*.objects[f*.object]*.sections.elems[f*.section];
+        kinds := try this.kinds(f);
+        bytes := wasm.body(this.written(f));
+        at: usize = 0;
+        one mut&.truncate(0);
+        for r: in s*.relocs.elems[f*.from..f*.to] {
+            next := usize.truncate(r*.offset - f*.at);
+            try one mut&.extend(a, bytes[at..next]);
+            at = next + wasm.ROOM;
+            t := this*.targets[f*.object]*[usize.from(r*.sym)]*;
+            v: u32 = 0;
+            signed := false;
+            switch r*.kind {
+                link.R_WASM_CALL do { v = this.number(t) }
+                link.R_WASM_TYPE do { v = kinds[usize.truncate(u64.bitcast(r*.addend))]* }
+                link.R_WASM_TABLE do {
+                    v = try this.table_place(this.number(t));
+                    signed = true;
+                }
+                link.R_WASM_ADDR do {
+                    v = u32.truncate(address(t, r*.addend));
+                    signed = true;
+                }
+                link.R_WASM_OFFSET do { v = u32.truncate(address(t, r*.addend)) }
+                else { return link.LinkError{ .bad = "a relocation of another kind in WebAssembly's code"& } }
+            }
+            number mut&.truncate(0);
+            if signed {
+                try signed_leb(a, number mut&, i64.from(i32.bitcast(v)));
+            } else {
+                try leb(a, number mut&, u64.from(v));
+            }
+            if this*.wide {
+                // (the last byte's sign goes on in those added)
+                last := number.elems[number.elems.len - 1];
+                more: u8 = 0x7F if signed and last* & 0x40 != 0 else 0;
+                while number.elems.len < wasm.ROOM {
+                    number.elems[number.elems.len - 1]* |= 0x80;
+                    try number mut&.append(a, more);
+                }
+            }
+            try one mut&.extend(a, number.elems);
+        }
+        try one mut&.extend(a, bytes[at..]);
+        try leb(a, out mut&, u64.from(one.elems.len));
+        f*.code = u64.from(out.elems.len);
+        try out mut&.extend(a, one.elems);
+    }
+    return .{ .ok = out.elems };
+};
+
+address := proc(t: Target, addend: i64) -> u64 {
+    if t.data => at: {
+        return u64.wrapping.add(at, u64.bitcast(addend));
+    }
+    return 0;
+};
+
+// The data with values: a segment for each run of it.
+Linker.data := proc(this: *mut Self, out: *mut List(u8)) -> Result(AllocError) {
+    a := this*.a;
+    body: List(u8) = .{ };
+    count: u64 = 0;
+    for rank: u32 in 0..2 {
+        for obj: in this*.objects, k: usize in 0.. {
+            for s: in obj*.sections.elems, j: usize in 0.. {
+                if rank_of(s) != rank {
+                    continue;
+                }
+                bytes := s*.bytes;
+                if s*.relocs.elems.len > 0 {
+                    copy := try a.dupe(bytes);
+                    for r: in s*.relocs.elems {
+                        t := this*.targets[k]*[usize.from(r*.sym)]*;
+                        v: u64 = 0;
+                        n := this.number(t);
+                        if n != NONE {
+                            v = u64.from(try this.table_place(n));
+                        } else {
+                            v = address(t, r*.addend);
+                        }
+                        u32.truncate(v).write(copy[usize.truncate(r*.offset)..], .little);
+                    }
+                    bytes = copy;
+                }
+                count += 1;
+                try body mut&.append(a, 0);
+                try body mut&.append(a, 0x41);
+                try signed_leb(a, body mut&, i64.from(i32.bitcast(u32.truncate(this*.addr[k]*[j]*))));
+                try body mut&.append(a, 0x0B);
+                try leb(a, body mut&, u64.from(bytes.len));
+                try body mut&.extend(a, bytes);
+            }
+        }
+    }
+    if count == 0 {
+        return .ok;
+    }
+    all: List(u8) = .{ };
+    try leb(a, all mut&, count);
+    try all mut&.extend(a, body.elems);
+    return section(a, out, SECTION_DATA, all.elems);
+};
+
+// The debug information (dwarf.nox): a custom section each, of what the
+// objects have. The address of a procedure is where its locals start in the
+// module's section of code.
+DEBUG := [".debug_abbrev"&, ".debug_info"&, ".debug_line"&, ".debug_rnglists"&, ".debug_aranges"&];
+
+Linker.debug := proc(this: *mut Self, out: *mut List(u8)) -> Result(AllocError) {
+    a := this*.a;
+    body: List(u8) = .{ };
+    for name: in DEBUG {
+        body mut&.truncate(0);
+        try name_bytes(a, body mut&, name);
+        for obj: in this*.objects, k: usize in 0.. {
+            for s: in obj*.sections.elems {
+                if !s*.name.eq(name) {
+                    continue;
+                }
+                start := body.elems.len;
+                try body mut&.extend(a, s*.bytes);
+                for r: in s*.relocs.elems {
+                    t := this*.targets[k]*[usize.from(r*.sym)]*;
+                    v := address(t, r*.addend);
+                    if t.func => f: {
+                        v = u64.wrapping.add(this*.funcs.elems[usize.from(f)]*.code, u64.bitcast(r*.addend));
+                    }
+                    u32.truncate(v).write(body.elems[start + usize.truncate(r*.offset)..], .little);
+                }
+            }
+        }
+        try section(a, out, SECTION_CUSTOM, body.elems);
+    }
+    return .ok;
+};
+
+// The custom section `name`: what each procedure is called.
+Linker.names := proc(this: *mut Self, out: *mut List(u8)) -> Result(AllocError) {
+    a := this*.a;
+    list: List(u8) = .{ };
+    try leb(a, list mut&, u64.from(this*.imports.elems.len + this*.funcs.elems.len));
+    n: u64 = 0;
+    for g: in this*.imports.elems {
+        try leb(a, list mut&, n);
+        try name_bytes(a, list mut&, try f"{g*.module}.{g*.name}".allocate(a));
+        n += 1;
+    }
+    for f: in this*.funcs.elems {
+        try leb(a, list mut&, n);
+        try name_bytes(a, list mut&, f*.name);
+        n += 1;
+    }
+    body: List(u8) = .{ };
+    try name_bytes(a, body mut&, "name"&);
+    try body mut&.append(a, 1);              // (the names of procedures)
+    try leb(a, body mut&, u64.from(list.elems.len));
+    try body mut&.extend(a, list.elems);
+    return section(a, out, SECTION_CUSTOM, body.elems);
+};
