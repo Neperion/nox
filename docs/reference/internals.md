@@ -719,10 +719,14 @@ its own linker.
   of its text, as one with a GPU kernel does. (A field's default is only
   checked where a literal that leaves it out is lowered, after that is
   told: the procedure isn't kept then, `Checker.told_in`.) An instance's entry holds
-  also what the modules its arguments name show, with all their
-  declarations (a module may give a type of its own that it doesn't
-  show), so it is found only
-  while they show the same (one the program loaded after the cache was
+  also what the modules its description names show, and what the
+  declarations it names there say that not every module sees (a file may
+  give a type of its own that it doesn't show, or a closure of one of its
+  bodies: that declaration, those attached to it, and those they name,
+  `pieces.Table`, `Store.said`), so it is found only
+  while they say the same, though others of the file were edited or are
+  new. A kept unit has the same of all its procedures (`whole.open`). (A
+  module the program loaded after the cache was
   opened, `lib/builtin.nox` or a C header first used while lowering,
   shows its text: `Store.shows_of`). The object of a literal whose
   address is taken is kept by its bytes, and the constant bytes it
