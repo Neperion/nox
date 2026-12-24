@@ -148,6 +148,7 @@ open document.
 | `opt_keep.nox` | what the optimizer made of each procedure, and its machine code, kept by unit in the cache's `optimized/` and found there by what they were made of (`Keep.find`); what a caller can tell of an optimized procedure, as a number (`Keep.tell`) |
 | `opt_units.nox` | whether a unit an earlier build kept is right in this optimized program, whose other procedures decide what became of its own (`round`) |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory, numbers changed in memory), the registers, the instructions |
+| `x64_share.nox` | with `-O small`, x86-64 machine code that ends alike made to share its end |
 | `opt_a64.nox`, `a64_opt.nox` | the same for AArch64, with the same `opt_regs.nox`: the last shape (addresses with a shifted index, operands shifted or extended, products added), the instructions |
 | `opt_shape.nox` | what the last shapes of both share: a branch on `x or y` as two, a comparison right before the branch that asks about it, a division and its remainder as one |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
@@ -460,7 +461,7 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 
 The native code generator (`--backend native`: `build`, `run`, `test`
 and `stack`, for x86-64 Linux and Windows and AArch64 Linux and macOS
-so far, and the default there for every mode but `-O small`,
+so far, and the default there, but for `-O small` on AArch64:
 `driver.backend_for`)
 makes machine code itself, without the C compiler. It is built in stages
 (roadmap, "After self-hosting"). Stage 2 made every procedure of the
@@ -1039,8 +1040,8 @@ its own linker.
   assembly on each CPU that has one (C's `sqrt` would set `errno` through
   the C library), and the checker folds it with `ctfloat`'s exact
   `Float.sqrt`.
-- **Optimized builds.** `-O safe` and `-O fast`, and `--backend native`
-  with `-O small`, keep every procedure's intermediate form until the last
+- **Optimized builds.** `-O safe`, `-O fast` and `-O small` keep every
+  procedure's intermediate form until the last
   is lowered (`Native.make_later`), then optimize them together, each
   after those it calls (`opt_program.nox`), so that what is inlined is
   what is left of the callee; those that call each other in a circle never take
@@ -1178,7 +1179,9 @@ its own linker.
   constant (`opt_steps.nox`).
   The registers are then given out by what each saves
   (`opt_regs.nox`): a value that lives across a call gets a register
-  calls keep, or is saved around it if the call rarely runs. A procedure
+  calls keep, or is saved around it if the call rarely runs. One that is
+  left without takes the register of others, if it saves more there than
+  all of them do (`Regs.make_room`), and they look for another. A procedure
   that calls nothing and needs no place in memory has no frame, and a
   last call is a jump (`Gen.tails`), so neither shows its caller in
   `builtin.call_stack`; C at `-O3` does the same.
@@ -1191,7 +1194,13 @@ its own linker.
   call is inlined, loops aren't repeated or aligned, blocks that end alike
   share that end (`opt_tails.nox`), a division stays one unless its
   product is shorter, arguments are pushed, and a procedure has one place
-  where it returns.
+  where it returns. Of its machine code, too, what ends alike shares that
+  end before the jumps are made short (`x64_share.nox`): where blocks
+  meet, the constants and registers moved are often the same. A program
+  linked here has no symbols then, its procedures follow each other
+  without a gap (`Unit.lay_out`), and so do its segments in the file:
+  each starts on a page of its own in memory only (`Linker.layout`), also
+  what the dynamic linker makes read-only (`Linker.segment`).
   On Windows calls keep `rsi`, `rdi` and `xmm6` to `xmm15` as well
   (`x64_opt.nox`, `machine_win`), which a procedure that uses them saves
   at the top of its frame, pushed or stored, as its unwinding table says
