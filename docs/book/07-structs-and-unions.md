@@ -101,6 +101,10 @@ test_embedding := proc() -> Result(Error) {
 It's composition with a shortcut, not inheritance: `Entity` isn't a
 `Position`, and a procedure taking a `Position` needs `e.position`.
 
+The fields of a `union.raw`, C's union, can be `using` as well. That is how
+an imported C header shows a struct without a name inside a union:
+`LARGE_INTEGER` from `windows.h` has `li.LowPart`, as in C.
+
 ## Tuples
 
 A tuple is a struct without field names: `(1, "x"&, true)` is a

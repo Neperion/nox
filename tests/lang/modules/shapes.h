@@ -46,6 +46,16 @@ void *shape_pass(void *user);
 
 
 
+/* unnamed structs and unions inside a union: C reaches their members by name */
+union wide {
+    struct { uint32_t low; int32_t high; };
+    struct { uint32_t low; int32_t high; } parts;
+    union { double real; uint8_t bytes[8]; };
+    int64_t whole;
+};
+union wide shape_wide(int64_t whole);
+int64_t shape_whole(union wide w);
+
 /* bitfields: packed into units as C does */
 struct flags {
     unsigned visible : 1;
