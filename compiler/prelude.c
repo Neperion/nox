@@ -1805,6 +1805,12 @@ static NOX_UNUSED bool nox_str_eq(nox_str a, nox_str b) {
    it): the host calls the export `main`, which runs the program and
    returns main's exit code. */
 void nox_start(void);
+/* (what Ubuntu's helpers for 128-bit arithmetic want of a C library: they
+   check their frames) */
+NOX_WEAK uintptr_t __stack_chk_guard = 0x2D79A1F3;
+NOX_WEAK NOX_NORETURN void __stack_chk_fail(void) {
+    __builtin_trap();
+}
 __attribute__((export_name("main"))) int nox_wasm_main(void) {
     nox_start();
     return nox_wasm_exit_code;

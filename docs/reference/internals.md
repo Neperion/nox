@@ -167,6 +167,8 @@ open document.
 | `link_macho.nox` | the linker of macOS programs on AArch64 (`program`): the Mach-O objects of the program's machine code, those of C files and the names other libraries have into one executable as Apple's linker lays it out, with its stubs, chained fixups, unwinding table, symbols and ad-hoc signature |
 | `macos_inputs.nox` | what a macOS program is linked with: the command of Apple's linker from `cc -###` (`plan`), and which of its libraries has each name, from the SDK's `.tbd` files or the library itself (`find`) |
 | `macos_object.nox` | a Mach-O object of the C compiler's (`read`) as the machine code's own are: its sections, symbols, relocations and unwinding entries |
+| `wasm.nox` | the intermediate form to WebAssembly: which values stay on its stack and which have a local, the blocks and loops its jumps leave |
+| `link_wasm.nox` | the linker of WebAssembly programs (`program`): the objects of the program (`elf.nox`'s, with relocations of its own) into one module: the numbers of its types, procedures and places in the table, what it imports and exports, the data after the stack, the debug information and the names of the procedures |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
 | `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors line by line, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
@@ -461,7 +463,8 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 
 The native code generator (`--backend native`: `build`, `run`, `test`
 and `stack`, for x86-64 Linux and Windows and AArch64 Linux and macOS
-so far, and the default there, `driver.backend_for`)
+so far, and the default there, `driver.backend_for`; also WebAssembly in
+debug mode, see "WebAssembly" at the end)
 makes machine code itself, without the C compiler. It is built in stages
 (roadmap, "After self-hosting"). Stage 2 made every procedure of the
 suite and of the compiler machine code; stage 3 made that code as fast
@@ -1726,6 +1729,48 @@ its own linker.
   instead (`Linker.apply`). `NOX_LINK=cc` still links with Apple's. On an
   M1 of GitHub's the compiler is built again after an edit in 0.12 s
   instead of 0.27 s (`-O safe` 0.12 s instead of 0.25 s).
+
+- **WebAssembly.** The debug build of a program for `wasm32-freestanding`
+  is all machine code or all C (`driver.wasm_target`, `own_wasm`): one
+  with assembly, or with what `lower.nox` leaves to C, is made by Clang
+  as a whole (`NOX_LINK_REPORT=1` says why). The lowering is the one of
+  the other targets, with addresses of 4 bytes (`Module.ptr_size`, 4 also
+  for what `usize` and a slice are made of); `Module.wasm` says where it
+  differs. What the C file would have for std is
+  `lib/std/start/wasm.nox`.
+
+  WebAssembly has no registers and no jumps to an address: its
+  instructions take their operands from a stack and leave their results
+  there, a procedure has any number of *locals*, and a jump leaves a
+  `block` or goes back to the start of a `loop` that it is in.
+  `wasm.compile` leaves a value on the stack where it is read once and
+  nothing in between could change it (`Gen.push`), and gives the others
+  locals, which they share when no two of them are needed at a time
+  (`Gen.place`). It puts the blocks of the intermediate form inside each
+  other by which of them dominates which (`Gen.structure`; Norman Ramsey,
+  *Beyond Relooper*, 2022). 128-bit integers, `f80` and `f128` are two
+  `i64` each; what they are computed with is
+  `lib/std/start/compiler_rt_64.nox`, as on AArch64. A procedure's
+  parameters and result are passed as Clang passes them (an aggregate
+  with a single number in it as that number, any other by its address),
+  so exports and imports mean the same through both.
+
+  Memory has the stack first (1 MB, growing down: a program that needs
+  more reaches below 0, a trap), then the data. A procedure's variables
+  whose address is taken are in its frame there; `__stack_pointer`, a
+  global of the module, says where the frames end.
+
+  The code names a procedure, a type or a place in the table by its
+  number in the module, which only the linker knows: the objects
+  (`units.nox`, `elf.nox`; kept between builds as those of the other
+  targets are) leave room for the longest, five bytes, and have a
+  relocation there (`link.R_WASM_CALL`, ...). `link_wasm.program` writes
+  each as short as it is, except in a module with debug information,
+  whose addresses count the bytes of the code. The debug information is
+  the other targets' (`dwarf.nox`), with addresses of 4 bytes that start
+  at the code section, and variables found through the local that holds
+  the frame's address. `tests/wasm/lines.mjs` looks up an error's call
+  stack in it.
 
 ## Bootstrapping
 
