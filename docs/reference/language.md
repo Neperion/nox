@@ -747,7 +747,10 @@ matters in one case only:
 - `using` on a struct field (`struct { id: u64, using position: Vec3 }`)
   makes the field's own fields reachable from the struct: `e.y` is
   `e.position.y`. On a `union.raw` field it makes the union's members
-  reachable (C's anonymous union: two registers at one address).
+  reachable (C's anonymous union: two registers at one address). A field
+  of a `union.raw` can have it too, as C's unnamed structs inside unions
+  do: `Large := union.raw { using parts: Parts, all: i64 };` gives
+  `large.low` for `large.parts.low`. Not a variant of a tagged union.
 - `return value;` Nothing is ever returned implicitly: a procedure with a
   return type (`-> T`) must end every path with `return value;`, including
   `return .ok;` for `Result(Error)` and `return null;` for an optional.
@@ -1222,7 +1225,7 @@ f-strings, which are known at compile time when everything in them is:
   | C | Nox |
   |---|---|
   | functions, `extern` variables | `extern` declarations (variadic ones end with `..`); asm labels are followed (`scanf` links `__isoc99_scanf`) |
-  | `struct s`, `union u` | `struct_s := struct.ordered { ... }`, `union_u := union.raw { ... }` (tags get a prefix, since C keeps them apart from other names); anonymous members become `using` fields |
+  | `struct s`, `union u` | `struct_s := struct.ordered { ... }`, `union_u := union.raw { ... }` (tags get a prefix, since C keeps them apart from other names); anonymous members become `using` fields, in structs and unions |
   | `typedef` | a constant naming the type (`mode_t := c.uint;`) |
   | `int8_t` ... `uint64_t`, `size_t`, `uintptr_t`, `ssize_t`, `intptr_t` | Nox's own types, as in Zig: `uint64_t := u64;`, `size_t := usize;` (when the header's type has that size and sign) |
   | `enum` constants | `c.int` constants; the enum type is `c.int` |
@@ -1895,8 +1898,8 @@ other operand.
 
 `x.name` looks, in order:
 
-1. a field of `x`'s struct, through `using` fields, then a field of a
-   `union.raw` (a declaration attached to a struct can't have the name of
+1. a field of `x`'s struct or `union.raw`, its own first, then those of
+   its `using` fields (a declaration attached to a struct can't have the name of
    one of its fields: an error at the declaration, as in Zig);
 2. a method of the receiver's type: for `x` of type `T`, `*T` or `**T`,
    the candidates are `T`'s own type first, then what it points to, then

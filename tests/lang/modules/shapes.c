@@ -35,6 +35,9 @@ struct flags shape_flags(void) {
     return f;
 }
 
+union wide shape_wide(int64_t whole) { union wide w; w.whole = whole; return w; }
+int64_t shape_whole(union wide w) { return w.whole; }
+
 size_t shape_flags_size(void) { return sizeof(struct flags); }
 size_t shape_flags_last(void) { return offsetof(struct flags, last); }
 int tagged_type(const struct tagged *t) { return t->type; }
