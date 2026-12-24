@@ -794,8 +794,9 @@ its own linker.
   errors of procedures only pruned code names (`diagnose.held_errors`).
   So whatever it has something to say about must be used by a body it
   did check, or be named in one place of the program at most
-  (`diagnose.sure_of_errors`); otherwise it checks the bodies it skipped
-  after all. The declarations of a module whose key is the same (types,
+  (`diagnose.sure_of_errors`); otherwise it looks at what the modules it
+  skipped declare, which may name it, and at last checks the bodies too.
+  The declarations of a module whose key is the same (types,
   globals, statements run while compiling) aren't looked at either, if
   the check said nothing of them: they are when something needs one, as
   the library's. Of an edited file only the bodies the edit may have
@@ -807,7 +808,12 @@ its own linker.
   when a value that says where it is written, `builtin.caller_location()`
   but for a parameter's default, is on other lines now.) A check whose files
   start or stop using C skips nothing, and one with an error keeps
-  nothing: the next compares with the last that had none. A type a type
+  nothing: the next compares with the last that had none. A program that
+  uses C only in a file that a computed import names (`import("snd.nox"
+  if desktop else "web.nox")`) has to be loaded and checked twice, as
+  `builtin.target.libc` may already have been read when that file is met;
+  the next check takes it to use C from the start (`Plan.libc`), and
+  starts over without if that turns out wrong. A type a type
   function makes is named without the last arguments that are their
   defaults (`Result(E)`), and a `with` block's method's `Self` is the type
   it is declared for, so that what is made is the same whichever body
