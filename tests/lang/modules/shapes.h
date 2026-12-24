@@ -87,6 +87,18 @@ struct flags shape_flags(void);
 size_t shape_flags_size(void);        /* the C compiler's layout, compared with the import's */
 size_t shape_flags_last(void);        /* offsetof(struct flags, last) */
 
+/* bitfields after a smaller field, of mixed types, across a unit, packed */
+struct bits_after { char a; unsigned b : 3; char c; };
+struct bits_mixed { int a : 20; long long b : 40; unsigned char : 0; short c : 9; };
+struct bits_apart { double d; unsigned char x : 2; unsigned short y : 10; int : 0; char z; };
+#pragma pack(push, 1)
+struct bits_packed { unsigned a : 7; unsigned long long b : 50; char c; };
+#pragma pack(pop)
+struct bits_all { struct bits_after after; struct bits_mixed mixed; struct bits_apart apart; struct bits_packed packed; };
+struct bits_all shape_bits(struct bits_all v);     /* each field plus one */
+struct bits_after shape_bits_after(struct bits_after v);
+size_t shape_bits_size(int which);
+
 /* a field named `type`: `t.@"type"` in Nox */
 struct tagged { int type; int value; };
 int tagged_type(const struct tagged *t);

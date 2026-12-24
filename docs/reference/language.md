@@ -1237,12 +1237,13 @@ f-strings, which are known at compile time when everything in them is:
 
   Layouts are C's, `#pragma pack`, `packed` and `aligned` on a struct,
   union or field included (`BITMAPFILEHEADER.size` is 14). A struct with
-  one that can't be followed (a `packed` on a single field) is a compile
-  error if used.
+  one that can't be followed (a `packed` on a single field, an `aligned`
+  on a bitfield) is a compile error if used.
   Bitfields become packed fields reached through `using` (`s.flags` still
-  works), placed as C places them: by the System V rules, or Microsoft's
-  on Windows (a unit per declared type, and a bitfield of another size
-  starts a new one). A function-like macro whose body is an
+  works), placed as C places them: by the System V rules (a bitfield
+  follows the bits before it, of any type, a plain field's too, while it
+  fits a value of its own type there), or Microsoft's on Windows (a unit
+  per declared type, and a bitfield of another size starts a new one). A function-like macro whose body is an
   expression becomes a generic procedure (all arguments of one type `T`,
   returning `T`, or `bool` for a comparison): `S_ISDIR(st.st_mode)`.
   What Nox can't express (`va_list`, `_Complex`, macros with casts or
