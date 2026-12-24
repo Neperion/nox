@@ -38,6 +38,21 @@ struct flags shape_flags(void) {
 union wide shape_wide(int64_t whole) { union wide w; w.whole = whole; return w; }
 int64_t shape_whole(union wide w) { return w.whole; }
 
+size_t shape_layout(int which) {
+    size_t all[] = {
+        sizeof(file_head), _Alignof(file_head), offsetof(file_head, size), offsetof(file_head, at),
+        sizeof(tight), _Alignof(tight), offsetof(tight, b), offsetof(tight, d),
+        sizeof(half), offsetof(half, b),
+        sizeof(struct by_word), _Alignof(struct by_word), offsetof(struct by_word, c),
+        sizeof(pair128), _Alignof(pair128),
+        sizeof(pairs), _Alignof(pairs), offsetof(pairs, pair), offsetof(pairs, far),
+        sizeof(unpacked), offsetof(unpacked, b),
+    };
+    return all[which];
+}
+tight shape_tight(tight t, int by) { t.b += by; t.d += by; return t; }
+uint64_t shape_pair(pair128 p, int32_t by) { return p.low * by + p.high; }
+
 size_t shape_flags_size(void) { return sizeof(struct flags); }
 size_t shape_flags_last(void) { return offsetof(struct flags, last); }
 int tagged_type(const struct tagged *t) { return t->type; }

@@ -1235,6 +1235,10 @@ f-strings, which are known at compile time when everything in them is:
   | `T *`, `const T *`, `void *` | `?[*mut]T`, `?[*]T`, `?[*mut]u8` (C's pointers can be null and point to arrays; `c.void(p)` makes any pointer a `void *`: `[*mut]u8`, or `[*]u8` from a read-only one; back is `(*mut T).from(v)`) |
   | `T (*)(A)` | `?*proc(A) -> T` |
 
+  Layouts are C's, `#pragma pack`, `packed` and `aligned` on a struct,
+  union or field included (`BITMAPFILEHEADER.size` is 14). A struct with
+  one that can't be followed (a `packed` on a single field) is a compile
+  error if used.
   Bitfields become packed fields reached through `using` (`s.flags` still
   works), placed as C places them: by the System V rules, or Microsoft's
   on Windows (a unit per declared type, and a bitfield of another size

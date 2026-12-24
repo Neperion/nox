@@ -56,6 +56,22 @@ union wide {
 union wide shape_wide(int64_t whole);
 int64_t shape_whole(union wide w);
 
+/* layouts C headers ask for: `#pragma pack` and attributes */
+#pragma pack(push, 2)
+typedef struct { uint16_t kind; uint32_t size; uint32_t at[2]; } file_head;     /* 14 bytes */
+#pragma pack(push, tight, 1)
+typedef struct { uint8_t a; double b; union { struct { uint8_t c; uint32_t d; }; uint8_t e[7]; }; } tight;
+#pragma pack(pop, tight)
+typedef struct { char a; long long b; } half;
+#pragma pack(pop)
+struct __attribute__((__packed__)) by_word { char a; uint32_t b __attribute__((aligned(4))); double c; };
+typedef struct { uint64_t low, high; } __attribute__((aligned(16))) pair128;
+typedef struct { char tag; pair128 pair; _Alignas(32) char far; } pairs;
+typedef struct { char a; long long b; } unpacked;
+size_t shape_layout(int which);
+tight shape_tight(tight t, int by);
+uint64_t shape_pair(pair128 p, int32_t by);
+
 /* bitfields: packed into units as C does */
 struct flags {
     unsigned visible : 1;

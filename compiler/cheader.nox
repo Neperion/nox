@@ -13,7 +13,7 @@
 // used. Constants are computed with C's rules at the target's integer sizes
 // (`#define M (0u - 1)` is 4294967295, `-7 % 3` is -1).
 //
-//   t := try cheader.translate(a, text, cheader.Machine{ .windows = false, .sizes = sizes });
+//   t := try cheader.translate(a, text, cheader.Machine{ .windows = false, .sizes = sizes, .long_double = 80 });
 //   t.source;     // Nox source
 //   t.symbols;    // C symbols of names with an asm label (`scanf` -> `__isoc99_scanf`)
 std := import("std.nox");
@@ -28,7 +28,8 @@ export { translate, Translated, Machine, Symbol, tokens }
 
 // What the translation needs to know of the target (bitfields are placed
 // by Microsoft's rules on Windows; every known target is little-endian).
-Machine := struct { windows: bool, sizes: target.Sizes };
+// `long_double`: the bits of its `long double` (target.nox).
+Machine := struct { windows: bool, sizes: target.Sizes, long_double: u16 };
 
 Translated := struct { source: *[]u8, symbols: *[]Symbol };
 Symbol := struct { name: *[]u8, label: *[]u8 };
@@ -521,7 +522,14 @@ Parts := struct { ptrs: *[]bool, inner: ?*Parts, name: ?*[]u8, suffixes: *[]Suff
 Suffix := union { array: ?Num, func: FuncSuffix };
 FuncSuffix := struct { params: *[]Param, variadic: bool };
 
-Field := struct { name: ?*[]u8, t: CType, is_using: bool, width: ?Num };
+Field := struct { name: ?*[]u8, t: CType, is_using: bool, width: ?Num, alignment: i128 = 0 };
+
+// What attributes say of a layout: `aligned(16)` and `_Alignas(16)` (the
+// most asked for), `packed`, and one that can't be computed here.
+Marks := struct { alignment: i128 = 0, packed: bool = false, unknown: bool = false };
+
+// `#pragma pack`: from byte `from` of the code on, `pack` (0: none).
+Pack := struct { from: usize, pack: i128 };
 
 Translator := struct {
     a: Allocator,
@@ -539,7 +547,13 @@ Translator := struct {
     tag_defs: HashSet(*[]u8) = .{ },               // `struct_x` of the structs and unions defined
     tag_refs: HashSet(*[]u8) = .{ },               // ... and of those used
     anon: usize = 0,
+    code: *[]u8 = ""&,                             // what `toks` are parts of
+    packs: List(Pack) = .{ },                      // in the order of the code
+    pack_stack: List(PackSaved) = .{ },
+    marks: Marks = .{ },                           // since they were last cleared
 };
+
+PackSaved := struct { name: *[]u8, pack: i128 };
 
 // The Nox source for a preprocessed header (`cc -E -dD -P`).
 translate := proc(a: Allocator, text: *[]u8, machine: Machine) -> Result(AllocError, Translated) {
@@ -577,7 +591,7 @@ Translator.read := proc(this: *mut Self, text: *[]u8) -> Result(AllocError) {
             next += 1;
         }
         if !(at_end and line.len == 0) {
-            if !(try this.directive(strip(line))) {
+            if !(try this.directive(strip(line), code.elems.len)) {
                 if !first {
                     try code mut&.append(a, '\n');
                 }
@@ -591,13 +605,15 @@ Translator.read := proc(this: *mut Self, text: *[]u8) -> Result(AllocError) {
         start = next;
         i = next;
     }
+    this*.code = code.elems;
     this*.toks = try tokens(a, code.elems);
     return .ok;
 };
 
 // A line starting with `#`: a `#define` is kept as a macro (the other
-// directives are dropped). False: not a directive.
-Translator.directive := proc(this: *mut Self, s: *[]u8) -> Result(AllocError, bool) {
+// directives are dropped, but `#pragma pack`). `at`: how much code comes
+// before it. False: not a directive.
+Translator.directive := proc(this: *mut Self, s: *[]u8, at: usize) -> Result(AllocError, bool) {
     a := this*.a;
     if s.len == 0 or s[0]* != '#' {
         return false;
@@ -606,6 +622,10 @@ Translator.directive := proc(this: *mut Self, s: *[]u8) -> Result(AllocError, bo
     j: usize = 1;
     while j < s.len and is_space(s[j]*) {
         j += 1;
+    }
+    if s[j..].starts_with("pragma"&) {
+        try this.pragma_pack(try tokens(a, s[j + 6..]), at);
+        return true;
     }
     if !s[j..].starts_with("define"&) {
         return true;
@@ -706,6 +726,7 @@ in_chars := proc(t: *[]u8, chars: *[]u8) -> bool {
 
 // Skips `__attribute__((...))`, `__asm__("x")`, ...; gives an asm label if
 // there was one (`keep_asm`: stops before it, for the caller to read).
+// (What they say of a layout goes to `marks`.)
 Translator.skip_attributes := proc(this: *mut Self, keep_asm: bool = false) -> Result(Fail, ?*[]u8) {
     label: ?*[]u8 = null;
     while one_of(this.peek(), ATTRIBUTES&) {
@@ -727,10 +748,158 @@ Translator.skip_attributes := proc(this: *mut Self, keep_asm: bool = false) -> R
             }
             label = text.elems if text.elems.len > 0 else null;
         } else {
+            start := this*.i;
             this.skip_balanced();
+            try this.note_marks(word, this*.toks[start..this*.i]);
         }
     }
     return label;
+};
+
+// `( ( packed , aligned ( 16 ) ) )` after `__attribute__` (or `( align (
+// 16 ) )` after `__declspec`), `( 16 )` after `_Alignas`.
+Translator.note_marks := proc(this: *mut Self, word: *[]u8, toks: *[]*[]u8) -> Result(AllocError) {
+    if word.eq("_Alignas"&) {
+        return this.note_alignment(toks);
+    }
+    for t: in toks, k: usize in 0.. {
+        if one_of(t*, PACKED&) {
+            this*.marks.packed = true;
+        } else if one_of(t*, ALIGNED&) {
+            if k + 1 < toks.len and toks[k + 1]*.eq("("&) {
+                end := k + 1;
+                depth: usize = 0;
+                while end < toks.len {
+                    if toks[end]*.eq("("&) {
+                        depth += 1;
+                    } else if toks[end]*.eq(")"&) {
+                        depth -= 1;
+                    }
+                    end += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                try this.note_alignment(toks[k + 1..end]);
+            } else {
+                this*.marks.alignment = max(this*.marks.alignment, 16);    // (the most the target asks for)
+            }
+        }
+    }
+    return .ok;
+};
+
+PACKED: [.]*[]u8 = ["packed"&, "__packed__"&];
+ALIGNED: [.]*[]u8 = ["aligned"&, "__aligned__"&, "align"&];
+
+// `( 16 )`: an alignment, computed.
+Translator.note_alignment := proc(this: *mut Self, toks: *[]*[]u8) -> Result(AllocError) {
+    if toks.len < 3 {
+        return .ok;                      // (`aligned()`, a macro without its value)
+    }
+    computed: Result(Fail, Num) = undefined;
+    if one_of(toks[1]*, ALIGNOF&) and toks.len > 5 {
+        computed = this.align_of(toks[3..toks.len - 2]);
+    } else {
+        computed = this.compute_tokens(toks[1..toks.len - 1], 0);
+    }
+    switch computed {
+        .ok => n: do {
+            if n.int => v: and v.value > 0 and v.value & (v.value - 1) == 0 and v.value <= 65536 {
+                this*.marks.alignment = max(this*.marks.alignment, v.value);
+                return .ok;
+            }
+        }
+        .err => e: do {
+            if e.alloc => failure: {
+                return failure;
+            }
+        }
+    }
+    this*.marks.unknown = true;
+    return .ok;
+};
+
+// `__alignof__(long double)` (of `max_align_t`): a number's is its size,
+// on a 64-bit target.
+Translator.align_of := proc(this: *mut Self, words: *[]*[]u8) -> Result(Fail, Num) {
+    if this*.machine.sizes.pointer != 8 {
+        return Fail{ .unsupported = "alignof"& };
+    }
+    if words.len == 2 and words[0]*.eq("long"&) and words[1]*.eq("double"&) {
+        return int_num(8 if this*.machine.long_double == 64 else 16);
+    }
+    return this.size_of(words);
+};
+
+ALIGNOF: [.]*[]u8 = ["__alignof__"&, "__alignof"&, "_Alignof"&];
+
+// `#pragma pack(2)`, `pack()`, `pack(push)`, `pack(push, 1)`, `pack(push,
+// name, 1)`, `pack(pop)`, `pack(pop, name)`; `toks`: what `pragma` is
+// followed by. Another pragma changes nothing here.
+Translator.pragma_pack := proc(this: *mut Self, toks: *[]*[]u8, at: usize) -> Result(AllocError) {
+    a := this*.a;
+    if toks.len < 3 or !toks[0]*.eq("pack"&) or !toks[1]*.eq("("&) {
+        return .ok;
+    }
+    now: i128 = 0 if this*.packs.elems.len == 0 else this*.packs.elems[this*.packs.elems.len - 1]*.pack;
+    pack: ?i128 = null;
+    name: *[]u8 = ""&;
+    pop := toks[2]*.eq("pop"&);
+    push := toks[2]*.eq("push"&);
+    for t: in toks[2..] {
+        if t*.eq(")"&) {
+            break;
+        }
+        if t*.eq(","&) or t*.eq("push"&) or t*.eq("pop"&) {
+            continue;
+        }
+        if is_ident(t*) {
+            name = t*;
+        } else if this.compute_tokens([t*]&[..], 0).ok => n: and n.int => v: {
+            pack = v.value;
+        }
+    }
+    if push {
+        try this*.pack_stack mut&.append(a, .{ .name = name, .pack = now });
+    } else if pop {
+        // back to the last push, or to the one of that name
+        // (the last again when none has it, as GCC does)
+        stack := this*.pack_stack.elems;
+        k := stack.len;
+        while k > 0 and name.len > 0 and !stack[k - 1]*.name.eq(name) {
+            k -= 1;
+        }
+        if k == 0 {
+            k = stack.len;
+        }
+        if k > 0 {
+            now = stack[k - 1]*.pack;
+            this*.pack_stack.elems = stack[..k - 1];
+        }
+    } else if pack == null {
+        pack = 0;                        // `pack()`
+    }
+    return this*.packs mut&.append(a, .{ .from = at, .pack = pack? orelse now });
+};
+
+// The `#pragma pack` at token `i`.
+Translator.pack_at := proc(this: *Self, i: usize) -> i128 {
+    if this*.packs.elems.len == 0 or i >= this*.toks.len {
+        return 0;
+    }
+    at := usize.from(this*.toks[i]*.ptr) - usize.from(this*.code.ptr);
+    low: usize = 0;
+    high := this*.packs.elems.len;
+    while low < high {
+        mid := (low + high) / 2;
+        if this*.packs.elems[mid]*.from <= at {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return 0 if low == 0 else this*.packs.elems[low - 1]*.pack;
 };
 
 // Skips to the end of the current top-level declaration.
@@ -786,6 +955,7 @@ Translator.declaration := proc(this: *mut Self) -> Result(Fail) {
         this.skip_declaration();
         return .ok;
     }
+    this*.marks = .{ };
     spec := try this.specifiers();
     if this.accept(";"&) {
         return .ok;                         // `struct x { ... };` alone
@@ -824,6 +994,10 @@ Translator.declaration := proc(this: *mut Self) -> Result(Fail) {
 
 Translator.declare := proc(this: *mut Self, name: *[]u8, t: CType, storage: *[]*[]u8, label: ?*[]u8) -> Result(Fail) {
     if one_of("typedef"&, storage) {
+        if (this*.marks.alignment != 0 or this*.marks.unknown) and this.resolve(t) == .@"tag" {
+            // (`typedef struct s t __attribute__((aligned(16)))`: `t` only)
+            t = CType{ .bad = "an alignment of its own"& };
+        }
         try this*.typedefs mut&.put(this*.a, name, t);
         made := t;
         if this.own_int(name, t)? => nox: {
@@ -887,7 +1061,10 @@ Make := union {
 
 Constant := struct { t: CType, value: Num };
 
-Record := struct { kind: *[]u8, name: *[]u8, fields: *[]Field, bad: ?*[]u8 };
+// `pack`: no field aligned to more, 0 for none (`#pragma pack`, or 1 for
+// `packed`); `unit_pack`: the same for a unit of bitfields, where the
+// pragma goes first; `alignment`: the whole, to at least that (`aligned`).
+Record := struct { kind: *[]u8, name: *[]u8, fields: *[]Field, bad: ?*[]u8, pack: i128 = 0, unit_pack: i128 = 0, alignment: i128 = 0 };
 
 // Records a declaration (or, if it can't be expressed, a compile error for
 // whoever uses it).
@@ -1059,6 +1236,9 @@ Translator.base_type := proc(this: *mut Self, words: *[]*[]u8) -> Result(Fail, C
 Translator.tag_specifier := proc(this: *mut Self) -> Result(Fail, CType) {
     a := this*.a;
     kind := this.next();
+    around := this*.marks;               // (those of the declaration it is in)
+    defer this*.marks = around;
+    this*.marks = .{ };
     _ = try this.skip_attributes();
     name: ?*[]u8 = null;
     if is_ident(this.peek()) {
@@ -1116,6 +1296,7 @@ Translator.tag_body := proc(this: *mut Self, kind: *[]u8, name: *[]u8) -> Result
         return this.emit(try f"enum_{name#s}".allocate(a), .{ .enum_type = name }, null);
     }
     try this.expect("{"&);
+    own := this*.marks;
     fields: List(Field) = .{ };
     bad: ?*[]u8 = null;
     while !this.accept("}"&) {
@@ -1123,6 +1304,7 @@ Translator.tag_body := proc(this: *mut Self, kind: *[]u8, name: *[]u8) -> Result
             return Fail{ .unsupported = "the end of the header in a struct"& };
         }
         spec: Specifiers = undefined;
+        this*.marks = .{ };
         switch this.specifiers() {
             .ok => sp: do { spec = sp }
             .err => e: do {
@@ -1158,18 +1340,39 @@ Translator.tag_body := proc(this: *mut Self, kind: *[]u8, name: *[]u8) -> Result
                 }
                 width = try this.compute_tokens(this*.toks[start..this*.i], 0);
             }
-            try fields mut&.append(a, Field{ .name = d.name, .t = d.t, .is_using = false, .width = width });
+            _ = try this.skip_attributes();          // (`int flags : 3 __attribute__((packed))`)
+            if this*.marks.packed {
+                bad = "a field that is `packed` by itself"&;
+            } else if this*.marks.unknown {
+                bad = "a field with an alignment Nox can't compute"&;
+            }
+            try fields mut&.append(a, Field{ .name = d.name, .t = d.t, .is_using = false, .width = width, .alignment = this*.marks.alignment });
             if !this.accept(","&) {
                 break;
             }
         }
         try this.expect(";"&);
     }
+    pack := this.pack_at(this*.i - 1);           // (at the `}`, as GCC does)
+    this*.marks = own;
     _ = try this.skip_attributes();
+    if this*.marks.unknown {
+        bad = "an alignment Nox can't compute"&;
+    }
+    alignment := this*.marks.alignment;
+    for f: in fields.elems {
+        // (`#pragma pack` holds for a field's `aligned` too, `packed` doesn't)
+        if pack != 0 {
+            f*.alignment = min(f*.alignment, pack);
+        }
+        if kind.eq("union"&) {
+            alignment = max(alignment, f*.alignment);
+        }
+    }
     tag := try this.tag_name(kind, name);
     _ = try this*.tag_defs mut&.insert(a, tag);
     r := try a.create(Record);
-    r* = Record{ .kind = kind, .name = name, .fields = fields.elems, .bad = bad };
+    r* = Record{ .kind = kind, .name = name, .fields = fields.elems, .bad = bad, .pack = 1 if this*.marks.packed else pack, .unit_pack = pack if pack != 0 or !this*.marks.packed else 1, .alignment = alignment };
     return this.emit(tag, .{ .record = r }, null);
 };
 
@@ -1199,6 +1402,7 @@ Translator.record := proc(this: *mut Self, r: *Record) -> Result(Fail, *[]u8) {
     // another size starts a new one; elsewhere (System V) a unit takes the
     // bytes its bits use, and bitfields of any type share it while they fit
     ms := this*.machine.windows;
+    pack := r*.pack;
     after_bitfield := false;
     for f: in r*.fields {
         if f*.width == null {
@@ -1211,12 +1415,18 @@ Translator.record := proc(this: *mut Self, r: *Record) -> Result(Fail, *[]u8) {
                 // but where it starts matters (`&entry.d_name`)
                 ft = try f"[0]{try this.nox_type(arr*.elem, .value)#s}".allocate(a);
             }
+            if f*.alignment > 0 and r*.kind.eq("struct"&) {
+                ft = try f"align({f*.alignment}) {ft#s}".allocate(a);
+            }
             try parts mut&.append(a, try f"{"using "& if f*.is_using else ""&}{n#s}: {ft#s}".allocate(a));
             continue;
         }
         width := ((f*.width?).int orelse return Fail{ .unsupported = "a bitfield width that isn't an integer"& }).value;
         unit := try this.bitfield_unit(f*.t, r*.kind);
         size := unit.size;
+        if pack != 0 and !ms and g.open and g.used + width > g.size * 8 {
+            return this.fail(f"{r*.kind#s} {r*.name#s} is packed and has a bitfield that crosses into another unit");
+        }
         if width == 0 or g.open and (g.size < size or g.used + width > g.size * 8 or ms and g.size != size) {
             try this.close(g mut&, parts mut&);     // `: 0`, or no room left (or, Microsoft, another size): the next unit
         }
@@ -1230,6 +1440,10 @@ Translator.record := proc(this: *mut Self, r: *Record) -> Result(Fail, *[]u8) {
         after_bitfield = true;
         if !g.open {
             g = Unit{ .open = true, .size = size if ms else max(size, boundary), .alignment = max(size, boundary) };
+            cap := pack if ms else r*.unit_pack;
+            if cap != 0 {
+                g.alignment = min(g.alignment, cap);
+            }
             boundary = 1;
         }
         member: *[]u8 = ""&;
@@ -1243,11 +1457,18 @@ Translator.record := proc(this: *mut Self, r: *Record) -> Result(Fail, *[]u8) {
     }
     try this.close(g mut&, parts mut&);
     kind := "struct.ordered"& if r*.kind.eq("struct"&) else "union.raw"&;
+    if pack != 0 or r*.alignment != 0 {
+        kind = try f"{kind}({pack}, {r*.alignment})".allocate(a);       // (Decls.c_layout)
+    }
     return try f"{try this.tag_name(r*.kind, r*.name)#s} := {kind} \{ {try join(a, parts.elems, ", "&)#s} };".allocate(a);
 };
 
 max := proc(x: i128, y: i128) -> i128 {
     return x if x > y else y;
+};
+
+min := proc(x: i128, y: i128) -> i128 {
+    return x if x < y else y;
 };
 
 // A bitfield unit being filled: its bytes, the bits used, its members.
