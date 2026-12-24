@@ -66,3 +66,21 @@ size_t shape_label_length(const char *label) {
 void *shape_pass(void *user) {
     return user;
 }
+
+struct bits_all shape_bits(struct bits_all v) {
+    v.after.a++; v.after.b++; v.after.c++;
+    v.mixed.a++; v.mixed.b++; v.mixed.c++;
+    v.apart.d++; v.apart.x++; v.apart.y++; v.apart.z++;
+    v.packed.a++; v.packed.b++; v.packed.c++;
+    return v;
+}
+struct bits_after shape_bits_after(struct bits_after v) { v.a++; v.b++; v.c++; return v; }
+size_t shape_bits_size(int which) {
+    switch (which) {
+    case 0: return sizeof(struct bits_after);
+    case 1: return sizeof(struct bits_mixed);
+    case 2: return sizeof(struct bits_apart);
+    case 3: return sizeof(struct bits_packed);
+    default: return offsetof(struct bits_apart, z);
+    }
+}
