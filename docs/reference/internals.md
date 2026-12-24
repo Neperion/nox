@@ -50,7 +50,8 @@ finds no error, the build goes on from what the check made
 checked kept (`Checker.reuse`), the top-level statements already run
 marked `done` (`modules.Run`), so nothing is loaded, checked or run
 twice. Builds that write what `nox stack` reads (`nox stack`, `nox size`,
-the second C of `builtin.stack_need`) load the program again. A program
+the second build of a program that asks `builtin.stack_need` and isn't all
+machine code) load the program again. A program
 that asks `builtin.stack_need(f&)` at compile time is made several times
 (`driver.compile_to_c`): once to learn which procedures it asks about
 (`Decls.stack_asked`, each answer `check_call.STACK_GUESS`), then
@@ -170,6 +171,7 @@ open document.
 | `orders.nox` | the warning for Dekker's mistake: an atomic store, then a load of another variable without `.seq_cst` on both or a fence between, when the mirror pair is in the program too; uses `purple.calls_of` for the calls in run order |
 | `audit.nox` | `nox audit`: the sites of unchecked features ([safety catalogue](safety.md), section 3), found in the typed bodies |
 | `stack.nox` | `nox stack`: the worst-case stack from `main`: the calls read from the preprocessed C (`scan_c`), the frames from `-fstack-usage` (gcc, Clang), the calls through pointers the generator marked; with `--backend native`, the machine code's frames and calls first (`add_machine`, from `cgen.MachineProc`) |
+| `stack_tells.nox` | the table of `builtin.stack_need` for a program all in machine code: what each procedure's code tells of the stack a call needs, kept with the code (`ir.Func.tells`, `link.Object.stacks`), and the table made of it (`table`) |
 | `tdump.nox` | `nox typed`: the typed form of a file's procedures, one node per line (for debugging the back end) |
 | **Editors** | |
 | `names.nox` | name resolution from the syntax tree alone (`Analysis`): what each identifier refers to, its kind (a semantic token type) and members; works on code that doesn't check, and inside generics |
@@ -1178,14 +1180,27 @@ its own linker.
   machine code. `NOX_TIME=1` prints how long each step of a build takes
   (loading and checking, the procedures, the object file, the C
   compiler, the link) and the memory in use after it (`phases.nox`).
-- **Stack sizes.** For `nox stack --backend native`, and the second
-  build of a native program that asks `builtin.stack_need`, each
-  procedure in machine code gives its frame (`x64.compile` returns the
-  return address, the saved `rbp`, the frame and the most it passes on
-  the stack to a call) and its calls: the procedures its relocations
-  call, and the pointer type of each call through a pointer
-  (`ir.Call.key`), kept by `Native.keep_frame`. The C that stays is
-  still measured from `-fstack-usage`.
+- **Stack sizes.** For `nox stack --backend native` each procedure in
+  machine code gives its frame (`x64.compile` returns the return address,
+  the saved `rbp`, the frame and the most it passes on the stack to a
+  call) and its calls: the procedures its relocations call, and the
+  pointer type of each call through a pointer (`ir.Call.key`), kept by
+  `Native.keep_frame`. The C that stays is still measured from
+  `-fstack-usage`.
+- **The table of `builtin.stack_need`.** What a call needs follows from the
+  whole program, but what each procedure adds to it is kept with its
+  machine code, so a program that asks (any that uses std's evented
+  streams) is made once, and made again as fast as another
+  (`stack_tells.nox`): its frame, the kind of its own type (a hash of it),
+  and what it *tells* (`ir.Func.tells`): the kinds of pointers it calls
+  through, those it converts to others, and whether it asks or takes a
+  `Format`. A relocation that isn't a call's says whose address is taken
+  where. All of it is in the unit's object (`link.Object.stacks`), and the
+  globals' object gets the table (`units.nox`, `Unit.stack_table`), counted
+  by `stack.needs` as `nox stack` counts. A procedure whose address global
+  data has as a pointer of another type counts for both. A program with C,
+  or without units, is made a second time with `nox stack`'s information
+  instead (`driver.fill_stack_needs`).
 - **Debug information.** In a debug build each statement's line is
   an instruction of the intermediate form (`ir.Op.line`, the line the C
   backend's `#line` names), and the procedure's own line and the `}` it
@@ -1241,8 +1256,7 @@ its own linker.
   not `nox stack`) leaves nothing in C: the machine code has `main`
   (`Lower.main_body`, calling `runtime.nox`'s `start_args`, the test
   runner's `test_start`...), its data and the stack table
-  `builtin.stack_need` reads (`lower.write_stack_table`, filled in the
-  object by `driver.fill_stack_table` from the machine frames). The
+  `builtin.stack_need` reads (`stack_tells.table`). The
   driver (`driver.start_up`, `driver.own_link`) assembles the program's
   global assembly with `asm.nox` (std's start-up code, and in a debug
   build the `.debug_gdb_scripts` section that names nox-gdb.py,

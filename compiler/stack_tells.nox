@@ -1,0 +1,384 @@
+// What the machine code of a procedure tells of the stack that a call of it
+// needs, for the table `builtin.stack_need(p)` reads (runtime.nox).
+//
+// How much a call uses at most follows from the whole program: the frame of
+// each procedure and what it calls, by name or through a pointer. Most of it
+// is in the code: a relocation of a call names what is called, any other
+// one of a procedure's address says that a pointer to it is made there, and
+// the frame's size is known when the code is made. The rest a procedure
+// tells (ir.Func.tells): which kinds of pointers it calls through, and what
+// it does with pointers that the code doesn't show. That is kept with the
+// code for later builds (reuse.nox, opt_keep.nox, in a unit's object:
+// link.Object.stacks), so a build that asks for the table takes what didn't
+// change like any other.
+//
+// A kind of pointer is a hash of the procedure's type, the same in every
+// build (made of what kept code can't have been made without: the structs
+// in it are their names). A call through a pointer can reach each procedure
+// of its kind whose address something takes, and those of the kinds
+// converted to it, as `nox stack` has it (stack.nox, which does the
+// counting).
+std := import("std.nox");
+using std.prelude;
+cgen := import("cgen.nox");
+decls := import("decls.nox");
+types := import("types.nox");
+modules := import("modules.nox");
+stack := import("stack.nox");
+link := import("link.nox");
+reuse := import("reuse.nox");
+macho := import("macho.nox");
+arm := import("link_a64.nox");
+ir := import("ir.nox");
+
+export { CALLS, ASKS, TAKES_FORMAT, FORMAT, STD_PANIC, add, add_all, add_converts, left, Told, Taken, write, table, TABLE }
+
+Gen := cgen.Gen;
+GenError := cgen.GenError;
+Type := types.Type;
+ProcDef := decls.ProcDef;
+
+// What a procedure tells: a kind of pointer, whose lowest bits are 0, and
+// in them what of it.
+CALLS: u64 = 0;              // it calls through a pointer of this kind
+TO: u64 = 1;                 // it makes a pointer of this kind ...
+FROM: u64 = 2;               // ... from one of this kind (the next)
+ASKS: u64 = 3;               // it asks what a call through one needs
+TAKES_FORMAT: u64 = 4;       // it has a parameter that is a `Format` (no kind)
+WHAT: u64 = 7;
+
+// The kind of the procedures that write a `Format`.
+FORMAT: u64 = 8;
+// With a procedure's own kind (ir.Func.own): it is std's `panic`.
+STD_PANIC: u64 = 1;
+
+add := proc(a: Allocator, tells: *mut List(u64), tell: u64) -> Result(AllocError) {
+    for t: in tells*.elems, k: usize in 0.. {
+        if t* == tell and (k == 0 or tells*.elems[k - 1]* & WHAT != TO) {
+            return .ok;
+        }
+    }
+    return tells.append(a, tell);
+};
+
+add_converts := proc(a: Allocator, tells: *mut List(u64), from: u64, to: u64) -> Result(AllocError) {
+    if from == to {
+        return .ok;
+    }
+    for k: usize in 1..tells*.elems.len {
+        if tells*.elems[k - 1]* == TO | to and tells*.elems[k]* == FROM | from {
+            return .ok;
+        }
+    }
+    try tells.append(a, TO | to);
+    return tells.append(a, FROM | from);
+};
+
+// What a procedure that became part of another told.
+add_all := proc(a: Allocator, tells: *mut List(u64), more: *[]u64) -> Result(AllocError) {
+    k: usize = 0;
+    while k < more.len {
+        if more[k]* & WHAT == TO and k + 1 < more.len {
+            try add_converts(a, tells, more[k + 1]* & ~WHAT, more[k]* & ~WHAT);
+            k += 1;
+        } else {
+            try add(a, tells, more[k]*);
+        }
+        k += 1;
+    }
+    return .ok;
+};
+
+// What is left of what `f` tells once its machine code is made: no call
+// through a pointer, if the optimizer knew where each of them goes.
+left := proc(a: Allocator, f: *ir.Func) -> Result(AllocError, *[]u64) {
+    if f*.tells.elems.len == 0 {
+        return .{ .ok = []& };
+    }
+    for b: in f*.blocks.elems {
+        for i: in b*.insts.elems {
+            if i*.call? => c: and c*.callee != ir.NONE {
+                return f*.tells.elems;
+            }
+        }
+    }
+    out: List(u64) = .{ };
+    for t: in f*.tells.elems {
+        if t* & WHAT != CALLS {
+            try out mut&.append(a, t*);
+        }
+    }
+    return out.elems;
+};
+
+// The kind of `t`, a pointer to a procedure, one that may be null, or a
+// procedure type.
+Gen.stack_kind := proc(this: *mut Self, t: Type) -> Result(GenError, u64) {
+    inner := try this.settle(t);
+    if inner*.kind.opt => some: {
+        inner = try this.settle(some);
+    }
+    if inner*.kind.ptr => p: {
+        inner = try this.settle(p.elem);
+    }
+    if this*.kinds&.get(inner)? => known: {
+        return known;
+    }
+    text: List(u8) = .{ };
+    try this.describe_type(text mut&, inner, cgen.BY_NAME);
+    kind := std.math.max(std.hash.bytes(text.elems) & ~WHAT, 2 * FORMAT);
+    try this*.kinds mut&.put(this*.a, inner, kind);
+    return kind;
+};
+
+// The kind of a pointer to `def`, with STD_PANIC.
+Gen.own_kind := proc(this: *mut Self, def: *mut ProcDef) -> Result(GenError, u64) {
+    sig := try this*.c.signature(def);
+    kind := try this.stack_kind(try this*.ty.get(.{ .@"proc" = .{ .params = sig.params, .ret = sig.ret, .callconv = sig.callconv } }));
+    if def*.name.eq("panic"&) and modules.shown(cgen.module_path(def*.scope)).eq("std.nox"&) {
+        return kind | STD_PANIC;
+    }
+    return kind;
+};
+
+// ------------------------------------------------------------ the table
+
+// What is told of a procedure in a unit's object: how far into its section
+// it is, and what elf.Place says of it.
+Told := struct { at: u64, stack: u64, own: u64, tells: *[]u64 };
+
+// Procedure `name`, whose address is taken as a pointer of kind `kind`.
+Taken := struct { name: *str, kind: u64 };
+
+write := proc(o: *mut reuse.Out, t: Told) -> Result(AllocError) {
+    try o.u(t.at);
+    try o.u(t.stack);
+    try o.u(t.own);
+    try o.u(u64.from(t.tells.len));
+    for tell: in t.tells {
+        try o.u(tell*);
+    }
+    return .ok;
+};
+
+// A procedure of the program.
+Node := struct { name: *str, stack: u64, own: u64, tells: *[]u64, called: usize = 0, taken: usize = 0 };
+
+// Where a procedure is in its section.
+At := struct { at: u64, node: usize };
+
+// The program's procedures, and what is known of them for stack.nox.
+Table := struct {
+    a: Allocator,
+    m: *ir.Module,
+    nodes: List(Node) = .{ },
+    of: std.HashMap(*str, usize) = .{ },
+    info: *mut cgen.StackInfo,
+    calls: List(List(*str)) = .{ },          // the procedures each calls by name
+    taken: std.HashSet(usize) = .{ },        // those in `info`'s
+};
+
+// The table's symbol (lower.nox write_stack_table).
+TABLE := "nox_stack_table"&;
+
+// The most stack that a call of each procedure needs whose address may be
+// in a pointer something asks about (ASKS), where that is known: from the
+// objects of the program's units, the procedures its globals' data has the
+// addresses of (`in_data`), and `as_others`: those whose address is taken as
+// a pointer of another kind than their own.
+table := proc(a: Allocator, m: *ir.Module, objects: *[]link.Object, in_data: *[]*str, as_others: *[]Taken) -> Result(AllocError, *[]stack.Need) {
+    info := try a.create(cgen.StackInfo);
+    info* = .{ };
+    t := Table{ .a = a, .m = m, .info = info };
+    this := t mut&;
+    // each object's procedures first: any may name any
+    of_syms := try a.alloc(*mut []?usize, objects.len);
+    for o: in objects, syms: in of_syms {
+        syms* = try this.read(o);
+    }
+    for o: in objects, syms: in of_syms {
+        try this.references(o, syms*);
+    }
+    for name: in in_data {
+        if t.of&.get(name*)? => k: {
+            try this.take(k, null);
+        }
+    }
+    for p: in as_others {
+        try info*.taken mut&.append(a, .{ .key = try this.key(p*.kind), .cname = p*.name });
+    }
+    asked: List(*str) = .{ };
+    for n: in t.nodes.elems, k: usize in 0.. {
+        keys := try this.told(n*.tells, n*.name, asked mut&);
+        try info*.machine mut&.append(a, .{ .name = n*.name, .frame = n*.stack, .calls = t.calls.elems[k]*.elems, .keys = keys });
+        if n*.own & STD_PANIC != 0 {
+            try info*.names mut&.put(a, n*.name, .{ .name = "panic"&, .file = "std.nox"& });
+        }
+    }
+    needs := (try stack.needs(a, .{ }, ""&, info, asked.elems)).elems;
+    std.sort.sort_by(needs, proc(x: stack.Need, y: stack.Need) -> bool { return x.cname.order(y.cname) == .less });
+    return needs;
+};
+
+// The procedures of `o`: the node of each of its symbols that is one.
+Table.read := proc(this: *mut Self, o: *link.Object) -> Result(AllocError, *mut []?usize) {
+    a := this*.a;
+    out := try a.alloc(?usize, o*.syms.elems.len);
+    r := reuse.In{ .bytes = o*.stacks };
+    for s: in o*.syms.elems, k: in out {
+        k* = null;
+        if s*.kind != link.STT_FUNC or s*.section == link.SHN_UNDEF or r.at >= r.bytes.len {
+            continue;
+        }
+        at := r mut&.u();
+        n := Node{ .name = s*.name, .stack = r mut&.u(), .own = r mut&.u(), .tells = []& };
+        tells := try a.alloc(u64, usize.from(r mut&.u()));
+        for tell: in tells {
+            tell* = r mut&.u();
+        }
+        n.tells = tells;
+        if at != s*.value or r.bad {
+            std.panic("stack_tells: a unit's procedures in another order than its symbols");
+        }
+        k* = this*.nodes.elems.len;
+        try this*.of mut&.put(a, s*.name, this*.nodes.elems.len);
+        try this*.nodes mut&.append(a, n);
+        try this*.calls mut&.append(a, .{ });
+    }
+    return out;
+};
+
+// What the relocations of `o` say its procedures call and take the
+// address of, and its data.
+Table.references := proc(this: *mut Self, o: *link.Object, nodes: *mut []?usize) -> Result(AllocError) {
+    a := this*.a;
+    places := try a.alloc(List(At), o*.sections.elems.len);
+    for p: in places {
+        p* = .{ };
+    }
+    for s: in o*.syms.elems, n: in nodes {
+        if n*? => k: {
+            try places[usize.from(s*.section)]* mut&.append(a, .{ .at = s*.value, .node = k });
+        } else if s*.section == link.SHN_UNDEF {
+            n* = this*.of&.get(s*.name);
+        }
+    }
+    for s: in o*.sections.elems, p: in places {
+        if s*.relocs.elems.len == 0 or p*.elems.len == 0 and !is_data(s*.name) {
+            continue;
+        }
+        std.sort.sort_by(p*.elems, proc(x: At, y: At) -> bool { return x.at < y.at });
+        now: usize = 0;
+        for rel: in s*.relocs.elems {
+            to := nodes[usize.from(rel*.sym)]*? orelse continue;
+            if p*.elems.len == 0 {
+                try this.take(to, null);
+                continue;
+            }
+            if rel*.offset < p*.elems[now]*.at {
+                now = 0;
+            }
+            while now + 1 < p*.elems.len and p*.elems[now + 1]*.at <= rel*.offset {
+                now += 1;
+            }
+            from := p*.elems[now]*.node;
+            node := this*.nodes.elems[to];
+            if this.is_call(s, rel) {
+                if node*.called != from + 1 {
+                    node*.called = from + 1;
+                    try this*.calls.elems[from]* mut&.append(a, node*.name);
+                }
+            } else if node*.taken != from + 1 {
+                node*.taken = from + 1;
+                try this.take(to, this*.nodes.elems[from]*.name);
+            }
+        }
+    }
+    return .ok;
+};
+
+// Whether section `name` of a unit's object is data: not how to unwind
+// its code, nor debug information, which name procedures too.
+is_data := proc(name: *str) -> bool {
+    for other: in [".eh_frame"&, ".pdata"&, ".xdata"&, "__LD,"&, "__DWARF,"&, ".debug"&] {
+        if name.starts_with(other) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Whether relocation `r` of code is a call's (or a jump's to another
+// procedure).
+Table.is_call := proc(this: *Self, s: *link.Section, r: *link.Rel) -> bool {
+    if this*.m*.windows {
+        // (COFF has one kind for the 4 bytes of a call and of `lea`: the
+        // byte before them is `call`'s or `jmp`'s code, or the operands')
+        before := s*.bytes[usize.from(r*.offset) - 1]*;
+        return before == 0xE8 or before == 0xE9;
+    }
+    if this*.m*.macos {
+        return r*.kind == macho.RELOC_BRANCH26;
+    }
+    return r*.kind == (arm.R_CALL26 if this*.m*.aarch64 else link.R_X86_64_PLT32);
+};
+
+// Procedure `k`'s address is taken: by procedure `maker`, or in data.
+Table.take := proc(this: *mut Self, k: usize, maker: ?*str) -> Result(AllocError) {
+    n := this*.nodes.elems[k];
+    kind := n*.own & ~WHAT;
+    if kind == 0 {
+        return .ok;                          // (one the compiler adds, and calls itself)
+    }
+    if try this*.taken mut&.insert(this*.a, k) {
+        try this*.info*.taken mut&.append(this*.a, .{ .key = try this.key(kind), .cname = n*.name });
+    }
+    if kind == FORMAT {
+        try this*.info*.creators mut&.append(this*.a, .{ .cname = n*.name, .maker = maker });
+    }
+    return .ok;
+};
+
+// The number of a kind of pointer in `info`.
+Table.key := proc(this: *mut Self, kind: u64) -> Result(AllocError, usize) {
+    return this*.info.key(this*.a, try this.key_name(kind));
+};
+
+Table.key_name := proc(this: *Self, kind: u64) -> Result(AllocError, *str) {
+    if kind == FORMAT {
+        return cgen.FORMAT_KEY;
+    }
+    return f"{kind}".allocate(this*.a);
+};
+
+// `tells`, of procedure `name`, told to `info`: the kinds of pointers it
+// calls through.
+Table.told := proc(this: *mut Self, tells: *[]u64, name: *str, asked: *mut List(*str)) -> Result(AllocError, *[]?usize) {
+    a := this*.a;
+    info := this*.info;
+    keys: List(?usize) = .{ };
+    to: u64 = 0;
+    for t: in tells {
+        kind := t* & ~WHAT;
+        switch t* & WHAT {
+            CALLS do { try keys mut&.append(a, try this.key(kind)) }
+            TO do { to = kind }
+            FROM do {
+                source := try this.key(kind);
+                if to == FORMAT {
+                    try info*.format_aliases mut&.append(a, .{ .key = source, .maker = name });
+                } else {
+                    try info*.aliases mut&.append(a, .{ .key = try this.key(to), .source = source });
+                }
+            }
+            ASKS do {
+                try asked.append(a, try this.key_name(kind));
+            }
+            TAKES_FORMAT do {
+                _ = try info*.format_params mut&.insert(a, name);
+            }
+            else { }
+        }
+    }
+    return keys.elems;
+};
