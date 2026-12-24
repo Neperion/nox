@@ -75,7 +75,7 @@ open document.
 | `lexer.nox` | source text to tokens, one line at a time (no token spans two lines); an f-string's `{ }` expressions are lexed in place |
 | `ast.nox` | the syntax tree: a node is a position and a union of kinds, never changed once built |
 | `parser.nox` | tokens to a syntax tree: a Pratt parser with binding powers from the grammar's levels, and three flags for the ambiguities (`no_struct`, `no_arrow`, `no_ternary`); the first error stops the parse. The tokens, and lists while they grow, are in memory of their own, given back once the file is parsed (`Parser.kept` copies a finished list where the tree stays). Lazily (`parse_noting`), the bodies of procedures outside a body are kept as their braces (`ProcLit.braces`) and parsed when a pass first reads them (`ProcLit.body`, any thread), and the lines between the braces that an earlier parse of the same text noted (`A.Region`) aren't even lexed |
-| `lint.nox` | warnings decided on the syntax tree: unused imports and locals, top-level declarations neither exported nor used, a local declared again before its value is used, a type's own name instead of `Self` |
+| `lint.nox` | warnings decided on the syntax tree: unused imports and locals, top-level declarations neither exported nor used, a local declared again before its value is used, a type's own name instead of `Self`; `inside` and `under`, the nodes right under one, for every walk over the tree |
 | `fmt.nox` | `nox fmt`: the standard layout (a group whose last item ends with its separator goes one item per line); the result must parse to the same tree |
 | **Declarations** | |
 | `modules.nox` | `Program`, `Module`, `Scope`, `Sym`: loading a file registers its top-level declarations without evaluating them and loads what it imports, depth first (a C header only once a name of it is looked up: `headers_named`); `X.name := ...` waits in `pending` until `X` can be evaluated; a `with` block's declarations become `Generic`s with their parameters and guards; where `lib/` is (`lib_dirs`) |
@@ -138,6 +138,7 @@ open document.
 | `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
 | `opt_choose.nox` | branches that only choose a value as that choice, without a jump; two branches that ask whether a number is in a range as one |
+| `opt_chains.nox` | many tests of one number, one after another, as a jump table |
 | `opt_unread.nox`, `opt_tails.nox` | writes to locals that nothing reads left out, copies cut down to what is read of them, a local copied into another as that one; with `-O small`, blocks that end alike made to share their end |
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
 | `opt_keep.nox` | what the optimizer made of each procedure, and its machine code, kept by unit in the cache's `optimized/` and found there by what they were made of (`Keep.find`); what a caller can tell of an optimized procedure, as a number (`Keep.tell`) |
@@ -1047,6 +1048,10 @@ its own linker.
   answer the next time around (a search that goes on where it is told to),
   which a right guess doesn't; nor where the largest number so far is kept
   with where it was, as few are larger than all before them.
+  Six tests or more that ask one after another whether a number is this or
+  that one (`if k == 0 { ... } else if k == 1 { ... }`, or an `if` for
+  each variant of a union) become a jump table, as a `switch` has, if the
+  numbers lie close enough together (`opt_chains.nox`).
   Two branches that ask whether a number lies between two others
   (`c >= '0' and c <= '9'`) are one comparison, of the number less the
   lower one, without a sign; that happens before the loops are looked at,
