@@ -1730,6 +1730,25 @@ its own linker.
   M1 of GitHub's the compiler is built again after an edit in 0.12 s
   instead of 0.27 s (`-O safe` 0.12 s instead of 0.25 s).
 
+- **Kernels.** A program for `x86_64-freestanding` or
+  `aarch64-freestanding` is lowered as a Linux program without the C
+  library is, but that a thread's variables are plain ones
+  (`Module.one_thread`), and that its start is its own: `nox_start`
+  (cgen_prog.nox) is C, with the memcpy, memset and panic hooks of
+  prelude.c that the program may replace, and so is its
+  `builtin.assemble` text. The C compiler compiles that file, which the
+  cache keeps while it is the same. The linker script is GNU ld's (or
+  lld's) to read, but it is run directly (`driver.linked_directly`), with
+  the command that the C compiler says it would run (`cc -###`,
+  `link_inputs.linker`; kept in the cache): Clang has gcc link for it,
+  gcc its `collect2`, and that the linker, 40 ms for the 6 that a small
+  kernel's link takes. When the linker fails, the C compiler links after
+  all, or says what is wrong; `NOX_LINK=cc` has it do so from the start. `driver.ALREADY_SO` are the
+  `--cflag`s that ask nothing of the machine code; any other `-m…`, `-f…`
+  or `-O…` leaves a kernel to C, a debug build too, since such a flag may
+  say what its processor can't do. tests/bare/ runs such programs under
+  Linux.
+
 - **WebAssembly.** A program for `wasm32-freestanding` is all machine
   code or all C (`driver.wasm_target`, `own_wasm`): one with assembly,
   or with what `lower.nox` leaves to C, is made by Clang as a whole
