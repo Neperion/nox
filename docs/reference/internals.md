@@ -116,8 +116,9 @@ open document.
 | `ir.nox` | the native code generator's intermediate form: a procedure is blocks of instructions on numbered values of a machine type (`i8` to `i128`, `f16` to `f128`, `ptr`), stack slots for locals and anything bigger, calls with the scalar parts of each aggregate (for the calling convention) |
 | `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
 | `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), or by the procedure whose body declares it (`Checker.local_type_home`), a closure by its procedure and where in it it is, both with that body's text (`Names.body_text`: no other module's key says when it changes), an instance by its generic procedure and arguments, a `with` block's by which of its name in the module it is (`Names.generics_named`); each description is read back once to check it finds what it describes |
-| `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what the modules it sees show, `interfaces`); the units such a program is made of, kept whole (`Store.keep_unit`), and the parts of `whole.nox`'s graph: what a procedure is (`who_of`, `who_is`) and what it asked of the build (`scan_step`, `ask`) |
+| `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what all it names says, `reach.nox`, and what the library's modules it sees show, `interfaces`); the units such a program is made of, kept whole (`Store.keep_unit`), and the parts of `whole.nox`'s graph: what a procedure is (`who_of`, `who_is`) and what it asked of the build (`scan_step`, `ask`) |
 | `pieces.nox` | a module's text by its declarations: which of them the others see (`look`), and a key of each made of its own text and that of those it names (`Look.pieces`), by which a build finds what an edit of the file left as it was |
+| `reach.nox` | what each declaration of the program's own modules says and names, in whichever file (`Reader`, by the text alone; kept in the check record by module), followed from one to the next (`follow`, `Graph.solve`): the keys of the declarations and of the modules by which a later build finds what an edit can't have changed |
 | `forms.nox` | the intermediate form of a procedure as bytes, for the cache's `lowered/` and `optimized/` (`write`, `read`): it names symbols and the places of failed checks by the order it first names them (`Refs`), so the same form is the same bytes in every build, and has the same hash (`Kept`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`), its declarations (`Plan.settled`), or the bodies of an edited one that the edit left as they were (`Plan.hold`) |
@@ -725,14 +726,18 @@ its own linker.
   So a build that reuses procedures makes the same object, byte for
   byte, as one that lowers them all (NOX_REUSE=0 turns reuse off,
   NOX_REUSE_REPORT=1 says what was reused and why the rest wasn't).
-  What a procedure may depend on is its module's text, and what the
-  modules it sees (imports, theirs, and those attaching to a type of
-  theirs) show (`reuse.interface_of`): the text of what they export and
-  of what that names in turn, without the bodies of the procedures that
-  nothing but a call reads (not run while compiling, not generic, not
-  inline, with a declared result), and not where any of it is. Editing a
-  body, adding a line, or a declaration for the module alone, changes
-  only its own module's key. What is lowered from another module's text
+  What a procedure may depend on is its own text, and what the
+  declarations it names say, in whichever module, and those name in turn
+  (`reach.nox`, below). What a declaration says is its text, without the
+  body of a procedure that nothing but a call reads (not run while
+  compiling, not generic, not inline, with a declared result), and not
+  where it is. Editing a body, adding a line or a declaration changes
+  only its own module's key; editing a struct or a procedure's parameters
+  those of the modules that name it, or what names it. The library, which
+  no edit changes, is taken by module: what the modules seen (imports,
+  theirs, and those attaching to a type of theirs) show
+  (`reuse.interface_of`), the text of what they export and of what that
+  names in turn. What is lowered from another module's text
   names no place there: a default (an argument's, a field's) is checked
   at the place of the call or literal that leaves it out
   (`Checker.default_at`), and a module with a value that says where it is
@@ -801,10 +806,8 @@ its own linker.
   the check said nothing of them: they are when something needs one, as
   the library's. Of an edited file only the bodies the edit may have
   changed the meaning of are checked: the record has a key of each of
-  its declarations (`pieces.nox`: its text, and that of the file's other
-  declarations it names and those name, but for the bodies that only a
-  call reads), and a body whose key is there, on whatever lines, says
-  nothing again, when what the file shows and sees is as it was. (Not
+  its declarations (its text, and that of all it names, below), and a
+  body whose key is there, on whatever lines, says nothing again. (Not
   when a value that says where it is written, `builtin.caller_location()`
   but for a parameter's default, is on other lines now.) A check whose files
   start or stop using C skips nothing, and one with an error keeps
@@ -820,6 +823,39 @@ its own linker.
   makes it first. The edit rebuild of the 350,000-line program checks
   one module of 102 (0.42 s instead of 0.72); the compiler's, 1 of 73.
   `nox check` of the compiler after an edit takes 80 ms instead of 560.
+- **Names followed across files.** `reach.nox` gives each declaration of
+  the program's own modules a hash of its text and of that of all it
+  names, in whichever file, and those name in turn; the bodies that only
+  a call reads aren't followed. A module's key is made of those of its
+  declarations, so one that names nothing an edit changed is taken as it
+  was, whatever it imports: in a program of 169 modules, a procedure
+  given another parameter has 4 checked again, its own and those that
+  call it, where every module that imports its module, or one that does,
+  was.
+
+  The names are told by the text alone, each file's by itself. A word is
+  taken for the file's declaration of that name, whether or not a local
+  hides it, and `x.name`, where `x` is an import, for that module's.
+  Where a text can't say which declaration is meant, all it may be are
+  taken: `x.name` for whatever has a method `name` attached; `using m;`,
+  and a module used as a value, for all that `m` exports; a computed
+  import for each of those it may give; `T.decls`, or `T.has` asked with
+  a name that isn't written there, for all that is attached to anything.
+  A type names those of its methods that others call without naming
+  them: those the compiler looks for (`from`, `to`), and those with a
+  name that stands after a dot anywhere in the library, whose generic
+  procedures call them on what they are given. What is attached to
+  something whose type the text doesn't tell counts for every module.
+  That a name is attached twice to one type is an error said of either
+  file, so what an attached declaration says includes which files have
+  another of its name (`Graph.alike`).
+
+  What each text names is kept in the record by the text's hash, so that
+  only an edited file is read again, and so is what the names led to
+  (`Reach.told`). After an edit that changes nothing another file could
+  see of the edited one (`surface`; most change a body), what its text
+  names is looked up there and nothing is followed (`again`). Else all
+  of it is followed again: 5 ms for a program of 49,000 lines.
 - **An edited file parsed and linted in part.** The record has, for each
   file the lint said nothing of, a note of each procedure at its top
   level (`lint_kept.nox`): its text's hash, the names it reads, whether
