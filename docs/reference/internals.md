@@ -160,6 +160,9 @@ open document.
 | `link_a64.nox` | AArch64 for `link.nox`: its relocations' values in its instructions, PLT entries, the instructions a Cortex-A53 may run wrongly |
 | `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too, whose objects of the C library's are kept between builds (`gather_kept`) |
 | `link_pe.nox` | the linker of Windows programs on x86-64 (`program`): the COFF objects of the program, of MinGW's start-up code and of its libraries (import libraries among them) into one PE file, laid out as GNU ld lays it out, with its imports, base relocations, unwinding table, thread-local data, debug information and symbols |
+| `link_macho.nox` | the linker of macOS programs on AArch64 (`program`): the Mach-O objects of the program's machine code, those of C files and the names other libraries have into one executable as Apple's linker lays it out, with its stubs, chained fixups, unwinding table, symbols and ad-hoc signature |
+| `macos_inputs.nox` | what a macOS program is linked with: the command of Apple's linker from `cc -###` (`plan`), and which of its libraries has each name, from the SDK's `.tbd` files or the library itself (`find`) |
+| `macos_object.nox` | a Mach-O object of the C compiler's (`read`) as the machine code's own are: its sections, symbols, relocations and unwinding entries |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
 | `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors line by line, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
@@ -1502,11 +1505,9 @@ its own linker.
   assembly is assembled here (`driver.without_c_file`), and the C
   compiler is only asked how it would link, with an empty file in the
   place of the C file's object. `NOX_LINK_REPORT=1` says when a C file
-  is compiled. For macOS, whose programs the C compiler still links,
-  the object of the machine code is then all that it gets.
-  `--coverage`, `--keep-c` and the sanitizers still have a C file. The first build of a small program takes
-  94 ms instead of 176 ms this way (for Windows 75 ms instead of
-  147 ms).
+  is compiled. `--coverage`, `--keep-c` and the sanitizers still have a
+  C file. The first build of a small program takes 94 ms instead of
+  176 ms this way (for Windows 75 ms instead of 147 ms).
 - **Linking Windows programs itself.** An x86-64 Windows program in
   machine code (an executable or a test runner), built there or on
   another system with MinGW's gcc, is made of units and linked by nox
@@ -1557,6 +1558,32 @@ its own linker.
   them. Rebuilding it after an edit, on Windows, takes 0.16 s with
   `-O safe` instead of 0.6 s, and as long in debug mode instead of
   0.22 s.
+
+- **Linking macOS programs itself.** A program for Apple's processors in
+  machine code is linked by nox too (`driver.own_macos`,
+  `link_macho.nox`), with the objects of its C files
+  (`macos_object.read`: what C has, not Objective-C's or C++'s own); one
+  with an option that `macos_inputs.plan` doesn't know, a static library
+  (`.a`) or an object with debug information (which the program would
+  have to name for the debugger), by the C compiler
+  (`NOX_LINK_REPORT=1` says why). The C compiler says once how it would
+  link (`cc -###`, kept in `c-links/`): the system's version, the SDK's
+  folder and the libraries. A Mac has no files of the system's libraries,
+  only lists of their names (`.tbd`), which `macos_inputs.find` searches
+  for what the program lacks; another library is read itself
+  (`libNAME.dylib`, its export trie). The program has what Apple's linker gives
+  it: a 12-byte jump in `__stubs` and an address in `__got` for each
+  procedure of another library, *chained fixups* (each place that holds
+  an address says what it is and how far the next one is, so the system
+  corrects a page at a time), the unwinding entries as one table
+  (`__unwind_info`), the names other programs may ask for as a tree, the
+  symbols (none of its own with `-O small`), and the digests of its
+  4 KB pages: macOS runs no program without a signature on these
+  processors, and one by nobody (*ad hoc*) is enough. An address of the
+  program itself that the code would read from `__got` is computed
+  instead (`Linker.apply`). `NOX_LINK=cc` still links with Apple's. On an
+  M1 of GitHub's the compiler is built again after an edit in 0.12 s
+  instead of 0.27 s (`-O safe` 0.12 s instead of 0.25 s).
 
 ## Bootstrapping
 

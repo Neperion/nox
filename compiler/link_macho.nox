@@ -1,0 +1,1307 @@
+// The linker of macOS programs on Apple's processors: one executable
+// (Mach-O, what macOS loads) from the objects of the native code generator
+// (macho.nox) and the names other libraries have (macos_inputs.nox finds
+// which), as Apple's own linker makes it:
+//
+//     __TEXT        the header and the load commands, the code, the stubs
+//                   (a jump for each procedure of another library), what is
+//                   read only, the unwinding table
+//     __DATA_CONST  the addresses found when the program is loaded, read
+//                   only from then on: other libraries' symbols (`__got`),
+//                   constants with addresses in them
+//     __DATA        what the program writes, the thread-local variables'
+//                   descriptors and first values, the zeros
+//     __LINKEDIT    what only the system reads: which places hold
+//                   addresses (chained fixups: each place says how far the
+//                   next is), the program's own symbols, a signature
+//
+// Every program is signed (macOS runs no other on these processors): not
+// by anyone, by the digests of its pages alone, as Apple's linker does.
+//
+// Whatever isn't understood here is an error (LinkError.bad): the C
+// compiler links the program then (driver.nox).
+std := import("std.nox");
+arm := import("link_a64.nox");
+link := import("link.nox");
+macho := import("macho.nox");
+macos_object := import("macos_object.nox");
+builtin := import("builtin");
+using std.prelude;
+LinkError := link.LinkError;
+align_up := link.align_up;
+
+export { Options, Library, Known, known, program }
+
+// What the linker is asked for: whether the program keeps the names of
+// its own symbols (`-s`: no), the first macOS it runs on and the one it is
+// built for (`version_of`'s numbers), the folders where it looks for its
+// libraries (`-rpath`), and the name it is signed with (its file's).
+Options := struct { strip: bool = false, min: u32, sdk: u32, rpaths: *[]*str = []&, name: *str };
+
+// A library the program is linked with: its name for the system
+// (`/usr/lib/libSystem.B.dylib`) and its versions.
+Library := struct { name: *str, current: u32, compatible: u32 };
+
+BASE: u64 = 0x1_0000_0000;               // where a program is, unless the system moves it
+PAGE: u64 = 0x4000;
+HASHED: u64 = 0x1000;                    // the signature's pages
+ROOM: u64 = 32;                          // left after the load commands (for `codesign`, which may add one)
+
+MH_MAGIC_64: u32 = 0xFEED_FACF;
+CPU_TYPE_ARM64: u32 = 0x0100_000C;
+MH_EXECUTE: u32 = 2;
+MH_NOUNDEFS: u32 = 0x1;
+MH_DYLDLINK: u32 = 0x4;
+MH_TWOLEVEL: u32 = 0x80;
+MH_PIE: u32 = 0x20_0000;
+MH_HAS_TLV_DESCRIPTORS: u32 = 0x80_0000;
+
+LC_REQ_DYLD: u32 = 0x8000_0000;
+LC_SYMTAB: u32 = 0x2;
+LC_DYSYMTAB: u32 = 0xB;
+LC_LOAD_DYLIB: u32 = 0xC;
+LC_LOAD_DYLINKER: u32 = 0xE;
+LC_SEGMENT_64: u32 = 0x19;
+LC_UUID: u32 = 0x1B;
+LC_RPATH: u32 = 0x1C | LC_REQ_DYLD;
+LC_CODE_SIGNATURE: u32 = 0x1D;
+LC_FUNCTION_STARTS: u32 = 0x26;
+LC_MAIN: u32 = 0x28 | LC_REQ_DYLD;
+LC_BUILD_VERSION: u32 = 0x32;
+LC_DYLD_EXPORTS_TRIE: u32 = 0x33 | LC_REQ_DYLD;
+LC_DYLD_CHAINED_FIXUPS: u32 = 0x34 | LC_REQ_DYLD;
+
+DYLD := "/usr/lib/dyld"&;
+MACOS: u32 = 1;                          // LC_BUILD_VERSION's platform
+SG_READ_ONLY: u32 = 0x10;
+
+READ: u32 = 1;
+WRITE: u32 = 2;
+RUN: u32 = 4;
+
+N_UNDF_EXT: u8 = 0x01;
+N_SECT: u8 = 0x0E;
+N_EXT: u8 = 0x01;
+N_PEXT: u8 = 0x10;
+
+// ------------------------------------------------------------ the names
+
+// The program's own objects looked at before the libraries are: `names`,
+// what they define for each other; `outside`, what none of them defines (a
+// Named's `import`: its place in there).
+Known := struct {
+    names: link.Names = .{ },
+    outside: List(*str) = .{ },
+};
+
+bad := proc(text: *str) -> LinkError {
+    return LinkError{ .bad = text };
+};
+
+known := proc(a: Allocator, objects: *[]link.Object) -> Result(LinkError, Known) {
+    n := Known{ };
+    for o: in objects {
+        try n.names mut&.note(a, o);
+    }
+    for o: in objects, k: usize in 0.. {
+        for s: in o*.syms.elems, sym: usize in 0.. {
+            if s*.bind == link.STB_LOCAL or s*.section == link.SHN_UNDEF or s*.name.len == 0 {
+                continue;
+            }
+            name := n.names.list.elems[usize.from(n.names.of.elems[k]*[sym]*)];
+            if name*.def? => had: {
+                return bad(try f"{s*.name} is defined twice: in {objects[had.object]*.name} and in {o*.name}".allocate(a));
+            }
+            name*.def = .{ .object = k, .sym = sym };
+        }
+    }
+    for name: in n.names.list.elems {
+        if name*.def == null {
+            name*.import = n.outside.elems.len;
+            try n.outside mut&.append(a, name*.text);
+        }
+    }
+    return n;
+};
+
+// ------------------------------------------------------------ the parts
+
+// The program's sections, in the order of their addresses.
+TEXT: usize = 0;
+STUBS: usize = 1;                        // (then __cstring, __const of __TEXT)
+UNWIND: usize = 4;                       // (then __eh_frame)
+GOT: usize = 6;                          // (then __mod_init_func, __const of __DATA)
+DATA: usize = 9;
+THREAD_VARS: usize = 10;
+THREAD_DATA: usize = 11;
+THREAD_BSS: usize = 12;                  // (then __bss, __common)
+PARTS: usize = 15;
+
+// A section of the program: where it is in memory (`addr`: from BASE) and
+// in the file, its number there (from 1; 0: empty, not in the program).
+Part := struct {
+    name: *str,
+    from: *str = ""&,                    // the objects' sections it is made of
+    flags: u32 = 0,
+    zeros: bool = false,                 // no bytes in the file
+    alignment: u64 = 1,
+    size: u64 = 0,
+    addr: u64 = 0,
+    offset: u64 = 0,
+    number: u32 = 0,
+};
+
+parts := proc() -> [PARTS]Part {
+    return [
+        .{ .name = "__text"&, .from = macho.CODE, .flags = 0x8000_0400, .alignment = 16 },
+        .{ .name = "__stubs"&, .flags = 0x8000_0408, .alignment = 4 },
+        .{ .name = "__cstring"&, .from = "__TEXT,__cstring"&, .flags = 0x2 },
+        .{ .name = "__const"&, .from = "__TEXT,__const"& },
+        .{ .name = "__unwind_info"&, .alignment = 4 },
+        .{ .name = "__eh_frame"&, .from = FRAMES, .flags = 0x6800_000B },
+        .{ .name = "__got"&, .flags = 0x6, .alignment = 8 },
+        // (the procedures called before the program starts)
+        .{ .name = "__mod_init_func"&, .from = "__DATA,__mod_init_func"&, .flags = 0x9 },
+        .{ .name = "__const"&, .from = "__DATA,__const"& },
+        .{ .name = "__data"&, .from = "__DATA,__data"& },
+        .{ .name = "__thread_vars"&, .from = "__DATA,__thread_vars"&, .flags = 0x13, .alignment = 8 },
+        .{ .name = "__thread_data"&, .from = "__DATA,__thread_data"&, .flags = 0x11 },
+        .{ .name = "__thread_bss"&, .from = "__DATA,__thread_bss"&, .flags = 0x12, .zeros = true },
+        .{ .name = "__bss"&, .from = "__DATA,__bss"&, .flags = 0x1, .zeros = true },
+        .{ .name = "__common"&, .from = "__DATA,__common"&, .flags = 0x1, .zeros = true },
+    ];
+};
+
+UNWINDING := "__LD,__compact_unwind"&;   // the objects' entries, made into one table (Linker.unwinding)
+FRAMES := "__TEXT,__eh_frame"&;          // what a C compiler can't tell in an entry, as on other systems
+IN_FRAMES: u32 = 0x0300_0000;            // such an entry: where in `__eh_frame` it is told (macos_object.nox: in the object's)
+
+// A segment: what the system maps as one, of the parts `first` to `end`.
+Segment := struct {
+    name: *str,
+    first: usize,
+    end: usize,
+    access: u32,
+    flags: u32 = 0,
+    addr: u64 = 0,
+    size: u64 = 0,
+    offset: u64 = 0,
+    file_size: u64 = 0,
+};
+
+SEGMENTS: [3]Segment = [
+    .{ .name = "__TEXT"&, .first = TEXT, .end = GOT, .access = READ | RUN },
+    .{ .name = "__DATA_CONST"&, .first = GOT, .end = DATA, .access = READ | WRITE, .flags = SG_READ_ONLY },
+    .{ .name = "__DATA"&, .first = DATA, .end = PARTS, .access = READ | WRITE },
+];
+
+// Another library's symbol: the library's number (from 1), and the places
+// of its address in `__got` and its jump in `__stubs`, if it has them.
+Import := struct { name: *str, library: u32, got: usize = NONE, stub: usize = NONE };
+
+NONE := usize.max;
+
+// A place the system corrects when it loads the program: at `at`, from
+// BASE; what it holds, without how far the next is until Linker.write_fixups.
+// (`alone`: nothing to correct, only written.)
+Fixup := struct { at: u64, value: u64, alone: bool = false };
+
+Linker := struct {
+    a: Allocator,
+    objects: *[]link.Object,
+    names: *link.Names,
+    libraries: *[]Library,
+    opts: Options,
+    pool: ?*mut std.jobs.Pool = null,
+    parts: [PARTS]Part,
+    segments: List(Segment) = .{ },
+    imports: *mut []Import,
+    slots: List(usize) = .{ },                   // the imports with a place in `__got`, in its order
+    stubs: List(usize) = .{ },                   // those with a jump
+    unwinding: List(Unwinding) = .{ },
+    addresses: *mut []*mut []u64,                // each object's symbols' addresses (Linker.find_addresses)
+    entry: u64 = 0,
+};
+
+// The program made of `objects`, looked at by `known`; `from`: for each of
+// `known.outside` its library's number in `libraries`, from 1.
+program := proc(a: Allocator, objects: *[]link.Object, n: *Known, libraries: *[]Library, from: *[]u32, opts: Options) -> Result(LinkError, *[]u8) {
+    imports := try a.alloc(Import, n*.outside.elems.len);
+    for name: in n*.outside.elems, library: in from, i: in imports {
+        i* = .{ .name = name*, .library = library* };
+    }
+    if libraries.len > 253 {
+        return bad("too many libraries"&);
+    }
+    relocs: usize = 0;
+    for o: in objects {
+        for s: in o*.sections.elems {
+            relocs += s*.relocs.elems.len;
+        }
+    }
+    l := Linker{ .a = a, .objects = objects, .names = n*.names&, .libraries = libraries, .opts = opts, .parts = parts(), .imports = imports, .addresses = try a.alloc(*mut []u64, objects.len) };
+    l.pool = link.crew(relocs);
+    defer link.dismiss(l.pool);
+    lk := l mut&;
+    try lk.place_inputs();
+    try lk.find_uses();
+    try lk.find_unwinding();
+    try lk.layout();
+    try lk.find_addresses();
+    return lk.write();
+};
+
+// Where symbol `sym` of object `object` is defined: null when it is
+// another library's.
+Linker.definition := proc(this: *Self, object: usize, sym: usize) -> ?(usize, usize) {
+    if this*.objects[object]*.syms.elems[sym]*.section != link.SHN_UNDEF {
+        return (object, sym);
+    }
+    d := this.named(object, sym)*.def? orelse return null;
+    return (d.object, d.sym);
+};
+
+// What is known of the undefined symbol `sym` of object `object`.
+Linker.named := proc(this: *Self, object: usize, sym: usize) -> *link.Named {
+    return this*.names*.list.elems[usize.from(this*.names*.of.elems[object]*[sym]*)];
+};
+
+// Each input section in its part, at its place there.
+Linker.place_inputs := proc(this: *mut Self) -> Result(LinkError) {
+    for o: in this*.objects {
+        for s: in o*.sections.elems, n: usize in 0.. {
+            s*.out = NONE;
+            if n == 0 or s*.name.eq(UNWINDING) {
+                continue;
+            }
+            for p: in this*.parts&, k: usize in 0.. {
+                if p*.from.eq(s*.name) {
+                    s*.out = k;
+                }
+            }
+            if s*.out == NONE {
+                return bad(try f"{o*.name}: a section {s*.name}, which this linker doesn't place".allocate(this*.a));
+            }
+            p := this*.parts[s*.out] mut&;
+            p*.alignment = std.math.max(p*.alignment, s*.alignment);
+            s*.offset = align_up(p*.size, s*.alignment);
+            p*.size = s*.offset + s*.size;
+        }
+    }
+    // the thread-local variables' first values are one block, the zeros of
+    // it after the others: aligned alike
+    alignment := std.math.max(this*.parts[THREAD_DATA].alignment, this*.parts[THREAD_BSS].alignment);
+    this*.parts[THREAD_DATA].alignment = alignment;
+    this*.parts[THREAD_BSS].alignment = alignment;
+    return .ok;
+};
+
+// Which of the other libraries' symbols need a jump, and which a place for
+// their address.
+Linker.find_uses := proc(this: *mut Self) -> Result(LinkError) {
+    a := this*.a;
+    got := try a.alloc(bool, this*.imports.len);
+    jump := try a.alloc(bool, this*.imports.len);
+    for g: in got, j: in jump {
+        g* = false;
+        j* = false;
+    }
+    for o: in this*.objects, k: usize in 0.. {
+        theirs := try a.alloc(usize, o*.syms.elems.len);
+        any := false;
+        for s: in o*.syms.elems, i: in theirs, n: usize in 0.. {
+            i* = NONE;
+            if n > 0 and s*.section == link.SHN_UNDEF and s*.name.len > 0 and s*.bind != link.STB_LOCAL {
+                i* = this.named(k, n)*.import;
+                any = any or i* != NONE;
+            }
+        }
+        for s: in o*.sections.elems {
+            if !any or s*.out == NONE {
+                continue;
+            }
+            for r: in s*.relocs.elems {
+                i := theirs[usize.from(r*.sym)]*;
+                if i == NONE or r*.kind == macho.RELOC_UNSIGNED {
+                    continue;
+                }
+                if r*.addend != 0 or r*.kind != macho.RELOC_BRANCH26 and r*.kind != macho.RELOC_GOT_LOAD_PAGE21 and r*.kind != macho.RELOC_GOT_LOAD_PAGEOFF12 {
+                    return bad(try f"{o*.name}: {this*.imports[i]*.name}, another library's, named as if it were the program's".allocate(a));
+                }
+                got[i]* = true;
+                jump[i]* = jump[i]* or r*.kind == macho.RELOC_BRANCH26;
+            }
+        }
+    }
+    for i: in this*.imports, k: usize in 0.. {
+        if jump[k]* {
+            i*.stub = this*.stubs.elems.len;
+            try this*.stubs mut&.append(a, k);
+        }
+        if got[k]* {
+            i*.got = this*.slots.elems.len;
+            try this*.slots mut&.append(a, k);
+        }
+    }
+    this*.parts[STUBS].size = 12 * u64.from(this*.stubs.elems.len);
+    this*.parts[GOT].size = 8 * u64.from(this*.slots.elems.len);
+    return .ok;
+};
+
+// ------------------------------------------------------------ unwinding
+
+// How to leave a procedure, from `at` in the code on.
+Unwinding := struct { at: u64, encoding: u32 };
+
+ENTRIES: usize = 511;                    // those of a page of the table (4 KB)
+
+// The entries of all the code in order: the objects' (32 bytes each: the
+// procedure's address, a relocation, its size, its encoding), one for
+// procedures next to each other with the same, one that says there is none
+// where a procedure has none.
+Linker.find_unwinding := proc(this: *mut Self) -> Result(LinkError) {
+    a := this*.a;
+    all := this*.unwinding mut&;
+    end: u64 = 0;
+    for o: in this*.objects {
+        frames: u64 = 0;                         // where the object's part of `__eh_frame` is in it
+        for s: in o*.sections.elems {
+            if s*.name.eq(FRAMES) {
+                frames = s*.offset;
+            }
+        }
+        for s: in o*.sections.elems {
+            if !s*.name.eq(UNWINDING) {
+                continue;
+            }
+            for r: in s*.relocs.elems, k: usize in 0.. {
+                row := s*.bytes[32 * k..];
+                target := o*.syms.elems[usize.from(r*.sym)];
+                if r*.offset != 32 * u64.from(k) or target*.section == link.SHN_UNDEF {
+                    return bad(try f"{o*.name}: unwinding entries this linker doesn't read".allocate(a));
+                }
+                at := o*.sections.elems[usize.from(target*.section)]*.offset + target*.value + u64.bitcast(r*.addend);
+                if at < end {
+                    return bad(try f"{o*.name}: unwinding entries out of order".allocate(a));
+                }
+                if all*.elems.len > 0 and at >= align_up(end, 16) + 16 {
+                    try all.append(a, .{ .at = end, .encoding = 0 });
+                }
+                encoding := u32.read(row[12..], .little);
+                if encoding & 0x0F00_0000 == IN_FRAMES {
+                    encoding += u32.truncate(frames);
+                }
+                if all*.elems.len == 0 or all*.elems[all*.elems.len - 1]*.encoding != encoding {
+                    try all.append(a, .{ .at = at, .encoding = encoding });
+                }
+                end = at + u64.from(u32.read(row[8..], .little));
+            }
+        }
+    }
+    if all*.elems.len > 0 {
+        try all.append(a, .{ .at = end, .encoding = 0 });
+        pages := (all*.elems.len + ENTRIES - 1) / ENTRIES;
+        this*.parts[UNWIND].size = u64.from(28 + 12 * (pages + 1) + 8 * pages + 8 * all*.elems.len);
+    }
+    return .ok;
+};
+
+// `__unwind_info`: a header, an index of pages of entries, the pages.
+Linker.write_unwinding := proc(this: *Self, out: *mut []u8) {
+    all := this*.unwinding.elems;
+    if all.len == 0 {
+        return;
+    }
+    text := this*.parts[TEXT].addr;
+    pages := (all.len + ENTRIES - 1) / ENTRIES;
+    // (version 1; no encodings shared by pages, no personality procedures)
+    page_at := u32.truncate(28 + 12 * (pages + 1));
+    none := page_at;                             // (where procedures' own data would be listed)
+    for v: in [1, 28, 0, 28, 0, 28, u32.truncate(pages + 1)], k: usize in 0.. {
+        v.write(out[4 * k..], .little);
+    }
+    for p: usize in 0..pages {
+        first := p * ENTRIES;
+        entries := all[first..std.math.min(first + ENTRIES, all.len)];
+        index := out[28 + 12 * p..];
+        u32.truncate(text + entries[0]*.at).write(index, .little);
+        page_at.write(index[4..], .little);
+        none.write(index[8..], .little);
+        page := out[usize.from(page_at)..];
+        u32.from(2).write(page, .little);            // (a page of whole entries)
+        u16.from(8).write(page[4..], .little);
+        u16.truncate(entries.len).write(page[6..], .little);
+        for e: in entries, k: usize in 0.. {
+            u32.truncate(text + e*.at).write(page[8 + 8 * k..], .little);
+            e*.encoding.write(page[12 + 8 * k..], .little);
+        }
+        page_at += u32.truncate(8 + 8 * entries.len);
+    }
+    last := out[28 + 12 * pages..];
+    u32.truncate(text + all[all.len - 1]*.at).write(last, .little);
+    u32.from(0).write(last[4..], .little);
+    none.write(last[8..], .little);
+};
+
+// ------------------------------------------------------------ addresses
+
+// The size of all the load commands.
+Linker.commands_size := proc(this: *Self) -> (u32, u32) {
+    count: u32 = 2;                              // __PAGEZERO, __LINKEDIT
+    size: u32 = 2 * 72;
+    for g: in this*.segments.elems {
+        count += 1;
+        size += 72;
+        for p: in this*.parts[g*.first..g*.end]& {
+            size += 80 if p*.number != 0 else 0;
+        }
+    }
+    for library: in this*.libraries {
+        count += 1;
+        size += named_size(24, library*.name);
+    }
+    for path: in this*.opts.rpaths {
+        count += 1;
+        size += named_size(12, path*);
+    }
+    // fixups, exports, symbols (2), dyld, UUID, version, entry, starts, signature
+    return (count + 10, size + 16 + 16 + 24 + 80 + named_size(12, DYLD) + 24 + 24 + 24 + 16 + 16);
+};
+
+// A load command with a name after its `size` bytes.
+named_size := proc(size: u32, name: *str) -> u32 {
+    return u32.truncate(align_up(u64.from(size) + u64.from(name.len) + 1, 8));
+};
+
+Linker.layout := proc(this: *mut Self) -> Result(LinkError) {
+    number: u32 = 0;
+    for g: in SEGMENTS& {
+        any := false;
+        for p: in this*.parts[g*.first..g*.end] mut& {
+            if p*.alignment > PAGE {
+                return bad("data aligned to more than a page"&);
+            }
+            if p*.size > 0 {
+                number += 1;
+                p*.number = number;
+                any = true;
+            }
+        }
+        if any {
+            try this*.segments mut&.append(this*.a, g*);
+        }
+    }
+    (_:, commands:) = this.commands_size();
+    addr: u64 = 0;
+    offset: u64 = 0;
+    for g: in this*.segments.elems, k: usize in 0.. {
+        g*.addr = addr;
+        g*.offset = offset;
+        size := 32 + u64.from(commands) + ROOM if k == 0 else 0;
+        in_file: u64 = 0;
+        for p: in this*.parts[g*.first..g*.end] mut& {
+            if p*.number == 0 {
+                continue;
+            }
+            size = align_up(size, p*.alignment);
+            p*.addr = addr + size;
+            p*.offset = offset + size;
+            size += p*.size;
+            if !p*.zeros {
+                in_file = size;
+            }
+        }
+        g*.size = align_up(size, PAGE);
+        g*.file_size = align_up(in_file, PAGE);
+        addr += g*.size;
+        offset += g*.file_size;
+    }
+    if addr >= 1 << 32 {
+        return bad("a program of more than 4 GB"&);
+    }
+    return .ok;
+};
+
+IMPORTED: u64 = 1 << 63;                 // Linker.addresses: another library's (its number in `imports`)
+
+// The address of each object's symbols, from BASE.
+Linker.find_addresses := proc(this: *mut Self) -> Result(LinkError) {
+    for o: in this*.objects, out: in this*.addresses, k: usize in 0.. {
+        out* = try this*.a.alloc(u64, o*.syms.elems.len);
+        for s: in o*.syms.elems, at: in out*, n: usize in 0.. {
+            at* = 0;
+            if n == 0 or s*.section == link.SHN_UNDEF and s*.name.len == 0 {
+                continue;
+            }
+            if this.definition(k, n)? => (object:, sym:) {
+                at* = this.place_of(object, sym);
+            } else {
+                at* = IMPORTED | u64.from(this.named(k, n)*.import);
+            }
+        }
+    }
+    main := this*.names.find("main"&)? orelse return bad("no main to start the program at"&);
+    d := main*.def? orelse return bad("no main to start the program at"&);
+    this*.entry = this.place_of(d.object, d.sym);
+    return .ok;
+};
+
+// Where symbol `sym` of object `object`, which defines it, is.
+Linker.place_of := proc(this: *Self, object: usize, sym: usize) -> u64 {
+    o := this*.objects[object];
+    s := o*.syms.elems[sym];
+    section := o*.sections.elems[usize.from(s*.section)];
+    if section*.out == NONE {
+        return 0;                                // (the unwinding entries': nothing names them)
+    }
+    return this*.parts[section*.out].addr + section*.offset + s*.value;
+};
+
+// ------------------------------------------------------------ the file
+
+// Where things are in `__LINKEDIT`, from the file's start.
+Table := struct { at: u64 = 0, size: u64 = 0 };
+
+Tables := struct {
+    fixups: Table = .{ },
+    exports: Table = .{ },
+    starts: Table = .{ },
+    symbols: Table = .{ },
+    indirect: Table = .{ },
+    strings: Table = .{ },
+    signature: Table = .{ },
+    own: u32 = 0,                                // the symbols that are the program's alone,
+    shown: u32 = 0,                              // those others may ask for, and other libraries'
+};
+
+// The program's bytes: the parts, relocated on several threads, what
+// `__LINKEDIT` holds, the load commands, the signature.
+Linker.write := proc(this: *mut Self) -> Result(LinkError, *[]u8) {
+    a := this*.a;
+    segments := this*.segments.elems;
+    final := segments[segments.len - 1];
+    edit := final*.offset + final*.file_size;        // where `__LINKEDIT` starts in the file
+    t := Tables{ };
+    tail: List(u8) = .{ };
+    fixups := try this.find_fixups();
+    try this.write_fixups(tail mut&, fixups);
+    t.fixups = .{ .at = edit, .size = u64.from(tail.elems.len) };
+    shown := try this.shown_symbols();
+    t.exports = try this.write_exports(edit, tail mut&, shown);
+    t.starts = try this.write_starts(edit, tail mut&);
+    strings: List(u8) = .{ };
+    try strings mut&.extend(a, " \0"&);
+    try this.write_symbols(edit, tail mut&, strings mut&, shown, t mut&);
+    t.strings = try table(a, edit, tail mut&, strings.elems, 8);
+    try pad(a, tail mut&, 16);
+    t.signature.at = edit + u64.from(tail.elems.len);
+    pages := (t.signature.at + HASHED - 1) / HASHED;
+    t.signature.size = align_up(SIGNED + u64.from(this*.opts.name.len) + 1 + 32 * pages, 16);
+    file := try a.alloc(u8, usize.from(t.signature.at + t.signature.size));
+    this.clear_gaps(file);
+    try this.relocate(file);
+    for f: in fixups {
+        f*.value.write(file[usize.from(this.file_place(f*.at))..], .little);
+    }
+    this.write_stubs(file);
+    unwind := this*.parts[UNWIND]&;
+    this.write_unwinding(file[usize.from(unwind*.offset)..]);
+    std.mem.copy(file[usize.from(edit)..], tail.elems);
+    uuid := this.write_commands(file, t&);
+    try this.sign(file, t.signature, uuid);
+    return file;
+};
+
+// Zeros where nothing is written: around the parts.
+Linker.clear_gaps := proc(this: *Self, file: *mut []u8) {
+    at: usize = 0;
+    for p: in this*.parts& {
+        if p*.number != 0 and !p*.zeros {
+            std.mem.set(file[at..usize.from(p*.offset)], 0);
+            at = usize.from(p*.offset + p*.size);
+        }
+    }
+    segments := this*.segments.elems;
+    final := segments[segments.len - 1];
+    std.mem.set(file[at..usize.from(final*.offset + final*.file_size)], 0);
+};
+
+// Where address `at` (from BASE) is in the file.
+Linker.file_place := proc(this: *Self, at: u64) -> u64 {
+    for g: in this*.segments.elems {
+        if at >= g*.addr and at < g*.addr + g*.size {
+            return at - g*.addr + g*.offset;
+        }
+    }
+    std.panic("link_macho: an address outside the program");
+};
+
+// The sections' bytes in their places, relocated (but for the addresses in
+// data: Linker.find_fixups).
+Linker.relocate := proc(this: *mut Self, file: *mut []u8) -> Result(LinkError) {
+    a := this*.a;
+    pieces: List(link.Piece) = .{ };
+    filled: [PARTS]usize = [0].repeat(PARTS);    // of each part (its sections come in order: place_inputs)
+    for o: in this*.objects, k: usize in 0.. {
+        for s: in o*.sections.elems {
+            if s*.out == NONE or s*.size == 0 or this*.parts[s*.out].zeros {
+                continue;
+            }
+            p := this*.parts[s*.out]&;
+            part := file[usize.from(p*.offset)..usize.from(p*.offset + p*.size)];
+            at := usize.from(s*.offset);
+            std.mem.set(part[filled[s*.out]..at], 0);
+            filled[s*.out] = at + s*.bytes.len;
+            try link.split(a, pieces mut&, .{ .object = k, .s = s, .addr = p*.addr + s*.offset, .place = part[at..filled[s*.out]] });
+        }
+    }
+    return link.fill(a, this*.pool, pieces.elems, usize.from(this), apply_piece&);
+};
+
+// The relocations of a piece applied in its place (link.fill).
+apply_piece := proc(linker: usize, a: Allocator, p: *mut link.Piece) -> Result(LinkError) {
+    l := (*Linker).from(linker);
+    for r: in p*.s*.relocs.elems[p*.first..p*.last] {
+        if r*.kind != macho.RELOC_UNSIGNED {
+            try l.apply(a, p, r);
+        }
+    }
+    return .ok;
+};
+
+// One of an instruction. What the code asks `__got` for and the program
+// itself has is named directly instead; a thread-local variable's
+// descriptor always is. (`a`: for the message of an error.)
+Linker.apply := proc(this: *Self, a: Allocator, p: *link.Piece, r: *link.Rel) -> Result(LinkError) {
+    if r*.offset + 4 > p*.s*.size {
+        return bad(try f"{this*.objects[p*.object]*.name}: a relocation past the end of {p*.s*.name}".allocate(a));
+    }
+    P := p*.addr + r*.offset;
+    place := p*.place[usize.from(r*.offset)..];
+    word := u32.read(place, .little);
+    S := this*.addresses[p*.object]*[usize.from(r*.sym)]*;
+    kind := r*.kind;
+    ours := S & IMPORTED == 0;
+    if ours {
+        S = u64.bitcast(i64.bitcast(S) + r*.addend);
+    } else {
+        i := this*.imports[usize.truncate(S & ~IMPORTED)];
+        S = this.stub_at(i*.stub) if kind == macho.RELOC_BRANCH26 else this*.parts[GOT].addr + 8 * u64.from(i*.got);
+    }
+    switch kind {
+        macho.RELOC_BRANCH26 do {
+            v := i64.bitcast(S) - i64.bitcast(P);
+            if v & 3 != 0 or !arm.fits(v, 28) {
+                return this.too_far(a, p, r);
+            }
+            word = (word & 0xFC00_0000) | (u32.truncate(u64.bitcast(v >> 2)) & 0x03FF_FFFF);
+        }
+        macho.RELOC_PAGE21, macho.RELOC_GOT_LOAD_PAGE21, macho.RELOC_TLVP_LOAD_PAGE21 do {
+            v := (i64.bitcast(S) >> 12) - (i64.bitcast(P) >> 12);
+            if !arm.fits(v, 21) {
+                return this.too_far(a, p, r);
+            }
+            word = arm.adr_field(word, v);
+        }
+        macho.RELOC_PAGEOFF12 do {
+            // (a load's or a store's counts in what it moves; an `add`'s
+            // in bytes)
+            scale: u32 = 0;
+            if word & 0x3B00_0000 == 0x3900_0000 {
+                scale = word >> 30;
+                if word & 0x0480_0000 == 0x0480_0000 {
+                    scale += 4;
+                }
+            }
+            low := u32.truncate(S) & 0xFFF;
+            if low & ((u32.from(1) << scale) - 1) != 0 {
+                return this.too_far(a, p, r);
+            }
+            word = arm.low_field(word, low >> scale);
+        }
+        macho.RELOC_GOT_LOAD_PAGEOFF12, macho.RELOC_TLVP_LOAD_PAGEOFF12 do {
+            if ours {
+                // `ldr x, [x, #...]`: the address itself, `add x, x, #...`
+                word = arm.low_field(0x9100_0000 | (word & 0x3FF), u32.truncate(S));
+            } else {
+                word = arm.low_field(word, (u32.truncate(S) & 0xFFF) >> 3);
+            }
+        }
+        macos_object.FROM_HERE do {
+            (i64.bitcast(S) - i64.bitcast(P)).write(place, .little);
+            return .ok;
+        }
+        else { return bad(try f"{this*.objects[p*.object]*.name}: a relocation of kind {kind}, which this linker doesn't do".allocate(a)) }
+    }
+    word.write(place, .little);
+    return .ok;
+};
+
+Linker.too_far := proc(this: *Self, a: Allocator, p: *link.Piece, r: *link.Rel) -> LinkError {
+    o := this*.objects[p*.object];
+    text := f"{o*.name}: {o*.syms.elems[usize.from(r*.sym)]*.name} is out of reach of an instruction, or not aligned for it".allocate(a);
+    return bad(text.ok orelse return bad("a symbol is out of reach of an instruction"&));
+};
+
+Linker.stub_at := proc(this: *Self, k: usize) -> u64 {
+    return this*.parts[STUBS].addr + 12 * u64.from(k);
+};
+
+// The jumps to other libraries' procedures: `adrp x16; ldr x16; br x16`.
+Linker.write_stubs := proc(this: *Self, file: *mut []u8) {
+    for i: in this*.stubs.elems, k: usize in 0.. {
+        at := this.stub_at(k);
+        got := this*.parts[GOT].addr + 8 * u64.from(this*.imports[i*]*.got);
+        out := file[usize.from(this.file_place(at))..];
+        arm.adr_field(0x9000_0010, (i64.bitcast(got) >> 12) - (i64.bitcast(at) >> 12)).write(out, .little);
+        arm.low_field(0xF940_0210, (u32.truncate(got) & 0xFFF) >> 3).write(out[4..], .little);
+        u32.from(0xD61F_0200).write(out[8..], .little);
+    }
+};
+
+// ------------------------------------------------------------ fixups
+
+// The places that hold addresses, in order: `__got`'s, those in data. A
+// thread-local variable's descriptor holds where its first value is among
+// them all, which moves with nothing: written at once.
+Linker.find_fixups := proc(this: *mut Self) -> Result(LinkError, *mut []Fixup) {
+    a := this*.a;
+    list: List(Fixup) = .{ };
+    for i: in this*.slots.elems, k: usize in 0.. {
+        try list mut&.append(a, .{ .at = this*.parts[GOT].addr + 8 * u64.from(k), .value = BOUND | u64.from(i*) });
+    }
+    base: u64 = 0 if this*.opts.min >= OFFSETS else BASE;
+    first := this*.parts[THREAD_DATA if this*.parts[THREAD_DATA].number != 0 else THREAD_BSS].addr;
+    for part: usize in 0..PARTS {
+        for o: in this*.objects, k: usize in 0.. {
+            for s: in o*.sections.elems {
+                if s*.out != part {
+                    continue;
+                }
+                for r: in s*.relocs.elems {
+                    if r*.kind != macho.RELOC_UNSIGNED {
+                        continue;
+                    }
+                    at := this*.parts[part].addr + s*.offset + r*.offset;
+                    if part < GOT or r*.offset + 8 > s*.size or at % 4 != 0 {
+                        return bad(try f"{o*.name}: an address in {s*.name} that macOS can't correct there".allocate(a));
+                    }
+                    v := this*.addresses[k]*[usize.from(r*.sym)]*;
+                    if v & IMPORTED != 0 {
+                        if r*.addend < 0 or r*.addend > 0xFF {
+                            return bad(try f"{o*.name}: an address too far into {o*.syms.elems[usize.from(r*.sym)]*.name}".allocate(a));
+                        }
+                        v = BOUND | (v & ~IMPORTED) | (u64.bitcast(r*.addend) << 24);
+                    } else {
+                        v = u64.bitcast(i64.bitcast(v) + r*.addend);
+                        if part == THREAD_VARS and r*.offset % 24 == 16 {
+                            try list mut&.append(a, .{ .at = at, .value = v - first, .alone = true });
+                            continue;
+                        }
+                        if v >= 1 << 34 {
+                            return bad(try f"{o*.name}: an address too far from {o*.syms.elems[usize.from(r*.sym)]*.name}".allocate(a));
+                        } else {
+                            v += base;
+                        }
+                    }
+                    try list mut&.append(a, .{ .at = at, .value = v });
+                }
+            }
+        }
+    }
+    for f: in list.elems, k: usize in 0.. {
+        if k > 0 and f*.at < list.elems[k - 1]*.at {
+            std.sort.sort_by(list.elems, proc(x: Fixup, y: Fixup) -> bool { return x.at < y.at });
+            break;
+        }
+    }
+    return list.elems;
+};
+
+BOUND: u64 = 1 << 63;                    // a fixup of another library's address (its number below)
+OFFSETS: u32 = 0x000C_0000;              // macOS 12: a program's own addresses count from its start
+
+// The system's list of those places (`tail`: `__LINKEDIT` so far, empty):
+// for each page of each segment where the first is, and each says how far
+// the next one is; then the other libraries' symbols, by name.
+Linker.write_fixups := proc(this: *mut Self, tail: *mut List(u8), fixups: *mut []Fixup) -> Result(LinkError) {
+    a := this*.a;
+    segments := this*.segments.elems;
+    for v: in [0, 32, 0, 0, u32.truncate(this*.imports.len), 1, 0, 0] {
+        try word(a, tail, v);                        // (offsets of the imports and names filled in below)
+    }
+    starts := tail*.elems.len;
+    try word(a, tail, u32.truncate(segments.len + 2));
+    for _ in 0..segments.len + 2 {
+        try word(a, tail, 0);
+    }
+    k: usize = 0;
+    for g: in segments, n: usize in 0.. {
+        while k < fixups.len and fixups[k]*.alone {
+            k += 1;
+        }
+        if k == fixups.len or fixups[k]*.at >= g*.addr + g*.size {
+            continue;
+        }
+        try pad(a, tail, 8);
+        at := tail*.elems.len;
+        u32.truncate(at - starts).write(tail*.elems[starts + 4 * (n + 2)..], .little);
+        pages := usize.from(g*.file_size / PAGE);
+        size := usize.from(align_up(22 + 2 * u64.from(pages), 8));
+        try tail.append_n(a, 0, size);
+        out := tail*.elems[at..];
+        u32.truncate(size).write(out, .little);
+        u16.truncate(PAGE).write(out[4..], .little);
+        u16.from(6 if this*.opts.min >= OFFSETS else 2).write(out[6..], .little);
+        g*.addr.write(out[8..], .little);
+        u16.truncate(pages).write(out[20..], .little);
+        for p: usize in 0..pages {
+            end := g*.addr + PAGE * u64.from(p + 1);
+            first: u16 = 0xFFFF;                     // (none in this page)
+            last: ?*mut Fixup = null;
+            while k < fixups.len and fixups[k]*.at < end {
+                f := fixups[k];
+                k += 1;
+                if f*.alone {
+                    continue;
+                }
+                if last? => l: {
+                    l*.value |= (f*.at - l*.at) / 4 << 51;
+                } else {
+                    first = u16.truncate(f*.at - (end - PAGE));
+                }
+                last = f;
+            }
+            first.write(out[22 + 2 * p..], .little);
+        }
+    }
+    try pad(a, tail, 4);
+    u32.truncate(tail*.elems.len).write(tail*.elems[8..], .little);
+    names: List(u8) = .{ };
+    try names mut&.append(a, 0);
+    for i: in this*.imports {
+        if names.elems.len >= 1 << 23 {
+            return bad("too many names of other libraries"&);
+        }
+        try word(a, tail, i*.library | u32.truncate(names.elems.len) << 9);
+        try c_name(a, names mut&, i*.name);
+    }
+    u32.truncate(tail*.elems.len).write(tail*.elems[12..], .little);
+    try tail.extend(a, names.elems);
+    try pad(a, tail, 8);
+    return .ok;
+};
+
+word := proc(a: Allocator, out: *mut List(u8), v: u32) -> Result(AllocError) {
+    bytes: [4]u8 = undefined;
+    v.write(bytes mut&, .little);
+    return out.extend(a, bytes&);
+};
+
+// `name` as C has it in a program: `_` first, a 0 after it.
+c_name := proc(a: Allocator, out: *mut List(u8), name: *str) -> Result(AllocError) {
+    try out.append(a, '_');
+    try out.extend(a, name);
+    return out.append(a, 0);
+};
+
+pad := proc(a: Allocator, out: *mut List(u8), alignment: usize) -> Result(AllocError) {
+    return out.append_n(a, 0, (alignment - out*.elems.len % alignment) % alignment);
+};
+
+// `bytes` as the next table of `__LINKEDIT` (which starts at `edit`).
+table := proc(a: Allocator, edit: u64, tail: *mut List(u8), bytes: *[]u8, alignment: usize) -> Result(AllocError, Table) {
+    at := edit + u64.from(tail*.elems.len);
+    try tail.extend(a, bytes);
+    try pad(a, tail, alignment);
+    return .{ .at = at, .size = edit + u64.from(tail*.elems.len) - at };
+};
+
+// ------------------------------------------------------------ symbols
+
+// A symbol others may ask for: its name with C's `_`, its address, its
+// part's number.
+Shown := struct { name: *str, at: u64, part: u32 };
+
+HEADER := "__mh_execute_header"&;            // the program's start, which the system's own headers name
+
+Linker.shown_symbols := proc(this: *Self) -> Result(AllocError, *[]Shown) {
+    a := this*.a;
+    list: List(Shown) = .{ };
+    try list mut&.append(a, .{ .name = HEADER, .at = 0, .part = 1 });
+    for o: in this*.objects, k: usize in 0.. {
+        for s: in o*.syms.elems, n: usize in 0.. {
+            if n > 0 and s*.bind != link.STB_LOCAL and s*.section != link.SHN_UNDEF and s*.other != link.STV_HIDDEN and s*.kind != link.STT_SECTION {
+                try list mut&.append(a, .{ .name = try f"_{s*.name}".allocate(a), .at = this*.addresses[k]*[n]*, .part = this.part_of(o, s) });
+            }
+        }
+    }
+    std.sort.sort_by(list.elems, proc(x: Shown, y: Shown) -> bool { return x.name.order(y.name) == .less });
+    return list.elems;
+};
+
+// The number of the part symbol `s` of object `o` is in.
+Linker.part_of := proc(this: *Self, o: *link.Object, s: *link.Symbol) -> u32 {
+    return this*.parts[o*.sections.elems[usize.from(s*.section)]*.out].number;
+};
+
+// The names others may ask for as a tree: a node for each beginning that
+// some have in common.
+Node := struct { shown: usize = NONE, edges: List(Edge) = .{ }, at: usize = 0 };
+Edge := struct { text: *str, node: usize };
+
+// Adds the node of `shown[lo..hi]` (in order), which begin alike up to
+// `depth`: its number.
+add_node := proc(a: Allocator, nodes: *mut List(Node), shown: *[]Shown, lo: usize, hi: usize, depth: usize) -> Result(AllocError, usize) {
+    k := nodes*.elems.len;
+    try nodes.append(a, .{ });
+    from := lo;
+    if shown[lo]*.name.len == depth {
+        nodes*.elems[k]*.shown = lo;
+        from += 1;
+    }
+    while from < hi {
+        first := shown[from]*.name;
+        end := from + 1;
+        while end < hi and shown[end]*.name[depth]* == first[depth]* {
+            end += 1;
+        }
+        last := shown[end - 1]*.name;
+        alike := depth + 1;
+        while alike < first.len and alike < last.len and first[alike]* == last[alike]* {
+            alike += 1;
+        }
+        node := try add_node(a, nodes, shown, from, end, alike);
+        try nodes*.elems[k]*.edges mut&.append(a, .{ .text = first.part(depth, alike), .node = node });
+        from = end;
+    }
+    return k;
+};
+
+// A number in groups of 7 bits, the lowest first.
+leb := proc(a: Allocator, out: *mut List(u8), v: u64) -> Result(AllocError) {
+    rest := v;
+    while rest >= 0x80 {
+        try out.append(a, u8.truncate(rest) | 0x80);
+        rest >>= 7;
+    }
+    return out.append(a, u8.truncate(rest));
+};
+
+Linker.write_exports := proc(this: *Self, edit: u64, tail: *mut List(u8), shown: *[]Shown) -> Result(AllocError, Table) {
+    a := this*.a;
+    nodes: List(Node) = .{ };
+    _ = try add_node(a, nodes mut&, shown, 0, shown.len, 0);
+    // (a node's size depends on where the others are: again until nothing moves)
+    out: List(u8) = .{ };
+    moved := true;
+    while moved {
+        moved = false;
+        out mut&.truncate(0);
+        for n: in nodes.elems {
+            moved = moved or n*.at != out.elems.len;
+            n*.at = out.elems.len;
+            if n*.shown != NONE {
+                at := shown[n*.shown]*.at;
+                size: u8 = 2;
+                while at >> u64.from(7 * (size - 1)) != 0 {
+                    size += 1;
+                }
+                try out mut&.append(a, size);
+                try out mut&.append(a, 0);           // (a plain symbol)
+                try leb(a, out mut&, at);
+            } else {
+                try out mut&.append(a, 0);
+            }
+            try out mut&.append(a, u8.truncate(n*.edges.elems.len));
+            for e: in n*.edges.elems {
+                try out mut&.extend(a, e*.text);
+                try out mut&.append(a, 0);
+                try leb(a, out mut&, u64.from(nodes.elems[e*.node]*.at));
+            }
+        }
+    }
+    return table(a, edit, tail, out.elems, 8);
+};
+
+// Where each procedure starts, each as how far it is from the one before.
+Linker.write_starts := proc(this: *Self, edit: u64, tail: *mut List(u8)) -> Result(AllocError, Table) {
+    a := this*.a;
+    starts: List(u64) = .{ };
+    in_order := true;
+    for o: in this*.objects, k: usize in 0.. {
+        for s: in o*.syms.elems, n: usize in 0.. {
+            if s*.kind == link.STT_FUNC and s*.section != link.SHN_UNDEF {
+                at := this*.addresses[k]*[n]*;
+                in_order = in_order and (starts.elems.len == 0 or starts.elems[starts.elems.len - 1]* <= at);
+                try starts mut&.append(a, at);
+            }
+        }
+    }
+    if !in_order {
+        std.sort.sort(starts.elems);
+    }
+    out: List(u8) = .{ };
+    last: u64 = 0;
+    for at: in starts.elems {
+        if at* != last {
+            try leb(a, out mut&, at* - last);
+            last = at*;
+        }
+    }
+    try out mut&.append(a, 0);
+    return table(a, edit, tail, out.elems, 8);
+};
+
+// The symbols (the program's alone unless `-s`, those others may ask for,
+// other libraries') and, for each jump and each place of `__got`, which
+// one it is of.
+Linker.write_symbols := proc(this: *Self, edit: u64, tail: *mut List(u8), strings: *mut List(u8), shown: *[]Shown, t: *mut Tables) -> Result(AllocError) {
+    a := this*.a;
+    out: List(u8) = .{ };
+    if !this*.opts.strip {
+        for o: in this*.objects, k: usize in 0.. {
+            for s: in o*.syms.elems, n: usize in 0.. {
+                if n == 0 or s*.section == link.SHN_UNDEF or s*.kind == link.STT_SECTION or s*.bind != link.STB_LOCAL and s*.other != link.STV_HIDDEN {
+                    continue;
+                }
+                if s*.name.starts_with(".L"&) {
+                    continue;                        // (a literal's, of the module alone)
+                }
+                at := u32.truncate(strings*.elems.len);
+                try c_name(a, strings, s*.name);
+                kind := N_SECT if s*.bind == link.STB_LOCAL else N_SECT | N_PEXT;
+                try symbol(a, out mut&, at, kind, this.part_of(o, s), 0, BASE + this*.addresses[k]*[n]*);
+                t*.own += 1;
+            }
+        }
+    }
+    for s: in shown {
+        at := u32.truncate(strings*.elems.len);
+        try strings.extend(a, s*.name);
+        try strings.append(a, 0);
+        // (the header's is one the system itself looks up)
+        try symbol(a, out mut&, at, N_SECT | N_EXT, s*.part, 0x10 if s*.at == 0 else 0, BASE + s*.at);
+        t*.shown += 1;
+    }
+    for i: in this*.imports {
+        at := u32.truncate(strings*.elems.len);
+        try c_name(a, strings, i*.name);
+        try symbol(a, out mut&, at, N_UNDF_EXT, 0, u16.truncate(i*.library << 8), 0);
+    }
+    t*.symbols = try table(a, edit, tail, out.elems, 8);
+    out mut&.truncate(0);
+    for list: in [this*.stubs.elems, this*.slots.elems] {
+        for i: in list {
+            try word(a, out mut&, t*.own + t*.shown + u32.truncate(i*));
+        }
+    }
+    t*.indirect = try table(a, edit, tail, out.elems, 4);
+    return .ok;
+};
+
+symbol := proc(a: Allocator, out: *mut List(u8), name: u32, kind: u8, part: u32, about: u16, at: u64) -> Result(AllocError) {
+    row: [16]u8 = undefined;
+    name.write(row mut&, .little);
+    row[4] = kind;
+    row[5] = u8.truncate(part);
+    about.write(row[6..] mut&, .little);
+    at.write(row[8..] mut&, .little);
+    return out.extend(a, row&);
+};
+
+// ------------------------------------------------------------ the commands
+
+// Writes one after the other into the file's start.
+Writer := struct { bytes: *mut []u8, at: usize = 0 };
+
+Writer.u32 := proc(this: *mut Self, v: u32) {
+    v.write(this*.bytes[this*.at..], .little);
+    this*.at += 4;
+};
+
+Writer.u64 := proc(this: *mut Self, v: u64) {
+    v.write(this*.bytes[this*.at..], .little);
+    this*.at += 8;
+};
+
+// Text in a field of `size` bytes, zeros after it.
+Writer.text := proc(this: *mut Self, text: *str, size: usize) {
+    std.mem.copy(this*.bytes[this*.at..this*.at + text.len], text);
+    std.mem.set(this*.bytes[this*.at + text.len..this*.at + size], 0);
+    this*.at += size;
+};
+
+Writer.table := proc(this: *mut Self, command: u32, t: Table) {
+    this.u32(command);
+    this.u32(16);
+    this.u32(u32.truncate(t.at));
+    this.u32(u32.truncate(t.size));
+};
+
+// The header and the load commands; where the program's own number (its
+// UUID) is to be.
+Linker.write_commands := proc(this: *Self, file: *mut []u8, t: *Tables) -> usize {
+    out := Writer{ .bytes = file };
+    w := out mut&;
+    (count:, size:) = this.commands_size();
+    flags := MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE;
+    if this*.parts[THREAD_VARS].number != 0 {
+        flags |= MH_HAS_TLV_DESCRIPTORS;
+    }
+    for v: in [MH_MAGIC_64, CPU_TYPE_ARM64, 0, MH_EXECUTE, count, size, flags, 0] {
+        w.u32(v);
+    }
+    w.segment(.{ .name = "__PAGEZERO"&, .first = 0, .end = 0, .access = 0, .size = BASE }, 0, 0);
+    for g: in this*.segments.elems {
+        numbered: u32 = 0;
+        for p: in this*.parts[g*.first..g*.end]& {
+            numbered += 1 if p*.number != 0 else 0;
+        }
+        w.segment(g*, BASE, numbered);
+        for p: in this*.parts[g*.first..g*.end]&, k: usize in g*.first.. {
+            if p*.number == 0 {
+                continue;
+            }
+            w.text(p*.name, 16);
+            w.text(g*.name, 16);
+            w.u64(BASE + p*.addr);
+            w.u64(p*.size);
+            w.u32(0 if p*.zeros else u32.truncate(p*.offset));
+            alignment: u32 = 0;
+            while u64.from(1) << u64.from(alignment) < p*.alignment {
+                alignment += 1;
+            }
+            w.u32(alignment);
+            w.u32(0);
+            w.u32(0);
+            w.u32(p*.flags);
+            // (where its own begin among the indirect symbols; a jump's size)
+            w.u32(u32.truncate(this*.stubs.elems.len) if k == GOT else 0);
+            w.u32(12 if k == STUBS else 0);
+            w.u32(0);
+        }
+    }
+    segments := this*.segments.elems;
+    final := segments[segments.len - 1];
+    edit_size := t*.signature.at + t*.signature.size - t*.fixups.at;
+    w.segment(.{ .name = "__LINKEDIT"&, .first = 0, .end = 0, .access = READ, .addr = final*.addr + final*.size, .size = align_up(edit_size, PAGE), .offset = t*.fixups.at, .file_size = edit_size }, BASE, 0);
+    w.table(LC_DYLD_CHAINED_FIXUPS, t*.fixups);
+    w.table(LC_DYLD_EXPORTS_TRIE, t*.exports);
+    imports := u32.truncate(this*.imports.len);
+    for v: in [LC_SYMTAB, 24, u32.truncate(t*.symbols.at), t*.own + t*.shown + imports, u32.truncate(t*.strings.at), u32.truncate(t*.strings.size)] {
+        w.u32(v);
+    }
+    for v: in [LC_DYSYMTAB, 80, 0, t*.own, t*.own, t*.shown, t*.own + t*.shown, imports, 0, 0, 0, 0, 0, 0, u32.truncate(t*.indirect.at), u32.truncate(this*.stubs.elems.len + this*.slots.elems.len), 0, 0, 0, 0] {
+        w.u32(v);
+    }
+    w.u32(LC_LOAD_DYLINKER);
+    w.u32(named_size(12, DYLD));
+    w.u32(12);
+    w.text(DYLD, usize.from(named_size(12, DYLD)) - 12);
+    w.u32(LC_UUID);
+    w.u32(24);
+    uuid := w*.at;
+    w.text(""&, 16);
+    for v: in [LC_BUILD_VERSION, 24, MACOS, this*.opts.min, this*.opts.sdk, 0] {
+        w.u32(v);
+    }
+    w.u32(LC_MAIN);
+    w.u32(24);
+    w.u64(this*.entry);
+    w.u64(0);                                        // (the stack's size: the system's)
+    for library: in this*.libraries {
+        size := named_size(24, library*.name);
+        for v: in [LC_LOAD_DYLIB, size, 24, 2, library*.current, library*.compatible] {
+            w.u32(v);
+        }
+        w.text(library*.name, usize.from(size) - 24);
+    }
+    for path: in this*.opts.rpaths {
+        size := named_size(12, path*);
+        for v: in [LC_RPATH, size, 12] {
+            w.u32(v);
+        }
+        w.text(path*, usize.from(size) - 12);
+    }
+    w.table(LC_FUNCTION_STARTS, t*.starts);
+    w.table(LC_CODE_SIGNATURE, t*.signature);
+    return uuid;
+};
+
+Writer.segment := proc(this: *mut Self, g: Segment, base: u64, sections: u32) {
+    this.u32(LC_SEGMENT_64);
+    this.u32(72 + 80 * sections);
+    this.text(g.name, 16);
+    this.u64(base + g.addr);
+    this.u64(g.size);
+    this.u64(g.offset);
+    this.u64(g.file_size);
+    this.u32(g.access);
+    this.u32(g.access);
+    this.u32(sections);
+    this.u32(g.flags);
+};
+
+// ------------------------------------------------------------ the signature
+
+SIGNED: u64 = 20 + 88;                               // before the name: what the signature is made of, its digests' header
+
+// Signs the program with the digests of its pages (`t`: where to), its
+// number at `uuid` made from them first.
+Linker.sign := proc(this: *Self, file: *mut []u8, t: Table, uuid: usize) -> Result(LinkError) {
+    code := file[0..usize.from(t.at)];
+    out := file[usize.from(t.at)..];
+    std.mem.set(out, 0);
+    pages := (code.len + usize.from(HASHED) - 1) / usize.from(HASHED);
+    names := usize.from(SIGNED) + this*.opts.name.len + 1;
+    size := names + 32 * pages;
+    // the signature's parts, one: the digests
+    for v: in [0xFADE_0CC0, u32.truncate(size), 1, 0, 20], k: usize in 0.. {
+        v.write(out[4 * k..], .big);
+    }
+    d := out[20..];
+    // (the version with the code's own size; the linker's, by nobody)
+    for v: in [0xFADE_0C02, u32.truncate(size - 20), 0x2_0400, 0x2_0002, u32.truncate(names - 20), 88, 0, u32.truncate(pages), u32.truncate(code.len)], k: usize in 0.. {
+        v.write(d[4 * k..], .big);
+    }
+    d[36]* = 32;                                     // SHA-256's size and number, 2^12 bytes for each
+    d[37]* = 2;
+    d[39]* = 12;
+    this*.segments.elems[0]*.file_size.write(d[72..], .big);
+    u64.from(1).write(d[80..], .big);                // (a program's)
+    std.mem.copy(d[88..], this*.opts.name);
+    digests := out[names..size];
+    work := Digests{ .code = code, .out = digests };
+    if this*.pool? => p: {
+        try p.each(pages, 64, digest_pages, work&);
+    } else {
+        digest_pages(0, pages, work&);
+    }
+    number := std.hash.sha256(digests);
+    std.mem.copy(file[uuid..uuid + 16], number[0..16]&);
+    file[uuid + 6]* = file[uuid + 6]* & 0x0F | 0x50; // (a UUID made from a digest)
+    file[uuid + 8]* = file[uuid + 8]* & 0x3F | 0x80;
+    page := uuid / usize.from(HASHED);
+    digest_pages(page, page + 1, work&);
+    return .ok;
+};
+
+Digests := struct { code: *[]u8, out: *mut []u8 };
+
+digest_pages := proc(start: usize, end: usize, work: *Digests) {
+    size := usize.from(HASHED);
+    for p: usize in start..end {
+        page := work*.code[p * size..std.math.min((p + 1) * size, work*.code.len)];
+        out := work*.out[32 * p..32 * p + 32];
+        if builtin.target.os == .macos {
+            _ = CC_SHA256(page.ptr, u32.truncate(page.len), out.ptr);
+        } else {
+            digest := std.hash.sha256(page);
+            std.mem.copy(out, digest&);
+        }
+    }
+};
+
+// macOS's own SHA-256, by the processor's instructions for it.
+extern CC_SHA256: proc(data: [*]u8, size: u32, digest: [*mut]u8) -> ?[*mut]u8;
