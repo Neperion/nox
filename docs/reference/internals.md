@@ -888,6 +888,14 @@ its own linker.
   Should code generation be the first to need such a declaration, after
   the keys were made, nothing it makes then is kept (`Looks.late`).
 
+  Questions found to have the answers that something was kept with are
+  remembered (`Answers.held`), in the record too, until a field of a struct
+  says something else: they needn't be asked in every build. A module
+  of which the program uses nothing has no kept procedures; the record says
+  so (`Low.nothing`), as nothing of it has to be lowered then
+  (`Store.unknown`: how much source nothing is kept of, for which copies of
+  the compiler are made).
+
   The debugger's description of a type (`dwarf.TypeUnit`) says what the
   type is and how it was laid out; of those in kept units, the ones laid
   out otherwise now are described again (`lower.Moved`).
@@ -1276,9 +1284,10 @@ its own linker.
   and what it *tells* (`ir.Func.tells`): the kinds of pointers it calls
   through, those it converts to others, and whether it asks or takes a
   `Format`. A relocation that isn't a call's says whose address is taken
-  where. All of it is in the unit's object (`link.Object.stacks`), and the
-  globals' object gets the table (`units.nox`, `Unit.stack_table`), counted
-  by `stack.needs` as `nox stack` counts. A procedure whose address global
+  where. All of it is in the unit's object (`link.Object.stacks`). The table
+  is an object of its own (`units.Stacks`), counted
+  by `stack.needs` as `nox stack` counts, on a thread that starts once the
+  others are laid out: only the linker waits for it. A procedure whose address global
   data has as a pointer of another type counts for both. A program with C,
   or without units, is made a second time with `nox stack`'s information
   instead (`driver.fill_stack_needs`).
@@ -1394,13 +1403,31 @@ its own linker.
   as a block), the file is parsed again without the record's regions.
   A lowered procedure's f-strings are kept by what they write
   (`reuse.format_who`), so replaying it doesn't need its body.
+- **Declarations parsed only when read.** Of such a file not even the top
+  level is read again. The parse that the record comes from notes each of
+  its statements in 32 bytes (`parser.Stated`): where it is, the name it
+  declares and on what, and what a pass asks of every declaration, whether
+  it is an import or may import something, is a global of a thread or a
+  section, has a value. `parser.parse_again` makes the tree of those
+  notes: a plain declaration has its names and place, and its type and
+  value are parsed when something asks for them (`Decl.type_expr`,
+  `Decl.value`, under the file's lock; the bodies in it are left for later
+  in turn). Statements that aren't plain declarations, imports, `using`,
+  `export`, `with`, runs, are parsed at once, as the passes that load the
+  program read them. *A pass over all declarations should ask what the
+  notes tell* (`has_value`, `may_import`, `may_be_placed`; `value_read`
+  gives a value only if it is parsed), not for each value: a compositor
+  of 49,000 lines and the C headers it imports have 32,000 declarations,
+  of which an edit rebuild parses 1,500. The translation of a C header
+  (below) is kept with its notes, and the names it declares are looked up
+  by the thread that reads it (`modules.header_scope`).
 
 - **Little else per file.** The record also keeps what each module
   showed (`reuse.interfaces`) with the hash of its text and of which of
   its procedures were read: the same again is taken as it was
   (`Memo.kept`), not worked out from the text. A module's text is
   hashed once, as it is loaded (`Module.hash`). The files of the
-  cache's `lowered/` are mapped, not read (`reuse.cache_bytes`; read on
+  cache's `lowered/` are mapped, not read (`cache.file_bytes`, for shared libraries too; read on
   Windows, where a mapped file can't be replaced), and a replayed
   procedure's symbols, places and debug types are mapped in flat tables
   (`reuse.Numbers`). Whether a build is up to date looks at the sizes of
@@ -1417,7 +1444,9 @@ its own linker.
   starts, the threads that parsed the files read the units on that list
   (`units_ahead.start`: their graphs and objects), and when one is
   needed only whether what its procedures see is as it was is left to
-  ask (`whole.open`). A unit or a header no thread has begun is read
+  ask (`whole.open`). Whether the headers the program imports changed (each
+  is made of others, which the cache's entry names by size and time) those
+  threads look at first, all at once (`Cache.headers_ahead`). A unit or a header no thread has begun is read
   where it is needed (`modules.Job`). The C headers of the record are
   translated and parsed there too, from the text the cache keeps
   (`Program.hand_out_header`); `import_header` takes one if this build's
