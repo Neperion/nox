@@ -148,8 +148,8 @@ open document.
 | `opt_keep.nox` | what the optimizer made of each procedure, and its machine code, kept by unit in the cache's `optimized/` and found there by what they were made of (`Keep.find`); what a caller can tell of an optimized procedure, as a number (`Keep.tell`) |
 | `opt_units.nox` | whether a unit an earlier build kept is right in this optimized program, whose other procedures decide what became of its own (`round`) |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory, numbers changed in memory), the registers, the instructions |
-| `x64_share.nox` | with `-O small`, x86-64 machine code that ends alike made to share its end |
 | `opt_a64.nox`, `a64_opt.nox` | the same for AArch64, with the same `opt_regs.nox`: the last shape (addresses with a shifted index, operands shifted or extended, products added), the instructions |
+| `share.nox` | with `-O small`, machine code of either processor that ends alike made to share its end |
 | `opt_shape.nox` | what the last shapes of both share: a branch on `x or y` as two, a comparison right before the branch that asks about it, a division and its remainder as one |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
@@ -461,8 +461,7 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 
 The native code generator (`--backend native`: `build`, `run`, `test`
 and `stack`, for x86-64 Linux and Windows and AArch64 Linux and macOS
-so far, and the default there, but for `-O small` on AArch64:
-`driver.backend_for`)
+so far, and the default there, `driver.backend_for`)
 makes machine code itself, without the C compiler. It is built in stages
 (roadmap, "After self-hosting"). Stage 2 made every procedure of the
 suite and of the compiler machine code; stage 3 made that code as fast
@@ -1195,7 +1194,7 @@ its own linker.
   share that end (`opt_tails.nox`), a division stays one unless its
   product is shorter, arguments are pushed, and a procedure has one place
   where it returns. Of its machine code, too, what ends alike shares that
-  end before the jumps are made short (`x64_share.nox`): where blocks
+  end before the jumps are made short (`share.nox`): where blocks
   meet, the constants and registers moved are often the same. A program
   linked here has no symbols then, its procedures follow each other
   without a gap (`Unit.lay_out`), and so do its segments in the file:

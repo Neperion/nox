@@ -515,7 +515,7 @@ The redesigned middle: the larger part of the work.
       default on x86-64, as decided, and `-O small` since 2026-12-24, when
       its programs were as small as through C on average.
     - [x] `-O safe` and `-O fast` so by default on AArch64 Linux and macOS
-      too, as decided (2026-12-23).
+      too, as decided (2026-12-23), and `-O small` (2026-12-24).
   - [x] Stage 5: no libc, with an own linker (2026-12-13). What
     native code leaves to procedures (128-bit
     division, `f128`, `f16` and `f80` conversions, `%` of floats) is Nox
