@@ -139,7 +139,7 @@ open document.
 | `opt_early.nox`, `opt_same.nox` | loads that a loop repeats made once before it; which procedures only give a value, and calls of them that ask the same as one before |
 | `opt_bytes.nox` | copies, fills and comparisons of a few bytes, a number known here, as loads and stores instead of a call |
 | `opt_checks.nox`, `opt_copy.nox` | the checks of a loop done once before it, and a copy of the loop without them; the blocks of a loop copied, for that and for `opt_unroll.nox` |
-| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address |
+| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox`, `opt_wasm.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address; what WebAssembly has of its own |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
 | `opt_choose.nox` | branches that only choose a value as that choice, without a jump; two branches that ask whether a number is in a range as one |
 | `opt_chains.nox` | many tests of one number, one after another, as a jump table |
@@ -1730,11 +1730,11 @@ its own linker.
   M1 of GitHub's the compiler is built again after an edit in 0.12 s
   instead of 0.27 s (`-O safe` 0.12 s instead of 0.25 s).
 
-- **WebAssembly.** The debug build of a program for `wasm32-freestanding`
-  is all machine code or all C (`driver.wasm_target`, `own_wasm`): one
-  with assembly, or with what `lower.nox` leaves to C, is made by Clang
-  as a whole (`NOX_LINK_REPORT=1` says why). The lowering is the one of
-  the other targets, with addresses of 4 bytes (`Module.ptr_size`, 4 also
+- **WebAssembly.** A program for `wasm32-freestanding` is all machine
+  code or all C (`driver.wasm_target`, `own_wasm`): one with assembly,
+  or with what `lower.nox` leaves to C, is made by Clang as a whole
+  (`NOX_LINK_REPORT=1` says why). The lowering is the one of the other
+  targets, with addresses of 4 bytes (`Module.ptr_size`, 4 also
   for what `usize` and a slice are made of); `Module.wasm` says where it
   differs. What the C file would have for std is
   `lib/std/start/wasm.nox`.
@@ -1754,6 +1754,18 @@ its own linker.
   parameters and result are passed as Clang passes them (an aggregate
   with a single number in it as that number, any other by its address),
   so exports and imports mean the same through both.
+
+  The optimizer works on addresses of 4 bytes there (`Func.ptr_size`,
+  `Func.word`), and leaves out what WebAssembly hasn't got: vectors, and
+  the steps that fit code to registers. Its own part is `opt_wasm.nox`: a
+  struct with a single number in it is that number from the start, and
+  any other an address, so the passes see through calls as they do on the
+  other targets. `opt_steps.nox` makes more addresses variables of their
+  loop, as no load or store has an index; but the loop ends by one of
+  them only if that is read or written in every turn, as any other could
+  come around all 2^32 addresses to its end early. A load or store adds
+  its offset without wrapping, so one to more than `NEAR` is only part of
+  it where the address is known to be of something (`Gen.reaches`).
 
   Memory has the stack first (1 MB, growing down: a program that needs
   more reaches below 0, a trap), then the data. A procedure's variables
