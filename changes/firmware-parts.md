@@ -12,3 +12,8 @@
   stack has.
 - **`nox size` of a program that asks `builtin.stack_need(f&)` while
   compiling works.** It said that the C compiler has no `-fstack-usage`.
+- **Firmware links with LLVM's newer linkers.** The linker script that a
+  build writes from a Cortex-M chip's memory stopped LLD 19 and later
+  ("`:` expected, but got `&`").
+- **A C compiler without its linker says so.** Clang without LLD, which it
+  needs for a microcontroller, was reported as a bug of Nox.

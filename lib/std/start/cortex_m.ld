@@ -21,7 +21,7 @@ SECTIONS {
     /* where the statics start: as high as they fit, 8-byte aligned (the
        stack's alignment) or more if a static needs it */
     _statics_align = MAX(MAX(MAX(ALIGNOF(.data), ALIGNOF(.bss)), ALIGNOF(.noinit)), 8);
-    .data (ORIGIN(RAM) + LENGTH(RAM) - SIZEOF(.data) - SIZEOF(.bss) - SIZEOF(.noinit)) & ~(_statics_align - 1) : {
+    .data ((ORIGIN(RAM) + LENGTH(RAM) - SIZEOF(.data) - SIZEOF(.bss) - SIZEOF(.noinit)) & ~(_statics_align - 1)) : {
         _sdata = .;
         *(.ramfunc*)
         *(.data*)
