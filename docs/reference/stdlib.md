@@ -341,7 +341,7 @@ frees what it holds. There is no `init` or `deinit`.
   threads call it as they end). `c_allocator` (malloc: for programs that
   link C, and under AddressSanitizer, which checks it), `wasm_allocator` (WebAssembly's memory,
   `memory.grow`: powers of two from 16 bytes, whole 64 KiB pages above
-  32 KiB; for wasm32-freestanding, which has no C library),
+  32 KiB),
   `FixedBufferAllocator.new(buffer)`,
   `ArenaAllocator.new(child)` (`drop` frees everything;
   `reset(.free_all)`, `reset(.retain_capacity)` or

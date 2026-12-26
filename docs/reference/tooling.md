@@ -711,9 +711,15 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   and two 64-bit halves where it hasn't (GCC), and memcpy, memmove, memset and memcmp come with the program. `run` and
   `test` need an OS; `tests/freestanding/` runs on QEMU's mps2-an385
   board (semihost.c prints through QEMU).
-- **WebAssembly**: `wasm32-wasi` builds a WASI (preview 1) program with
-  Clang and wasi-libc, which `wasmtime` runs (`nox run` and `nox test`
-  give it the working directory and the temporary one). WASI has no
+- **WebAssembly**: `wasm32-wasi` builds a WASI (preview 1) program, which
+  `wasmtime` runs (`nox run` and `nox test` give it the working directory
+  and the temporary one). Nox makes the module itself, without Clang or
+  wasi-libc: files, clocks, the arguments and the environment are the
+  host's calls (`lib/std/os/wasi.nox`). The compiler itself is built for
+  it in 3.1 s with `-O small` (46 s through Clang), `examples/hello.nox`
+  is 8.4 KB (20). A program that reaches a function or variable of C's is
+  made by Clang and linked with wasi-libc, as is one with C files, `-l`,
+  assembly or `--backend c`. WASI has no
   threads, processes, sockets or stack switching: `Thread.spawn`,
   `Mutex`, `process.spawn`, `net.connect` and `Stream.Evented` are
   compile errors there, and a `Stream` answers `.unsupported` for them.

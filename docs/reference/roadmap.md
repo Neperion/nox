@@ -742,8 +742,10 @@ The redesigned middle: the larger part of the work.
      (2026-12-24): `wasm32-freestanding`, optimized too
      (`compiler/wasm.nox`, `compiler/opt_wasm.nox`,
      `compiler/link_wasm.nox`; a page of `ui`'s is built in 0.2 s, not
-     1.1, or with `-O small` 4.9, and in 0.05 s after an edit). Left:
-     vectors (`simd128`), then WASI.
+     1.1, or with `-O small` 4.9, and in 0.05 s after an edit), and
+     (2026-12-26) `wasm32-wasi` with `lib/std/os/wasi.nox` in the C
+     library's place, for a program that uses no C. Left: vectors
+     (`simd128`).
   5. Compute kernels in Nox. The first part is done (2026-12-21):
      `proc.kernel(64)`, `static.group` and `builtin.gpu`, written as WGSL
      by `compiler/wgsl.nox`, so the same kernel runs in a page and on

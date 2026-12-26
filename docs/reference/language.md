@@ -915,6 +915,8 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   module, as in Zig; only procedures can be imported), and an exported
   procedure is an export of the module, beside `memory` and `main`, which
   runs the program and returns its exit code (tooling.md, "WebAssembly").
+  Under WASI (`wasm32-wasi`) the host's modules are those named `wasi_...`:
+  `extern "wasi_snapshot_preview1" sched_yield: proc() -> c.int;`.
 - **C strings:** `c.str` is `Ended(u8, 0)`, C's `const char *`, one
   pointer (`?c.str` is a nullable `char *`): `extern getenv: proc(name:
   c.str) -> ?c.str;`. A string literal converts to it where one is
