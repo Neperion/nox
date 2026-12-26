@@ -135,11 +135,12 @@ open document.
 | **Native back end** | |
 | `ir.nox` | the native code generator's intermediate form: a procedure is blocks of instructions on numbered values of a machine type (`i8` to `i128`, `f16` to `f128`, `ptr`), stack slots for locals and anything bigger, calls with the scalar parts of each aggregate (for the calling convention) |
 | `lower.nox` | the typed form of a procedure to the intermediate form (`try_proc`), or the reason it can't yet; `Native`, the object being built |
-| `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), or by the procedure whose body declares it (`Checker.local_type_home`), a closure by its procedure and where in it it is, both with that body's text (`Names.body_text`: no other module's key says when it changes), an instance by its generic procedure and arguments, a `with` block's by which of its name in the module it is (`Names.generics_named`); each description is read back once to check it finds what it describes |
+| `identity.nox` | what a type, compile-time value or procedure is, written so that a later build finds the same one (`describe_type`, `find_type`, `describe_proc`, `find_proc`): a builtin by name, a struct or union by its module and name or by the type function that made it and its arguments (`Decls.made_of`), or by the procedure whose body declares it (`Checker.local_type_home`), a closure by its procedure and where in it it is, both with that body's text (`Names.body_text`: no other module's key says when it changes), an instance by its generic procedure and arguments, a `with` block's by what it is attached to, as that is written, and which of its name in the module it is (`Names.owner_text`, `Names.generics_named`); each description is read back once to check it finds what it describes |
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what all it names says, `reach.nox`, and what the library's modules it sees show, `interfaces`); the units such a program is made of, kept whole (`Store.keep_unit`), and the parts of `whole.nox`'s graph: what a procedure is (`who_of`, `who_is`) and what it asked of the build (`scan_step`, `ask`) |
 | `pieces.nox` | a module's text by its declarations: which of them the others see (`look`), and a key of each made of its own text and that of those it names (`Look.pieces`), by which a build finds what an edit of the file left as it was |
 | `reach.nox` | what each declaration of the program's own modules says and names, in whichever file (`Reader`, by the text alone; kept in the check record by module), followed from one to the next (`follow`, `Graph.solve`): the keys of the declarations and of the modules by which a later build finds what an edit can't have changed |
 | `looks.nox` | what a declaration or a procedure asked of how types are laid out, kept with what was made of it, and the answers of this build (`Answers`); in a check, for which declarations each question was asked (`by_declaration`) |
+| `surroundings.nox` | what the machine code kept in `lowered/` was made with besides the program's own modules (the library's files, C headers, what was looked for): a list that builds only add to, kept machine code under its number (`agree`) |
 | `forms.nox` | the intermediate form of a procedure as bytes, for the cache's `lowered/` and `optimized/` (`write`, `read`): it names symbols and the places of failed checks by the order it first names them (`Refs`), so the same form is the same bytes in every build, and has the same hash (`Kept`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`), its declarations (`Plan.settled`), or the bodies of an edited one that the edit left as they were (`Plan.hold`) |
@@ -862,16 +863,37 @@ its own linker.
   The names are told by the text alone, each file's by itself. A word is
   taken for the file's declaration of that name, whether or not a local
   hides it, and `x.name`, where `x` is an import, for that module's.
-  Where a text can't say which declaration is meant, all it may be are
-  taken: `x.name` for whatever has a method `name` attached; `using m;`,
-  and a module used as a value, for all that `m` exports; a computed
-  import for each of those it may give; `T.decls`, or `T.has` asked with
-  a name that isn't written there, for all that is attached to anything.
+  With `using m;`, a word that this file doesn't declare is `m`'s of that
+  name, if it has one (`SHOWN`; which names it shows is a node of its own,
+  `NAMES`). Where a text can't say which declaration is meant, all it may
+  be are taken: a module used as a value for all that it exports; a
+  computed import for each of those it may give; `T.decls`, or `T.has`
+  asked with a name that isn't written there, for all that is attached to
+  anything. Comments and texts name nothing.
+
+  Which type `x` has in `x.name` the text doesn't say, but the check and
+  the lowering do. In a body that only a call reads, `x.name` counts for
+  what is attached as `name` to types of which it can't be told whose they
+  are, the library's among them (`loose_as`); of the program's own structs,
+  unions and type functions, the compiler notes each attached name that it
+  looked for on one (`Decls.look_attached`), found or not, beside its
+  questions about fields (below). So a method given another parameter has
+  its callers made again, not those of others of that name. In a generic
+  procedure's body, a constant's value or a signature, whose text counts
+  for all that name it, `x.name` is whatever is attached to anything as
+  `name`. After the library's import (`std.os.close`) it is none of the
+  program's own types'.
+
   A type names those of its methods that others call without naming
   them: those the compiler looks for (`from`, `to`), and those with a
-  name that stands after a dot anywhere in the library, whose generic
-  procedures call them on what they are given. What is attached to
+  name that stands after a dot in the library's generic code, which calls
+  them on what it is given (`words_of`). What is attached to
   something whose type the text doesn't tell counts for every module.
+
+  C headers, and files read with `builtin.read_file` while compiling, are
+  nodes too (`FILES`): after an edit of one, what names something of it is
+  made again, not the program. The check's record says which module used
+  which (`inputs.Use`).
   That a name is attached twice to one type is an error said of either
   file, so what an attached declaration says includes which files have
   another of its name (`Graph.alike`).
@@ -884,7 +906,9 @@ its own linker.
   of it is followed again: 5 ms for a program of 49,000 lines.
 - **Fields followed by name.** A struct declared at a module's top level
   (a plain one, with a field that surely takes room: a number, a `bool`,
-  an optional or a slice) is followed field by field: who names the
+  an optional or a slice, or by way of other declarations another such
+  struct or one of the library's, `Graph.roomy`) is followed field by
+  field: who names the
   struct depends on its `frame` (its text without its fields, and what it
   is `using`), not on them. So a field added to a type that a whole
   program passes around has nothing compiled again for its name.
@@ -904,7 +928,8 @@ its own linker.
   the record of the check (an instance's questions are its users',
   `by_declaration`), with each kept procedure, with each unit. The next
   build takes them only if it answers the same; it needn't ask if no
-  field of any struct says something else (`Reach.fields`). The record's
+  field of any struct says something else (`Reach.fields`), nor about what
+  is attached to types if none of that does (`Reach.methods`). The record's
   are answered last (`Plan.save`): by then the copies that checked the
   program (below) have told their answers with what they lowered. What a
   declaration was made of, a constant's value, a type function's
@@ -924,6 +949,20 @@ its own linker.
   The debugger's description of a type (`dwarf.TypeUnit`) says what the
   type is and how it was laid out; of those in kept units, the ones laid
   out otherwise now are described again (`lower.Moved`).
+- **What code is made with besides the program.** The files of the
+  library, the C headers and what a build looked for count for all its
+  kept machine code. A build that reads one more, as an edit imports
+  another C header, changes nothing for what is kept: `surroundings.nox`
+  keeps them as a list that each build adds to, and only one that finds
+  something of it changed starts another. The program's own C headers and
+  the files it reads aren't in it, but with the declarations that name
+  them (above).
+
+  An instance of a library's generic procedure is laid out with the
+  instances of the program's module that it was made for: the one whose
+  types or closures it is given (`lower.Native.made_for`). So an edit of a
+  closure given to `std.sort` writes that module's units, not one with the
+  instances of the whole program.
 - **An edited file parsed and linted in part.** The record has, for each
   file the lint said nothing of, a note of each procedure at its top
   level (`lint_kept.nox`): its text's hash, the names it reads, whether
@@ -955,7 +994,9 @@ its own linker.
   modules whose bodies it can't skip (a first one, or after a change to
   what many modules see) checks those bodies in copies of the compiler,
   one per core up to 8 (`checks_apart.nox`, `copies.nox`; on Windows in
-  twins of it, below), while its own process checks the declarations. What
+  twins of it, below), while its own process checks the declarations.
+  Copies check their modules whole: if only parts of them have to be, and
+  these are less than a third of their text, there are none. What
   each module declares and names (`pieces.read_text`), which every process
   needs for its keys, is worked out just before, on all cores
   (`reuse.read_texts`), so that the copies have it. The copies take
