@@ -61,19 +61,25 @@ compiler keeps them, `Gen.take_asked`), then again with the answers
 (`Program.stack_known`, by "path:line:col"), measured again until no
 answer grows, and made one last time.
 
-For a microcontroller, whose C is one file, those rounds are the build
-(`driver.in_rounds`): each compiles the program's C with the flags of the
-build and `-fstack-usage` and, beside it, runs the preprocessor whose
-output has the calls, and the object of the last round, whose answers held,
-is the program's (`Built.object`). The second round is begun with the
-first, with the answers that the last build's first round gave (kept in
-the cache by the procedures' names in C, `write_answers`), so an edit that
-changes no answer waits for one C compile, not for three in a row. When
-the first round then gives other answers, that second round is thrown away
-and made again with those: the program never depends on what was built
-before. What is wrong with a program only with the older answers isn't
-told (`driver.guessing`). With `NOX_REUSE_REPORT=1` the build says how
-many rounds it took, and whether the second was begun ahead.
+For a microcontroller those rounds are the build (`driver.in_rounds`):
+each compiles the program's C, in a debug build several files
+(`splits_c`), with the flags of the build and `-fstack-usage` and, beside
+it, runs the preprocessor whose output has the calls, and the objects of
+the last round, whose answers held, are the program's (`Built.objects`).
+What the C compiler made of a file is kept in the cache with its frames
+and calls (`driver.Made`), and a round takes the files it has in common
+with the first from that one. The rounds after the first parse the files
+that the first parsed lazily (`Program.parse_as`).
+
+The second round is begun with the first, with the answers that the last
+build's first round gave (kept in the cache by the procedures' names in C,
+`write_answers`), so an edit that changes no answer waits for one C
+compile, not for three in a row. When the first round then gives other
+answers, that second round is thrown away and made again with those: the
+program never depends on what was built before. What is wrong with a
+program only with the older answers isn't told (`driver.guessing`). With
+`NOX_REUSE_REPORT=1` the build says how many rounds it took, whether the
+second was begun ahead, and how many C files were made.
 
 A command runs in one arena (`std.heap.ArenaAllocator`), freed when the
 process ends; the language server keeps one arena per version of each
@@ -405,7 +411,9 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   megabyte of C; in a smaller one a half, a quarter... of that, down to
   32 KB, so that there are 6 to 12 files (hello world has two; a program
   with less C, or with `-O small` one that isn't large, is one file; so
-  is one for a microcontroller, `splits_c`). A module stays in the file
+  is one for a microcontroller but in a debug build, `splits_c`, whose
+  files share one copy of the prelude's checks: `NOX_HELPER`). A module
+  stays in the file
   it was in at the last build (the cache keeps where each went,
   `c-units/`; a module larger than a file goes procedure by procedure),
   so an edit doesn't move the others, and the files are made afresh only
