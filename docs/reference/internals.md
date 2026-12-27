@@ -265,6 +265,8 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   `i32` or `f64`. It is one pass: a literal that turns out not to fit is
   reported at the end of the body (`flex_literals`). The code generator
   reads the settled types (`Gen.settle`).
+  A literal used where it stands (`[1, 2][i]`, `(a, 2).1`) has nothing to
+  meet: it takes its natural type at once (`Checker.natural_type`).
 - **Instances.** Each set of compile-time arguments of a procedure is one
   `check.Instance` with its own `ProcDef` and typed body, so nothing in
   the typed form is generic. A type function's results are remembered by
@@ -272,6 +274,13 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   Methods declared in `with T: type { ... }` exist for a type when the
   block's guards hold for it; when they don't, the guard's reasons are
   kept (`Decls.guard`, `trail`) for the error message.
+  An argument is checked against its parameter's type when it is
+  evaluated (`Decls.given`).
+- **Nothing without end.** A program can ask for types and instances
+  forever: `Decls.enter` counts how deep evaluation is (`MOST_CALLS`
+  calls, `modules.DEEPEST` scopes) and `Checker.made_from_here` how many
+  instances led to the one asked for. Sizes stop at `types.MOST_ITEMS` and
+  `types.MOST_BYTES`, so adding them up can't overflow.
 - **Builtin members.** `x.len`, `T.size`, `T.from` are declarations of
   `lib/builtin.nox` (grouped in `with` blocks guarded by kind), named in
   `grammar/types.json` (`members`, `value_members`); a user's field or
