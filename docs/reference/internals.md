@@ -193,7 +193,8 @@ open document.
 | `link_wasm.nox` | the linker of WebAssembly programs (`program`): the objects of the program (`elf.nox`'s, with relocations of its own) into one module: the numbers of its types, procedures and places in the table, what it imports and exports, the data after the stack, the debug information and the names of the procedures |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
-| `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors line by line, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
+| `repair.nox` | a file with syntax errors: what doesn't parse set aside, the rest checked as usual |
+| `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
 | `purple.nox` | the warnings for code taking a `Stream`: calls that block the thread (followed into the library, bodies checked quietly with `Checker.quiet_body`), locks held across a wait, `Stream.blocking()`; run by `diagnose.nox` on the bodies the checker kept |
 | `orders.nox` | the warning for Dekker's mistake: an atomic store, then a load of another variable without `.seq_cst` on both or a fence between, when the mirror pair is in the program too; uses `purple.calls_of` for the calls in run order |
 | `audit.nox` | `nox audit`: the sites of unchecked features ([safety catalogue](safety.md), section 3), found in the typed bodies |
@@ -319,9 +320,13 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   error ends its statement, not the procedure (`Checker.kept` records
   it). A local whose declaration failed is a `poison` binding, and a
   failed top-level declaration is `poisoned`: their uses give `.cascade`,
-  which is never shown. No warning is given on a line that failed. A
-  line that doesn't parse is set aside and the file parsed again, one
-  syntax error per line (`diagnose.repair`).
+  which is never shown. No warning is given on a line that failed.
+- **What doesn't parse** is set aside, declaration by declaration
+  (`repair.nox`; one begins with a name or a keyword in the first column):
+  a missing `}` is written where the lines' indentation says, one or two
+  lines are taken out, or the declaration is, with one error. What follows
+  from it isn't said (`Repaired.explains`): that a name declared there is
+  missing, or that a variable read there is unused.
 - **Notes for editors.** With `Checker.names` set, the checker records
   what each name of the file open there (`Checker.noted`) stands for
   (`check.NameNote`: the declaration, past aliases, inside generic
@@ -987,8 +992,8 @@ its own linker.
   of it may depend on the edit: the file's types or a name it reads that
   the file's top level now has, or has no longer, changed
   (`Kept.fits`). The program's first file is parsed once
-  (`Program.parses`); only if that fails are its lines tried one by one
-  (`diagnose.repair`).
+  (`Program.parses`); only if that fails are its declarations tried one
+  by one (`repair.nox`).
 - **Globals' data kept.** The bytes of a global declared at a module's
   top level are kept in `checked/` with what the check found, and the
   next build of the program takes them when a procedure it reuses names
