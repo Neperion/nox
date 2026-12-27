@@ -1763,14 +1763,26 @@ its own linker.
   say what its processor can't do. tests/bare/ runs such programs under
   Linux.
 
-- **WebAssembly.** A program for `wasm32-freestanding` is all machine
-  code or all C (`driver.wasm_target`, `own_wasm`): one with assembly,
-  or with what `lower.nox` leaves to C, is made by Clang as a whole
-  (`NOX_LINK_REPORT=1` says why). The lowering is the one of the other
+- **WebAssembly.** A program for `wasm32-freestanding` or `wasm32-wasi`
+  is all machine code or all C (`driver.wasm_target`, `own_wasm`): one
+  with assembly, or with what `lower.nox` leaves to C, is made by Clang as
+  a whole (`NOX_LINK_REPORT=1` says why). The lowering is the one of the other
   targets, with addresses of 4 bytes (`Module.ptr_size`, 4 also
   for what `usize` and a slice are made of); `Module.wasm` says where it
   differs. What the C file would have for std is
   `lib/std/start/wasm.nox`.
+
+  Under WASI, `lib/std/start/wasi.nox` has the export `_start`, which
+  calls the same `main` as a Linux program's start, and std calls the
+  host itself: `lib/std/os/wasi.nox` has what `std/libc.nox` names, by
+  the calls of `wasi_snapshot_preview1` (a path is opened from one of the
+  directories the host gave, chosen as wasi-libc chooses it; the current
+  directory is a variable). `builtin.target.libc` is false then. Whether
+  the program needs the C library isn't asked of its text, as on Linux:
+  Clang would make all of it, so it counts what the program reaches, and
+  that shows when it is linked (`no definition of puts`). It is then
+  compiled again from the start, by Clang with wasi-libc and
+  `builtin.target.libc` true.
 
   WebAssembly has no registers and no jumps to an address: its
   instructions take their operands from a stack and leave their results
