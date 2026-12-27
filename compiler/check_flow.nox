@@ -8,7 +8,7 @@ lint := import("lint.nox");
 after_call := import("after_call.nox");
 check := import("check.nox");
 using check;
-export { Checker, Copy, Pending }
+export { Checker, Copy, Pending, Origin, same_origin, takes_allocator }
 
 Checker := check.Checker;
 
@@ -498,40 +498,325 @@ Checker.inner_address := proc(this: *mut Self, p: *mut Local, value: *Expr, at: 
     return .ok;
 };
 
-// `p := c&.get_ptr(k);` (a method of the local container `c` giving a
-// pointer, or a value holding pointers) or `p := c.elems;`: `p` points
-// into `c`'s memory, which a call that may reallocate `c` moves.
-Checker.note_borrow := proc(this: *mut Self, p: *mut Local, value: Node) -> Result(CheckError) {
-    if !(try this.holds_pointer(p*.type_of, 0)) {
+// `p := c&.get_ptr(k)?;` (a method of the container `c` giving a pointer,
+// or a value holding pointers), `p := c.elems;`, `if c&.get_ptr(k)? => p:`,
+// `for p: in c.elems`, `q := p;`: what `p` gets may point into `c`'s
+// memory, which a call that may reallocate `c` moves.
+Checker.note_borrow := proc(this: *mut Self, p: *mut Local, value: *Expr) -> Result(CheckError) {
+    if this*.compile_time or this*.flow.in_defer {
         return .ok;
     }
-    node := value;
-    if node.kind.unwrap => u: {
-        node = u*.target;
-    }
-    if node.kind.call => c: and c*.func.kind.member => m: {
-        node = m*.target;
-    } else if node.kind.member => m: and m*.name.name => mn: and mn.eq("elems"&) {
-        // `c.elems`
-    } else {
+    into: List(Into) = .{ };
+    try this.containers(value, into mut&);
+    // (asked second: it reads what the type's fields are)
+    if into.elems.len == 0 or !(try this.holds_pointer(p*.type_of, 0)) {
         return .ok;
     }
-    while true {
-        if node.kind.addr_of => ad: {
-            node = ad*.target;
-        } else if node.kind.member => m: {
-            node = m*.target;
-        } else {
-            break;
+    for c: in into.elems {
+        if c*.container.local != p {
+            try this.add_borrow(.{ .p = p, .container = c*.container, .field = c*.field });
         }
     }
-    n := node.kind.name orelse return .ok;
-    b := this.frame_lookup(n.name)? orelse return .ok;
-    c := b.local orelse return .ok;
-    if settle(c*.type_of)*.kind.@"struct" => _ {
-        try this*.flow.borrows mut&.append(this*.a, .{ .p = p, .container = c });
+    return .ok;
+};
+
+// A container that a pointer may be into, and the field of it that holds
+// that memory, when it is known.
+Into := struct { container: Origin, field: ?*str = null };
+
+// Adds to `out` the containers whose memory the pointer `e`, or one that
+// the value `e` holds, may be into: on some path (`a orelse b`).
+Checker.containers := proc(this: *mut Self, e: *Expr, out: *mut List(Into)) -> Result(CheckError) {
+    x := through(e);
+    switch x*.kind {
+        .local => l: do {
+            // a copy of it: `q := p;`
+            for b: in this*.flow.borrows.elems {
+                if b*.p == l {
+                    try out.append(this*.a, .{ .container = b*.container, .field = b*.field });
+                }
+            }
+        }
+        .member => m: do {
+            if m.name.eq("elems"&) and pointer_like(x*.type_of) {
+                if (try this.container_at(m.value))? => c: {
+                    try out.append(this*.a, .{ .container = c, .field = m.name });
+                }
+            }
+            return this.containers(m.value, out);
+        }
+        .payload => m: do { return this.containers(m.value, out) }
+        .ptr_of => v: do { return this.containers(v, out) }
+        .@"try" => v: do { return this.containers(v, out) }
+        .index => i: do {
+            if pointer_like(i.target*.type_of) {
+                return this.containers(i.target, out);
+            }
+        }
+        .slice => sl: do {
+            if pointer_like(sl*.target*.type_of) {
+                return this.containers(sl*.target, out);
+            }
+            return this.containers_around(sl*.target, out);
+        }
+        .address => place: do { return this.containers_around(place, out) }
+        .or_else => oe: do {
+            try this.containers(oe*.value*.subject, out);
+            return this.containers(oe*.default, out);
+        }
+        .if_expr => i: do {
+            try this.containers(i*.then, out);
+            return this.containers(i*.else_, out);
+        }
+        .call => c: do {
+            if this*.returns_from&.get(x)? => from: {
+                for arg: in from.given {
+                    try this.containers(arg*, out);
+                }
+                return .ok;
+            }
+            return this.containers_given(c, out);
+        }
+        else { }
     }
     return .ok;
+};
+
+// ... an address in the place `e` may be into: `p*.f`, `c.elems[2]*.f`.
+Checker.containers_around := proc(this: *mut Self, e: *Expr, out: *mut List(Into)) -> Result(CheckError) {
+    x := e;
+    while true {
+        switch x*.kind {
+            .member => m: do { x = m.value }
+            .payload => m: do { x = m.value }
+            .deref => p: do { return this.containers(p, out) }
+            .index => i: do {
+                if pointer_like(i.target*.type_of) {
+                    return this.containers(i.target, out);
+                }
+                x = i.target;
+            }
+            .slice => sl: do {
+                if pointer_like(sl*.target*.type_of) {
+                    return this.containers(sl*.target, out);
+                }
+                x = sl*.target;
+            }
+            else { return .ok }
+        }
+    }
+};
+
+// ... what a call returns may be into: the container one of its arguments
+// is, as its body says (after_call.into), or, for a method that has no
+// allocator to make other memory with, the one it was called on.
+Checker.containers_given := proc(this: *mut Self, c: *T.Call, out: *mut List(Into)) -> Result(CheckError) {
+    def := c*.callee.@"proc" orelse return .ok;
+    if c*.args.len == 0 {
+        return .ok;
+    }
+    at: ?after_call.Place = null;
+    if def*.lit.has_body() {
+        if this*.into&.get(def)? => known: {
+            at = known;
+        } else {
+            at = try after_call.into(this*.a, def*.lit);
+            try this*.into mut&.put(this*.a, def, at);
+        }
+    }
+    arg := c*.args[0]*;
+    field: ?*str = null;
+    if at? => place: {
+        arg = (try this.argument(def, c*.args, place.param))? orelse return .ok;
+        field = place.fields[0]*;
+    } else if !is_method(def) or takes_allocator(try this.signature(def)) {
+        return .ok;
+    }
+    if (try this.container_of(arg))? => c_: {
+        try out.append(this*.a, .{ .container = c_, .field = field });
+    }
+    // (`first := s&.first()` with `s` itself in a container's memory)
+    return this.containers(arg, out);
+};
+
+is_method := proc(def: *ProcDef) -> bool {
+    return def*.name.contains("."&);
+};
+
+takes_allocator := proc(sig: Sig) -> bool {
+    for pt: in sig.params {
+        if settle(pt*)*.kind.@"struct" => st: and st*.name.eq("Allocator"&) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The container an argument is, or points to: `c&`, `c`, `this`.
+Checker.container_of := proc(this: *mut Self, arg: *Expr) -> Result(CheckError, ?Origin) {
+    x := through(arg);
+    if x*.kind.address => place: {
+        return this.container_at(place);
+    }
+    if settle(x*.type_of)*.kind == .ptr {
+        return this.pointed_at(x);
+    }
+    return this.container_at(x);
+};
+
+// The place `e`, from a local on: `c`, `c.items`, `this*.map` ("*" for
+// what a pointer points to).
+Checker.container_at := proc(this: *mut Self, e: *Expr) -> Result(CheckError, ?Origin) {
+    names: List(*str) = .{ };
+    x := e;
+    while true {
+        switch x*.kind {
+            .local => l: do {
+                names.elems.reverse();
+                return Origin{ .local = l, .fields = names.elems };
+            }
+            .member => m: do {
+                try names mut&.append(this*.a, m.name);
+                x = m.value;
+            }
+            .deref => p: do {
+                try names mut&.append(this*.a, "*"&);
+                x = through(p);
+            }
+            else { return null }
+        }
+    }
+};
+
+Checker.pointed_at := proc(this: *mut Self, p: *Expr) -> Result(CheckError, ?Origin) {
+    at := (try this.container_at(p))? orelse return null;
+    return Origin{ .local = at.local, .fields = try joined(this*.a, at.fields, ["*"&]&[..]) };
+};
+
+// Whether a pointer that a value of type `t` holds may be into memory that
+// the container at `c` moves when it grows: a slice in it has items that
+// hold what the pointer points to. (`nodes mut&.pop()?` of a
+// `List(*mut Node)` is a pointer from its items, not into them.)
+Checker.fits_in := proc(this: *mut Self, t: Type, c: Into) -> Result(CheckError, bool) {
+    at := (try this.type_at(c.container))? orelse return false;
+    if c.field? => name: {
+        at = (try this.field_at(at, [name]&[..]))? orelse return false;
+    }
+    kinds: List(Type) = .{ };
+    try this.pointees(t, kinds mut&, 0);
+    for k: in kinds.elems {
+        if try this.moves(at, k*, 0) {
+            return true;
+        }
+    }
+    return false;
+};
+
+Checker.type_at := proc(this: *mut Self, c: Origin) -> Result(CheckError, ?Type) {
+    at := settle(c.local*.type_of);
+    for name: in c.fields {
+        if name*.eq("*"&) {
+            at = settle((at*.kind.ptr orelse return null).elem);
+            continue;
+        }
+        at = (try this.field_at(at, [name*]&[..]))? orelse return null;
+    }
+    return at;
+};
+
+// What the pointers a value of type `t` holds point to.
+Checker.pointees := proc(this: *mut Self, t: Type, out: *mut List(Type), depth: u32) -> Result(CheckError) {
+    s := settle(t);
+    if depth > 3 {
+        return .ok;
+    }
+    switch s*.kind {
+        .ptr => p: do { return try out.append(this*.a, settle(p.elem)) }
+        .many_ptr => p: do { return try out.append(this*.a, settle(p.elem)) }
+        .ended => p: do { return try out.append(this*.a, settle(p.elem)) }
+        .opt => elem: do { return this.pointees(elem, out, depth + 1) }
+        .@"struct" => st: do {
+            try this*.d.complete(s);
+            for f: in st*.fields {
+                try this.pointees(f*.type_of, out, depth + 1);
+            }
+        }
+        else { }
+    }
+    return .ok;
+};
+
+// Whether a value of type `t` owns items (`elems: *mut []T`) that hold a
+// `what` in place.
+Checker.moves := proc(this: *mut Self, t: Type, what: Type, depth: u32) -> Result(CheckError, bool) {
+    s := settle(t);
+    if depth > 4 {
+        return false;
+    }
+    switch s*.kind {
+        .ptr => p: do {
+            items := settle(p.elem)*.kind.unsized orelse return false;
+            return p.is_mut and try this.holds_in_place(items, what, true, 0);
+        }
+        .many_ptr => p: do { return p.is_mut and try this.holds_in_place(p.elem, what, true, 0) }
+        .opt => elem: do { return this.moves(elem, what, depth + 1) }
+        .array => arr: do {
+            // (`[32]*mut []T`: a table of blocks that stay where they are)
+            return !pointer_like(arr.elem) and try this.moves(arr.elem, what, depth + 1);
+        }
+        .@"struct" => st: do {
+            try this*.d.complete(s);
+            for f: in st*.fields {
+                if try this.moves(f*.type_of, what, depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        else { return false }
+    }
+};
+
+// Whether a `t` is or has in it a `what`: for a slice or a `str`, items of
+// that type side by side (`side`: such are what `t` is one of).
+Checker.holds_in_place := proc(this: *mut Self, t: Type, what: Type, side: bool, depth: u32) -> Result(CheckError, bool) {
+    s := settle(t);
+    if s == what {
+        return true;
+    }
+    if side {
+        if what*.kind.unsized => elem: and settle(elem) == s {
+            return true;
+        }
+        if what*.kind == .str and s == this.types()*.u8_type {
+            return true;
+        }
+    }
+    if depth > 4 {
+        return false;
+    }
+    switch s*.kind {
+        .opt => elem: do { return this.holds_in_place(elem, what, false, depth + 1) }
+        .array => arr: do { return this.holds_in_place(arr.elem, what, true, depth + 1) }
+        .tuple => elems: do {
+            for elem: in elems {
+                if try this.holds_in_place(elem*, what, false, depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .@"struct" => st: do {
+            try this*.d.complete(s);
+            for f: in st*.fields {
+                if try this.holds_in_place(f*.type_of, what, false, depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        else { return false }
+    }
 };
 
 // Whether a value of type `t` holds a pointer, looking 3 levels into
@@ -574,45 +859,197 @@ Checker.holds_pointer_in := proc(this: *mut Self, s: Type, depth: u32) -> Result
 // After `c mut&.m(a, ...)` with an Allocator among `m`'s parameters (it
 // may reallocate `c`): pointers taken from `c` earlier may point to freed
 // memory.
-Checker.moved_container := proc(this: *mut Self, def: *ProcDef, sig: Sig, c: *A.Call, pos: Pos) -> Result(CheckError) {
-    if this*.flow.borrows.elems.len == 0 or this*.flow.in_defer {
+Checker.moved_container := proc(this: *mut Self, def: *ProcDef, sig: Sig, args: *[]*Expr, c: *A.Call, pos: Pos) -> Result(CheckError) {
+    if this*.flow.borrows.elems.len == 0 or this*.flow.in_defer or args.len == 0 or !takes_allocator(sig) {
         return .ok;
     }
-    allocator := false;
-    for pt: in sig.params {
-        if settle(pt*)*.kind.@"struct" => st: and st*.name.eq("Allocator"&) {
-            allocator = true;
-        }
-    }
-    if !allocator {
+    rp := settle(sig.params[0]*)*.kind.ptr orelse return .ok;
+    if !rp.is_mut {
         return .ok;
     }
+    moved := (try this.container_of(args[0]*))? orelse return .ok;
+    changes := try this.changes_in(def);
     m := c*.func.kind.member orelse return .ok;
-    ad := m*.target.kind.addr_of orelse return .ok;
-    if !ad*.@"mut" {
+    called := m*.name.name orelse def*.name;
+    at: ?*str = null;
+    for x: in this*.flow.borrows.elems {
+        of := x*.container;
+        if of.local != moved.local or !starts(of.fields, moved.fields) {
+            continue;
+        }
+        inner := of.fields[moved.fields.len..];
+        if inner.len > 0 and moved.fields.len > 0 {
+            continue;                            // (`this.m(a)` and `this*.map`: nothing sure)
+        }
+        if changes? => fields: {
+            // what it changes isn't the memory `p` is into
+            field := inner[0]* if inner.len > 0 else x*.field;
+            hit := false;
+            for f: in fields {
+                if field? => name: {
+                    hit = hit or f*.eq(name);
+                } else {
+                    hit = hit or try this.fits_in(x*.p*.type_of, .{ .container = of, .field = f* });
+                }
+            }
+            if !hit {
+                continue;
+            }
+        }
+        if !(try this.fits_in(x*.p*.type_of, .{ .container = of, .field = x*.field })) {
+            continue;                            // (asked last: it reads what the types' fields are)
+        }
+        if at == null {
+            at = try this.location(pos);
+        }
+        held := try place_text(this*.a, of);
+        p := x*.p;
+        text := try f"'{p*.name}' may point to memory '{held}' no longer has".allocate(this*.a);
+        moves_it := try f"'{rp.elem.name()}.{called}' at {at?} may have moved '{held}'s memory (it takes an allocator)".allocate(this*.a);
+        note := try f"'{p*.name}' points into '{held}', and {moves_it}; get the pointer again after it".allocate(this*.a);
+        if p*.name.eq("(items)"&) {
+            note = try f"{moves_it}: go over the places instead (`for i: in 0..n`), or do that after the loop".allocate(this*.a);
+        }
+        try this.set_stale(.{ .local = p, .text = text, .notes = try this.note1(note) });
+    }
+    return .ok;
+};
+
+// What may point to memory that is gone when a turn of the loop `t` ends:
+// at its body's end (now), or at a `continue`.
+Checker.stale_at_end := proc(this: *mut Self, t: *mut check.Target) -> Result(AllocError, *[]check.Stale) {
+    out: List(check.Stale) = .{ };
+    if !this*.flow.dead {
+        try out mut&.extend(this*.a, this*.flow.stale.elems);
+    }
+    for st: in t*.turns.elems {
+        try out mut&.extend(this*.a, st*.stale);
+    }
+    return out.elems;
+};
+
+// `while it mut&.next()? => e: { try m mut&.put(a, ...); }`: the next turn
+// goes on with `it`, into memory that `m` may no longer have.
+Checker.next_turn := proc(this: *mut Self, cond: Node, t: *mut check.Target) -> Result(CheckError) {
+    list := try this.stale_at_end(t);
+    if list.len == 0 {
         return .ok;
     }
-    n := ad*.target.kind.name orelse return .ok;
-    b := this.frame_lookup(n.name)? orelse return .ok;
-    container := b.local orelse return .ok;
-    called := def*.name;
-    if m*.name.name => mn: {
-        called = mn;
-    }
-    owner := ""&;
-    if sig.params.len > 0 and settle(sig.params[0]*)*.kind.ptr => rp: {
-        owner = try f"{rp.elem.name()}.".allocate(this*.a);
-    }
-    at := try this.location(pos);
-    for x: in this*.flow.borrows.elems {
-        if x*.container == container {
-            p := x*.p;
-            text := try f"'{p*.name}' may point to memory '{n.name}' no longer has".allocate(this*.a);
-            note := try f"'{p*.name}' points into '{n.name}', and '{owner}{called}' at {at} may have moved '{n.name}'s memory (it takes an allocator); get the pointer again after it".allocate(this*.a);
-            try this.set_stale(.{ .local = p, .text = text, .notes = try this.note1(note) });
+    found: ?check.Stale = null;
+    at := cond.pos;
+    try lint.nodes(Node, cond, proc(n:) -> {
+        if n.kind.name => nm: and found == null and this.local_named(nm.name)? => l: {
+            for x: in list {
+                if x*.local == l and !x*.handed {
+                    found = x*;
+                    at = n.pos;
+                }
+            }
+        }
+        // (a binding's name is new in each turn)
+        return n.kind != .decl and n.kind != .proc_lit;
+    });
+    x := found? orelse return .ok;
+    return this.fail(at, x.text, try this.with_note(x.notes, "the loop's next turn reads it after that"&));
+};
+
+// `for x: in list.elems { try list mut&.append(a, x*); }`: the next turn's
+// item is where the items were.
+Checker.next_item := proc(this: *mut Self, items: *[]*mut Local, t: *mut check.Target) -> Result(CheckError) {
+    for x: in try this.stale_at_end(t) {
+        for l: in items {
+            if x*.local == l* {
+                return this.fail(l**.pos, "the loop goes over items that may have moved"&, x*.notes);
+            }
         }
     }
     return .ok;
+};
+
+Checker.with_note := proc(this: *mut Self, notes: *[]*str, more: *str) -> Result(AllocError, *[]*str) {
+    return joined(this*.a, notes, [more]&[..]);
+};
+
+// Whether `x.f` is a field that holds no pointer, of a struct in a local:
+// reading it reads the local, not what that points to.
+Checker.plain_field := proc(this: *mut Self, m: *A.Member) -> Result(CheckError, bool) {
+    l := this.local_named((m*.target.kind.name orelse return false).name)? orelse return false;
+    if settle(l*.type_of)*.kind != .@"struct" {
+        return false;
+    }
+    t := (try this.field_at(l*.type_of, [m*.name.name orelse return false]&[..]))? orelse return false;
+    return !(try this.holds_pointer(t, 0));
+};
+
+// `it mut&.next()`: a call given the address of what may point to memory
+// that is gone, whose body reads it before it writes it.
+Checker.stale_given := proc(this: *mut Self, def: *mut ProcDef, sig: Sig, args: *[]*Expr) -> Result(CheckError) {
+    if this*.flow.in_defer or this*.flow.dead or !def*.lit.has_body() {
+        return .ok;
+    }
+    for arg: in args, j: usize in 0.. {
+        l := (arg**.kind.address orelse continue)*.kind.local orelse continue;
+        for x: in this*.flow.stale.elems {
+            if x*.local == l and !x*.handed {
+                use := (try after_call.first_use(this*.a, def*.lit, sig.index[j]*)).use;
+                if use == .reads or use.items => _ {
+                    return this.fail(arg**.pos, x*.text, x*.notes);
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// The fields of what `this` points to that a call of the method `def` may
+// change, or null: any.
+Checker.changes_in := proc(this: *mut Self, def: *ProcDef) -> Result(CheckError, ?*[]*str) {
+    if !def*.lit.has_body() {
+        return null;
+    }
+    if this*.changes&.get(def)? => known: {
+        return known;
+    }
+    fields := try after_call.changes(this*.a, def*.lit);
+    try this*.changes mut&.put(this*.a, def, fields);
+    return fields;
+};
+
+starts := proc(fields: *[]*str, first: *[]*str) -> bool {
+    return fields.len >= first.len and same_fields(fields[..first.len], first);
+};
+
+// Something else is assigned at `e`, or may be by a procedure given its
+// address: the pointers into a container there aren't into it any more
+// (`old := list.elems; list = .{ };`).
+Checker.replaced := proc(this: *mut Self, e: *Expr) -> Result(CheckError) {
+    borrows := this*.flow.borrows mut&;
+    if borrows*.elems.len == 0 {
+        return .ok;
+    }
+    at := (try this.container_at(e))? orelse return .ok;
+    // (a field of one: only what may be its memory)
+    memory := try this.holds_pointer(e*.type_of, 0);
+    k: usize = 0;
+    while k < borrows*.elems.len {
+        of := borrows*.elems[k]*.container;
+        if of.local == at.local and (starts(of.fields, at.fields) or memory and starts(at.fields, of.fields)) {
+            borrows*.elems[k]* = borrows*.elems[borrows*.elems.len - 1]*;
+            borrows*.elems = borrows*.elems[..borrows*.elems.len - 1];
+        } else {
+            k += 1;
+        }
+    }
+    return .ok;
+};
+
+// `c`, `c.items`, `this*.map` as written.
+place_text := proc(a: Allocator, o: Origin) -> Result(AllocError, *str) {
+    text := o.local*.name;
+    for f: in o.fields {
+        text = try (f"{text}*" if f*.eq("*"&) else f"{text}.{f*}").allocate(a);
+    }
+    return text;
 };
 
 // ------------------------------------------------------------ copies of what is freed
@@ -856,11 +1293,15 @@ Checker.same_memory := proc(this: *mut Self, o: Origin, freed: Origin, loops: us
 };
 
 same_origin := proc(x: Origin, y: Origin) -> bool {
-    if x.local != y.local or x.fields.len != y.fields.len {
+    return x.local == y.local and same_fields(x.fields, y.fields);
+};
+
+same_fields := proc(x: *[]*str, y: *[]*str) -> bool {
+    if x.len != y.len {
         return false;
     }
-    for f: in x.fields, k: usize in 0.. {
-        if !f*.eq(y.fields[k]*) {
+    for f: in x, k: usize in 0.. {
+        if !f*.eq(y[k]*) {
             return false;
         }
     }

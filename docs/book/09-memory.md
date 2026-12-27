@@ -326,7 +326,25 @@ error: 'p' may point to memory 'm' no longer has
 The third rule uses a simple signal: a call that takes an allocator may
 reallocate, so pointers taken before it are suspect. Get the pointer again
 after the call. It follows the paths: a call in one branch of an `if`
-makes the pointer suspect after the `if`, not in the other branch.
+makes the pointer suspect after the `if`, not in the other branch. How the
+pointer was taken makes no difference (`m&.get_ptr(1)? orelse return .ok`,
+`if m&.get_ptr(1)? => p:`, a copy of `p`), and a loop over a container is
+a pointer into it too, so growing it on the way is the same mistake:
+
+<!-- fragment -->
+```nox
+for x: in list.elems {
+    try list mut&.append(a, x* * 2);
+}
+```
+
+```text
+error: the loop goes over items that may have moved
+```
+
+Go over the places instead (`for i: usize in 0..list.elems.len`): the
+end of the range is read once, and `list.elems[i]` looks in the memory the
+list has now.
 
 Two more follow the same idea:
 
