@@ -184,11 +184,12 @@ test_generic := proc() -> Result(Error) {
 
 `largest` works for any `T` with `>`: here `i32` and `f64`. What happens
 with a type that *doesn't* have `>`, such as `*str`? The body fails to
-compile:
+compile, with a note pointing at your call:
 
 ```text
 error: invalid operands to '>': '*str' and '*str'
     if x* > best { best = x* }
+note: in largest(T = *str), used at sort.nox:20:23
 ```
 
 That works, but the error talks about the inside of `largest`. The next
