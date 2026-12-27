@@ -57,7 +57,8 @@ they have a `len`, and an index known at compile time.
 A `for` over one of these lists is **unrolled**: the body is compiled
 once per item, with the item known at compile time in each copy. So
 `f.get(value)` reads *that* field, with its own type, and
-`if f.value_type == bool` keeps only the matching branch:
+`if f.value_type == bool` keeps only the matching branch. `by` works here
+too (`T.fields by -1` goes from the last field to the first):
 
 ```nox
 std := import("std.nox");

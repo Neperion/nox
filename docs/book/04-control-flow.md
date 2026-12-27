@@ -103,6 +103,10 @@ test_for := proc() -> Result(Error) {
     for p: in primes { sum += p }            // the elements
     try expect(sum == 17);
 
+    first := 0;
+    for p: in primes by -1 { first = p }     // 7, 5, 3, 2: from the last one
+    try expect(first == 2);
+
     weighted := 0;
     for p: in primes, i: in 0.. {            // in lockstep, with an index
         weighted += p * i;
@@ -123,6 +127,9 @@ low bound, so `for i: in ..10` is an error: write `0..10`. Counting down
 and `..4 by -1` is the endless one, counting down from 3 beside a sequence
 that ends the loop. Slices (`x[..n]`) and switch prongs (`..0`) still
 leave a bound out, because there it means "from the edge".
+
+`by` works on everything a `for` goes over: `primes by 2` gives 2 and 5,
+`primes by -2` starts at the last element and gives 7 and 3.
 
 Iterating an array gives copies of its elements. To change them, iterate
 through a pointer (`for x: in values mut&`), which gives a pointer to each
