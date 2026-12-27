@@ -200,7 +200,10 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   variable from then on, even inside a loop or a branch. That keeps
   fill-a-buffer loops legal, but it means the compiler doesn't catch a
   partly written struct or array: the unwritten parts stay undefined.
-  `buf.len` and `x.type` are not reads. Use `std.mem.zeroes(T)` for a
+  `buf.len` of an array and `x.type` are not reads. What leads to the
+  place handed out is read, though: `p` in `p*.x mut&`, a slice `s` in
+  `s[..2]` and `s.len`, an optional `x` in `x? mut&`, a union `u` in
+  `u.name mut&`, the index in `a[i] mut&`. Use `std.mem.zeroes(T)` for a
   zeroed value.
 - **`undefined`** is not a value but the absence of one, only ever
   assigned: `x: T = undefined;` is `x: T;`, and `x = undefined;` makes a
