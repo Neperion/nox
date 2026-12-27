@@ -170,6 +170,7 @@ open document.
 | `opt_keep.nox` | what the optimizer made of each procedure, and its machine code, kept by unit in the cache's `optimized/` and found there by what they were made of (`Keep.find`); what a caller can tell of an optimized procedure, as a number (`Keep.tell`) |
 | `opt_units.nox` | whether a unit an earlier build kept is right in this optimized program, whose other procedures decide what became of its own (`round`) |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory, numbers changed in memory), the registers, the instructions |
+| `opt_proof.nox` | whether `opt_regs.nox` did right (`NOX_PROVE=1`): what each register and each place in the frame holds, followed through the code, and that whatever is read is there |
 | `opt_a64.nox`, `a64_opt.nox` | the same for AArch64, with the same `opt_regs.nox`: the last shape (addresses with a shifted index, operands shifted or extended, products added), the instructions |
 | `share.nox` | with `-O small`, machine code of either processor that ends alike made to share its end |
 | `opt_shape.nox` | what the last shapes of both share: a branch on `x or y` as two, a comparison right before the branch that asks about it, a division and its remainder as one |
@@ -1355,6 +1356,12 @@ its own linker.
   debug builds too (the suite can run so), `NOX_OPT=0` none, and
   `NOX_OPT_MOST=N` only the first N procedures: halving N finds the one
   that is optimized wrong.
+  `NOX_PROVE=1` checks that each optimized procedure finds what it reads
+  in the register or the place in the frame it reads it from, on every way
+  through it (`opt_proof.nox`), and ends the build if one doesn't;
+  `NOX_PROVE=f_name` also prints that procedure, with where its values
+  are. The suite does so with the compiler's own procedures and a random
+  program's (`Case.proof_check`).
   `bin/nox run tests/run.nox -- --backend native` runs the suite with it (by
   default the suite builds through C, the backend every target has), and
   `NOX_NATIVE_REPORT=1` also prints the time spent lowering and making
