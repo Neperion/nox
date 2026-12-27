@@ -948,7 +948,7 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   the call. Such a parameter may have a default (`n: compl usize = 4`,
   `T: type = i32`).
 - Copies that ask for copies without end are an error: at most 1000 copies
-  may be waiting for one another, and compile-time calls nest at most 200
+  may be waiting for one another, and compile-time calls nest at most 100
   deep.
 - `with T: type, N: usize { ... }` declares generic declarations:
   - `name := proc(x: T) -> T { ... }` infers `T` from the arguments

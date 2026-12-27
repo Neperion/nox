@@ -19,3 +19,6 @@
   calling a number, indexing a struct, comparing procedures, printing
   `null`, `try` where the return type can't hold the error, `x: T := value`,
   a statement outside of procedures that can't run while compiling.
+- **Windows programs have a stack of 8 MB**, as on Linux and macOS, instead
+  of the 2 MB the linker chooses; so have the threads they start. Only the
+  part in use takes memory. `--cflag -Wl,--stack,N` makes it N bytes.
