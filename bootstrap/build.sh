@@ -131,20 +131,34 @@ from_seed() {
     [ -n "$cc" ] || { say 'no C compiler found (gcc, cc or clang; or set CC)'; return 1; }
 
     # The C compiler's options are on the third line of the seed, with SEED
-    # for the file and OUT for the executable. The first compiler goes in
-    # bin/, so that it finds ../lib.
+    # for the file and OUT for the executable, and how many parts the seed
+    # has on the fourth. The first compiler goes in bin/, so that it finds
+    # ../lib.
     flags=$(head -n 8 "$seed" | sed -n 's/^ \* Build: cc //p')
     [ -n "$flags" ] || { say "$seed has no Build: line"; return 1; }
-    set --
-    for word in $flags; do
-        case $word in
-            SEED) word=$seed ;;
-            OUT) word=$first ;;
-        esac
-        set -- "$@" "$word"
-    done
+    parts=$(head -n 8 "$seed" | sed -n 's/^ \* Parts: \([0-9]*\).*/\1/p')
     say "$cc builds the C seed ($arch-$os)"
-    "$cc" "$@" || { say 'the C compiler failed on the seed'; return 1; }
+    if [ -z "$parts" ]; then
+        set -- $(echo " $flags " | sed "s| SEED | $seed |; s| OUT | $first |")
+        "$cc" "$@" || { say 'the C compiler failed on the seed'; return 1; }
+        return 0
+    fi
+    # each part by a C compiler of its own, all at once
+    pids=
+    part=1
+    while [ "$part" -le "$parts" ]; do
+        set -- ${flags%% SEED *} -DNOX_UNITS -DNOX_PART=$part
+        [ "$part" != 1 ] || set -- "$@" -DNOX_UNIT_MAIN
+        "$cc" "$@" -c "$seed" -o "$work/part$part.o" &
+        pids="$pids $!"
+        part=$((part + 1))
+    done
+    failed=
+    for pid in $pids; do
+        wait "$pid" || failed=1
+    done
+    [ -z "$failed" ] || { say 'the C compiler failed on the seed'; return 1; }
+    "$cc" "$work"/part*.o -o "$first" ${flags#* -o OUT} || { say 'the linker failed on the seed'; return 1; }
 }
 
 from_seed || { say 'no first compiler: nothing built'; exit 1; }

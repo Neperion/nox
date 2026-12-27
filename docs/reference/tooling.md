@@ -135,7 +135,7 @@ way instead of 2.4 s, and hello world's 13 ms instead of 0.15 s. As in
 Go, the C library and the other libraries the linker finds on its own
 (`-lm`) aren't looked at: after updating them, `NOX_CACHE=off` builds
 everything. `--keep-c`, `--js` and the variables that print what a build
-does (`NOX_DUMP_IR`, `NOX_NATIVE_REPORT`, `NOX_GAPS`) always build. A
+does (`NOX_DUMP_IR`, `NOX_NATIVE_REPORT`, `NOX_PROVE`, `NOX_GAPS`) always build. A
 later build of the same command line replaces the entry, so there is
 one per program and command line.
 

@@ -18,9 +18,9 @@ and that first compiler builds `bin/nox`. Whichever way, `bin/nox` is the
 Nox compiler built by the Nox compiler from the sources of the checkout,
 with run-time checks (`-O safe`). It finds the standard library in
 `../lib`, next to `bin/` (or in `lib` next to the executable). From
-scratch it takes about two minutes. `build.cmd` does the same for
-Windows without a POSIX shell (with gcc on the `PATH`), except that it
-rebuilds every time. On Windows, `nox.exe` gets the Nox icon
+scratch it takes about half a minute on four cores. `build.cmd` does the
+same for Windows without a POSIX shell (with gcc on the `PATH`), except
+that it rebuilds every time. On Windows, `nox.exe` gets the Nox icon
 (`windows/nox.rc`, `windows/nox.ico`, the moon of the brand kit),
 compiled by `windres` and linked in; without `windres` it keeps the
 default icon.
@@ -41,13 +41,20 @@ library's structures), hence one file each. The third line of a seed is
 the C compiler command that builds it (`SEED` the file, `OUT` the
 executable), with the libraries the compiler's `extern "lib"`
 declarations need (the Windows seed links `-lkernel32 -lws2_32`; `nox c`
-writes them on a `/* Link with: ... */` line). That is all `build.sh`
-does:
+writes them on a `/* Link with: ... */` line):
 
 ```
-gcc -std=gnu11 ... -w -O1 bootstrap/seed/x86_64-linux.c -o bin/nox-stage0 -lm
+gcc -std=gnu11 ... -w -O0 bootstrap/seed/x86_64-linux.c -o bin/nox-stage0 -lm
 bin/nox-stage0 build compiler/nox.nox -O safe -o bin/nox
 ```
+
+The first command takes 40 seconds, on one core. A seed is therefore also
+its own eight parts (the number is on its fourth line): with
+`-DNOX_UNITS -DNOX_PART=1` (to 8; the first with `-DNOX_UNIT_MAIN` too)
+the C compiler takes the declarations and an eighth of the procedures.
+`build.sh` compiles all of them at once and links the objects. A C
+compiler that doesn't optimize (`-O0`) is what makes this short: the first
+compiler runs once, for ten seconds.
 
 The first compiler must be in `bin/` to find `lib/`. A seed may also be
 kept compressed, as `ARCH-OS.c.xz`; `build.sh` then unpacks it with `xz`.
@@ -57,8 +64,9 @@ seeds again (`bin/nox run bootstrap/seeds.nox`, or `-- TARGET...` for
 some) when the compiler starts using something the
 seeded compiler doesn't know (a new feature of the language or the
 library), after `bin/nox` built from the new sources passes the tests.
-The Linux seeds come out the same on any Linux machine (`seeds.nox`
-writes the AArch64 one on x86-64 too). The macOS seed has to be written
+All four add about 6 MB to the repository's history. The Linux seeds come
+out the same on any Linux machine (`seeds.nox` writes the AArch64 one on
+x86-64 too). The macOS seed has to be written
 on a Mac, since its C uses the system's headers. A system without a seed
 gets one the same way: `bin/nox run bootstrap/seeds.nox -- ARCH-OS`
 where nox runs and that system's C headers are at hand.
