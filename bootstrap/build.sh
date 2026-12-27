@@ -72,7 +72,13 @@ icon() {
 self_build() {
     rm -f bin/nox.old*"$exe" 2>/dev/null || true    # set aside by an earlier build
     obj=$(icon)
-    "$1" build compiler/nox.nox $obj -O safe -o "bin/nox.new$exe" || return 1
+    stack=
+    if [ "$os" = windows ]; then
+        # the 8 MB of the programs it builds: an older compiler gives the
+        # linker's own 2 MB
+        stack="--cflag -Wl,--stack,8388608"
+    fi
+    "$1" build compiler/nox.nox $obj -O safe $stack -o "bin/nox.new$exe" || return 1
     if ! mv -f "bin/nox.new$exe" "$nox" 2>/dev/null; then
         # Windows: a running nox.exe (the editor's `nox lsp`) can't be
         # replaced, but it can be renamed; the next build deletes it

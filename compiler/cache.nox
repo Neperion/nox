@@ -21,7 +21,7 @@ builtin := import("builtin");
 inputs := import("inputs.nox");
 memory := import("memory.nox");
 
-export { Cache, DAY, open, where, preprocessed, Ran, Known, Entry, kept_header, translation_name, search_list, search_command, search_dirs, make_dirs, dep_paths, used, placement_key, file_bytes, map_nothing }
+export { Cache, DAY, open, where, preprocessed, Ran, Known, Entry, kept_header, translation_name, search_list, search_command, search_dirs, make_dirs, dep_paths, used, swept, placement_key, file_bytes, map_nothing }
 
 Cache := struct {
     a: Allocator,
@@ -840,17 +840,19 @@ Cache.write := proc(this: *mut Self, kind: *[]u8, key: *[]u8, bytes: *[]u8) -> R
     path := try std.path.join(a, [dir, key]&[..]);
     tmp := try f"{path#s}.{std.random.os.next()#016x}.tmp".allocate(a);
     if this*.writers? => pool: {
-        return pool.spawn(this*.writing mut&, write_entry, (path, tmp, bytes));
+        return pool.spawn(this*.writing mut&, write_entry, (this*.dir, path, tmp, bytes));
     }
-    write_entry(path, tmp, bytes);
+    write_entry(this*.dir, path, tmp, bytes);
     return .ok;
 };
 
-write_entry := proc(path: *[]u8, tmp: *[]u8, bytes: *[]u8) {
+write_entry := proc(dir: *[]u8, path: *[]u8, tmp: *[]u8, bytes: *[]u8) {
     s := std.Stream.blocking();
     if std.fs.write_file(s, tmp, bytes) != .ok or std.fs.rename(s, tmp, path) != .ok {
         _ = std.fs.delete_file(s, tmp);
+        return;
     }
+    note_written(dir, bytes.len);
 };
 
 // From here on, threads write the entries, beside what this one does (their
@@ -1030,57 +1032,234 @@ used := proc(path: *[]u8) {
     }
 };
 
-// Once a day (the time of the file `trimmed`): the entries not used for
-// KEEP_FOR removed, with the program kept beside a build's entry
-// (uptodate.nox), a kept program whose entry is gone, and what a build
-// left half written (`.tmp`, `.part`) a day ago. A program made in the
-// last hour stays: its build may be about to write its entry.
+// The most megabytes the cache keeps, unless NOX_CACHE_SIZE says another
+// number.
+MOST: u64 = 5000;
+
+most_kept := proc() -> u64 {
+    megabytes := MOST;
+    if std.os.getenv("NOX_CACHE_SIZE"&)? => text: {
+        megabytes = std.math.min(u64.parse(text).ok orelse MOST, 1 << 40);
+    }
+    return megabytes * 1_000_000;
+};
+
+// Of what builds write, a byte in the file `written` stands for so many:
+// its size tells when there is something to clear up, with no build
+// waiting for another.
+NOTED: u64 = 64 << 10;
+
+static wrote: std.atomic.Value(u64) = .{ .raw = 0 };
+
+// An entry of `len` bytes was written to the cache at `dir`. Noted at 64
+// KiB, then each time this process has written twice as much.
+note_written := proc(dir: *[]u8, len: usize) {
+    len_there := on_disk(u64.from(len));
+    before := wrote mut&.fetch_add(len_there, .relaxed);
+    total := before + len_there;
+    noted := step_below(before);
+    if noted == step_below(total) {
+        return;
+    }
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    path: *[]u8 = std.path.join(a, [dir, "written"&]&[..]).ok orelse return;
+    defer a.free(path);
+    f := std.fs.File.open(s, path, .{ .read = false, .write = true, .create = true, .append = true }).ok orelse return;
+    zeros := [u8.from(0)].repeat(1024);
+    units := (total - noted) / NOTED;
+    while units > 0 {
+        n := std.math.min(units, 1024);
+        _ = f.write_all(s, zeros&[..usize.truncate(n)]);
+        units -= n;
+    }
+    f.close(s);
+};
+
+// NOTED, or twice, four times, ... as much: the largest that is at most
+// `n`; 0 when none is.
+step_below := proc(n: u64) -> u64 {
+    if n < NOTED {
+        return 0;
+    }
+    step := NOTED;
+    while step <= n / 2 {
+        step *= 2;
+    }
+    return step;
+};
+
+// The room a file of `len` bytes takes on a disk.
+on_disk := proc(len: u64) -> u64 {
+    return (len + 4095) / 4096 * 4096;
+};
+
+// Clears up the cache, on a thread beside the build (`swept` ends it), when
+// that wasn't done for a day (the time of the file `trimmed`) or builds
+// have written an eighth of what it may hold since.
 Cache.trim := proc(this: *mut Self) -> Result(AllocError) {
     a := this*.a;
     s := std.Stream.blocking();
-    now := s.now(.real);
-    stamp := try std.path.join(a, [this*.dir, "trimmed"&]&[..]);
-    if std.fs.stat(s, stamp).ok => st: and now - st.modified < DAY {
+    most := most_kept();
+    if std.fs.stat(s, try std.path.join(a, [this*.dir, "trimmed"&]&[..])).ok => st: and s.now(.real) - st.modified < DAY {
+        written: u64 = 0;
+        if std.fs.stat(s, try std.path.join(a, [this*.dir, "written"&]&[..])).ok => file: {
+            written = file.size * NOTED;
+        }
+        if written <= most / 8 {
+            return .ok;
+        }
+    }
+    // (memory of its own: the build's may be gone first)
+    dir := try std.heap.allocator.dupe(this*.dir);
+    if std.thread.has_threads and sweeping == null {
+        sweeping = std.thread.Thread.spawn(std.heap.allocator, sweep, (dir, most)).ok orelse null;
         return .ok;
     }
-    make_dirs(this*.dir);
-    if std.fs.write_file(s, stamp, ""&) != .ok {
-        return .ok;
+    sweep_until mut&.store(s.now(.monotonic) + GRACE, .relaxed);
+    sweep(dir, most);
+    return .ok;
+};
+
+static sweeping: ?std.thread.Thread = null;
+
+// When the clearing up stops, done or not: a build that has nothing else to
+// do any more gives it GRACE. The next one goes on.
+static sweep_until: std.atomic.Value(i64) = .{ .raw = i64.max };
+GRACE: i64 = 200_000_000;
+
+// The build is done: ends the `trim` it began.
+swept := proc() {
+    if sweeping? => t: {
+        sweeping = null;
+        sweep_until mut&.store(std.Stream.blocking().now(.monotonic) + GRACE, .relaxed);
+        t.join();
+    }
+};
+
+// Removes what was not used for KEEP_FOR, with the program kept beside a
+// build's entry (uptodate.nox), a kept program whose entry is gone, and
+// what a build left half written (`.tmp`, `.part`) a day ago. If the cache
+// holds more than `most`, what was used longest ago goes too, until a
+// quarter of it is free. What was used in the last hour stays: a build may
+// be about to read it (or to write a program's entry).
+sweep := proc(dir: *[]u8, most: u64) {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    now := s.now(.real);
+    ages: [MINUTES]u64 = [0].repeat(MINUTES);
+    for kind: in KINDS {
+        measure(dir, kind, now, ages mut&);
+    }
+    total: u64 = 0;
+    for size: in ages {
+        total += size;
+    }
+    keep_for := KEEP_FOR;
+    if total > most {
+        kept: u64 = 0;
+        minutes: i64 = 0;
+        for size: in ages {
+            kept += size;
+            if kept > most / 4 * 3 {
+                break;
+            }
+            minutes += 1;
+        }
+        keep_for = std.math.clamp(minutes * MINUTE, HOUR + 5 * MINUTE, KEEP_FOR);
     }
     for kind: in KINDS {
-        dir := try std.path.join(a, [this*.dir, kind]&[..]);
-        walker := std.fs.walk(s, a, dir).ok orelse continue;
-        while true {
-            next := (walker mut&.next(s)).ok orelse break;
-            e := next? orelse break;
-            if e.depth != 0 or e.kind != .file {
-                continue;
-            }
-            st := std.fs.stat(s, e.path).ok orelse continue;
-            age := now - st.modified;
-            if e.name.ends_with(".tmp"&) or e.name.index_of(".part"&) != null {
-                if age > DAY {
-                    _ = std.fs.delete_file(s, e.path);
-                }
-            } else if e.name.index_of("-program"&)? => at: {
-                entry := try std.path.join(a, [dir, e.name[..at]]&[..]);
-                if age > HOUR and !std.fs.exists(s, entry) {
-                    _ = std.fs.delete_file(s, e.path);
-                }
-            } else if age > KEEP_FOR {
-                _ = std.fs.delete_file(s, e.path);
-                if kind.eq("builds"&) {
-                    // (not one just built, whose entry is being replaced)
-                    for suffix: in ["-program"&, "-program.exe"&] {
-                        program := try f"{e.path#s}{suffix}".allocate(a);
-                        if std.fs.stat(s, program).ok => kept: and now - kept.modified > HOUR {
-                            _ = std.fs.delete_file(s, program);
-                        }
-                    }
-                }
-            }
+        if !remove_older(dir, kind, now, keep_for) {
+            return;                                  // (out of time)
         }
-        walker mut&.drop(s);
     }
-    return .ok;
+    for name: in ["trimmed"&, "written"&]& {
+        path: *[]u8 = std.path.join(a, [dir, name*]&[..]).ok orelse return;
+        _ = std.fs.write_file(s, path, ""&);
+        a.free(path);
+    }
+};
+
+MINUTE: i64 = 60_000_000_000;
+MINUTES: usize = 5 * 24 * 60;                        // KEEP_FOR
+
+// Adds to `ages` the room the entries in folder `kind` take, by the minutes
+// since they were used: of a large folder, 16 times that of each 16th (their
+// names are hashes: any of them are like the others).
+measure := proc(dir: *[]u8, kind: *[]u8, now: i64, ages: *mut []u64) {
+    s := std.Stream.blocking();
+    walker := entries_of(dir, kind)? orelse return;
+    defer walker mut&.drop(s);
+    k: usize = 0;
+    while next_file(walker mut&)? => e: {
+        k += 1;
+        if k > ALL_OF and k % 16 != 0 {
+            continue;
+        }
+        st := std.fs.stat(s, e.path).ok orelse continue;
+        age := now - (last_used(e, st)? orelse continue);
+        minute := usize.truncate(std.math.clamp(age / MINUTE, 0, i64.from(ages.len) - 1));
+        ages[minute]* += on_disk(st.size) * (16 if k > ALL_OF else 1);
+    }
+};
+
+ALL_OF: usize = 4000;
+
+// Removes the entries in folder `kind` that were not used for `keep_for`;
+// false if there was no time for all of them.
+remove_older := proc(dir: *[]u8, kind: *[]u8, now: i64, keep_for: i64) -> bool {
+    s := std.Stream.blocking();
+    walker := entries_of(dir, kind)? orelse return true;
+    defer walker mut&.drop(s);
+    while next_file(walker mut&)? => e: {
+        until := sweep_until&.load(.relaxed);
+        if until != i64.max and s.now(.monotonic) > until {
+            return false;
+        }
+        st := std.fs.stat(s, e.path).ok orelse continue;
+        gone := false;
+        if last_used(e, st)? => at: {
+            gone = now - at > keep_for;
+        } else {
+            gone = now - st.modified > (DAY if is_unfinished(e.name) else HOUR);
+        }
+        if gone {
+            _ = std.fs.delete_file(s, e.path);
+        }
+    }
+    return true;
+};
+
+entries_of := proc(dir: *[]u8, kind: *[]u8) -> ?std.fs.Walker {
+    a := std.heap.allocator;
+    path: *[]u8 = std.path.join(a, [dir, kind]&[..]).ok orelse return null;
+    defer a.free(path);
+    return std.fs.walk(std.Stream.blocking(), a, path).ok orelse null;
+};
+
+next_file := proc(walker: *mut std.fs.Walker) -> ?std.fs.WalkEntry {
+    s := std.Stream.blocking();
+    while true {
+        e := (walker.next(s).ok orelse return null)? orelse return null;
+        if e.kind == .file and e.depth == 0 {
+            return e;
+        }
+    }
+};
+
+is_unfinished := proc(name: *[]u8) -> bool {
+    return name.ends_with(".tmp"&) or name.index_of(".part"&) != null;
+};
+
+// When the entry `e` was last used, a program with the build it belongs to
+// (at least when it was made: the entry comes after it); null for what no
+// build uses: a file half written, a program whose entry is gone.
+last_used := proc(e: std.fs.WalkEntry, st: std.fs.Stat) -> ?i64 {
+    if is_unfinished(e.name) {
+        return null;
+    }
+    at := e.name.index_of("-program"&)? orelse return st.modified;
+    entry := e.path[..e.path.len - e.name.len + at];
+    its := std.fs.stat(std.Stream.blocking(), entry).ok orelse return null;
+    return std.math.max(its.modified, st.modified);
 };

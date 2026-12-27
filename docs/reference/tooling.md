@@ -76,9 +76,12 @@ that name or make other files, as `-fprofile-use`: it is compiled in
 every build.) Those to compile are compiled side by side, while the Nox
 code is. The cache is shared by every
 project and safe for builds running at the same time. As in Go's build
-cache, an entry not used for five days is removed: once a day, a build
-that writes to the cache looks for them. Deleting the cache costs only
-time.
+cache, an entry not used for five days is removed. And the cache keeps to
+5 GB: past that, the entries used longest ago go, but for those of the
+last hour (`NOX_CACHE_SIZE=2000` makes it 2000 MB; the packages of `nox
+fetch` don't count). A build looks for both on a thread beside its own
+work, once a day or when builds have written an eighth of that size.
+Deleting the cache costs only time.
 
 A program built through C (see Building) is written as several C files,
 which the C compiler compiles side by side, one per core; the cache keeps each
