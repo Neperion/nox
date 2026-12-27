@@ -116,9 +116,9 @@ open document.
 | `check_call.nox` | calls of procedures, methods, builtins (`Checker.intrinsic`), C functions and generic procedures, and their instances |
 | `check_convert.nox` | implicit conversions, each written out as a `convert` node, and their errors |
 | `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |
-| `after_call.nox` | what a procedure's body tells its callers about memory, read from the syntax: what it frees, what the pointer it returns is into, whether it reads what a `*mut` parameter points to before it writes it; part of the declaration's key (`pieces.nox`), so an edit of it checks the callers again |
+| `after_call.nox` | what a procedure's body tells its callers about memory, read from the syntax: what it frees, what the pointer it returns is into, which fields it changes, whether it reads what a `*mut` parameter points to before it writes it; part of the declaration's key (`pieces.nox`), so an edit of it checks the callers again |
 | `after_undefined.nox` | uses of what was made undefined (`list mut&.drop(a);`), followed through a checked body in the order it runs: fields, what pointers lead to, `defer`s, loops |
-| `check_flow.nox` | lifetimes: addresses of locals that must not outlive them (stored, returned, kept by a thread), seen through one call |
+| `check_flow.nox` | lifetimes: addresses of locals that must not outlive them (stored, returned, kept by a thread), seen through one call; pointers into containers that a call may move |
 | `cformat.nox` | printf and scanf calls checked against their format string |
 | `fstring.nox` | f-string format specifiers, and formatting values known at compile time |
 | **Compile time** | |
@@ -299,7 +299,11 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   `touched`, `dead` after `return` and `break`), which local's address
   each pointer holds, and pointers that may be stale (into a container a
   call may move, into a block that ended); branches save and join it
-  (`flow_state`, `flow_join`). Threads given a local's address must be
+  (`flow_state`, `flow_join`). `Flow.borrows` holds which container a
+  local's pointers may be into (`note_borrow`, from the typed value it
+  got): a call with an allocator on that container makes them stale
+  (`moved_container`), unless its body changes other fields only
+  (`after_call.changes`). Threads given a local's address must be
   joined before the procedure returns (`Checker.joins`). The lifetime
   rules of `check_flow.nox` see through one call (`returns_from`: which
   arguments a returned pointer comes from). `Flow.copies` follows pointers
