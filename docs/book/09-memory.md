@@ -260,8 +260,13 @@ one procedure. `free` and `destroy` do the same for the variable you pass
 them: they end with `items = undefined;`, which makes the argument
 undefined at each call, so freeing the same slice twice, or reading a
 node after `a.destroy(node)`, is an error too. A procedure of yours that
-frees its parameter can end with the same line. Assigning the variable again (`names = .{ };`) makes it
-usable again.
+frees its parameter can end with the same line. Assigning the variable
+again (`names = .{ };`) makes it usable again.
+
+The compiler follows a dropped value to every use it can see in the
+procedure: a field (`this*.names mut&.drop(a);`, then `this*.names`), the
+next turn of a loop, and a call that reads it, such as
+`names mut&.append(a, "ada"&)` or a second `drop`.
 
 A `defer` doesn't get around this. The value of a `return` is made before
 the `defer`s run, so a pointer into memory that one of them frees would

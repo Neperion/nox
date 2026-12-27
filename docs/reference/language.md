@@ -226,9 +226,47 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   your own that frees its parameter ends with the same line to give its
   callers the check.
 
-  Like the rest of this check, only what the compiler sees within one
-  procedure counts (not a loop's next turn; for copies of a pointer, see
-  Lifetimes under Statements).
+  What was made undefined is followed through the whole procedure, not
+  only to a plain read of the variable:
+
+  ```nox
+  s.list mut&.drop(a);
+  print(s.list.elems.len);     // error: a field
+
+  this*.list mut&.drop(a);
+  return this*.list.elems.len; // error: behind a pointer
+
+  list mut&.drop(a);
+  try list mut&.append(a, 1);  // error: `append` reads the list first
+
+  { defer list mut&.drop(a); }
+  print(list.elems.len);       // error: the block's `defer` dropped it
+
+  for k: in 0..3 {
+      try list mut&.append(a, k);  // error: dropped by the turn before
+      list mut&.drop(a);
+  }
+  ```
+
+  Handing a variable to a procedure as `x mut&` may be how it gets a
+  value, so that is an error only when the procedure's body reads what the
+  pointer points to before it writes any of it (read from the body, up to
+  four calls deep), or ends by making it undefined again (a second
+  `drop`). The same goes for a variable that never had a value
+  (`list: List(i32); try list mut&.append(a, 1);`).
+
+  What is undefined on one path only (`if c { list mut&.drop(a); }`) is an
+  error to use where the paths have met again. Inside another branch
+  (`if !c { try list mut&.append(a, 1); }`) only a plain read of a whole
+  variable is one: the compiler doesn't compare conditions.
+
+  Only what the compiler sees within one procedure counts, and only
+  places it can name: not an item of an array (`lists[i] mut&.drop(a)`),
+  nor a variable that a closure uses. What a pointer leads to counts as
+  assigned again once something else that may point there is written or
+  handed to a procedure. For copies of a pointer, see Lifetimes under
+  Statements.
+
   A `static` (global or local, `static.thread` too) may also start
   undefined: `static buffer: [4096]u8 = undefined;` takes no bytes in the
   executable; reading it before writing it is then the program's mistake.
