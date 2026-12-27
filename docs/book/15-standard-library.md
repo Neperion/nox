@@ -1,9 +1,9 @@
 # 15. The standard library
 
-`import("std.nox")` gives the standard library, written in Nox on top of
-the C library. This chapter is a guided tour of the parts most programs
-use; the [standard library reference](../reference/stdlib.md) lists everything. Three conventions hold
-throughout, and knowing them makes the rest predictable:
+`import("std.nox")` gives the standard library, which is written in Nox.
+This chapter is a guided tour of the parts most programs use; the [standard
+library reference](../reference/stdlib.md) lists everything. Three
+conventions hold throughout, and knowing them makes the rest predictable:
 
 - **Whatever allocates takes an `Allocator`** (chapter 9), at each call.
   Containers don't store one.

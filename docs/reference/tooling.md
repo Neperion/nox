@@ -527,8 +527,8 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   `NOX_NATIVE_REPORT=1` prints how many procedures it made, and why any
   others are C; `NOX_TIME=1` how long each step of the build took.
 - **The C compiler**: `--cc NAME`, else the first of `gcc`, `cc`, `clang`
-  found on the `PATH` (a debug build of a program that uses no C, on
-  x86-64 Linux, needs none). On Windows, when none is, nox looks in MSYS2's
+  found on the `PATH` (a program that uses no C needs none on x86-64
+  Linux, nor for WebAssembly). On Windows, when none is, nox looks in MSYS2's
   environments (`MSYS2_ROOT`, else `C:\msys64`, ...: `ucrt64`, `clang64`,
   `mingw64`, ... in that order) and puts the one it uses on the `PATH` of
   the programs it runs, which need its DLLs.
@@ -1014,16 +1014,17 @@ with the values known at compile time), falling back on a name resolution
 that works on any text where the check didn't go (a generic never used, a
 line that doesn't parse). Build `bin/nox` first (`sh
 bootstrap/build.sh`); it finds `lib/` next to itself, so any working
-folder will do. For files with the `.nox` extension:
+folder will do. After `bin/nox install`, plain `nox` works in place of
+the paths below. For files with the `.nox` extension:
 
 - **Neovim** (0.11+): `vim.lsp.config('nox', { cmd = {
-  '/path/to/nox-vibe/bin/nox', 'lsp' }, filetypes = { 'nox' } })`,
+  '/path/to/nox/bin/nox', 'lsp' }, filetypes = { 'nox' } })`,
   `vim.lsp.enable('nox')`, and `vim.filetype.add({ extension = { nox = 'nox' } })`.
 - **Helix** (`languages.toml`): a `[language-server.nox]` with
-  `command = "/path/to/nox-vibe/bin/nox"`, `args = ["lsp"]`, and a `[[language]]`
+  `command = "/path/to/nox/bin/nox"`, `args = ["lsp"]`, and a `[[language]]`
   `name = "nox"` with `file-types = ["nox"]` and `language-servers = ["nox"]`.
 - **Kate**: in the LSP Client's user server settings, `"nox": { "command":
-  ["/path/to/nox-vibe/bin/nox", "lsp"], "highlightingModeRegex": "^Nox$" }`
+  ["/path/to/nox/bin/nox", "lsp"], "highlightingModeRegex": "^Nox$" }`
   (the syntax file is in `editors/kate`).
 - **Zed** and others: the same command, for `*.nox`.
 

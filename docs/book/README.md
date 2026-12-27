@@ -76,5 +76,5 @@ where it stops short of the full detail.
   (`expect`, `expect_equal`, the testing allocator).
 - Code that does *not* compile is shown without the `nox` tag, with the
   error the compiler gives.
-- "Zig" and "Rust" in asides mean Zig 0.16 and Rust 1.9x, the versions
-  Nox was compared against.
+- "Zig" and "Rust" in asides mean Zig 0.17 and the Rust of 2026, the
+  versions Nox was compared against.
