@@ -50,8 +50,8 @@ The allocator's methods:
 | `a.realloc(slice, n)` | the same values in memory for `n` (maybe moved) |
 | `a.dupe(slice)` | a copy of a slice in new memory |
 
-Allocating can fail (`AllocError.out_of_memory`), so every one of them
-returns a `Result`, and code that allocates is fallible code: `try`
+Allocating can fail (`AllocError.out_of_memory`), so every method that gives
+memory returns a `Result`, and code that allocates is fallible code: `try`
 passes the failure on. That's not paranoia: on a small device, or with a
 fixed-size buffer as below, running out is an everyday event.
 
@@ -115,7 +115,7 @@ test_allocators := proc() -> Result(Error) {
   memory can be reused, and when one is finally released, anything but
   `0xAA` in it panics as a write after free. Set `quarantine_frees = 0`
   where memory is tight. For more, build with `--sanitize`
-  (AddressSanitizer catches every use after free).
+  (AddressSanitizer reports a use after free where it happens).
 - `std.testing.allocator`: a debug allocator for tests. A test that
   doesn't free everything it allocated **fails**, with the leaks listed.
 - `FailingAllocator`: succeeds `n` times, then fails: for testing that
@@ -294,10 +294,10 @@ instead of plausible stale ones.
 
 ## Lifetimes: what the compiler checks
 
-A pointer is only valid while the memory it points to is. Nox doesn't
-have Rust's borrow checker, which proves that for every pointer at the
-price of annotations and some rejected correct programs. It checks the
-cases it can be *certain* about, and only those:
+A pointer is only valid while the memory it points to is. Nox doesn't have
+Rust's borrow checker, which proves that for every pointer at the price of
+annotations and some rejected correct programs. It checks these cases, which
+it can see in the code of one procedure:
 
 1. **Returning the address of a local** (or of a parameter, or a
    part of one), directly, through a variable holding it, or through a

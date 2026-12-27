@@ -27,7 +27,7 @@ C and assembly files given after the Nox file are compiled and linked in
 |---|---|---|---|
 | `debug` (default) | no | yes | development: fast builds, every check, debug info |
 | `safe` | yes | yes | release builds that must not misbehave silently |
-| `fast` | yes | no | hot code where every check counts |
+| `fast` | yes | no | hot code where every nanosecond counts |
 | `small` | for size | no | embedded, small downloads |
 
 The **runtime checks** are the ones met along the book: array bounds,
@@ -158,14 +158,15 @@ and `std.testing.bench(target)` with `nox test --bench` reports how long
 
 ## Where to go from here
 
-You've seen all of Nox now. Some places to continue:
+You've met most of Nox now. Some places to continue:
 
 - [The examples page](../learn/examples.md) reads through the programs in `examples/`, with
   exercises.
 - [The language reference](../reference/language.md) is the precise description: when this book and the
   reference disagree, the reference wins.
-- [The blogs](https://neperion.github.io/noxlang/blog/index.html) argues the design: why `?` is `unwrap`, why there are no
-  destructors, why the byte order is a type.
+- [The blogs](https://neperion.github.io/noxlang/blog/index.html) argue for
+  the design: why `?` is `unwrap`, why there are no destructors, why the
+  byte order is a type.
 - `lib/std/` is the standard library's source, readable Nox from top to
   bottom. Reading `list.nox` or `stream/evented.nox` is a good way to see
   how the pieces of this book fit together.

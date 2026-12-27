@@ -3,8 +3,9 @@
 What in Nox can lead to undefined behaviour (UB) or to aliasing surprises,
 and, for each, where it is caught: at **compile time**, at **run time** in
 `debug` and `safe` builds, or **not at all**. Nox's stance is Zig's: the
-compiler refuses only what it can prove wrong, and checks the rest at run
-time when that is cheap. The goal of this page is to keep the "not at all"
+compiler refuses what it can see is wrong (four rules, named at the end
+of this page, also refuse some correct code), and the rest is checked at
+run time when that is cheap. The goal of this page is to keep the "not at all"
 list visible, and as short as possible.
 
 Keep it current: a change that adds, closes or narrows a hole updates its
@@ -197,18 +198,21 @@ header check (C14). U11 lints, U12 per-file checks and item 9 done 2026-12-12. T
 of U9 and U8, each with a proposal in its row; the chip side of U9 (the
 stack below the statics) and U13 (`ones_clear`) are done.
 
-**What it costs** (measured 2026-12-11 on Linux, gcc 13.3, on the
-compiler itself). At compile time, the rules of section 2 are about 2% of
-`nox check` (2.9% before the type walk behind C5 was cached; C13 and C14
-add less than 0.1%). In `debug` and `safe` builds, the run-time checks of
-section 1 run about 9% more instructions and error-return traces about
-8% more (the compiler built `fast` is about 15% quicker than built
-`safe`); tight numeric loops pay most (a matrix multiply +42%), ordinary
-code a few percent. They also make the C larger (+7% for the checks,
-+17% for the traces) and gcc slower on it (+9% and +32% at `-O2`).
-`fast` and `small` pay nothing. The language cost is zero annotations:
-every rule above works on code as written, and C1, C5, C13 and A4 are
-the ones that can refuse correct code.
+**What it costs** (measured 2026-12-11 on Linux, gcc 13.3, on the compiler
+itself, built through C; with Nox's own optimizer, which makes many checks
+once instead of in every turn of a loop, [the
+ledger](https://neperion.github.io/noxlang/blog/the-ledger/what-safe-costs.html)
+has newer numbers). At compile time, the rules of section 2 are about 2% of
+`nox check` (2.9% before the type walk behind C5 was cached; C13 and C14 add
+less than 0.1%). In `debug` and `safe` builds, the run-time checks of
+section 1 run about 9% more instructions and error-return traces about 8%
+more (the compiler built `fast` is about 15% quicker than built `safe`);
+tight numeric loops pay most (a matrix multiply +42%), ordinary code a few
+percent. They also make the C larger (+7% for the checks, +17% for the
+traces) and gcc slower on it (+9% and +32% at `-O2`). `fast` and `small` pay
+nothing. The language cost is zero annotations: every rule above works on
+code as written, and C1, C5, C13 and A4 are the ones that can refuse correct
+code.
 
 The U6 load check was dropped on 2026-12-09 after measuring what is
 already caught: union tags are checked where they are used, `--sanitize`
