@@ -30,7 +30,7 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | `noreturn` | `builtin.Never`, defined in Nox as `union { }`: a union without variants has no values, and converts to any type | ≈ |
 | `comptime_int`, `comptime_float` | `int`, `compl f128` (exact while folded, `f128` precision) | = |
 | `anyopaque`, `anyerror` | no equivalent (errors are ordinary unions, see Errors) | − |
-| | `str` (`[]u8`), `namespace` | + |
+| | `str` (text: bytes that are valid UTF-8), `namespace` | + |
 | `true`, `false`, `null` | the same | = |
 | `undefined` (and `self.* = undefined` in `deinit`) | `undefined` too, `x: T;` for short; reading an undefined local, also after a call whose body does `p* = undefined;` to it (every `drop`), is a compile error, and the bytes are 0xAA in debug and safe builds | + |
 
@@ -97,7 +97,7 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | wrapping `+% -% *%`, saturating `+\| -\| *\| <<\|` | procedures instead: `T.wrapping.add/sub/mul/neg`, `T.saturating.add/sub/mul/shl`; `using T.wrapping;` or `with using T.wrapping { }` for unqualified names | ≈ |
 | `a ++ b` (arrays, at compile time) | `a.cat(b)` | ≈ |
 | `x.*`, `&x` | `x*`, `x&` (postfix); `x mut&` for a writable pointer, `x&` is read-only | ≈ |
-| `x.?` | `x?` | = |
+| `x.?` | `x?` | = (`x.?.n = 7` and `&x.?` too: `x?.n = 7`, `x? mut&`) |
 | `a orelse b` | `a? orelse b`: `orelse` falls back whenever its left side can't give a value, so it also works on `r.ok`, `array[i]` (bounds) and `u.variant` | + |
 | `a catch b`, `a catch \|err\| b` | `r.ok orelse b` (a Result is a union) | ≈ |
 | `try a` (prefix) | the same | = |
@@ -119,9 +119,9 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | `[*]T` with `ptr + n`, `ptr - n`, ordering | the same, plus `p - q`; the only pointer with arithmetic | = |
 | `*T` and `*[N]T` support subtraction | no: arithmetic is for `[*]T` only | − |
 | `*[N]T`: indexing, slicing, `.len` through the pointer | indexing gives a pointer to the element; `ap*[i]`, `ap*.len` | ≈ |
-| `[]T` slice | `*[]T`: a pointer to an array whose length isn't in its type; `str` is `[]u8` | ≈ |
+| `[]T` slice | `*[]T`: a pointer to an array whose length isn't in its type; text is a `*str`, which reads as a `*[]u8` | ≈ |
 | `ptr.*` needed only for whole values; fields reached through pointers (`p.x`) | nothing implicit: `p*.x`, `p*.m()`, `x&.m()` | ≈ |
-| bounds checks on indexing and slicing | the same, always on | = |
+| bounds checks on indexing and slicing, in Debug and ReleaseSafe | the same, in `debug` and `safe` | = |
 | `arr[a..b]` with compile-time bounds is a `*[N]T` | `arr[a..b]` is that part of the array (a `[N]T`, so a copy as a value); `arr[a..b]&` is a slice | ≈ |
 | slicing by length, `ptr[a..][0..n]` | `ptr[a..a + n]` | ≈ |
 | `noalias` parameters | the same (`noalias dst: *mut []u8`), and checked at the call in `debug` and `safe` builds (a panic on overlap) | + |
@@ -172,7 +172,7 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | `if (opt) \|x\|`, `if (eu) \|x\| else \|err\|` | `if x? => v:`, `if r.ok => v: ... else` | ≈ |
 | `defer`, `errdefer` | `defer`, and labeled defers cancelled with `break @label` instead of `errdefer` | ≈ |
 | `unreachable` | `builtin.unreachable()`, or `std.unreachable()` (which reports the caller's location); like `std.assert`, a panic in `debug`/`safe`, an assumption in `fast`/`small` | = |
-| `noreturn` | the same | = |
+| `noreturn` | `builtin.Never` | ≈ |
 
 ## Functions
 
@@ -260,7 +260,7 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | inline `asm` (an expression with inputs, outputs, clobbers) | `builtin.assemble(text, inputs, Outputs, changes)` inside a procedure: the inputs a literal of registers (`.dx = port`) and `%[name]`s, the outputs a struct type the call gives, the clobbers a literal (`.{ .rcx = true }`, as Zig 0.15's); memory counts as changed unless `.memory = false`, and outputs never share a register with inputs (Zig's `=r` may) | ≈ |
 | global assembly (`asm` in a container-level `comptime` block) | `builtin.assemble(text);` at the top level, the text usually from `builtin.read_file("x.s")`, or `.s` files on the command line; its procedures declared `extern` | = |
 | atomics (`@atomicLoad`, `@cmpxchgStrong`, ...) | `builtin.atomic_load`, `atomic_store`, `atomic_rmw`, `atomic_cmpxchg` (and `_weak`), `fence`; `std.atomic.Value(T)` | = |
-| `io.async(f, .{args})`, `io.concurrent`, `future.await(io)`, `future.cancel(io)` (Zig 0.16's `Io`) | `s.async(f, (args))`, `s.concur`, `fut mut&.await(s)`, `fut mut&.cancel(s)`, `s` a `std.Stream`: blocking, a thread pool, or an event loop of fibers (`stream.Evented`, on io_uring, IOCP or `poll`); `s.select`, `Group`, `wait_for` | ≈ |
+| `io.async(f, .{args})`, `io.concurrent`, `future.await(io)`, `future.cancel(io)` (Zig 0.16's `Io`) | `s.async(f, (args))`, `s.concur`, `fut mut&.await(s)`, `fut mut&.cancel(s)`, `s` a `std.Stream`: blocking, a thread pool, or an event loop of fibers (`stream.Evented`, on io_uring, IOCP, kqueue or `poll`); `s.select`, `Group`, `wait_for` | ≈ |
 
 ## Builtin functions
 
@@ -279,7 +279,7 @@ become type properties or library procedures.
 | | `T.supports(.add)`: which operations a type accepts | + |
 | `@This()` | `Self` inside declarations attached to a type | ≈ |
 | primitive types can't get methods | every number type has its operators as methods (`a.add(b)`, `a.order(b)`), and a file can add methods to `i32` that stay local unless its `i32` is imported | + |
-| primitive type names are keywords-like, can't be shadowed | the same: `i32 := ...` is an error, except binding an extended `i32` (`i32 := import("m.nox").i32`) | = |
+| primitive type names can't be shadowed | the same: `i32 := ...` is an error, except binding an extended `i32` (`i32 := import("m.nox").i32`) | = |
 | `@Int`, `@Struct`, `@Fn`, ... (building types from descriptions) | none: types are built by procedures returning `type` | … |
 | `@tagName`, `@unionInit` | `u.tag_name()`, `.{ .name = v }` | ≈ |
 | `@offsetOf` | `f.offset`, with `f` from `T.fields` | ≈ |
@@ -300,7 +300,7 @@ become type properties or library procedures.
 | `@branchHint(.cold)` | `builtin.branch_hint(.cold)`: `.likely`, `.unlikely`, `.cold` | ≈ |
 | `@prefetch` | none | … |
 | `@setRuntimeSafety` | `builtin.set_runtime_safety(b)` | = |
-| `@setFloatMode`, `@setEvalBranchQuota` | none | … |
+| `@setFloatMode` | none | … |
 | `@export`, `@extern` | `extern name := proc ...`, `extern name: T` | ≈ |
 | `@cVa*` (defining variadic functions) | none: only calling C's | − |
 | `@atomic*`, `@cmpxchg*` | `builtin.atomic_*` | = |
@@ -315,7 +315,7 @@ become type properties or library procedures.
 |---|---|---|
 | Debug, ReleaseSafe, ReleaseFast, ReleaseSmall | the same four, named `debug`, `safe`, `fast`, `small` (`-O fast`, `builtin.mode == .fast`) | = |
 | `@setRuntimeSafety(false)` per block | `builtin.set_runtime_safety(false)` | = |
-| illegal behavior: a compile error at compile time, a panic when checked | the same, and always checked | = |
+| illegal behavior: a compile error at compile time, a panic when checked | the same | = |
 | checked: bounds, overflow, division by zero, `null` unwrap, error unwrap, inactive union field, casts that lose data, float → int out of range | the same list | = |
 | `<<` overflow is illegal; `@shlExact` | Rust's rule: the shift amount must be below the bit width, bits shifted out are lost | ≈ |
 | unchecked illegal behavior (in fast modes) | the same: a failed check becomes `__builtin_unreachable()` | = |

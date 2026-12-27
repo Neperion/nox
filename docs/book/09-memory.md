@@ -50,8 +50,8 @@ The allocator's methods:
 | `a.realloc(slice, n)` | the same values in memory for `n` (maybe moved) |
 | `a.dupe(slice)` | a copy of a slice in new memory |
 
-Allocating can fail (`AllocError.out_of_memory`), so every one of them
-returns a `Result`, and code that allocates is fallible code: `try`
+Allocating can fail (`AllocError.out_of_memory`), so every method that gives
+memory returns a `Result`, and code that allocates is fallible code: `try`
 passes the failure on. That's not paranoia: on a small device, or with a
 fixed-size buffer as below, running out is an everyday event.
 
@@ -115,7 +115,7 @@ test_allocators := proc() -> Result(Error) {
   memory can be reused, and when one is finally released, anything but
   `0xAA` in it panics as a write after free. Set `quarantine_frees = 0`
   where memory is tight. For more, build with `--sanitize`
-  (AddressSanitizer catches every use after free).
+  (AddressSanitizer reports a use after free where it happens).
 - `std.testing.allocator`: a debug allocator for tests. A test that
   doesn't free everything it allocated **fails**, with the leaks listed.
 - `FailingAllocator`: succeeds `n` times, then fails: for testing that
@@ -294,10 +294,10 @@ instead of plausible stale ones.
 
 ## Lifetimes: what the compiler checks
 
-A pointer is only valid while the memory it points to is. Nox doesn't
-have Rust's borrow checker, which proves that for every pointer at the
-price of annotations and some rejected correct programs. It checks the
-cases it can be *certain* about, and only those:
+A pointer is only valid while the memory it points to is. Nox doesn't have
+Rust's borrow checker, which proves that for every pointer at the price of
+annotations and some rejected correct programs. It checks these cases, which
+it can see in the code of one procedure:
 
 1. **Returning the address of a local** (or of a parameter, or a
    part of one), directly, through a variable holding it, or through a
@@ -326,7 +326,25 @@ error: 'p' may point to memory 'm' no longer has
 The third rule uses a simple signal: a call that takes an allocator may
 reallocate, so pointers taken before it are suspect. Get the pointer again
 after the call. It follows the paths: a call in one branch of an `if`
-makes the pointer suspect after the `if`, not in the other branch.
+makes the pointer suspect after the `if`, not in the other branch. How the
+pointer was taken makes no difference (`m&.get_ptr(1)? orelse return .ok`,
+`if m&.get_ptr(1)? => p:`, a copy of `p`), and a loop over a container is
+a pointer into it too, so growing it on the way is the same mistake:
+
+<!-- fragment -->
+```nox
+for x: in list.elems {
+    try list mut&.append(a, x* * 2);
+}
+```
+
+```text
+error: the loop goes over items that may have moved
+```
+
+Go over the places instead (`for i: usize in 0..list.elems.len`): the
+end of the range is read once, and `list.elems[i]` looks in the memory the
+list has now.
 
 Two more follow the same idea:
 

@@ -158,8 +158,9 @@ b.txt holds beta
 `fs.File` gives finer control: `File.open`, `File.create`, `read`,
 `write_all`, `seek_to`, `size`, and `writer(s, buffer)`/`reader(s, buffer)`
 for buffered access (the tour shows them). `fs.walk(s, a, root)` visits a
-whole tree. `std.path` handles paths as text: `join`, `basename`,
-`parent`, `extension`, `stem`, `is_absolute`.
+whole tree. `std.path` takes paths apart and puts them together, without
+touching the disk: `join`, `basename`, `parent`, `extension`, `stem`,
+`is_absolute`.
 
 ## Processes and the environment
 

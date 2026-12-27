@@ -200,7 +200,10 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   variable from then on, even inside a loop or a branch. That keeps
   fill-a-buffer loops legal, but it means the compiler doesn't catch a
   partly written struct or array: the unwritten parts stay undefined.
-  `buf.len` and `x.type` are not reads. Use `std.mem.zeroes(T)` for a
+  `buf.len` of an array and `x.type` are not reads. What leads to the
+  place handed out is read, though: `p` in `p*.x mut&`, a slice `s` in
+  `s[..2]` and `s.len`, an optional `x` in `x? mut&`, a union `u` in
+  `u.name mut&`, the index in `a[i] mut&`. Use `std.mem.zeroes(T)` for a
   zeroed value.
 - **`undefined`** is not a value but the absence of one, only ever
   assigned: `x: T = undefined;` is `x: T;`, and `x = undefined;` makes a
@@ -626,7 +629,13 @@ matters in one case only:
   (or a pointer to an array) gives pointers to them, which is how a loop
   works by reference.
 - **Optionals**: `x?` unwraps (panics on null). `x == null` tests.
-  `x? orelse d` / `x? orelse return e` supply a default.
+  `x? orelse d` / `x? orelse return e` supply a default. Where `x` has an
+  address, `x?` is the value inside it, not a copy: `x? mut&` is a pointer
+  to it, `x?.n = 7`, `x?[i] = v` and `x? += 1` change it, and
+  `x? mut&.method()` works on it, as `u.name` does for a union's payload.
+  It changes where `x` may: not through a `*?T`. `y := x?` copies, as any
+  declaration does. A pointer to the value is good only as long as the
+  value is there: once `x` is null, what it points to means nothing.
 - **Equality**: `==` / `!=` compare numbers, bools, pointers (addresses),
   optionals, and structs, arrays, tuples and unions of one type member by
   member (`c := [1, 2]` takes the other side's item type). An optional
@@ -830,12 +839,22 @@ matters in one case only:
     `h*.next = id(x&);` are errors too (when every argument it may return
     from is a local's address). No annotations: the compiler reads the
     procedure's returns;
-  - using a pointer into a local container (`p := m&.get_ptr(k)?;`,
+  - using a pointer into a container (`p := m&.get_ptr(k)?;`,
     `p := list.elems;`) after a call on the same container that takes an
     allocator and so may move its memory (`m mut&.put(a, k, v)`), anywhere
     later in the procedure on a path through that call (after an `if`
     whose branch made it, after a loop whose body did; not in the other
-    branch): get the pointer again after it;
+    branch): get the pointer again after it. However it was unwrapped
+    (`orelse return`, `if m&.get_ptr(k)? => p:`), through copies
+    (`q := p;`), items and slices of it, an iterator, and the pointers in
+    what a call returns (`r := try m mut&.get_or_put(a, k)`: `r.value`,
+    but not `r.found_existing`). The container is a local, a field of one,
+    or what a pointer leads to (`m: *mut HashMap(K, V)`, `this*.items`);
+  - making a container grow while a loop goes over it, when there may be a
+    next turn (`for x: in list.elems { try list mut&.append(a, x*); }`,
+    `while it mut&.next()? => e: { try m mut&.put(a, k, v); }`): go over
+    the places (`for i: in 0..list.elems.len`), or do it after the loop. A
+    `break` or a `return` after the call is fine;
   - using a pointer to a block's local after the block ended
     (`if c { y := 3; p = y&; } print(p*);`), as long as it wasn't
     reassigned;

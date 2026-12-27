@@ -42,7 +42,7 @@ llo
 - C strings end with a zero byte; Nox strings don't. `c.str` is C's
   `const char *`, a pointer to bytes that end with a 0 (`Ended(u8, 0)`):
   a string literal converts to it, and is then stored with the 0.
-  `s.len()` counts the bytes, `s.items()` is them as a `*str`, and
+  `s.len()` counts the bytes, `s.items()` is them as a `*[]u8`, and
   `?c.str` is a `char *` that may be NULL. Elsewhere (printf's arguments
   here), write the `\x00` yourself and pass the pointer, `"text\x00"&.ptr`.
 - `c.int`, `c.long`, `c.size_t`, ... are distinct types with the size the

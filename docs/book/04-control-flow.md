@@ -336,7 +336,7 @@ test_with := proc() -> Result(Error) {
 counter is scoped to the loop, and the `defer` inside does the
 increment even when `continue` skips the rest of the body.
 
-## `defer`: cleanup that can't be forgotten
+## `defer`: cleanup written next to the setup
 
 `defer statement;` runs `statement` when the enclosing block ends,
 however it ends: by reaching its `}`, `return`, `break`, `continue`, or

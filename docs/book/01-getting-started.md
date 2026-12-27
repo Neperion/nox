@@ -9,7 +9,7 @@ book will point out as they come.
 The compiler, `nox`, is written in Nox. For the common systems (Linux,
 Windows, macOS on Apple silicon, WebAssembly) it makes the machine code
 itself; for every other it writes C, which gcc or clang then compiles. So
-Nox runs wherever a C compiler does. It also reads C's headers, so
+a Nox program can run wherever C does. It also reads C's headers, so
 calling C is easy (chapter 17).
 
 ## Installing
