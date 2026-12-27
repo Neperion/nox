@@ -1031,7 +1031,8 @@ its own linker.
   have checked is checked in the compiler's own process. Pipes and the
   table of claims are inherited handles, and a twin inherits no others;
   their numbers are in its environment (`NOX_TWIN`). `NOX_APART=nt` makes
-  n twins on Linux too, which the tests compare with copies. A first build
+  n twins on Linux too, which the tests compare with copies. There is one
+  for each core but one, as each does the loading again. A first build
   of the compiler takes 1.65 s on Linux with twins, 1.54 s with copies and
   2.55 s with neither (4 cores).
 - **Lints across the program.** `purple.nox` follows the calls of a
@@ -1531,7 +1532,11 @@ its own linker.
   (`Program.header_hash`). A header's translation into Nox is kept too
   (`modules.translate_header`, in `c-headers/` under the hash of the
   preprocessed text, the target and the compiler): only its Nox text is
-  parsed in the next build. The error of a header that isn't there, or
+  parsed in the next build. The headers that no build kept, those of a
+  first one, are preprocessed all at once when the program is loaded
+  (`Program.headers_beside`: each C compiler has a thread that waits for
+  it and translates what it made), and what came of them is loaded before
+  copies are made (`Program.end_beside`). The error of a header that isn't there, or
   that says `#error`, is kept like a text (`Cache.keep_failure`), with what
   it depends on: a build with one it can't look at again reuses nothing
   (`inputs.unsure`). The threads end before the process is copied,
@@ -1622,6 +1627,8 @@ its own linker.
   build that has much to keep (a first one) does it in a copy of the
   compiler (`apart.keep`), while it compiles the C and links; that one
   makes two more, and each keeps the next unit that none of them has.
+  Where nothing is copied (Windows), threads write the files beside the
+  link (`Cache.write_beside`).
 - **Lowering apart.** A native build with a cache whose program's own
   modules have nothing kept yet (at least 256 KiB of their source: a
   first build, a cleared cache) has them lowered in copies of the
@@ -1713,7 +1720,9 @@ its own linker.
   tells whether something is left to C all the same (`NativeFile.needed`:
   a procedure the code generator can't make, a C header's inline
   function): only then is a C file written and compiled
-  (`Built.needs_c`), with `NOX_OWN_START` defined, so that prelude.c
+  (`Built.needs_c`; not for `nox_windows_environ`, where Windows' C
+  runtime keeps the environment, which `link_pe.environ_file` finds by
+  the import libraries), with `NOX_OWN_START` defined, so that prelude.c
   leaves out what with_c.nox has. Without one the program's global
   assembly is assembled here (`driver.without_c_file`), and the C
   compiler is only asked how it would link, with an empty file in the
