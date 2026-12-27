@@ -328,17 +328,17 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
 | `*volatile T`, `*mut volatile T`, `[*]volatile T`, `*volatile []T` | a pointer whose every read and write happens, in order, none merged or left out (memory-mapped hardware: `(*mut volatile u32).from(0x4000_0000)`). `*T` converts to `*volatile T`, never back, and an address taken through it is volatile too (`p*.count&` is a `*volatile u32`). A `struct.packed` of 1, 2, 4 or 8 bytes reached through it is read and written whole, as an integer of its size: `p*.ctrl.enable = true` reads the register, changes the bit and writes it back (C would touch only the byte, which a register may not allow), so keep one at an address aligned to its size (a register is). A register whose bits change when written as 1 (status flags that clear) says which: `struct.packed.ones_clear(0b110) { enable: bool, done: bool, overrun: bool, _3: u29 }`; writing one field then writes those bits as 0, so `p*.status.done = true` clears that flag and no other set one, and `p*.status.enable = true` clears none. A whole write (`p*.status = .{ ... }`) writes what it is given |
 | `[*]T`, `[*mut]T` | many-item pointer, no length: the only pointer with arithmetic (`p + n`, `p - n`, `p - q`) and ordering (`<`, ...) |
 | `*align(16) T`, `[*]align(16) T`, `*align(16) []T` | a pointer (or slice) to memory aligned to 16 bytes (more than `T` needs). It converts implicitly to a pointer with less alignment, never to one with more: `(*align(16) T).from(p)` checks it at run time (`incorrect alignment`), as does every `T.from` that makes a pointer needing more alignment than its source guarantees (`(*u32).from(bytes.ptr + 1)`, `(*T).from(address)`); an address known while compiling is checked then (`(*mut u32).from(0x4000_0002)` is an error), so a register block can be a top-level constant. `p + n` keeps the alignment only when `n` items are a multiple of it |
-| `[N]T`, `[.]T` | array (by value; `[.]` takes the length from the initializer) |
+| `[N]T`, `[.]T` | array (by value; `[.]` takes the length from the initializer). A variable, a parameter or a static holds at most 2147483647 bytes: larger data goes on the heap |
 | `[]T` | array whose length isn't part of the type: a value only exists at compile time, at run time it lives behind a pointer |
 | `*[]T`, `*mut []T` | slice: pointer + length. `*[]u8` is any bytes, `*str` text |
 | `Vec(N, T)` | SIMD vector of N items (1 to 256) of an integer of 8 to 64 bits, `f32`, `f64` or `bool` (see [SIMD vectors](#simd-vectors)) |
 | `Ended(T, s)` | read-only pointer to items followed by one equal to `s` (C's `const T *` strings and NULL-ended arrays); `c.str` is `Ended(u8, 0)` (see [Sentinels and niche types](#sentinels-and-niche-types)) |
 | `NonZero(T)`, `NonMax(T)`, `NonNan(T)` | a number that is never 0, never `T.max`, never NaN: `?NonZero(u32)` is 4 bytes, the missing value being null (see [Sentinels and niche types](#sentinels-and-niche-types)) |
 | `?T` | optional; `?*T` is a nullable pointer (same size as `*T`) |
-| `(A, B)` | tuple |
+| `(A, B)` | tuple (also as an argument, `List((i32, bool))`, and as a constant, `Pair := (i32, bool);`) |
 | `struct { a: T, b: U = default }` | struct; a literal must set every field without a default (a default of `undefined` lets a literal leave the field unset: nothing is written to it, its bytes are `0xAA` in debug and safe builds, and it gives the struct no niche). Like Rust and Zig, its layout isn't fixed: fields may be reordered (today: by alignment, largest first) to save padding. `struct.ordered { }` keeps the declaration order, with C's padding (C's layout), `struct.packed { }` packs bits in declaration order (on every target: Windows too, where C compilers lay out bitfields by Microsoft's rules); a packed field that starts or ends inside a byte shares that byte with another field, so it has no address: taking the address of it, or of anything inside it, is an error (copy it out, use the copy, write it back) |
 | `struct.opaque` | a type with no fields, no size and no values, written without braces: only pointers to it (`*T`, `?*mut T`) exist, so it is a handle whose layout belongs to someone else (a C library's `DIR`, a type a module keeps private). Each one is its own type; it can have methods. A variable, field, parameter or result of the type, `p*`, `T.size`, `T{ }`, and arrays, slices or many-item pointers of it are compile errors. In C it is a struct declared and never defined |
-| `union { a: T, none: }` | tagged union; `union.raw { }` is a C union; `union.tag(u32) { a: T = 123 }` sets tag values; `union.open(u8) { a:, b: = 4 }` is every value of its tag type, some named (no payloads): `U.from(n)` takes any `u8`, a `switch` on it needs `else` (unless it names every value of its tag type), and it has no niche |
+| `union { a: T, none: }` | tagged union; `union.raw { }` is a C union; `union.tag(u32) { a: T = 123 }` sets tag values (any compile-time number that fits the tag type; each variant without one has the last one's plus 1, and no two may share one: only `union.open` can name a value twice); `union.open(u8) { a:, b: = 4 }` is every value of its tag type, some named (no payloads): `U.from(n)` takes any `u8`, a `switch` on it needs `else` (unless it names every value of its tag type), and it has no niche |
 | `proc(A, B) -> R` | procedure (compile time only, like `type`) |
 | `*proc(A, B) -> R` | procedure pointer (a C function pointer), usable at run time |
 
@@ -943,7 +943,13 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   defining it. That lets nested types refer to each other.
 - Parameters of type `type`, or marked `compl T`, are compile-time
   parameters: every distinct argument creates a separate copy of the
-  procedure (`proc(e: compl Endian)` called with `.big`).
+  procedure (`proc(e: compl Endian)` called with `.big`). The argument is
+  checked against `T` like any other: `300` for a `compl u8` is an error at
+  the call. Such a parameter may have a default (`n: compl usize = 4`,
+  `T: type = i32`).
+- Copies that ask for copies without end are an error: at most 1000 copies
+  may be waiting for one another, and compile-time calls nest at most 200
+  deep.
 - `with T: type, N: usize { ... }` declares generic declarations:
   - `name := proc(x: T) -> T { ... }` infers `T` from the arguments
     (untyped literals default to `i32`/`f64`). A procedure whose
