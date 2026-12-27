@@ -24,7 +24,7 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | `///` doc comments, `//!` top-level doc comments | none: a comment is a comment | − |
 | identifiers, `@"any text"` identifiers | the same | = |
 | labels `blk:` | `@blk`, and string labels `@@"Some label"` | + |
-| `i0`..`u65535`, `isize`, `usize` | `i1`..`u128` (odd widths stored in the next C type), `isize`, `usize` | ≈ |
+| `u0`..`u65535`, `i1`..`i65535`, `isize`, `usize` | `i1`..`u128` (odd widths stored in the next C type), `isize`, `usize` | ≈ |
 | `c_int`, `c_long`, ... | `import("c")`: `c.int`, `c.long`, ..., distinct types with the C size on the target; implicit conversions use only what C guarantees on every target (`i16` → `c.int` yes, `i32` → `c.int` needs `.from`) | ≈ |
 | `f16` `f32` `f64` `f80` `f128`, `bool`, `type` | the same | = |
 | `noreturn` | `builtin.Never`, defined in Nox as `union { }`: a union without variants has no values, and converts to any type | ≈ |
@@ -141,13 +141,13 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | tuples (`.{ 1, "x" }`, `.len`, `t[0]` at compile time, `++`) | tuple type `(A, B)`, literal `(1, "x"&)`, fields `t.0` | ≈ |
 | `enum(u2) { a, b }`, explicit values, methods | no separate enums: a union whose variants have no payload, `union { a:, b: }`, with `union.tag(u2) { a: = 1 }` for the tag type and values, and methods | ≈ |
 | enum literals `.name` | the same, also for union variants (`return .out_of_memory;`) | = |
-| non-exhaustive enums (`_`) | none | … |
+| non-exhaustive enums (`_`) | `union.open(u8) { a:, b: }`: also holds the values it doesn't name | = |
 | `@tagName(x)` | `u.tag_name()` (written with reflection) | ≈ |
 | bare `union` (safety-checked active field) | every `union` is tagged and checked; `union.raw { }` is a C union | ≈ |
 | `union(enum)` tagged unions | `union { }` | = |
 | `extern union` | `union.raw { }` | = |
 | `packed union` | none | … |
-| `opaque {}` | none | … |
+| `opaque {}` | `struct.opaque` | = |
 | struct names inferred from the declaration | the same (`P := struct { }` is named `P`) | = |
 
 ## Blocks and control flow
@@ -264,7 +264,7 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 
 ## Builtin functions
 
-Zig has about 120 `@` builtins. Nox keeps the compiler's builtins to the
+Zig has 128 `@` builtins. Nox keeps the compiler's builtins to the
 few that Nox code can't express (declared in `lib/builtin.nox`); most of Zig's
 become type properties or library procedures.
 
@@ -282,10 +282,11 @@ become type properties or library procedures.
 | primitive type names are keywords-like, can't be shadowed | the same: `i32 := ...` is an error, except binding an extended `i32` (`i32 := import("m.nox").i32`) | = |
 | `@Int`, `@Struct`, `@Fn`, ... (building types from descriptions) | none: types are built by procedures returning `type` | … |
 | `@tagName`, `@unionInit` | `u.tag_name()`, `.{ .name = v }` | ≈ |
-| `@offsetOf`, `@bitOffsetOf`, `@fieldParentPtr` | none | … |
+| `@offsetOf` | `f.offset`, with `f` from `T.fields` | ≈ |
+| `@bitOffsetOf`, `@fieldParentPtr` | none | … |
 | `@src()` | `builtin.caller_location()`, which as a default argument gives the caller's location | + |
 | `@compileError`, `@inComptime` | `builtin.compile_error`, `builtin.compile_time` | = |
-| `@compileLog` | none | … |
+| `@compileLog` | `builtin.compile_log(f"...")`, a warning | = |
 | `@embedFile` | `builtin.read_file("data.txt")`, a `str` | = |
 | `@panic`, `@trap`, `@breakpoint` | `std.panic` (written in Nox), `builtin.trap`; no breakpoint | ≈ |
 | `@as(T, x)` | `x: T = ...`, or a typed context | ≈ |
@@ -303,7 +304,8 @@ become type properties or library procedures.
 | `@export`, `@extern` | `extern name := proc ...`, `extern name: T` | ≈ |
 | `@cVa*` (defining variadic functions) | none: only calling C's | − |
 | `@atomic*`, `@cmpxchg*` | `builtin.atomic_*` | = |
-| `@reduce`, `@shuffle`, `@select` | `.sum()`, `.min()`, `.max()`, `.all()`, `.any()`; no shuffle or select | − |
+| `@reduce`, `@shuffle` | `.sum()`, `.min()`, `.max()`, `.all()`, `.any()`; `v.shuffle([2, 0, 1])`, of one vector | ≈ |
+| `@select` | none | … |
 | GPU builtins (`@workGroupId`, `callconv(.spirv_kernel)`, `.spirv_vertex`, `.spirv_fragment`) | `proc.kernel(64)`, `proc.vertex`, `proc.fragment`, `builtin.gpu`, as WGSL | ≈ |
 | wasm builtins | none | … |
 
@@ -338,10 +340,10 @@ become type properties or library procedures.
 | `w.print("{d}", .{x})` | `w.print(f"{x}")` | ≈ |
 | `ArrayList(T)` (unmanaged), `[]u8` for strings | `List(T)` (unmanaged), plus `String` (UTF-8 checked) | + |
 | `AutoHashMap`, `StringHashMap`, contexts for custom keys | one `HashMap(K, V)` that hashes any key through its type (`*str` by contents) | ≈ |
-| `std.sort.pdq`, `std.sort.block` (stable) | `std.sort.sort_by` (introsort), `insertion_sort_by` (stable) | ≈ |
+| `std.sort.pdq`, `std.sort.block` (stable) | `std.sort.sort_by` (introsort), `stable_sort_by` (merge sort, takes an allocator), `insertion_sort_by` (stable) | ≈ |
 | `std.fmt.parseInt`, `parseFloat` | `i32.parse(text)`, `f64.parse(text)` (methods) | = |
 | `std.Io` (files, directories, processes, the network, sleeping, clocks, all taking an `io`) | `std.Stream` (`Stream.blocking()`, `stream.Threaded`, `stream.Evented`), taken by `std.fs`, `std.process`, `std.net`, `std.time` | = |
-| `std.posix`, `std.Thread`, `std.atomic`, `std.json` | `std.os` (on the C library for now), `std.thread`, `std.atomic`, `std.json` | ≈ |
+| `std.posix`, `std.Thread`, `std.atomic`, `std.json` | `std.os` (on x86-64 Linux without the C library, unless the program uses C), `std.thread`, `std.atomic`, `std.json` | ≈ |
 | errors: one global error set, `anyerror` | `std.Error`, a union of the library's errors (12 bytes, payloads kept); `try` puts each into its variant | ≈ |
 
 ## Compilation, C, targets
@@ -351,17 +353,19 @@ become type properties or library procedures.
 | `@import("builtin")`: target, OS, optimize mode, ... | `builtin.target` (`.os`, `.arch`, `.endian`, `.pointer_bits`) and `builtin.mode` | = |
 | a file is a struct (it can have fields) | a file is a namespace | ≈ |
 | no prelude: `const std = @import("std");` and full names | the same, plus `using std.prelude;` for the everyday names (`print`, `Error`, `Result`, `Allocator`, ...) | + |
-| `@import("root")`, `std_options`, a root `panic` handler | none | … |
+| `@import("root")`, `std_options` (with a `panic` handler) | `import("root")`; `options := std.Options{ ... };`, exported by the root file | = |
 | entry point `main` | `main`, which may return a `Result` or take `argv` | = |
-| `build.zig` build system | `nox build` / `run` / `test` on one Nox file, plus assembly files to link (`nox build main.nox start.s`); no build scripts | … |
+| `build.zig` build system | `nox build` / `run` / `test` on one Nox file, plus C and assembly files to link (`nox build main.nox start.s`); no build scripts | … |
+| `build.zig.zon`, `zig fetch --save` | `build.nox` names the packages, by address and hash or by path; `nox fetch --save NAME URL` | = |
 | `c_int`, `c_long`, ... | `c.int`, `c.long`, ... from `import("c")`, distinct types | ≈ |
-| `@cImport`, `zig translate-c` on headers | `import("stdio.h")`: the header translated into a namespace (functions, variables, structs, unions, enums, typedefs, constant macros); what can't be expressed is an error only when used | = |
+| `zig translate-c` on headers, from the command line or `build.zig` (`@cImport` is gone since 0.17) | `import("stdio.h")`: the header translated into a namespace (functions, variables, structs, unions, enums, typedefs, constant macros); what can't be expressed is an error only when used | = |
 | `zig translate-c` on `.c` files | `nox translate-c`: C functions become Nox, literally, with the C names; variadic and `setjmp` functions stay in a `.c` file built beside them | = |
 | C pointers `[*c]T` | none: `[*]T` and `?*T` | − |
 | calling extern variadic C functions (`printf`) | `extern printf: proc(format: [*]u8, ..) -> c.int;` (Nox procedures stay non-variadic) | = |
 | export a C library | `nox build --lib` / `--shared` | = |
-| linking Zig objects with C objects | Nox compiles to C, built and linked by a C compiler (`--cc`) | + |
-| `-target` cross-compilation, WebAssembly | `--target ARCH-OS`, with a C compiler for that target (its facts come from the C compiler) | ≈ |
+| own code generators (x86-64, AArch64, WebAssembly) and LLVM for the rest | own code generator and optimizer for x86-64, AArch64 and WebAssembly; C for a C compiler for the rest, or with `--backend c` | ≈ |
+| linking Zig objects with C objects | the same | = |
+| `-target` cross-compilation, with a libc for every target | `--target ARCH-OS`; only x86-64 Linux and WebAssembly programs that use no C need no C compiler for that target | ≈ |
 | `-fqemu`, `-fwine`, `-fwasmtime` to run foreign binaries | `run` / `test` use the emulator for the target when one is installed | = |
 | linking C sources and libraries (`zig build-exe main.zig x.c -lc -lfoo`) | `nox build main.nox x.c -l foo` | = |
 
