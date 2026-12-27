@@ -11,7 +11,7 @@ Precise, complete, no persuasion. When the docs disagree, these win.
 | Page | Contents |
 |---|---|
 | [Language reference](reference/language.md) | the language: syntax, types, expressions, compile time, guards, modules, runtime safety, builtins |
-| [Standard library reference](reference/stdlib.md) | the standard library, namespace by namespace |
+| [Guide to the standard library](reference/stdlib.md) | the standard library, subject by subject; [name by name](https://neperion.github.io/noxlang/std/index.html) |
 | [Tooling reference](reference/tooling.md) | `nox` commands, build modes and targets, tests, formatter, warnings, editors |
 | [Compiler internals](reference/internals.md) | how the compiler is organized, and how to extend it |
 | [Roadmap](reference/roadmap.md) | what's planned, what's waiting, what's been decided against |
