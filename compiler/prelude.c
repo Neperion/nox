@@ -635,6 +635,20 @@ uint8_t ***nox_windows_environ(void);
 #define NOX_HIDDEN
 #endif
 
+/* The checks and what else of this file a procedure may call: `static`, so
+   each file of a program written as several has its copies. A debug build
+   for a microcontroller, whose flash is small, has one of each: the first
+   file's (C's `inline` without `static`: another file's isn't compiled). */
+#if defined(NOX_UNITS) && defined(NOX_FREESTANDING) && (defined(__arm__) || (defined(__riscv) && __riscv_xlen == 32))
+#ifdef NOX_UNIT_MAIN
+#define NOX_HELPER extern NOX_HIDDEN inline
+#else
+#define NOX_HELPER NOX_HIDDEN inline
+#endif
+#else
+#define NOX_HELPER static
+#endif
+
 /* builtin.branch_hint: a label marked hot or cold (GCC; Clang has no
    such labels and ignores the hint) */
 #if defined(__GNUC__) && !defined(__clang__)
@@ -1289,7 +1303,7 @@ NOX_AEABI_COPY(__aeabi_memmove) NOX_AEABI_COPY(__aeabi_memmove4) NOX_AEABI_COPY(
 NOX_AEABI_FILL(__aeabi_memset) NOX_AEABI_FILL(__aeabi_memset4) NOX_AEABI_FILL(__aeabi_memset8)
 NOX_AEABI_CLEAR(__aeabi_memclr) NOX_AEABI_CLEAR(__aeabi_memclr4) NOX_AEABI_CLEAR(__aeabi_memclr8)
 #endif
-static size_t nox_strlen(const char *s) {
+NOX_HELPER size_t nox_strlen(const char *s) {
     size_t n = 0;
     while (s[n]) n++;
     return n;
@@ -1316,7 +1330,7 @@ NOX_WEAK void nox_rt_exit(int code) {
     for (;;) { }
 }
 #endif
-static NOX_NORETURN void nox_panic_str(nox_str msg, const char *loc) {
+NOX_HELPER NOX_NORETURN void nox_panic_str(nox_str msg, const char *loc) {
 #ifdef NOX_STD_PANIC
     NOX_TO_STD_PANIC(msg, loc);
 #else
@@ -1325,7 +1339,7 @@ static NOX_NORETURN void nox_panic_str(nox_str msg, const char *loc) {
 }
 #endif
 
-static NOX_NORETURN void nox_panic(const char *msg, const char *loc) {
+NOX_HELPER NOX_NORETURN void nox_panic(const char *msg, const char *loc) {
     nox_str s = {(uint8_t *)msg, strlen(msg)};
     nox_panic_str(s, loc);
 }
@@ -1342,17 +1356,17 @@ static NOX_NORETURN void nox_panic(const char *msg, const char *loc) {
 #define nox_fail_arith(msg, loc) nox_panic(msg, loc)
 #endif
 #define NOX_ARITH(name, T, s) \
-    static inline NOX_UNUSED T nox_add_##name(T a, T b, const char *loc) { \
+    NOX_HELPER inline NOX_UNUSED T nox_add_##name(T a, T b, const char *loc) { \
         T r; if (__builtin_add_overflow(a, b, &r)) nox_fail_arith("integer overflow", loc); return r; } \
-    static inline NOX_UNUSED T nox_sub_##name(T a, T b, const char *loc) { \
+    NOX_HELPER inline NOX_UNUSED T nox_sub_##name(T a, T b, const char *loc) { \
         T r; if (__builtin_sub_overflow(a, b, &r)) nox_fail_arith("integer overflow", loc); return r; } \
-    static inline NOX_UNUSED T nox_mul_##name(T a, T b, const char *loc) { \
+    NOX_HELPER inline NOX_UNUSED T nox_mul_##name(T a, T b, const char *loc) { \
         T r; if (__builtin_mul_overflow(a, b, &r)) nox_fail_arith("integer overflow", loc); return r; } \
-    static inline NOX_UNUSED T nox_div_##name(T a, T d, const char *loc) { \
+    NOX_HELPER inline NOX_UNUSED T nox_div_##name(T a, T d, const char *loc) { \
         T r; if (!d) nox_fail_arith("division by zero", loc); \
         if (s && d == (T)-1) { if (__builtin_sub_overflow((T)0, a, &r)) nox_fail_arith("integer overflow", loc); return r; } \
         return (T)(a / d); } \
-    static inline NOX_UNUSED T nox_rem_##name(T a, T d, const char *loc) { \
+    NOX_HELPER inline NOX_UNUSED T nox_rem_##name(T a, T d, const char *loc) { \
         if (!d) nox_fail_arith("division by zero", loc); \
         return s && d == (T)-1 ? (T)0 : (T)(a % d); }
 #ifdef __CHAR_UNSIGNED__
@@ -1633,7 +1647,7 @@ void nox_rt_mark_defined(void *p, size_t n);
 #endif
 
 /* whether [a, a+an) and [b, b+bn) share a byte (noalias checks) */
-static NOX_UNUSED bool nox_overlaps(const void *a, size_t an, const void *b, size_t bn) {
+NOX_HELPER NOX_UNUSED bool nox_overlaps(const void *a, size_t an, const void *b, size_t bn) {
     uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
     return an && bn && x < y + bn && y < x + an;
 }
@@ -1644,12 +1658,12 @@ static NOX_UNUSED bool nox_overlaps(const void *a, size_t an, const void *b, siz
    check in the program is a compare and a call. */
 typedef struct { char *at; size_t len, cap; } nox_msg;
 
-static NOX_UNUSED void nox_msg_text(nox_msg *m, const char *s) {
+NOX_HELPER NOX_UNUSED void nox_msg_text(nox_msg *m, const char *s) {
     while (*s && m->len + 1 < m->cap) m->at[m->len++] = *s++;
     m->at[m->len] = 0;
 }
 
-static NOX_UNUSED void nox_msg_size(nox_msg *m, size_t v) {
+NOX_HELPER NOX_UNUSED void nox_msg_size(nox_msg *m, size_t v) {
     char digits[24];
     int n = 0;
     do { digits[n++] = (char)('0' + v % 10); v /= 10; } while (v);
@@ -1660,7 +1674,7 @@ static NOX_UNUSED void nox_msg_size(nox_msg *m, size_t v) {
 /* `u.name` of a union holding another variant (Gen.held_helper): the
    prefix, the name of the tag it holds (among `n` in `tags` and `names`),
    the suffix; `other` for a tag not there */
-static NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_held(const char *prefix, const char *suffix, const uint64_t *tags, const char *const *names, size_t n, uint64_t held, const char *other, const char *loc) {
+NOX_HELPER NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_held(const char *prefix, const char *suffix, const uint64_t *tags, const char *const *names, size_t n, uint64_t held, const char *other, const char *loc) {
     for (size_t i = 0; i < n; i++) {
         if (tags[i] == held) {
             char text[192];
@@ -1680,7 +1694,7 @@ static NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_held(const char *prefix, c
 #define nox_fail_slice(lo, hi, len, loc) __builtin_trap()
 #define nox_fail_vec_len(len, want, loc) __builtin_trap()
 #else
-static NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_index(size_t i, size_t len, const char *loc) {
+NOX_HELPER NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_index(size_t i, size_t len, const char *loc) {
     char text[96];
     nox_msg m = { text, 0, sizeof text };
     nox_msg_text(&m, "index out of bounds: index ");
@@ -1692,14 +1706,14 @@ static NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_index(size_t i, size_t len
 
 #endif
 
-static NOX_UNUSED size_t nox_check_index(size_t i, size_t len, const char *loc) {
+NOX_HELPER NOX_UNUSED size_t nox_check_index(size_t i, size_t len, const char *loc) {
     if (i >= len) nox_fail_index(i, len, loc);
     return i;
 }
 
 
 #ifndef NOX_TRAP_CHECKS
-static NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_slice(size_t lo, size_t hi, size_t len, const char *loc) {
+NOX_HELPER NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_slice(size_t lo, size_t hi, size_t len, const char *loc) {
     char text[128];
     nox_msg m = { text, 0, sizeof text };
     nox_msg_text(&m, "slice bounds out of range: [");
@@ -1713,7 +1727,7 @@ static NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_slice(size_t lo, size_t hi
 
 #endif
 
-static NOX_UNUSED void nox_check_slice(size_t lo, size_t hi, size_t len, const char *loc) {
+NOX_HELPER NOX_UNUSED void nox_check_slice(size_t lo, size_t hi, size_t len, const char *loc) {
     if (lo > hi || hi > len) nox_fail_slice(lo, hi, len, loc);
 }
 
@@ -1729,7 +1743,7 @@ static NOX_UNUSED void nox_check_slice(size_t lo, size_t hi, size_t len, const c
 #endif
 
 #ifndef NOX_TRAP_CHECKS
-static NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_vec_len(size_t len, size_t want, const char *loc) {
+NOX_HELPER NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_vec_len(size_t len, size_t want, const char *loc) {
     char text[96];
     nox_msg m = { text, 0, sizeof text };
     nox_msg_text(&m, "slice of length ");
@@ -1742,7 +1756,7 @@ static NOX_UNUSED NOX_NORETURN NOX_COLD void nox_fail_vec_len(size_t len, size_t
 
 #endif
 
-static NOX_UNUSED void nox_check_vec_len(size_t len, size_t want, const char *loc) {
+NOX_HELPER NOX_UNUSED void nox_check_vec_len(size_t len, size_t want, const char *loc) {
     if (len != want) nox_fail_vec_len(len, want, loc);
 }
 
@@ -1755,7 +1769,7 @@ static NOX_UNUSED _Alignas(16) char nox_zst[1];
 
 /* What a table of procedures has where nothing in the program reads it
    (compiler/entries.nox): never called. */
-static NOX_UNUSED NOX_COLD void nox_unread(void) { __builtin_trap(); }
+NOX_HELPER NOX_UNUSED NOX_COLD void nox_unread(void) { __builtin_trap(); }
 
 /* Error return trace (debug and safe builds): where an error was returned,
    then each `try` that passed it on. An error handled without `try` drops
@@ -1766,12 +1780,12 @@ NOX_SHARED NOX_THREAD_LOCAL const char *nox_trace[NOX_TRACE_MAX];   /* each thre
 NOX_SHARED NOX_THREAD_LOCAL size_t nox_trace_len;
 
 /* (a call: written out at each `try`, it was a tenth of what gcc compiled) */
-static NOX_UNUSED NOX_COLD void nox_trace_push(const char *loc) {
+NOX_HELPER NOX_UNUSED NOX_COLD void nox_trace_push(const char *loc) {
     if (nox_trace_len < NOX_TRACE_MAX) NOX_THREAD_AT(nox_trace)[nox_trace_len] = loc;
     nox_trace_len++;
 }
 
-static NOX_UNUSED void nox_trace_print(void) {
+NOX_HELPER NOX_UNUSED void nox_trace_print(void) {
 #ifndef NOX_FREESTANDING
     if (nox_trace_len == 0) return;
     fprintf(stderr, "error return trace:\n");
@@ -1796,7 +1810,7 @@ static NOX_UNUSED void *nox_xalloc(size_t n) {
 }
 #endif
 
-static NOX_UNUSED bool nox_str_eq(nox_str a, nox_str b) {
+NOX_HELPER NOX_UNUSED bool nox_str_eq(nox_str a, nox_str b) {
     return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
 }
 
