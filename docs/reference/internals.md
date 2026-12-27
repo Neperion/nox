@@ -117,7 +117,7 @@ open document.
 | `check_convert.nox` | implicit conversions, each written out as a `convert` node, and their errors |
 | `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |
 | `after_call.nox` | what a procedure's body tells its callers about memory, read from the syntax: what it frees, what the pointer it returns is into, which fields it changes, whether it reads what a `*mut` parameter points to before it writes it; part of the declaration's key (`pieces.nox`), so an edit of it checks the callers again |
-| `after_undefined.nox` | uses of what was made undefined (`list mut&.drop(a);`), followed through a checked body in the order it runs: fields, what pointers lead to, `defer`s, loops |
+| `after_undefined.nox` | uses of what was made undefined (`list mut&.drop(a);`), followed through a checked body in the order it runs: fields, what pointers lead to, `defer`s, loops; and of pointers to the value of an optional or a union set to null or another variant since |
 | `used_at.nox` | the notes that say which instance of a generic procedure an error is in and where the program uses it (`in largest(T = *str), used at sort.nox:20:23`), from the uses each instance keeps (`Checker.used_here`) |
 | `check_flow.nox` | lifetimes: addresses of locals that must not outlive them (stored, returned, kept by a thread), seen through one call; pointers into containers that a call may move |
 | `cformat.nox` | printf and scanf calls checked against their format string |
@@ -310,9 +310,10 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   arguments a returned pointer comes from). `Flow.copies` follows pointers
   copied from locals and `Frame.pending` what the `defer`s of a block
   free: a `return` of either, or a read after the free, is an error.
-  A body that makes something undefined is walked once more when it is
-  checked (`after_undefined.nox`), typed and in the order it runs: a loop's
-  body twice, a block's `defer`s where it ends.
+  A body that makes something undefined, or that points into an optional
+  or a union and sets one to null or to a variant, is walked once more when
+  it is checked (`after_undefined.nox`), typed and in the order it runs: a
+  loop's body twice, a block's `defer`s where it ends.
 - **Not done here.** `decls.nox` evaluates only part of what a
   declaration can hold, and the compile-time interpreter runs only part
   of what a body can do. What they leave gives `.elsewhere`

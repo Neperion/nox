@@ -632,7 +632,24 @@ matters in one case only:
   `x? mut&.method()` works on it, as `u.name` does for a union's payload.
   It changes where `x` may: not through a `*?T`. `y := x?` copies, as any
   declaration does. A pointer to the value is good only as long as the
-  value is there: once `x` is null, what it points to means nothing.
+  value is there: once `x` is null, what it points to means nothing, and
+  using it is an error where the compiler can tell, as for a union that
+  became another variant:
+
+  ```nox
+  s := stage? mut&;
+  stage = null;
+  s*.score += 1;               // error: 's' points to a value 'stage' no longer has
+
+  if shape.circle mut& => c: {
+      shape = .{ .rect = r };
+      c* = 2.0;                // error: 'shape' became '.rect'
+  }
+  ```
+
+  After a new value (`stage = Stage{ };`) the pointer leads to that one.
+  The compiler follows both within one procedure, and says nothing once
+  `x` was tested or handed on (`x mut&`) since.
 - **Equality**: `==` / `!=` compare numbers, bools, pointers (addresses),
   optionals, and structs, arrays, tuples and unions of one type member by
   member (`c := [1, 2]` takes the other side's item type). An optional

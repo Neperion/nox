@@ -47,6 +47,8 @@ happen, say so with `x? orelse std.unreachable()`.
 
 `x?` is the value inside `x`, not a copy of it, so it can be changed
 there: `config.port? = 8080`, `player?.health -= 1`, `list? mut&.append(a, 1)`.
+A pointer to it, `p := x? mut&`, is good for as long as the value is
+there: `x = null;` and then `p*` is a compile error.
 
 An optional pointer `?*T` costs nothing extra: `null` is the null
 address. The same goes for any `?T` whose `T` has a bit pattern
