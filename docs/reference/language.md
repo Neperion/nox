@@ -945,8 +945,9 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   parameters: every distinct argument creates a separate copy of the
   procedure (`proc(e: compl Endian)` called with `.big`). The argument is
   checked against `T` like any other: `300` for a `compl u8` is an error at
-  the call. Such a parameter may have a default (`n: compl usize = 4`,
-  `T: type = i32`).
+  the call. A float is rounded to `T` first, so `2` and `2.0` for a
+  `compl f64` make one copy. Such a parameter may have a default
+  (`n: compl usize = 4`, `T: type = i32`).
 - Copies that ask for copies without end are an error: at most 1000 copies
   may be waiting for one another, and compile-time calls nest at most 100
   deep.
