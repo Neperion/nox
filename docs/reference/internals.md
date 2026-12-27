@@ -161,6 +161,7 @@ open document.
 | `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
 | `opt_early.nox`, `opt_same.nox` | loads that a loop repeats made once before it; which procedures only give a value, and calls of them that ask the same as one before |
+| `opt_limits.nox` | the limits that every turn of a loop leaves its variables within |
 | `opt_bytes.nox` | copies, fills and comparisons of a few bytes, a number known here, as loads and stores instead of a call |
 | `opt_checks.nox`, `opt_copy.nox` | the checks of a loop done once before it, and a copy of the loop without them; the blocks of a loop copied, for that and for `opt_unroll.nox` |
 | `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox`, `opt_wasm.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address; what WebAssembly has of its own |
@@ -173,6 +174,7 @@ open document.
 | `opt_units.nox` | whether a unit an earlier build kept is right in this optimized program, whose other procedures decide what became of its own (`round`) |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory, numbers changed in memory), the registers, the instructions |
 | `opt_proof.nox` | whether `opt_regs.nox` did right (`NOX_PROVE=1`): what each register and each place in the frame holds, followed through the code, and that whatever is read is there |
+| `opt_hold.nox` | constants that no instruction of a processor holds, kept in a register while a loop goes round |
 | `opt_a64.nox`, `a64_opt.nox` | the same for AArch64, with the same `opt_regs.nox`: the last shape (addresses with a shifted index, operands shifted or extended, products added), the instructions |
 | `share.nox` | with `-O small`, machine code of either processor that ends alike made to share its end |
 | `opt_shape.nox` | what the last shapes of both share: a branch on `x or y` as two, a comparison right before the branch that asks about it, a division and its remainder as one |
@@ -1164,7 +1166,11 @@ its own linker.
   tells the blocks behind it what its condition was, as bounds of the
   values compared: that is what removes the checks of `-O safe`. (What is
   known of a value is known where it is: in a loop, not of what it was
-  the last time around, `Values.into_phi`.)
+  the last time around, `Values.into_phi`.) For a variable of a loop, the
+  branches on the way to the end of a turn tell which limits every turn
+  leaves it within (`opt_limits.nox`): in `while n - i >= 8 { ... i += 8; }`
+  `i` is never above `n`, so neither `i + 8` nor `bytes[i..i + 8]` needs a
+  check, nor `bytes[i..]` behind the loop.
   Where several ways come together at a branch that some of them know the
   outcome of (`Values.follow`), those go past it, over as many such
   branches as they know (`opt_blocks.thread`): a name of two letters that
@@ -1300,6 +1306,8 @@ its own linker.
   procedure's own slot is filled from at the start, so that one split into
   its parts loads only those it uses, and one still whole in the end is
   used where it came (`in_place`).
+  A constant that a loop uses and that takes an instruction of its own is
+  made before the loop, as long as registers are left (`opt_hold.nox`).
   For AArch64 all of this is the same. `opt_a64.nox` gives the intermediate form its
   last shape and `a64_opt.nox` makes the instructions, with what that
   processor has: an operand shifted, turned or extended in the
