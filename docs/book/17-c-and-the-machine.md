@@ -1,7 +1,8 @@
 # 17. C and the machine
 
-Nox compiles to C, so it sits next to C naturally: calling a C library
-costs nothing more than a C call, and C can call Nox. This chapter covers
+Nox calls procedures as C does and reads C's headers, so it sits next to
+C naturally: calling a C library costs nothing more than a C call, and C
+can call Nox. This chapter covers
 the boundary, then the low-level features you need when the other side
 isn't C but the hardware: exact layouts, alignment, `volatile`, and
 assembly.
@@ -204,7 +205,7 @@ add_into := proc(noalias dst: *mut []u8, src: *[]u8) {
 ```
 
 `noalias` says that no other argument points into `dst`'s memory during
-the call, so the C compiler can add many bytes at once without first
+the call, so the compiler can add many bytes at once without first
 checking whether writing `dst` changes `src` (it's C's `restrict`). Debug
 and safe builds check the promise at each call and panic when the
 arguments overlap; fast builds trust it, as C does.
@@ -221,7 +222,7 @@ if n == 0 {
 }
 ```
 
-The C compiler then moves that code out of the hot path. `.likely`,
+The compiler then moves that code out of the hot path. `.likely`,
 `.unlikely` and `.cold` work in `if`/`else` branches, `switch` prongs
 and loop bodies; first in a procedure, `.cold` marks the whole procedure
 as rarely called. Hints never change what the program does.
@@ -314,8 +315,10 @@ and the language reference has the rules (`builtin.assemble`).
 
 ## Seeing the C
 
-`nox c file.nox -o out.c` writes the C that Nox generates, and
-`--keep-c` keeps it next to a build. It's readable: one C function per
+Nox can write any program as C, which is how it builds for the systems
+it makes no machine code for. `nox c file.nox -o out.c` writes that C,
+and `--backend c --keep-c` builds through it and keeps it next to the
+result. It's readable: one C function per
 procedure instance, structs as C structs, checks as visible `if`s. When
 you wonder what a piece of Nox costs, read it.
 

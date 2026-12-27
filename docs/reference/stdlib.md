@@ -6,8 +6,9 @@ library at work in its last chapters.
 
 ## Layout
 
-`lib/std.nox` gathers the namespaces, one file each in `lib/std/` (`io`
-keeps its readers and writers in `lib/std/io/`), and
+`lib/std.nox` gathers the namespaces, one file each in `lib/std/` (a
+large one keeps its parts in a folder of its name, as `io` its readers
+and writers in `lib/std/io/`), and
 holds the core: `panic`, `assert`, `unreachable`, `exit`, `Error`,
 `Result(E, T = ())`, `Format` (the type of runtime f-strings, from
 `builtin`), `ParseIntError` and `ParseFloatError`, and `u.tag_name()`
@@ -49,14 +50,17 @@ need no namespace: `x.hash()`, `name.eq("nox"&)`, `i32.parse(text)`,
 
 Everything is written in Nox. On Linux, files, directories, processes,
 sockets, clocks and memory mappings are the kernel's own system calls
-(`std/os/linux.nox`, on its `syscall`, inline assembly); elsewhere, and on Linux for
-what is still left (the environment, threads, `exit`), the C library,
-which only `std/libc.nox` declares (used by `std/os.nox` and a few
-low-level places). Host names go through the C library's `getaddrinfo`
-while a program links it (every program does for now), else, on Linux,
-through std's own resolver (`os.resolver`). On a target without an OS its names are
-compile errors that say so, so what doesn't reach them (numbers to text
-and back, allocators on a buffer, containers) works there unchanged.
+(`std/os/linux.nox`, on its `syscall`, inline assembly). A program for
+x86-64 Linux that uses no C has no C library in it at all: std keeps the
+environment, makes the threads and ends the program itself
+(`std/os/linux_process.nox`), and looks host names up with its own resolver
+(`os.resolver`). For WebAssembly's WASI, too, such a program calls the
+system directly (`std/os/wasi.nox`). Elsewhere, and in a program that uses
+C, std goes through the C library for these, which only `std/libc.nox`
+declares (used by `std/os.nox` and a few low-level places). On a target
+without an OS its names are compile errors that say so, so what doesn't
+reach them (numbers to text and back, allocators on a buffer, containers)
+works there unchanged.
 
 Conventions, after Zig: whatever allocates takes an `Allocator` argument
 (containers don't store one), and procedures that can fail return a
@@ -182,10 +186,9 @@ frees what it holds. There is no `init` or `deinit`.
   `stream.Evented.new(a, .{ .completions = false })`; `loop&.backend()`
   says which (`.io_uring`, `.iocp`, `.kqueue`, `.poll`). Fibers are `ucontext` on
   POSIX, Win32 fibers on Windows. Each fiber's stack is what its task can
-  use at most, as `nox stack` counts it from gcc's call graph of the
-  program (`builtin.stack_need`), plus 64 KiB for the C library's frames,
-  or 256 KiB where that isn't known (recursion, a C compiler other than
-  gcc); no API sets it. It sits above a guard page (mapped,
+  use at most, as `nox stack` counts it (`builtin.stack_need`), plus
+  64 KiB for the C library's frames, or 256 KiB where that isn't known
+  (recursion); no API sets it. It sits above a guard page (mapped,
   so only the pages it touches use memory): an overflow is a crash,
   reported as "stack overflow" in checked builds, never a silent write
   past the end. A fiber whose task has finished keeps its stack for the

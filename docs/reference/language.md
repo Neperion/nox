@@ -3,8 +3,8 @@
 The precise rules of Nox, as implemented by `nox`. The standard library
 has its own [reference](stdlib.md), and so do the command line and the
 build ([tooling](tooling.md)). For the language by example, see the [tour](../learn/tour.md). The lexical rules, operator precedence and builtin
-types are defined as data in `grammar/*.json`. Nox compiles to C
-(GNU C11) and is built with gcc.
+types are defined as data in `grammar/*.json`. Nox compiles to machine
+code, or to C (GNU C11) for gcc or Clang; the rules are the same.
 
 ## Lexical structure
 
@@ -1373,7 +1373,7 @@ still a plain crash). `std.panic(msg)` (which, like
 `std.assert`, reports the location of its caller) panics in every mode.
 
 In `fast` and `small` builds, the checks are gone and breaking those
-rules is undefined behavior, as in Zig: the C compiler may assume it never
+rules is undefined behavior, as in Zig: the optimizer may assume it never
 happens. `builtin.set_runtime_safety(enabled)` turns the checks on or off
 for the rest of the enclosing block, whatever the mode (Zig's
 `@setRuntimeSafety`). At a file's top level, it does so in every
@@ -1686,8 +1686,9 @@ declared, so the file is the full list. The rest is ordinary Nox:
   wraps them.
 - `branch_hint(hint)`, the first statement of a block: how often the
   block runs (`builtin.BranchHint`: `.likely`, `.unlikely`, `.cold`).
-  In an `if`/`else` branch, a `switch` prong or a loop body it becomes a hot
-  or cold label in C (GCC; ignored with Clang); first in a procedure body,
+  In an `if`/`else` branch, a `switch` prong or a loop body it says how
+  the block's code is placed (through C, a hot or cold label for GCC;
+  Clang ignores it); first in a procedure body,
   a hot or cold procedure. Elsewhere it's an error.
 - `args()`: the command line arguments.
 - `caller_location()`: `"file:line:col"` of the call; used as a default
@@ -1705,13 +1706,13 @@ declared, so the file is the full list. The rest is ordinary Nox:
   time. Zig's `@compileLog` stops the build instead.
 - `stack_need(p)`: the most stack a call through the procedure pointer
   `p` can use, in bytes, as `nox stack` counts it on the program built
-  (the C compiler's frames, calls into C libraries left out).
+  (calls into C libraries left out).
   Of a procedure named there (`stack_need(run&)`) it is known at compile
   time, so it can size a static array, a task's own stack:
   `static stack: align(8) [builtin.stack_need(run&) + 72]u8`. The build
   measures the program first (each such answer 4096 until then), then
   makes it again with the answers, measuring once more until none grows
-  (an optimizing C compiler may inline differently); a procedure whose
+  (the optimizer may inline differently); a procedure whose
   need has no limit (recursion, frames that grow at run time, a call
   through a pointer C gave it) is a compile error there, and so is a C
   compiler without `-fstack-usage`. A local array whose length depends on
@@ -1721,10 +1722,10 @@ declared, so the file is the full list. The rest is ordinary Nox:
   each task's stack that way.
 - `call_stack(out: *mut []usize) -> usize`: the procedures on the call
   stack, innermost first (from the caller of `call_stack`), as the
-  addresses where they start, written to `out`; how many. Read with
-  libgcc's unwinder (gcc and Clang); 0 on bare metal and WebAssembly.
-  Machine code (`--backend native`) follows its frame pointers instead,
-  up to the first caller that isn't machine code (C's `main`). In an
+  addresses where they start, written to `out`; how many. The machine
+  code Nox makes follows its frame pointers, up to the first caller that
+  isn't Nox's (C's `main`); a build through C reads the stack with
+  libgcc's unwinder. 0 on bare metal and WebAssembly. In an
   optimized build, a procedure that became part of its caller, or whose
   last act was the call, isn't there.
 - `proc_name(start: usize) -> *str`: the procedure of the program that
@@ -2063,11 +2064,11 @@ line `file:line:col: error: message`, then the source line, a caret, and
 
 ### SIMD vectors
 
-`Vec(N, T)` (in the prelude, from `builtin`) is a GCC/Clang vector of
-N items, 1 to 256. It is stored in the next power of two of lanes, as in
-Zig: a `Vec(3, f32)` takes 16 bytes, aligned to 16. The lanes past N
-are padding that nothing reads as items: comparisons, reductions,
-printing, conversions and `store` see N items.
+`Vec(N, T)` (in the prelude, from `builtin`) is a vector of N items, 1 to
+256, in the processor's vector registers where it has them. It is stored in
+the next power of two of lanes, as in Zig: a `Vec(3, f32)` takes 16 bytes,
+aligned to 16. The lanes past N are padding that nothing reads as items:
+comparisons, reductions, printing, conversions and `store` see N items.
 
 - Arithmetic, bitwise and shift operators work item by item, on two
   vectors of the same type or a vector and an untyped number, a value of

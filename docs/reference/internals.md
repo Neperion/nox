@@ -1,6 +1,6 @@
 # Compiler internals
 
-The Nox compiler is written in Nox: `compiler/*.nox`, about 40,000
+The Nox compiler is written in Nox: `compiler/*.nox`, about 178,500
 lines, built into `bin/nox` (`sh bootstrap/build.sh`, see
 [Bootstrapping](#bootstrapping)). This page explains how it is organized
 and how to extend it. The language itself is described in the
@@ -20,19 +20,19 @@ source ──lexer──▶ tokens ──parser──▶ syntax tree ──modul
                                                                    │ decls, check
 C ◀──cgen── typed form ◀──────────────────────────────────────────┘
 │             │  ▲ ctrun runs it while compiling (constants, type functions)
-│             └──lower──▶ IR ──x64──▶ machine code ──elf──▶ object  (--backend native)
+│             └──lower──▶ IR ──x64──▶ machine code ──elf──▶ object
 │                                                                │ nothing left in C:
 └──cc──▶ executable  (driver; the linker joins the object to the C)  └──link──▶ executable
 ```
 
-The checker comes first: it types each procedure body and writes it out
-as a **typed form** (`typed.nox`) with every conversion, call target and
-value known at compile time made explicit. The code generator only spells
-that form in C, and the compile-time interpreter runs the same form.
-(`noxc` did all three in one pass, generating C as it checked.) With
-`--backend native`, the code generator first offers each procedure to
-the native code generator, which makes machine code of it if it can (see
-[The native code generator](#the-native-code-generator)).
+The checker comes first: it types each procedure body and writes it out as a
+**typed form** (`typed.nox`) with every conversion, call target and value
+known at compile time made explicit. The code generator only spells that
+form in C, and the compile-time interpreter runs the same form. (`noxc` did
+all three in one pass, generating C as it checked.) On the targets it makes
+machine code for, the default there, the code generator first offers each
+procedure to the native code generator, which makes machine code of it if it
+can (see [The native code generator](#the-native-code-generator)).
 
 Work is pulled, not pushed. The driver hands the code generator its
 entry points (`main`, the `test...` procedures, `extern` exports); each
@@ -509,8 +509,8 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 
 The native code generator (`--backend native`: `build`, `run`, `test`
 and `stack`, for x86-64 Linux and Windows and AArch64 Linux and macOS
-so far, and the default there, `driver.backend_for`; also WebAssembly in
-debug mode, see "WebAssembly" at the end)
+so far, and the default there, `driver.backend_for`; also
+WebAssembly, see "WebAssembly" at the end)
 makes machine code itself, without the C compiler. It is built in stages
 (roadmap, "After self-hosting"). Stage 2 made every procedure of the
 suite and of the compiler machine code; stage 3 made that code as fast

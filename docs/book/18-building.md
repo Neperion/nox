@@ -36,8 +36,7 @@ zero, oversized shifts, `T.from` that doesn't fit, reaching the end of a
 procedure that should have returned. In `debug` and `safe` a failed
 check panics with a message and the location (exit code 134). In `fast`
 and `small` they're gone, and breaking those rules is *undefined
-behaviour*: the C compiler optimizes on the assumption that it never
-happens.
+behaviour*: the optimizer assumes that it never happens.
 
 Inside a hot loop you've proven correct, `builtin.set_runtime_safety(false)`
 turns the checks off for the rest of the block, whatever the mode; `true`
@@ -69,11 +68,12 @@ to vanish entirely outside debug builds.
 
 `--target ARCH-OS` builds for another machine: `x86_64-linux`,
 `x86_64-windows`, `aarch64-linux`, `aarch64-macos`, `riscv64-linux`, ...
-(the list is in `grammar/backend.json`). It needs a C compiler for
-that target (`--cc NAME`, or found by convention, like
-`x86_64-w64-mingw32-gcc`). `run` and `test` work for another target when
-an emulator can run the result: `wine` for Windows, `qemu-aarch64` and
-its siblings for Linux on other CPUs.
+(the list is in `grammar/backend.json`). WebAssembly (`wasm32-wasi`,
+`wasm32-freestanding`) needs nothing else for a program that uses no C. The
+others need a C compiler for that target (`--cc NAME`, or found by
+convention, like `x86_64-w64-mingw32-gcc`). `run` and `test` work for
+another target when an emulator can run the result: `wine` for Windows,
+`qemu-aarch64` and its siblings for Linux on other CPUs.
 
 `builtin.target` describes the target, at compile time: `os` (`.linux`,
 `.windows`, `.macos`, ...), `arch`, `endian`, `pointer_bits`. As with
@@ -165,8 +165,7 @@ You've seen all of Nox now. Some places to continue:
 - [The language reference](../reference/language.md) is the precise description: when this book and the
   reference disagree, the reference wins.
 - [The blogs](https://neperion.github.io/noxlang/blog/index.html) argues the design: why `?` is `unwrap`, why there are no
-  destructors, why the byte order is a type. Its "Nox on its own" series
-  shows the features that set Nox apart.
+  destructors, why the byte order is a type.
 - `lib/std/` is the standard library's source, readable Nox from top to
   bottom. Reading `list.nox` or `stream/evented.nox` is a good way to see
   how the pieces of this book fit together.

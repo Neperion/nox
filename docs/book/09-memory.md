@@ -274,10 +274,12 @@ reach the caller dangling, and that is an error too:
 
 <!-- fragment -->
 ```nox
-names: List(*str) = .{ };
-defer names mut&.drop(a);
-try names mut&.append(a, "ada"&);
-return names.elems;
+all_names := proc(a: Allocator) -> Result(Error, *[]*str) {
+    names: List(*str) = .{ };
+    defer names mut&.drop(a);
+    try names mut&.append(a, "ada"&);
+    return names.elems;
+};
 ```
 
 ```text

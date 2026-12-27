@@ -1,11 +1,11 @@
 # Roadmap
 
-The first goal was **self-hosting**: the compiler written in Nox,
-compiling itself, still producing C. It was reached on 2026-12-10 (phase
-5). Generating machine code comes next, on top of what the self-hosted
-compiler builds. This page describes the compiler as it is, then keeps
-the analysis of the Python compiler it started from, what Nox and its
-library were missing, and the phases of the port. Each phase ended with
+The first goal was **self-hosting**: the compiler written in Nox, compiling
+itself, still producing C. It was reached on 2026-12-10 (phase 5). Since
+then the compiler makes machine code itself for the common targets, with an
+optimizer and linkers of its own. This page describes the compiler as it is,
+then keeps the analysis of the Python compiler it started from, what Nox and
+its library were missing, and the phases of the port. Each phase ended with
 something that could be checked.
 
 The [language reference](language.md) ("Not implemented") and [Nox and Zig](../compare/zig.md) list the open
@@ -15,8 +15,8 @@ items from the language's side.
 
 - A general-purpose low-level language that works freestanding (no OS,
   no C library) and is a fully fledged systems language on top of an OS.
-- Self-hosting, then a backend of its own: C is the first backend, not
-  the last.
+- Self-hosting, then a backend of its own, with C kept for every target
+  it doesn't cover.
 - Memory and IO: Zig's model (explicit allocators, runtime safety checks;
   `std.Stream` for everything that waits). Whatever the documentation
   calls an error and the compiler can detect, is a compile error.
@@ -27,22 +27,23 @@ items from the language's side.
 
 ## Where the compiler is today
 
-**Size.** `compiler/` is about 40,400 lines of Nox in 36 files
-(2026-12-11): front end (lexer, parser, syntax tree, grammar tables,
-modules) 4,500; checker, compile-time interpreter and types 16,900; C
-backend 5,400; C header import 2,500; driver and tools (`build`, `run`,
-`test`, `check`, `audit`, `stack`, `fmt`, lint) 6,000; editor support
-(`nox lsp`) 5,100. The standard library is about 13,200 lines.
+**Size.** `compiler/` is about 178,500 lines of Nox in 143 files
+(2026-12-27), of which the optimizer (`opt*.nox`) is 27,400, the C
+backend (`cgen*.nox`) 12,300 and C header import 3,100. The standard
+library is about 52,900 lines.
 The [compiler internals](internals.md) have the file-by-file map.
 
 **Pipeline.** Source → tokens → syntax tree → lint → **checker**, which
 resolves names, decides every type, monomorphizes generics, folds what is
 known at compile time (running procedures in `ctrun.nox` when needed) and
 produces a **typed form** (`typed.nox`: every conversion and safety check
-explicit) → **C backend** (`cgen*.nox`) → the target's C compiler. The
+explicit). From there, on x86-64 Linux and Windows, AArch64 Linux and
+macOS, and WebAssembly: **lowering** (`lower.nox`) to an intermediate form
+→ optimizer → machine code → Nox's own linker. On every other target:
+**C backend** (`cgen*.nox`) → the target's C compiler. The
 three points below that shaped the port (checking while emitting, bodies
 re-run for inference, a second interpreter on the syntax tree) are gone:
-the typed form sits between checking and C.
+the typed form sits between checking and both backends.
 
 **Bootstrapping.** `sh bootstrap/build.sh` (`bootstrap\build.cmd` on
 Windows) builds `bin/nox` from the checked-in C of the compiler
@@ -52,11 +53,11 @@ where `nox` runs; stage 2 and stage 3 write identical C. The Python
 compiler that started it all is archived as noxc (decided 2026-12-14:
 nothing builds with it any more).
 
-**Checks.** The test suite (675 cases, among them 379 error messages
-pinned in `tests/errors/`) runs on `bin/nox`; a census of `NOX_GAPS=1 bin/nox
-check` over every `.nox` file of the repository finds no "not supported
-yet" left (2026-12-11). C header constants are computed with C's rules
-and agree with gcc on 3,058 constants of 37 system headers.
+**Checks.** The test suite (among its cases, 737 programs with mistakes,
+their error messages pinned in `tests/errors/`) runs on `bin/nox`; a census
+of `NOX_GAPS=1 bin/nox check` over every `.nox` file of the repository finds
+no "not supported yet" left (2026-12-11). C header constants are computed
+with C's rules and agree with gcc on 3,058 constants of 37 system headers.
 
 ## Where it started: the Python compiler (2026-12-08)
 
@@ -644,24 +645,24 @@ The redesigned middle: the larger part of the work.
   - [ ] Stage 6: AArch64 and Windows. Windows on x86-64 is built
     (2026-12-20): Windows' calling convention, COFF objects with their
     unwinding tables (`.pdata`, `.xdata`) and DWARF for gdb, MinGW's gcc
-    linking; the default for debug builds there, as on Linux (the
+    linking; the default there, as on Linux (the
     compiler's debug build for Windows: 8.5 s, 32 s through C). AArch64
     Linux is built (2026-12-20): AAPCS64, its relocations and call frame
-    rules, run under `qemu-aarch64` by the suite; the default for debug
-    builds there (the compiler's debug build for it: 2.7 s, 12.6 s
+    rules, run under `qemu-aarch64` by the suite; the default
+    there (the compiler's debug build for it: 2.7 s, 12.6 s
     through C). macOS on AArch64 is built (2026-12-21): Apple's variant
     of the calling convention, Mach-O objects with compact unwinding
-    entries; the default for debug builds there. Inline assembly
+    entries; the default there. Inline assembly
     becomes AArch64 machine code too (2026-12-22). Left: debug
     information in Mach-O objects, and Windows and macOS programs linked
     without asking a C compiler how.
-- No libc on hosted targets (decided 2026-12-12), with the native
-  backend: a system layer that calls Linux syscalls directly and Win32
-  (kernel32/ntdll) on Windows, as Zig and Go do. `libc.nox` stays a layer
-  a target or program can choose: macOS and OpenBSD keep libc, and
-  programs that link C libraries use it. What it brings: the same output
-  on every OS (no UCRT vs glibc quirks such as `%a` padding), smaller
-  static binaries, and no C toolchain to cross-compile.
+- No libc on hosted targets (decided 2026-12-12; done for Linux, stage 5
+  above, and for WASI), with the native backend: a system layer that calls
+  Linux syscalls directly and Win32 (kernel32/ntdll) on Windows, as Zig and
+  Go do. `libc.nox` stays a layer a target or program can choose: macOS and
+  OpenBSD keep libc, and programs that link C libraries use it. What it
+  brings: the same output on every OS (no UCRT vs glibc quirks such as `%a`
+  padding), smaller static binaries, and no C toolchain to cross-compile.
 - A build system in Nox (Zig's `build.zig`), once the native backend
   links programs, so its steps build on the compile cache and incremental
   units (decided 2026-12-12).
@@ -763,8 +764,10 @@ The redesigned middle: the larger part of the work.
   0.6 s of the compiler's 1.7 s native build): an edit redoes only what
   it touches, checking included (what each declaration depends on, as
   Zig tracks it), with the machine code of unchanged procedures kept;
-  and old cache entries removed. The cache so far keeps preprocessed C
-  headers and the object of the C that stays with `--backend native`.
+  and old cache entries removed. Built since: the cache keeps what a
+  check found of each module and the machine code of each procedure, and
+  a build does again only what an edit changed ([internals](internals.md),
+  "Reused between builds").
 
 ## Still open, not blocking self-hosting
 
@@ -812,9 +815,9 @@ The redesigned middle: the larger part of the work.
   check in the code instead, looked at again after the release if a real
   program needs it.
 - **Safety**: shrink the uncaught list of the [safety catalogue](safety.md) (section 6 has
-  the plan per hole: `noxc audit` listing every unsafe site (done),
+  the plan per hole: `nox audit` listing every unsafe site (done),
   "free makes it undefined" across procedures (done), a worst-case stack
-  report for embedded targets (`noxc stack`, done), one-step lifetimes
+  report for embedded targets (`nox stack`, done), one-step lifetimes
   through calls (done); the load check was dropped; no `unsafe` blocks,
   decided 2026-12-09). Done 2026-12-11: the narrow thread hand-off rule
   (C13), `extern` checked against imported headers (C14),

@@ -44,7 +44,7 @@ next (`0.1.0-dev.1`, ...), with no promise that code keeps working.
 - **Compile-time code instead of extra syntax.** Generics, reflection and
   type functions are ordinary Nox run by the compiler.
 - **Safety you can see and choose.** Four build modes (`debug`, `safe`,
-  `fast`, `small`); `nox audit` lists every place the compiler can't check.
+  `fast`, `small`); `nox audit` lists the operations the compiler can't check.
 - **No hidden allocation.** Allocators are values you pass; f-strings format
   without allocating.
 - **Async without two kinds of functions.** Whether code blocks or yields is
@@ -55,15 +55,9 @@ next (`0.1.0-dev.1`, ...), with no promise that code keeps working.
 
 ## Install
 
-The [releases page](https://github.com/Neperion/nox/releases) has an
-installer for Windows (`setup.exe`), Linux (`.deb`, `.rpm`) and macOS
-(`.pkg`), and archives. An installer puts `nox` on your `PATH` and shows
-`.nox` files with the Nox icon; with an archive, put its `bin/` on your
-`PATH` and run `nox setup` once for the icon. You also need a C compiler
-(gcc or clang; on macOS `xcode-select --install`), except for debug builds
-of pure-Nox programs on x86-64 Linux, which Nox assembles and links itself.
-
-To build the compiler from source you need a C compiler and nothing else:
+There is no packaged release yet, so you build Nox from source. That takes
+a C compiler (gcc or clang; on macOS `xcode-select --install`) and about
+half a minute:
 
 ```
 sh bootstrap/build.sh            # builds bin/nox from the C seed for your system
@@ -76,11 +70,15 @@ On Windows, install [MSYS2](https://www.msys2.org/), run
 `bootstrap/README.md` explains the seeds, and how other systems get a first
 compiler.
 
-`bin/nox install` then installs that compiler for your user, where the
-installer would (`%LOCALAPPDATA%\Programs\Nox` on Windows, `~/.local/share/nox`
+`bin/nox install` then installs that compiler for your user
+(`%LOCALAPPDATA%\Programs\Nox` on Windows, `~/.local/share/nox`
 elsewhere), and puts it on your `PATH`, so your projects and editor use it
 while `bin/nox` stays the one you work on. A project's `build.nox` can say
 which Nox it needs: `nox_version := "0.1.0-dev.1";`.
+
+Nox still needs a C compiler for what is C in a program (a header, a `.c`
+file) and to build for most other systems. A program that uses no C is
+built without one on x86-64 Linux, and for WebAssembly on any system.
 
 ## Using it
 
@@ -90,7 +88,7 @@ nox build file.nox -o app     build an executable (-O debug|safe|fast|small)
 nox test  file.nox            run its test procedures
 nox check file.nox            type-check without building
 nox fmt   file.nox            format in place
-nox c     file.nox -o out.c   show the C it compiles to
+nox c     file.nox -o out.c   write it as C
 ```
 
 `--target ARCH-OS` cross-compiles (`x86_64-windows`, `aarch64-linux`,
@@ -107,8 +105,7 @@ nox c     file.nox -o out.c   show the C it compiles to
   [safety catalogue](docs/reference/safety.md).
 - The website, with a playground: https://neperion.github.io/noxlang/
 
-Every code block in the book, the tour and the reference is compiled and run
-by the test suite.
+The test suite compiles and runs the examples of the book and the tour.
 
 ## Editors
 

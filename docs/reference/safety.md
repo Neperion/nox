@@ -10,20 +10,19 @@ list visible, and as short as possible.
 Keep it current: a change that adds, closes or narrows a hole updates its
 row here (and the [language reference](language.md), which stays the normative text).
 
-Status as of 2026-12-12, after a pass over what was added since the
-section 6 follow-ups of 2026-12-11: `Ended` and the niche types,
-`union.open`, `struct.opaque`, typed registers, `linksection`, panics
-without an OS, no code before `main`, `set_runtime_safety` for a file,
-`u128` as two halves, and the native backend. Rows marked *verified*
-were tried with stage 0 on 2026-12-08 or 09, or with stage 1 on
-2026-12-12.
+Status as of 2026-12-12, after a pass over what was added since the section
+6 follow-ups of 2026-12-11: `Ended` and the niche types, `union.open`,
+`struct.opaque`, typed registers, `linksection`, panics without an OS, no
+code before `main`, `set_runtime_safety` for a file, `u128` as two halves,
+and the native backend; rule C15 added 2026-12-27. Rows marked *verified*
+were tried with stage 0 on 2026-12-08 or 09, or with stage 1 on 2026-12-12.
 
 ## Build modes
 
 - `debug` (default) and `safe`: every check in section 1 runs and panics
   (exit code 134) with a message.
 - `fast` and `small`: those checks are gone; breaking the rule is UB, and
-  the C compiler may assume it never happens.
+  the optimizer may assume it never happens.
 - `builtin.set_runtime_safety(enabled)` turns the checks on or off for the
   rest of the enclosing block, in any mode, or for every procedure of a
   file when it is called at the file's top level. An `off` block is a
@@ -38,10 +37,9 @@ were tried with stage 0 on 2026-12-08 or 09, or with stage 1 on
   handler stops the program at once (`panic: another panic while
   printing one`, *verified* 2026-12-12), so a handler can't recurse.
   `options.checks = .trap` makes a failed check trap without a message.
-- `--backend native` (machine code for some procedures, C for the rest)
-  makes the same checks as C: R1, R4 to R10 and R13 *verified* 2026-12-12
-  on procedures it compiled; what it can't compile yet (unions, optionals
-  that aren't pointers, vectors) stays C, with C's checks. `u128` and `i128` keep R4 to R7 where C has no
+- The native code generator (the default on the common targets) makes the
+  same checks as a build through C: R1, R4 to R10 and R13 *verified*
+  2026-12-12. `u128` and `i128` keep R4 to R7 where C has no
   128-bit integers and they are two 64-bit halves (*verified* with
   `-DNOX_SOFT_128`); atomics refuse them.
 - `--sanitize` adds the C compiler's AddressSanitizer and UBSan
