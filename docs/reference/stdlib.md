@@ -648,7 +648,8 @@ frees what it holds. There is no `init` or `deinit`.
   `stem`, `is_absolute`, `separator`, `is_separator` (`/`, and `\` too on
   Windows).
 - `atomic`: `SpinLock` (`lock`, `try_lock`, `unlock`; `.{ }` is
-  unlocked), `Value(T)` (`.{ .raw = v }`) with `load`, `store`, `swap`,
+  unlocked; who waits for it for more than a few microseconds sleeps in
+  between), `Value(T)` (`.{ .raw = v }`) with `load`, `store`, `swap`,
   `cmpxchg`, `cmpxchg_weak`, and for integers `fetch_add`, `fetch_sub`,
   `fetch_and`, `fetch_or`, `fetch_xor`, `fetch_max`, `fetch_min`; `Order`
   (`builtin.AtomicOrder`), `fence`, `spin_hint`. `testing.allocator` and
