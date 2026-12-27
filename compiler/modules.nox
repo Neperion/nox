@@ -347,6 +347,7 @@ Program := struct {
     lazy: ?*mut A.Lazy = null,
     headers: std.HashMap(*[]u8, *mut Header) = .{ },    // handed out, by their keys in the cache
     header_how: ?HeaderHow = null,                      // (how_headers)
+    beside: ?*mut Ahead = null,                         // the threads at `headers` no build kept (headers_beside)
     lazy_files: std.HashMap(*str, LazyFile) = .{ },
     parsed: ?*mut Parsed = null,     // the file to be loaded next (Program.parses)
     // set: called once there is this much source of the program's own that
@@ -442,6 +443,9 @@ Header := struct {
     types: *mut types.Types,         // the program's (not looked at)
     lazy: ?*mut A.Lazy,              // (Program.lazy)
     hash: u64 = 0,                   // the text's
+    argv: *[]*[]u8 = []&,            // the preprocessor's command, when the cache doesn't keep the text yet
+    input: *[]u8 = []&,              // and what it is given (Program.headers_beside)
+    ran: ?cache.Ran = null,          // what it made
     translated: Translation = undefined,
     tree: ?*[]Node = null,           // null: it couldn't be
     scope: ?*mut Scope = null,       // what it declares (header_scope)
@@ -913,22 +917,9 @@ Program.forget := proc(this: *mut Self, module: *mut Module, key: *str) {
 // source (compiler/cheader.nox), loaded as a module named `<stdio.h>` (or
 // the local file's path). Stage 0: Compiler.import_c_header.
 Program.import_header := proc(this: *mut Self, path: *str, from: *str, at: Pos) -> Result(LoadError, *mut Module) {
-    a := this*.a;
-    s := std.Stream.blocking();
-    dir := std.path.parent(from)? orelse "."&;
-    local := as_text(try std.path.normalize(a, try std.path.join(a, [dir, path]&[..])));
-    include: *str = undefined;
-    name: *str = undefined;
-    beside := std.fs.exists(s, local);
-    try inputs.looked(local, beside);
-    if beside {
-        // stage 0 names it by its absolute path: a relative one finds the same file
-        include = try quoted_header(a, local);
-        name = local;
-    } else {
-        include = try f"<{path}>".allocate(a);
-        name = include;
-    }
+    (local:, include:, there:) = try this.header_place(path, from);
+    try inputs.looked(local, there);
+    name := local if there else include;
     if this*.by_path&.get(try this.key(name))? => known: {
         if known*.header_key? => k: {
             try inputs.use(.{ .from = from, .lit = path, .header = true, .key = k });
@@ -940,6 +931,19 @@ Program.import_header := proc(this: *mut Self, path: *str, from: *str, at: Pos) 
         try inputs.use(.{ .from = from, .lit = path, .header = true, .key = k });
     }
     return module;
+};
+
+// Where the header `import("path")` in `from` names is: next to that file
+// (`there`), else the C compiler's; and how C includes it.
+HeaderPlace := struct { local: *str, include: *str, there: bool };
+
+Program.header_place := proc(this: *Self, path: *str, from: *str) -> Result(AllocError, HeaderPlace) {
+    a := this*.a;
+    dir := std.path.parent(from)? orelse "."&;
+    local := as_text(try std.path.normalize(a, try std.path.join(a, [dir, path]&[..])));
+    // (stage 0 names it by its absolute path: a relative one finds the same file)
+    there := std.fs.exists(std.Stream.blocking(), local);
+    return .{ .local = local, .include = try quoted_header(a, local) if there else try f"<{path}>".allocate(a), .there = there };
 };
 
 quoted_header := proc(a: Allocator, local: *str) -> Result(AllocError, *str) {
@@ -1163,6 +1167,92 @@ Program.hand_out_header := proc(this: *mut Self, key: *[]u8) -> Result(AllocErro
     return .ok;
 };
 
+// Preprocesses the C headers the program's own files import that no build
+// kept yet, all at once, each by a process that a thread waits for and
+// whose text it translates: import_header finds them so, where it would
+// run the C compiler for one after the other. (Of a header the program
+// turns out not to use, nothing is told or noted.)
+Program.headers_beside := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    kept := this*.cache? orelse return .ok;
+    if this*.beside != null or this*.ahead == null or this*.cc == null or !std.os.has_processes or !std.thread.has_threads {
+        return .ok;
+    }
+    waiting: List(*mut Header) = .{ };
+    keys: List(*[]u8) = .{ };
+    asked: std.HashSet(*[]u8) = .{ };
+    for h: in this*.headers_named.elems {
+        if in_lib(h*.from) != null {
+            continue;
+        }
+        place := try this.header_place(h*.path, h*.from);
+        (argv:, input:) = try this.header_command(place.include);
+        key := (try kept.header_key(argv, input))? orelse return .ok;
+        file := try kept.header_file(key);
+        if !try asked mut&.insert(a, key) or this*.headers&.contains(key) or std.fs.exists(std.Stream.blocking(), file) {
+            continue;
+        }
+        made := try a.create(Header);
+        made* = .{ .job = .{ .from = this*.ahead? }, .file = file, .how = try this.how_headers(), .types = this*.types, .lazy = this*.lazy, .argv = argv, .input = input };
+        try waiting mut&.append(a, made);
+        try keys mut&.append(a, key);
+    }
+    if waiting.elems.len == 0 {
+        return .ok;
+    }
+    pool := std.jobs.Pool.start(memory.allocator, .{ .threads = std.math.min(waiting.elems.len, MOST_BESIDE) }).ok orelse return .ok;
+    from := try Ahead.new(a, pool);
+    this*.beside = from;
+    for h: in waiting.elems, key: in keys.elems {
+        h**.job.from = from;
+        try this*.headers mut&.put(a, key*, h*);
+        try from*.handed mut&.append(a, h**.job.group mut&);
+        try from*.pool.spawn(h**.job.group mut&, translate_ahead, (h*,));
+    }
+    return .ok;
+};
+
+// (they mostly wait for another process)
+MOST_BESIDE: usize = 8;
+
+// Waits for those, and ends the threads. `used`: loads them (a header that
+// fails is reported where it is used), so that copies of this process have
+// them all.
+Program.end_beside := proc(this: *mut Self, used: bool) -> Result(AllocError) {
+    from := this*.beside? orelse return .ok;
+    from.settle();
+    from.stop();
+    this*.beside = null;
+    if used {
+        for h: in this*.headers_named.elems {
+            if in_lib(h*.from) != null {
+                continue;
+            }
+            place := try this.header_place(h*.path, h*.from);
+            (argv:, input:) = try this.header_command(place.include);
+            key := (try this*.cache?.header_key(argv, input))? orelse continue;
+            made := this*.headers&.get(key)? orelse continue;
+            if made*.ran? => ran: and ran.ok and this.import_module(h*.path, h*.from, h*.at).err => e: and e.alloc => failure: {
+                return failure;
+            }
+        }
+    }
+    return .ok;
+};
+
+// What the preprocessor made of `input` on such a thread, if one ran it.
+Program.ran_beside := proc(this: *mut Self, argv: *[]*[]u8, input: *[]u8) -> Result(AllocError, ?cache.Ran) {
+    if this*.headers.count == 0 {
+        return null;
+    }
+    key := (try this*.cache?.header_key(argv, input))? orelse return null;
+    h := this*.headers&.get(key)? orelse return null;
+    if h*.argv.len == 0 or !h*.job mut&.done() {
+        return null;
+    }
+    return h*.ran;
+};
+
 // (on a thread)
 translate_ahead := proc(h: *mut Header) {
     if !h*.job mut&.begin() {
@@ -1171,7 +1261,16 @@ translate_ahead := proc(h: *mut Header) {
     shelf := h*.job.from*.shelf mut&;
     arena := shelf.take()? orelse return;
     a := arena.allocator();
-    if cache.kept_header(a, h*.file).ok => found: and found? => text: {
+    from: ?*[]u8 = null;
+    if h*.argv.len > 0 {
+        h*.ran = cache.preprocessed(a, h*.argv, h*.input).ok orelse null;
+        if h*.ran? => ran: and ran.ok {
+            from = replace_crlf(a, ran.text).ok;
+        }
+    } else {
+        from = cache.kept_header(a, h*.file).ok orelse null;
+    }
+    if from? => text: {
         h*.hash = std.hash.bytes(text);
         if translate_header(a, text, h*.how).ok => translation: {
             h*.translated = translation;
@@ -1251,32 +1350,30 @@ Program.preprocess := proc(this: *mut Self, path: *str, include: *str, at: Pos) 
         return (try this.preprocessed_before(path, at), null);
     }
     a := this*.a;
-    argv: List(*str) = .{ };
-    try argv mut&.extend(a, this*.cc?);
-    try argv mut&.extend(a, ["-E"&, "-dD"&, "-P"&, "-x"&, "c"&, "-"&]&[..]);
-    input := try f"#include {include}\n".allocate(a);
-    if this*.types*.target.name.ends_with("-macos"&) {
-        input = try f"{macos_header_prefix(include)}{input}".allocate(a);
-    }
+    (argv:, input:) = try this.header_command(include);
     if this*.cache? => c: {
-        if (try c.header(argv.elems, input))? => known: {
+        if (try c.header(argv, input))? => known: {
             switch known {
                 .text => found: do { return (found.text, found.key) }
                 .failed => message: do { return fail(this*.a, .{ .c_header = .{ .path = path, .message = try lossy(a, message) } }, at) }
             }
         }
-        if (try c.preprocess(argv.elems, input))? => ran: {
+        made := try this.ran_beside(argv, input);
+        if made == null {
+            made = try cache.preprocessed(a, argv, input);
+        }
+        if made? => ran: {
             if ran.ok {
                 text := try replace_crlf(a, ran.text);
-                return (text, try c.keep_header(argv.elems, input, ran, text));
+                return (text, try c.keep_header(argv, input, ran, text));
             }
-            if (try c.keep_failure(argv.elems, input, ran, preprocessor_error(ran.said)))? => message: {
+            if (try c.keep_failure(argv, input, ran, preprocessor_error(ran.said)))? => message: {
                 return fail(this*.a, .{ .c_header = .{ .path = path, .message = try lossy(a, message) } }, at);
             }
         }
     }
     inputs.unsure();                            // (a header the cache doesn't keep)
-    switch ccrun.run(std.Stream.blocking(), a, argv.elems, .{ .stdin = input }) {
+    switch ccrun.run(std.Stream.blocking(), a, argv, .{ .stdin = input }) {
         .ok => r: do {
             if r.term == .{ .exited = 0 } {
                 return (try replace_crlf(a, r.stdout), null);
@@ -1288,10 +1385,24 @@ Program.preprocess := proc(this: *mut Self, path: *str, include: *str, at: Pos) 
                 return LoadError{ .alloc = failure };
             }
             // (no C compiler here: `cc`, the default, not found)
-            message := try f"no C compiler to read it ('{argv.elems[0]*}': {e.describe()})".allocate(a);
+            message := try f"no C compiler to read it ('{argv[0]*#s}': {e.describe()})".allocate(a);
             return fail(this*.a, .{ .c_header = .{ .path = path, .message = message } }, at);
         }
     }
+};
+
+// The preprocessor's command, and its input for a header C includes so.
+HeaderCommand := struct { argv: *[]*[]u8, input: *[]u8 };
+
+Program.header_command := proc(this: *Self, include: *str) -> Result(AllocError, HeaderCommand) {
+    a := this*.a;
+    argv: List(*[]u8) = .{ };
+    for w: in this*.cc? {
+        try argv mut&.append(a, w*);
+    }
+    try argv mut&.extend(a, ["-E"&, "-dD"&, "-P"&, "-x"&, "c"&, "-"&]&[..]);
+    before := macos_header_prefix(include) if this*.types*.target.name.ends_with("-macos"&) else ""&;
+    return .{ .argv = argv.elems, .input = try f"{before}#include {include}\n".allocate(a) };
 };
 
 // A compiler that can't run the C preprocessor (built for WebAssembly, as
