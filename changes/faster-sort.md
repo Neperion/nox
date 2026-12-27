@@ -8,3 +8,7 @@
   are made from each other.
 - **Loops over two items of one array are up to 25% faster**: what is written
   to one field no longer makes the program read another field again.
+- **Builds on Windows keep what they compiled also when a virus scanner looks
+  at it just then.** The cache's new file couldn't get its name as long as
+  the scanner had it open, and was given up: the next build compiled some
+  procedures again that nothing had changed.
