@@ -1488,7 +1488,10 @@ its own linker.
   (`Program.header_hash`). A header's translation into Nox is kept too
   (`modules.translate_header`, in `c-headers/` under the hash of the
   preprocessed text, the target and the compiler): only its Nox text is
-  parsed in the next build. The threads end before the process is copied,
+  parsed in the next build. The error of a header that isn't there, or
+  that says `#error`, is kept like a text (`Cache.keep_failure`), with what
+  it depends on: a build with one it can't look at again reuses nothing
+  (`inputs.unsure`). The threads end before the process is copied,
   or once the units are laid out.
 
 - **The library known to every program.** The first build of a program
