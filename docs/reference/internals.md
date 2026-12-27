@@ -867,28 +867,27 @@ its own linker.
   name, if it has one (`SHOWN`; which names it shows is a node of its own,
   `NAMES`). Where a text can't say which declaration is meant, all it may
   be are taken: a module used as a value for all that it exports; a
-  computed import for each of those it may give; `T.decls`, or `T.has`
-  asked with a name that isn't written there, for all that is attached to
-  anything. Comments and texts name nothing.
+  computed import for each of those it may give. Comments and texts name
+  nothing.
 
   Which type `x` has in `x.name` the text doesn't say, but the check and
-  the lowering do. In a body that only a call reads, `x.name` counts for
-  what is attached as `name` to types of which it can't be told whose they
-  are, the library's among them (`loose_as`); of the program's own structs,
-  unions and type functions, the compiler notes each attached name that it
-  looked for on one (`Decls.look_attached`), found or not, beside its
-  questions about fields (below). So a method given another parameter has
-  its callers made again, not those of others of that name. In a generic
-  procedure's body, a constant's value or a signature, whose text counts
-  for all that name it, `x.name` is whatever is attached to anything as
-  `name`. After the library's import (`std.os.close`) it is none of the
-  program's own types'.
+  the lowering do. Of the program's own structs, unions and type functions,
+  the compiler notes each attached name that it looked for on one
+  (`Decls.look_attached`), found or not, and `T.decls` as all of them,
+  beside its questions about fields (below). So a method given another
+  parameter has its callers made again, not those of others of that name.
+  What an instance of a generic procedure looked for is asked for those
+  that use the instance (`by_declaration` in `looks.nox`). What the value
+  of a declaration was made with, or an instance that too many use, counts
+  for who names the type.
 
-  A type names those of its methods that others call without naming
-  them: those the compiler looks for (`from`, `to`), and those with a
-  name that stands after a dot in the library's generic code, which calls
-  them on what it is given (`words_of`). What is attached to
-  something whose type the text doesn't tell counts for every module.
+  In the text, `x.name` counts for what is attached as `name` to anything
+  else (`Graph.strays`): a type of the library's, a builtin one, any type
+  (`with T: type { T.name := ... }`). The library's generic code calls such
+  methods too, on what it is given: one whose name stands after a dot there
+  (`words_of`), or that the compiler looks for (`from`, `to`), counts for
+  every module, and so does what is attached to something whose type the
+  text doesn't tell.
 
   C headers, and files read with `builtin.read_file` while compiling, are
   nodes too (`FILES`): after an edit of one, what names something of it is
@@ -936,7 +935,10 @@ its own linker.
   instance, is anyone's, so the structs looked at for one
   (`types.NOBODY`) count whole for whoever names them (`Looks.wholes`).
   Should code generation be the first to need such a declaration, after
-  the keys were made, nothing it makes then is kept (`Looks.late`).
+  the keys were made, nothing it makes then is kept (`Looks.late`),
+  unless what was asked for is nothing that any file has (`Looks.absent`).
+  The record says both, so that the next build's keys count them from the
+  start.
 
   Questions found to have the answers that something was kept with are
   remembered (`Answers.held`), in the record too, until a field of a struct
