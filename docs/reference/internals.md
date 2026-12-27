@@ -116,6 +116,7 @@ open document.
 | `check_call.nox` | calls of procedures, methods, builtins (`Checker.intrinsic`), C functions and generic procedures, and their instances |
 | `check_convert.nox` | implicit conversions, each written out as a `convert` node, and their errors |
 | `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |
+| `after_call.nox` | what a procedure's body tells its callers about memory, read from the syntax: what it frees, what the pointer it returns is into; part of the declaration's key (`pieces.nox`), so an edit of it checks the callers again |
 | `check_flow.nox` | lifetimes: addresses of locals that must not outlive them (stored, returned, kept by a thread), seen through one call |
 | `cformat.nox` | printf and scanf calls checked against their format string |
 | `fstring.nox` | f-string format specifiers, and formatting values known at compile time |
@@ -300,7 +301,9 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   (`flow_state`, `flow_join`). Threads given a local's address must be
   joined before the procedure returns (`Checker.joins`). The lifetime
   rules of `check_flow.nox` see through one call (`returns_from`: which
-  arguments a returned pointer comes from).
+  arguments a returned pointer comes from). `Flow.copies` follows pointers
+  copied from locals and `Frame.pending` what the `defer`s of a block
+  free: a `return` of either, or a read after the free, is an error.
 - **Not done here.** `decls.nox` evaluates only part of what a
   declaration can hold, and the compile-time interpreter runs only part
   of what a body can do. What they leave gives `.elsewhere`

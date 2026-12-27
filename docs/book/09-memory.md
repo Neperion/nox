@@ -261,10 +261,29 @@ them: they end with `items = undefined;`, which makes the argument
 undefined at each call, so freeing the same slice twice, or reading a
 node after `a.destroy(node)`, is an error too. A procedure of yours that
 frees its parameter can end with the same line. Assigning the variable again (`names = .{ };`) makes it
-usable again. In `debug` and `safe` builds, the bytes really are
-overwritten with `0xAA`, so the cases the compiler can't see (through a
-copy of the pointer, in another procedure) show up as obviously wrong
-values instead of plausible stale ones.
+usable again.
+
+A `defer` doesn't get around this. The value of a `return` is made before
+the `defer`s run, so a pointer into memory that one of them frees would
+reach the caller dangling, and that is an error too:
+
+<!-- fragment -->
+```nox
+names: List(*str) = .{ };
+defer names mut&.drop(a);
+try names mut&.append(a, "ada"&);
+return names.elems;
+```
+
+```text
+error: returns memory that is freed when 'all_names' returns
+```
+
+So is reading a copy of the pointer (`s := names.elems;`) after the
+`drop`. In `debug` and `safe` builds, freed memory is also overwritten
+with `0xAA`, so the cases the compiler can't see (a pointer kept in a
+struct, or used in another procedure) show up as obviously wrong values
+instead of plausible stale ones.
 
 ## Lifetimes: what the compiler checks
 

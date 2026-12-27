@@ -1,0 +1,468 @@
+// What a procedure's body tells those who call it about the memory it is
+// given: what it frees and leaves undefined, and which memory the pointer
+// it returns is into. Read from the syntax alone, so the lifetime rules
+// (check_flow.nox) see one call deep with no annotations, and a build
+// knows, before it checks anything, whether an edit of the body changed
+// what its callers are told (`told`, part of the key of the declaration:
+// pieces.nox).
+std := import("std.nox");
+using std.prelude;
+A := import("ast.nox");
+lint := import("lint.nox");
+lexer := import("lexer.nox");
+
+export { Place, Freed, releases, undefines, frees, loads, sources, told }
+
+// `this*.elems` of a parameter `this`: the parameter, by its place in the
+// list, and the fields from what it points to (`through`), or from its own
+// value (`self.elems`).
+Place := struct { param: usize, through: bool, fields: *[]*str };
+
+// Memory a procedure frees: what the pointer at `place` points to, or
+// (`method`) what that method of the value there frees
+// (`this*.names mut&.drop(a)`).
+Freed := struct { place: Place, method: ?*str = null };
+
+// Whether the body frees what parameter `k` points to: a `p = undefined;`
+// statement at its top level (`Allocator.free`); the variable the caller
+// passes is undefined after the call.
+releases := proc(lit: *A.ProcLit, k: usize) -> bool {
+    return ends(lit, k, false);
+};
+
+// Whether the body ends the life of what parameter `k` points to: a
+// `p* = undefined;` statement at its top level.
+undefines := proc(lit: *A.ProcLit, k: usize) -> bool {
+    return ends(lit, k, true);
+};
+
+ends := proc(lit: *A.ProcLit, k: usize, through: bool) -> bool {
+    name := lit*.params[k]*.name? orelse return false;
+    if !lit.may_undefine() {
+        return false;                   // (no need to parse it)
+    }
+    body := lit.body()? orelse return false;
+    for st: in body*.stmts {
+        if st*.kind.assign => asg: and asg*.op.eq("="&) and asg*.value.kind.@"undefined" => _ {
+            target := asg*.target;
+            if through {
+                target = (target.kind.deref orelse continue)*.target;
+            }
+            if target.kind.name => n: and n.name.eq(name) {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+// What the body frees of a parameter that it leaves undefined, as every
+// `drop` does: `a.free(this*.elems)`, `a.destroy(this*.node)`,
+// `this*.names mut&.drop(a)`. Only what it frees each time there is
+// something to free (Finder.stmts): not the last of several owners
+// (`if this*.node*.owners == 0 { a.destroy(this*.node); }`), nor what is
+// freed one by one in a loop, nor a field that the body assigns (it may be
+// other memory by then).
+frees := proc(a: Allocator, lit: *A.ProcLit) -> Result(AllocError, *[]Freed) {
+    none: *[]Freed = []&;
+    any := false;
+    for k: usize in 0..lit*.params.len {
+        any = any or undefines(lit, k) or releases(lit, k);
+    }
+    if !any {
+        return none;
+    }
+    body := lit.body()? orelse return none;
+    finder := Finder{ .a = a, .lit = lit };
+    try finder mut&.stmts(body*.stmts);
+    if finder.found.elems.len == 0 {
+        return none;
+    }
+    assigned: List(Place) = .{ };
+    leaves := false;
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        if n.kind.assign => asg: and asg*.value.kind != .@"undefined" {
+            if (try place_of(a, lit, asg*.target))? => at: {
+                try assigned mut&.append(a, at);
+            }
+        }
+        if n.kind == .@"return" {
+            leaves = leaves or !is_last(body, n);        // (it may free nothing then)
+        }
+        return n.kind != .proc_lit;
+    });
+    if leaves {
+        return none;
+    }
+    kept: List(Freed) = .{ };
+    for f: in finder.found.elems {
+        k := f*.place.param;
+        if !(undefines(lit, k) if f*.place.through else releases(lit, k)) {
+            continue;
+        }
+        changed := false;
+        for x: in assigned.elems {
+            changed = changed or x*.param == k and x*.through == f*.place.through and starts_with(f*.place.fields, x*.fields);
+        }
+        if !changed {
+            try kept mut&.append(a, f*);
+        }
+    }
+    return kept.elems;
+};
+
+is_last := proc(body: *A.Block, n: A.Node) -> bool {
+    last := body*.stmts[body*.stmts.len - 1]*;
+    return last.kind == .@"return" and last.pos.line == n.pos.line and last.pos.col == n.pos.col;
+};
+
+Finder := struct { a: Allocator, lit: *A.ProcLit, found: List(Freed) = .{ } };
+
+// The frees among `list`, statements that run whenever there is something
+// to free: also under a test for that (says_any).
+Finder.stmts := proc(this: *mut Self, list: *[]A.Node) -> Result(AllocError) {
+    for s: in list {
+        try this.stmt(s*);
+    }
+    return .ok;
+};
+
+Finder.stmt := proc(this: *mut Self, s: A.Node) -> Result(AllocError) {
+    if s.kind.block => b: {
+        return this.stmts(b*.stmts);
+    }
+    if s.kind.@"defer" => d: and d*.label == null {
+        return this.stmt(d*.body);
+    }
+    if s.kind.@"if" => i: and i*.else_ == null and try this.says_any(i*.cond) {
+        return this.stmts(i*.then*.stmts);
+    }
+    x := s;
+    if s.kind.expr_stmt => es: {
+        x = es*.expr;
+    } else if s.kind.assign => asg: {
+        x = asg*.value;                          // `_ = this*.pool mut&.drop();`
+    }
+    c := x.kind.call orelse return .ok;
+    m := c*.func.kind.member orelse return .ok;
+    name := m*.name.name orelse return .ok;
+    if (name.eq("free"&) or name.eq("destroy"&)) and c*.args.len == 1 {
+        if (try pointer_at(this*.a, this*.lit, c*.args[0]*))? => at: {
+            try this*.found mut&.append(this*.a, .{ .place = at });
+        }
+    } else if m*.target.kind.addr_of => ad: and ad*.@"mut" {
+        if (try place_of(this*.a, this*.lit, ad*.target))? => at: and at.fields.len > 0 {
+            try this*.found mut&.append(this*.a, .{ .place = at, .method = name });
+        }
+    }
+    return .ok;
+};
+
+// Whether `cond` asks if there is something to free: `this*.capacity > 0`,
+// `this*.slots.len != 0`, `this*.node != null`, of a field of a parameter.
+Finder.says_any := proc(this: *mut Self, cond: A.Node) -> Result(AllocError, bool) {
+    b := cond.kind.binary orelse return false;
+    if !b*.op.eq(">"&) and !b*.op.eq("!="&) {
+        return false;
+    }
+    zero := b*.right.kind == .null_lit;
+    if b*.right.kind.int_lit => n: {
+        zero = n.text.eq("0"&);
+    }
+    return zero and (try place_of(this*.a, this*.lit, b*.left)) != null;
+};
+
+starts_with := proc(fields: *[]*str, first: *[]*str) -> bool {
+    if first.len > fields.len {
+        return false;
+    }
+    for f: in first, k: usize in 0.. {
+        if !f*.eq(fields[k]*) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// The field of a parameter whose memory every `return` of the body gives
+// a pointer into (`return this*.slots[i]*.value mut&;`), or `null`. Null
+// when a `return` may give anything else.
+loads := proc(a: Allocator, lit: *A.ProcLit) -> Result(AllocError, ?Place) {
+    body := lit.body()? orelse return null;
+    found: ?Place = null;
+    for v: in (try returned(a, body))? orelse return null {
+        if v*.kind == .null_lit {
+            continue;
+        }
+        at := (try pointer_at(a, lit, v*))? orelse return null;
+        if at.fields.len == 0 {
+            return null;                     // (the parameter itself: `sources`)
+        }
+        if found? => f: and !(f.param == at.param and f.through == at.through and f.fields.len == at.fields.len and starts_with(f.fields, at.fields)) {
+            return null;
+        }
+        found = at;
+    }
+    if found? => f: {
+        // (what the body changes may be other memory than the caller sees)
+        changed := false;
+        try lint.nodes(*A.Block, body, proc(n:) -> {
+            target: ?A.Node = null;
+            if n.kind.assign => asg: {
+                target = asg*.target;
+            } else if n.kind.addr_of => ad: and ad*.@"mut" {
+                target = ad*.target;
+            }
+            if target? => t: and (try place_of(a, lit, t))? => x: {
+                changed = changed or x.param == f.param and starts_with(f.fields, x.fields);
+            }
+            return true;
+        });
+        if changed {
+            return null;
+        }
+    }
+    return found;
+};
+
+// The values the body returns, in order; null when one is a bare
+// `return;`. (A closure's returns are its own.)
+returned := proc(a: Allocator, body: *A.Block) -> Result(AllocError, ?*[]A.Node) {
+    values: List(A.Node) = .{ };
+    bare := false;
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        if n.kind.@"return" => r: {
+            if r*.value? => v: {
+                try values mut&.append(a, v);
+            } else {
+                bare = true;
+            }
+        }
+        return n.kind != .proc_lit;
+    });
+    return null if bare else values.elems;
+};
+
+// The place `n` is, if it is a parameter's, or a field in it.
+place_of := proc(a: Allocator, lit: *A.ProcLit, n: A.Node) -> Result(AllocError, ?Place) {
+    depth: usize = 0;
+    root := n;
+    while root.kind.member => m: {
+        if m*.name != .name {
+            return null;
+        }
+        depth += 1;
+        root = m*.target;
+    }
+    through := false;
+    if root.kind.deref => d: {
+        through = true;
+        root = d*.target;
+    }
+    nm := root.kind.name orelse return null;
+    for p: in lit*.params, k: usize in 0.. {
+        if (p*.name? orelse continue).eq(nm.name) {
+            fields := try a.alloc(*str, depth);
+            at := n;
+            while at.kind.member => m: {
+                depth -= 1;
+                fields[depth]* = m*.name.name orelse return null;
+                at = m*.target;
+            }
+            return Place{ .param = k, .through = through, .fields = fields };
+        }
+    }
+    return null;
+};
+
+// The place that holds the pointer `n` is made of: `p`, `p[1..]`, `p[i]`,
+// `p.ptr[0..n]`, `p[i]*.f&`, `p?`, `p.bytes_unchecked()`.
+pointer_at := proc(a: Allocator, lit: *A.ProcLit, n: A.Node) -> Result(AllocError, ?Place) {
+    x := n;
+    while true {
+        if x.kind.unwrap => u: {
+            x = u*.target;
+        } else if x.kind.index => i: {
+            x = i*.target;
+        } else if x.kind.member => m: and (m*.name.name orelse ""&).eq("ptr"&) {
+            x = m*.target;
+        } else if x.kind.addr_of => ad: {
+            // `p[i]*.f&`: into what `p[i]` points to
+            t := ad*.target;
+            while t.kind.member => m: {
+                t = m*.target;
+            }
+            d := t.kind.deref orelse return null;
+            if d*.target.kind == .name {
+                return null;                 // `this*.f&`: a field, not what one points to
+            }
+            x = d*.target;
+        } else if x.kind.call => c: and c*.args.len == 0 and c*.func.kind.member => m: and (m*.name.name orelse ""&).eq("bytes_unchecked"&) {
+            x = m*.target;
+        } else {
+            return place_of(a, lit, x);
+        }
+    }
+};
+
+// ------------------------------------------------------------ what a pointer returned is
+
+// A pointer parameter: its name and its place in the parameter list.
+Source := struct { name: *str, index: usize };
+
+// The parameters among `among` (by place in the list) that the pointer the
+// body returns can only come from: every `return` gives one of them
+// (`return p;`), a part of what it points to (`p[1..]`, `p[i]`, `p*.f&`)
+// or `null`, and none of them is assigned in the body. Null when a
+// `return` gives anything else (a pointer read from memory, a call, a
+// cast).
+sources := proc(a: Allocator, lit: *A.ProcLit, among: *[]usize) -> Result(AllocError, ?*[]usize) {
+    body := lit.body()? orelse return null;
+    values := (try returned(a, body))? orelse return null;
+    ptrs: List(Source) = .{ };
+    for k: in among {
+        if lit*.params[k*]*.name? => name: {
+            try ptrs mut&.append(a, .{ .name = name, .index = k* });
+        }
+    }
+    found: List(usize) = .{ };
+    for v: in values {
+        if !(try derived_from(a, v*, ptrs.elems, found mut&)) {
+            return null;
+        }
+    }
+    if found.elems.len == 0 {
+        return null;
+    }
+    assigned := false;
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        target: ?A.Node = null;
+        if n.kind.assign => asg: {
+            target = asg*.target;
+        } else if n.kind.addr_of => ad: and ad*.@"mut" {
+            target = ad*.target;
+        }
+        if target? => t: and t.kind.name => nm: {
+            for k: in found.elems {
+                assigned = assigned or lit*.params[k*]*.name?.eq(nm.name);
+            }
+        }
+        return true;
+    });
+    return null if assigned else found.elems;
+};
+
+// Whether `n` points into what parameters among `ptrs` point to (added
+// to `out`), or `null`; false when it may point anywhere else.
+derived_from := proc(a: Allocator, n: A.Node, ptrs: *[]Source, out: *mut List(usize)) -> Result(AllocError, bool) {
+    if n.kind == .null_lit {
+        return true;
+    }
+    if n.kind.name => nm: {
+        return source(a, nm.name, ptrs, out);
+    }
+    if n.kind.unwrap => u: {
+        return derived_from(a, u*.target, ptrs, out);
+    }
+    if n.kind.index => i: {
+        // `p[i]`, `p[a..b]`: an element or a part of it
+        nm := i*.target.kind.name orelse return false;
+        return source(a, nm.name, ptrs, out);
+    }
+    if n.kind.addr_of => ad: {
+        // `p*.f&`, `p*[i]&`
+        t := ad*.target;
+        while true {
+            if t.kind.member => m: {
+                t = m*.target;
+            } else if t.kind.index => i: {
+                t = i*.target;
+            } else {
+                break;
+            }
+        }
+        d := t.kind.deref orelse return false;
+        nm := d*.target.kind.name orelse return false;
+        return source(a, nm.name, ptrs, out);
+    }
+    if n.kind.if_expr => ie: {
+        if !(try derived_from(a, ie*.then, ptrs, out)) {
+            return false;
+        }
+        return derived_from(a, ie*.else_, ptrs, out);
+    }
+    return false;
+};
+
+source := proc(a: Allocator, name: *str, ptrs: *[]Source, out: *mut List(usize)) -> Result(AllocError, bool) {
+    for p: in ptrs {
+        if p*.name.eq(name) {
+            for k: in out*.elems {
+                if k* == p*.index {
+                    return true;
+                }
+            }
+            try out.append(a, p*.index);
+            return true;
+        }
+    }
+    return false;
+};
+
+// ------------------------------------------------------------ for a build's record
+
+// A hash of all of the above that the body of `lit` tells its callers: 0
+// for most, whose bodies tell nothing.
+told := proc(a: Allocator, lit: *A.ProcLit) -> Result(AllocError, u64) {
+    if !lit.has_body() {
+        return 0;
+    }
+    h: u64 = 0;
+    if lit.may_undefine() {
+        for k: usize in 0..lit*.params.len {
+            if releases(lit, k) {
+                h = std.hash.mix(h ^ (k * 4 + 1));
+            }
+            if undefines(lit, k) {
+                h = std.hash.mix(h ^ (k * 4 + 2));
+            }
+        }
+        if h != 0 {
+            for f: in try frees(a, lit) {
+                h = place_hash(h, f*.place);
+                h = std.hash.mix(h ^ std.hash.bytes(f*.method? orelse ""&));
+            }
+        }
+    }
+    if lit*.ret? => ret: and may_point(ret) {
+        if (try loads(a, lit))? => at: {
+            h = place_hash(h ^ 3, at);
+        }
+        among := try a.alloc(usize, lit*.params.len);
+        for k: in among, i: usize in 0.. {
+            k* = i;
+        }
+        if (try sources(a, lit, among))? => list: {
+            for k: in list {
+                h = std.hash.mix(h ^ (k* * 4 + 4));
+            }
+        }
+    }
+    return h;
+};
+
+place_hash := proc(from: u64, at: Place) -> u64 {
+    h := std.hash.mix(from ^ (at.param * 2 + (1 if at.through else 0) + 0x100));
+    for f: in at.fields {
+        h = std.hash.mix(h ^ std.hash.bytes(f*));
+    }
+    return h;
+};
+
+// Whether the type `ret` may be a pointer's, as its text says.
+may_point := proc(ret: A.Node) -> bool {
+    if ret.kind.opt_type => o: {
+        return may_point(o*.elem);
+    }
+    return ret.kind == .ptr_type or ret.kind == .many_ptr_type or ret.kind == .member or ret.kind == .@"name" and !lexer.reserved_name(ret.kind.@"name".name);
+};

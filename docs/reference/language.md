@@ -227,7 +227,8 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   callers the check.
 
   Like the rest of this check, only what the compiler sees within one
-  procedure counts (not a copy of the pointer, not a loop's next turn).
+  procedure counts (not a loop's next turn; for copies of a pointer, see
+  Lifetimes under Statements).
   A `static` (global or local, `static.thread` too) may also start
   undefined: `static buffer: [4096]u8 = undefined;` takes no bytes in the
   executable; reading it before writing it is then the program's mistake.
@@ -804,6 +805,23 @@ matters in one case only:
     (`t := try Thread.spawn(a, f, (x mut&,));`) without calling `t.join()`
     later in the procedure, dropping the `Thread`, or detaching it: the
     local is gone once the procedure returns;
+  - returning memory that a `defer` frees (`defer list mut&.drop(a);`,
+    then `return list.elems;`, `return list;` or `return m&.get_ptr(k);`;
+    `defer a.free(s); return s[1..];`): the value is made before the
+    `defer` runs, so the caller would get a pointer to freed memory. A
+    labeled `defer` may be cancelled, so it doesn't count: free on failure
+    only (`@failure defer list mut&.drop(a);`, and `break @failure;`
+    before the `return`), or return a copy;
+  - using a copy of a pointer after its memory was freed
+    (`s := list.elems; list mut&.drop(a); print(s[0]*);`,
+    `q := p; a.destroy(p); print(q*);`), also when a `defer` freed it as
+    its block ended. The compiler reads which fields a `drop` frees (its
+    `a.free(this*.elems)`, and the `drop`s it calls on fields), if it ends
+    with `this* = undefined;`, and leaves out what it frees only sometimes
+    (when the last owner goes). It follows locals (`t := s;`), not pointers
+    kept in arrays, structs or behind other pointers, and lets go when the
+    variable copied from may have changed since (assigned, or handed out
+    with `mut&`);
   - using a local handed to a thread as `*mut`
     (`t := try Thread.spawn(a, f, (x mut&,));`) before `t.join()` on some
     path: reading or writing `x`, taking its address, or handing it to
