@@ -836,12 +836,22 @@ matters in one case only:
     `h*.next = id(x&);` are errors too (when every argument it may return
     from is a local's address). No annotations: the compiler reads the
     procedure's returns;
-  - using a pointer into a local container (`p := m&.get_ptr(k)?;`,
+  - using a pointer into a container (`p := m&.get_ptr(k)?;`,
     `p := list.elems;`) after a call on the same container that takes an
     allocator and so may move its memory (`m mut&.put(a, k, v)`), anywhere
     later in the procedure on a path through that call (after an `if`
     whose branch made it, after a loop whose body did; not in the other
-    branch): get the pointer again after it;
+    branch): get the pointer again after it. However it was unwrapped
+    (`orelse return`, `if m&.get_ptr(k)? => p:`), through copies
+    (`q := p;`), items and slices of it, an iterator, and the pointers in
+    what a call returns (`r := try m mut&.get_or_put(a, k)`: `r.value`,
+    but not `r.found_existing`). The container is a local, a field of one,
+    or what a pointer leads to (`m: *mut HashMap(K, V)`, `this*.items`);
+  - making a container grow while a loop goes over it, when there may be a
+    next turn (`for x: in list.elems { try list mut&.append(a, x*); }`,
+    `while it mut&.next()? => e: { try m mut&.put(a, k, v); }`): go over
+    the places (`for i: in 0..list.elems.len`), or do it after the loop. A
+    `break` or a `return` after the call is fine;
   - using a pointer to a block's local after the block ended
     (`if c { y := 3; p = y&; } print(p*);`), as long as it wasn't
     reassigned;

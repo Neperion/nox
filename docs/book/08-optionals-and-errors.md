@@ -49,7 +49,9 @@ happen, say so with `x? orelse std.unreachable()`.
 there: `config.port? = 8080`, `player?.health -= 1`, `list? mut&.append(a, 1)`.
 
 An optional pointer `?*T` costs nothing extra: `null` is the null
-address. Any other `?T` stores a flag next to the value.
+address. The same goes for any `?T` whose `T` has a bit pattern
+to spare: a `?bool` is one byte. The others store a flag next to the
+value.
 
 ## `=>`: take it if it's there
 

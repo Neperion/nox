@@ -3,8 +3,9 @@
 What in Nox can lead to undefined behaviour (UB) or to aliasing surprises,
 and, for each, where it is caught: at **compile time**, at **run time** in
 `debug` and `safe` builds, or **not at all**. Nox's stance is Zig's: the
-compiler refuses only what it can prove wrong, and checks the rest at run
-time when that is cheap. The goal of this page is to keep the "not at all"
+compiler refuses what it can see is wrong (four rules, named at the end
+of this page, also refuse some correct code), and the rest is checked at
+run time when that is cheap. The goal of this page is to keep the "not at all"
 list visible, and as short as possible.
 
 Keep it current: a change that adds, closes or narrows a hole updates its
@@ -14,7 +15,7 @@ Status as of 2026-12-12, after a pass over what was added since the section
 6 follow-ups of 2026-12-11: `Ended` and the niche types, `union.open`,
 `struct.opaque`, typed registers, `linksection`, panics without an OS, no
 code before `main`, `set_runtime_safety` for a file, `u128` as two halves,
-and the native backend; rule C15 added 2026-12-27. Rows marked *verified*
+and the native backend; rule C15 added and C5 widened 2026-12-27. Rows marked *verified*
 were tried with stage 0 on 2026-12-08 or 09, or with stage 1 on 2026-12-12.
 
 ## Build modes
@@ -76,7 +77,7 @@ Everything else compiles and is listed in section 3.
 | C2 | Using a variable after `drop` (`p* = undefined` at the end of a callee), or after a call that frees it (`p = undefined` at the end of a callee: `a.free(s)`, `a.destroy(node)`, and procedures of the program that end that way) | in the same procedure, on every path through the call: a read; and since 2026-12-27 a field (`s.list`, `a.free(this*.buf)`), what a pointer leads to (`this*.list`), another name for it (`p := list mut&`), a second `drop`, a call given it as `x mut&` whose body reads it before it writes it (`list mut&.append(a, 1)`, up to four calls deep), a use after the block whose `defer` dropped it, a `defer` that drops it again, and a loop's next turn | an item of an array; a variable that a closure uses; a use inside a branch of what only another branch dropped; what a pointer leads to, once another pointer that may lead there was written or handed on; a procedure that frees without saying so; for copies of the pointer, C15 |
 | C3 | Returning the address of a local, a parameter or a temporary | `return x&`, `return a&[0..2]`, `return .{ .p = x& }`, `return f()&` (a value kept in a temporary), `return [x, y]&` and `return [0, 0] mut&` (a literal with run-time values, or writable, is a temporary; one known whole at compile time is static, read-only memory), through a local never reassigned, through a call one step deep (`return id(x&)`: `id` only returns its pointer parameter, a part of what it points to, or `null`) | through a call that returns anything else, or two calls deep; through a local that is reassigned |
 | C4 | Storing a local's address where it outlives the procedure | in a global or a `static`; through a pointer parameter (`h*.p = x&`, also `h*.p = id(x&)`) when nothing that can run later mentions `h` (a later statement, the loop around it, a `defer`) | when something later might replace it (`work(h)`); in a struct reached through any other pointer; in a heap object |
-| C5 | A pointer into a container used after a call that may move its memory | local container, the call takes an allocator, anywhere later in the procedure on a path through the call (after an `if` or a loop that made it) | in another procedure; containers that aren't locals; pointers stored in other variables or fields |
+| C5 | A pointer into a container used after a call that may move its memory, or the container growing while a loop goes over it | a call on the container that takes an allocator, anywhere later in the procedure on a path through the call (after an `if` or a loop that made it), or in a loop's next turn; since 2026-12-27 however the pointer was taken (`orelse return`, `if ... => p:`, `for p: in list.elems`, assigned later, `list.elems[i]`), through copies, iterators and what a call returns (`get_or_put`), and for a container in a field or behind a pointer (`this*.items`, a `*mut List(T)` parameter). A method that takes an allocator but only changes other fields (`state.log(a, text)`) is told from its body, and a pointer that came out of the container by value (`nodes mut&.pop()?` of a `List(*mut Node)`) from its type | in another procedure, or grown by one (`p := this*.items.elems[0]; try this.add(a);`); a pointer stored in an array, a field or behind another pointer; a container that keeps its allocator, so its methods take none; a container reached by two names; a pointer kept outside a loop that the loop's end makes stale for its next turn (only what the loop goes over). It says "may": it can't tell that an earlier `reserve` left room |
 | C9 | A pointer to a block's local used after the block | `if c { y := 3; p = y&; } p*` (unless `p` was reassigned) | through a copy of `p`, a field, or a call |
 | C10 | A thread given a local's address outliving the local | `t := try Thread.spawn(a, f, (x mut&,))` without a later `t.join()`, a dropped `Thread`, `t.detach()` | a `Thread` stored elsewhere (`w* = try Thread.spawn(...)`); addresses inside structs passed as arguments |
 | C11 | Making a read-only pointer writable | `T.from` refuses it; `(*mut T).unconst(p)` is the one way, and only adds `mut` | what is written through it (U5) |
@@ -197,18 +198,21 @@ header check (C14). U11 lints, U12 per-file checks and item 9 done 2026-12-12. T
 of U9 and U8, each with a proposal in its row; the chip side of U9 (the
 stack below the statics) and U13 (`ones_clear`) are done.
 
-**What it costs** (measured 2026-12-11 on Linux, gcc 13.3, on the
-compiler itself). At compile time, the rules of section 2 are about 2% of
-`nox check` (2.9% before the type walk behind C5 was cached; C13 and C14
-add less than 0.1%). In `debug` and `safe` builds, the run-time checks of
-section 1 run about 9% more instructions and error-return traces about
-8% more (the compiler built `fast` is about 15% quicker than built
-`safe`); tight numeric loops pay most (a matrix multiply +42%), ordinary
-code a few percent. They also make the C larger (+7% for the checks,
-+17% for the traces) and gcc slower on it (+9% and +32% at `-O2`).
-`fast` and `small` pay nothing. The language cost is zero annotations:
-every rule above works on code as written, and C1, C5, C13 and A4 are
-the ones that can refuse correct code.
+**What it costs** (measured 2026-12-11 on Linux, gcc 13.3, on the compiler
+itself, built through C; with Nox's own optimizer, which makes many checks
+once instead of in every turn of a loop, [the
+ledger](https://neperion.github.io/noxlang/blog/the-ledger/what-safe-costs.html)
+has newer numbers). At compile time, the rules of section 2 are about 2% of
+`nox check` (2.9% before the type walk behind C5 was cached; C13 and C14 add
+less than 0.1%). In `debug` and `safe` builds, the run-time checks of
+section 1 run about 9% more instructions and error-return traces about 8%
+more (the compiler built `fast` is about 15% quicker than built `safe`);
+tight numeric loops pay most (a matrix multiply +42%), ordinary code a few
+percent. They also make the C larger (+7% for the checks, +17% for the
+traces) and gcc slower on it (+9% and +32% at `-O2`). `fast` and `small` pay
+nothing. The language cost is zero annotations: every rule above works on
+code as written, and C1, C5, C13 and A4 are the ones that can refuse correct
+code.
 
 The U6 load check was dropped on 2026-12-09 after measuring what is
 already caught: union tags are checked where they are used, `--sanitize`
