@@ -14,7 +14,8 @@ Precise, complete, no persuasion. When the docs disagree, these win.
 | [Standard library reference](reference/stdlib.md) | the standard library, namespace by namespace |
 | [Tooling reference](reference/tooling.md) | `nox` commands, build modes and targets, tests, formatter, warnings, editors |
 | [Compiler internals](reference/internals.md) | how the compiler is organized, and how to extend it |
-| [Roadmap](reference/roadmap.md) | what's done, what's next, what's been decided against |
+| [Roadmap](reference/roadmap.md) | what's planned, what's waiting, what's been decided against |
+| [How Nox got here](reference/history.md) | the port from Python, self-hosting, and the machine code, step by step |
 | [Friction log](reference/friction.md) | what writing the compiler in Nox showed about the language |
 
 ## Learn: the book, the tour, the examples

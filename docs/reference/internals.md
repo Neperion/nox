@@ -512,7 +512,7 @@ and `stack`, for x86-64 Linux and Windows and AArch64 Linux and macOS
 so far, and the default there, `driver.backend_for`; also
 WebAssembly, see "WebAssembly" at the end)
 makes machine code itself, without the C compiler. It is built in stages
-(roadmap, "After self-hosting"). Stage 2 made every procedure of the
+([history](history.md#after-self-hosting)). Stage 2 made every procedure of the
 suite and of the compiler machine code; stage 3 made that code as fast
 as gcc's `-O0` build of it and the build quick (the compiler builds in
 1.5 s, 26 s through C at `-O0`); stage 4 gave it debug information;
