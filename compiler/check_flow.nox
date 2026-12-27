@@ -5,9 +5,10 @@ using std.prelude;
 A := import("ast.nox");
 T := import("typed.nox");
 lint := import("lint.nox");
+after_call := import("after_call.nox");
 check := import("check.nox");
 using check;
-export { Checker }
+export { Checker, Copy, Pending }
 
 Checker := check.Checker;
 
@@ -259,9 +260,6 @@ through := proc(e: *Expr) -> *Expr {
     }
 };
 
-// A pointer parameter: its name and its place in the parameter list.
-Source := struct { name: *str, index: usize };
-
 // The pointer parameters (by place in the parameter list) the pointer
 // `def` returns can only come from: every `return` gives one of them
 // (`return p;`), a part of what it points to (`p[1..]`, `p[i]`, `p*.f&`)
@@ -280,93 +278,19 @@ Checker.pointer_sources := proc(this: *mut Self, def: *mut ProcDef, sig: Sig) ->
     if !def*.lit.has_body() or !(try this.holds_pointer(sig.ret, 0)) {
         return null;
     }
-    body := def*.lit.body()?;
-    assigned := try assigned_names(a, body);
-    ptrs: List(Source) = .{ };
+    among: List(usize) = .{ };
     for j: usize in 0..sig.params.len {
-        k := sig.index[j]*;
-        name := def*.lit*.params[k]*.name? orelse continue;
         t := settle(sig.params[j]*);
         if t*.kind.opt => elem: {
             t = settle(elem);
         }
-        if (t*.kind == .ptr or t*.kind == .many_ptr) and !assigned&.contains(name) {
-            try ptrs mut&.append(a, .{ .name = name, .index = k });
+        if t*.kind == .ptr or t*.kind == .many_ptr {
+            try among mut&.append(a, sig.index[j]*);
         }
     }
-    returns: List(?A.Node) = .{ };
-    try lint.nodes(*A.Block, body, proc(n:) -> {
-        if n.kind.@"return" => r: {
-            try returns mut&.append(a, r*.value);
-        }
-        return n.kind != .proc_lit;              // a closure's returns are its own
-    });
-    found: List(usize) = .{ };
-    for r: in returns.elems {
-        v := r*? orelse return null;
-        if !(try derived_from(a, v, ptrs.elems, found mut&)) {
-            return null;
-        }
-    }
-    try this*.sources mut&.put(a, def, found.elems);
-    return found.elems if found.elems.len > 0 else null;
-};
-
-// Whether `n` points into what parameters among `ptrs` point to (added
-// to `out`), or `null`; false when it may point anywhere else.
-derived_from := proc(a: Allocator, n: A.Node, ptrs: *[]Source, out: *mut List(usize)) -> Result(AllocError, bool) {
-    if n.kind == .null_lit {
-        return true;
-    }
-    if n.kind.name => nm: {
-        return source(a, nm.name, ptrs, out);
-    }
-    if n.kind.unwrap => u: {
-        return derived_from(a, u*.target, ptrs, out);
-    }
-    if n.kind.index => i: {
-        // `p[i]`, `p[a..b]`: an element or a part of it
-        nm := i*.target.kind.name orelse return false;
-        return source(a, nm.name, ptrs, out);
-    }
-    if n.kind.addr_of => ad: {
-        // `p*.f&`, `p*[i]&`
-        t := ad*.target;
-        while true {
-            if t.kind.member => m: {
-                t = m*.target;
-            } else if t.kind.index => i: {
-                t = i*.target;
-            } else {
-                break;
-            }
-        }
-        d := t.kind.deref orelse return false;
-        nm := d*.target.kind.name orelse return false;
-        return source(a, nm.name, ptrs, out);
-    }
-    if n.kind.if_expr => ie: {
-        if !(try derived_from(a, ie*.then, ptrs, out)) {
-            return false;
-        }
-        return derived_from(a, ie*.else_, ptrs, out);
-    }
-    return false;
-};
-
-source := proc(a: Allocator, name: *str, ptrs: *[]Source, out: *mut List(usize)) -> Result(AllocError, bool) {
-    for p: in ptrs {
-        if p*.name.eq(name) {
-            for k: in out*.elems {
-                if k* == p*.index {
-                    return true;
-                }
-            }
-            try out.append(a, p*.index);
-            return true;
-        }
-    }
-    return false;
+    found := (try after_call.sources(a, def*.lit, among.elems))? orelse return null;
+    try this*.sources mut&.put(a, def, found);
+    return found;
 };
 
 // `h*.next = x&;` with `h` a pointer parameter and `x` a local: the
@@ -686,6 +610,602 @@ Checker.moved_container := proc(this: *mut Self, def: *ProcDef, sig: Sig, c: *A.
             text := try f"'{p*.name}' may point to memory '{n.name}' no longer has".allocate(this*.a);
             note := try f"'{p*.name}' points into '{n.name}', and '{owner}{called}' at {at} may have moved '{n.name}'s memory (it takes an allocator); get the pointer again after it".allocate(this*.a);
             try this.set_stale(.{ .local = p, .text = text, .notes = try this.note1(note) });
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ copies of what is freed
+
+// Memory a procedure's local leads to: what the pointer in its fields
+// `fields` points to (none: the local is the pointer).
+Origin := struct { local: *mut Local, fields: *[]*str };
+
+// `s := list.elems;`: a copy of the pointer at `from`, made in the block
+// `frame`, inside `loops` loops of the procedure.
+Copy := struct { p: *mut Local, from: Origin, frame: *Frame, loops: usize };
+
+// `defer list mut&.drop(a);`, `defer a.free(s);`: what is freed when the
+// block ends, after a `return` made its value.
+Pending := struct { of: Origin, freer: *str, at: Pos, loops: usize };
+
+// The memory of a local that the pointer `e` is into, by a field read here
+// (`list.elems`, `list.elems[2..]`, `node*.name&`) or by a call that gives
+// a pointer into one (`list&.first()`, `trim(s)`).
+Checker.origin := proc(this: *mut Self, e: *Expr) -> Result(CheckError, ?Origin) {
+    x := through(e);
+    switch x*.kind {
+        .local, .member do { return this.origin_place(x) }
+        .ptr_of => v: do { return this.origin(v) }
+        .index => i: do {
+            // (of a slice: a pointer to the item; of an array: the item)
+            if !pointer_like(i.target*.type_of) {
+                return null;
+            }
+            return this.origin(i.target);
+        }
+        .slice => sl: do {
+            if !pointer_like(sl*.target*.type_of) {
+                return this.origin_inside(sl*.target);
+            }
+            return this.origin(sl*.target);
+        }
+        .address => place: do { return this.origin_inside(place) }
+        .call => c: do {
+            if this*.returns_from&.get(x)? => from: {
+                // one of these arguments: known when it can only be one
+                if from.given.len == 1 {
+                    return this.origin(from.given[0]*);
+                }
+                return null;
+            }
+            def := c*.callee.@"proc" orelse return null;
+            return this.loaded(def, c*.args);
+        }
+        else { return null }
+    }
+};
+
+pointer_like := proc(t: Type) -> bool {
+    s := settle(t);
+    return s*.kind == .ptr or s*.kind == .many_ptr or s*.kind == .ended;
+};
+
+// The local's fields the place `e` is, if it is that.
+Checker.origin_place := proc(this: *mut Self, e: *Expr) -> Result(CheckError, ?Origin) {
+    names: List(*str) = .{ };
+    x := e;
+    while x*.kind.member => m: {
+        try names mut&.append(this*.a, m.name);
+        x = m.value;
+    }
+    l := x*.kind.local orelse return null;
+    names.elems.reverse();
+    return Origin{ .local = l, .fields = names.elems };
+};
+
+// `p*.f`, `p*`, `p*.items[2]`: the memory `p` points to.
+Checker.origin_inside := proc(this: *mut Self, e: *Expr) -> Result(CheckError, ?Origin) {
+    x := e;
+    while true {
+        switch x*.kind {
+            .member => m: do { x = m.value }
+            .index => i: do {
+                if pointer_like(i.target*.type_of) {
+                    return this.origin(i.target);
+                }
+                x = i.target;
+            }
+            .slice => sl: do {
+                if pointer_like(sl*.target*.type_of) {
+                    return this.origin(sl*.target);
+                }
+                x = sl*.target;
+            }
+            .deref => p: do { return this.origin(p) }
+            else { return null }
+        }
+    }
+};
+
+// What the pointer a call of `def` returns is into, when each of its
+// returns gives one into the same field of an argument (after_call.loads).
+Checker.loaded := proc(this: *mut Self, def: *mut ProcDef, args: *[]*Expr) -> Result(CheckError, ?Origin) {
+    if !def*.lit.has_body() {
+        return null;
+    }
+    at: ?after_call.Place = null;
+    if this*.loads&.get(def)? => known: {
+        at = known;
+    } else {
+        at = try after_call.loads(this*.a, def*.lit);
+        try this*.loads mut&.put(this*.a, def, at);
+    }
+    place := at? orelse return null;
+    arg := (try this.argument(def, args, place.param))? orelse return null;
+    base := (try this.origin_of_place(arg, place.through))? orelse return null;
+    return this.settled_origin(base, place.fields);
+};
+
+// The argument for parameter `k` (by its place in the list) of a call of
+// `def`, a run-time one.
+Checker.argument := proc(this: *mut Self, def: *mut ProcDef, args: *[]*Expr, k: usize) -> Result(CheckError, ?*Expr) {
+    sig := try this.signature(def);
+    for at: in sig.index, arg: in args {
+        if at* == k {
+            return arg*;
+        }
+    }
+    return null;
+};
+
+// The local `arg` is, or (`through`) is the address of: `x`, `x&`, `x.f&`.
+Checker.origin_of_place := proc(this: *mut Self, arg: *Expr, deref: bool) -> Result(CheckError, ?Origin) {
+    x := through(arg);
+    if deref {
+        x = x*.kind.address orelse return null;
+    }
+    return this.origin_place(x);
+};
+
+// `base` and the fields `more` from there, when they lead to a pointer:
+// null when they don't (an array's items, a field `using` brings).
+Checker.settled_origin := proc(this: *mut Self, base: Origin, more: *[]*str) -> Result(CheckError, ?Origin) {
+    fields := try joined(this*.a, base.fields, more);
+    t := (try this.field_at(base.local*.type_of, fields))? orelse return null;
+    if t*.kind.opt => inner: {
+        t = settle(inner);
+    }
+    if !pointer_like(t) {
+        return null;
+    }
+    return Origin{ .local = base.local, .fields = fields };
+};
+
+joined := proc(a: Allocator, x: *[]*str, y: *[]*str) -> Result(AllocError, *[]*str) {
+    out := try a.alloc(*str, x.len + y.len);
+    std.mem.copy(out[..x.len], x);
+    std.mem.copy(out[x.len..], y);
+    return out;
+};
+
+// The type of the field `fields` lead to, from a value of type `t`.
+Checker.field_at := proc(this: *mut Self, t: Type, fields: *[]*str) -> Result(CheckError, ?Type) {
+    at := settle(t);
+    for name: in fields {
+        st := at*.kind.@"struct" orelse return null;
+        try this*.d.complete(at);
+        try this.types().look(at);
+        next: ?Type = null;
+        for f: in st*.fields {
+            if f*.name.eq(name*) {
+                next = f*.type_of;
+            }
+        }
+        at = settle(next? orelse return null);
+    }
+    return at;
+};
+
+// What a call of `def` with `args` frees of the caller's locals: added to
+// `out`.
+Checker.freed_by := proc(this: *mut Self, def: *mut ProcDef, args: *[]*Expr, out: *mut List(Origin)) -> Result(CheckError) {
+    sig := try this.signature(def);
+    for at: in sig.index, arg: in args {
+        if after_call.releases(def*.lit, at*) and pointer_like(arg**.type_of) {
+            if (try this.origin(arg*))? => o: {
+                try out.append(this*.a, o);
+            }
+        }
+    }
+    for f: in try this.freed_places(def) {
+        arg := (try this.argument(def, args, f*.place.param))? orelse continue;
+        base := (try this.origin_of_place(arg, f*.place.through))? orelse continue;
+        try this.freed_from(base, f, out, 0);
+    }
+    return .ok;
+};
+
+Checker.freed_places := proc(this: *mut Self, def: *mut ProcDef) -> Result(CheckError, *[]after_call.Freed) {
+    if this*.frees&.get(def)? => known: {
+        return known;
+    }
+    list := try after_call.frees(this*.a, def*.lit);
+    try this*.frees mut&.put(this*.a, def, list);
+    return list;
+};
+
+// The memory `f` says a procedure frees, `base` being its argument: that of
+// a field, or what a method of the field's type frees in turn.
+Checker.freed_from := proc(this: *mut Self, base: Origin, f: *after_call.Freed, out: *mut List(Origin), depth: u32) -> Result(CheckError) {
+    if f*.method == null {
+        if (try this.settled_origin(base, f*.place.fields))? => o: {
+            try out.append(this*.a, o);
+        }
+        return .ok;
+    }
+    if depth > 3 {
+        return .ok;
+    }
+    fields := try joined(this*.a, base.fields, f*.place.fields);
+    t := (try this.field_at(base.local*.type_of, fields))? orelse return .ok;
+    if t*.kind != .@"struct" {
+        return .ok;
+    }
+    // (one the body calls: found again, or it says nothing)
+    method := (this.method(t, f*.method?, null, this*.def*.pos).ok orelse return .ok)? orelse return .ok;
+    for inner: in try this.freed_places(method) {
+        if inner*.place.param == 0 and inner*.place.through {
+            try this.freed_from(.{ .local = base.local, .fields = fields }, inner, out, depth + 1);
+        }
+    }
+    return .ok;
+};
+
+// Whether the memory at `o` is that at `freed`, through the copies made
+// of either (`t := list.elems; s := t;`). `loops`: how many are around
+// what is asked; a copy made outside of them says nothing (the loop may
+// have changed what it is a copy of).
+Checker.same_memory := proc(this: *mut Self, o: Origin, freed: Origin, loops: usize) -> bool {
+    if same_origin(o, freed) {
+        return true;
+    }
+    x := this.first_origin(o, loops)? orelse return false;
+    y := this.first_origin(freed, loops)? orelse return false;
+    return same_origin(x, y);
+};
+
+same_origin := proc(x: Origin, y: Origin) -> bool {
+    if x.local != y.local or x.fields.len != y.fields.len {
+        return false;
+    }
+    for f: in x.fields, k: usize in 0.. {
+        if !f*.eq(y.fields[k]*) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Where the pointer at `o` was copied from first.
+Checker.first_origin := proc(this: *mut Self, o: Origin, loops: usize) -> ?Origin {
+    at := o;
+    for _ in 0..16 {
+        if at.fields.len > 0 {
+            return at;
+        }
+        copy: ?Copy = null;
+        for c: in this*.flow.copies.elems {
+            if c*.p == at.local {
+                copy = c*;
+            }
+        }
+        from := copy? orelse return at;
+        if from.loops != loops {
+            return null;
+        }
+        at = from.from;
+    }
+    return null;
+};
+
+// How many loops are around the statement being checked.
+Checker.loops_here := proc(this: *Self) -> usize {
+    n: usize = 0;
+    for t: in this*.flow.targets.elems {
+        if t**.is_loop {
+            n += 1;
+        }
+    }
+    return n;
+};
+
+// `l` may hold something else from here on: what was copied from it, or
+// into it, isn't known to be the same any more.
+Checker.uncopied := proc(this: *mut Self, l: *mut Local) {
+    copies := this*.flow.copies mut&;
+    k: usize = 0;
+    while k < copies*.elems.len {
+        c := copies*.elems[k]*;
+        if c.p == l or c.from.local == l {
+            copies*.elems[k]* = copies*.elems[copies*.elems.len - 1]*;
+            copies*.elems = copies*.elems[..copies*.elems.len - 1];
+            k = 0;
+        } else {
+            k += 1;
+        }
+    }
+};
+
+// The locals handed out writable since the last look (`x mut&`) may have
+// been changed.
+Checker.settle_handed := proc(this: *mut Self) {
+    while this*.flow.handed mut&.pop()? => l: {
+        this.uncopied(l);
+    }
+};
+
+// `p := value;`, `p = value;`: notes that `p` is a copy of a pointer that a
+// local holds.
+Checker.note_copy := proc(this: *mut Self, p: *mut Local, value: *Expr) -> Result(CheckError) {
+    if this*.flow.in_defer or this*.quiet {
+        return .ok;
+    }
+    t := settle(p*.type_of);
+    if t*.kind.opt => inner: {
+        t = settle(inner);
+    }
+    if !pointer_like(t) {
+        return .ok;
+    }
+    from := (try this.origin(value))? orelse return .ok;
+    this.settle_handed();
+    if from.local == p {
+        return .ok;                              // (`s = s[1..]`: a part of it)
+    }
+    try this*.flow.copies mut&.append(this*.a, .{ .p = p, .from = from, .frame = this*.frame, .loops = this.loops_here() });
+    return .ok;
+};
+
+// A call that frees memory of locals. In a `defer`: once its block ends
+// (`pending`); else now, and the other pointers to it dangle.
+Checker.note_freed := proc(this: *mut Self, def: *mut ProcDef, args: *[]*Expr, c: *A.Call, pos: Pos) -> Result(CheckError) {
+    if this*.quiet or this*.compile_time or this*.flow.dead {
+        return .ok;
+    }
+    if this*.flow.in_defer and !this.deferred_always(c) {
+        return .ok;
+    }
+    list: List(Origin) = .{ };
+    try this.freed_by(def, args, list mut&);
+    if list.elems.len == 0 {
+        return .ok;
+    }
+    loops := this.loops_here();
+    if this*.flow.in_defer {
+        frame := this*.defer_frame? orelse return .ok;
+        for o: in list.elems {
+            try frame*.pending mut&.append(this*.a, .{ .of = o*, .freer = def*.name, .at = pos, .loops = loops });
+        }
+        return .ok;
+    }
+    // (the locals this very call was handed: `list mut&.drop(a)`)
+    for o: in list.elems {
+        try this.stale_copies(o*, def*.name, pos, loops, null);
+    }
+    return .ok;
+};
+
+// Whether the call `c` runs whenever the `defer` being checked does: it is
+// its statement, or one of its block. A labeled `defer` may be cancelled.
+Checker.deferred_always := proc(this: *Self, c: *A.Call) -> bool {
+    body := this*.deferred? orelse return false;
+    one: [1]Node = [body];
+    list: *[]Node = one&[..];
+    if body.kind.block => b: {
+        if b*.label != null {
+            return false;
+        }
+        list = b*.stmts;
+    }
+    for s: in list {
+        x := s*;
+        if x.kind.expr_stmt => es: {
+            x = es*.expr;
+        } else if x.kind.assign => asg: {
+            x = asg*.value;                      // `_ = pool mut&.drop()`
+        }
+        if x.kind.call => y: and y == c {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The pointers copied from the memory at `freed` dangle (`only`: those
+// copied in the block that ends).
+Checker.stale_copies := proc(this: *mut Self, freed: Origin, freer: *str, at: Pos, loops: usize, only: ?*Frame) -> Result(CheckError) {
+    a := this*.a;
+    if this*.flow.copies.elems.len == 0 {
+        return .ok;
+    }
+    where: ?*str = null;
+    for c: in this*.flow.copies.elems {
+        if only? => f: and c*.frame != f {
+            continue;
+        }
+        if c*.p == freed.local and freed.fields.len == 0 or !this.same_memory(.{ .local = c*.p, .fields = []& }, freed, loops) {
+            continue;
+        }
+        if try this.may_change(freed.local) or try this.may_change(c*.p) {
+            continue;
+        }
+        if where == null {
+            where = try this.location(at);
+        }
+        held := try origin_text(a, freed);
+        text := try f"'{c*.p*.name}' points to memory that '{freer}' freed".allocate(a);
+        note := try f"'{c*.p*.name}' is a copy of the pointer '{held}', whose memory '{freer}' frees at {where?}; use it before that".allocate(a);
+        try this.set_stale(.{ .local = c*.p, .text = text, .notes = try this.note1(note) });
+    }
+    return .ok;
+};
+
+origin_text := proc(a: Allocator, o: Origin) -> Result(AllocError, *str) {
+    text := o.local*.name;
+    for f: in o.fields {
+        text = try f"{text}.{f*}".allocate(a);
+    }
+    return text;
+};
+
+// Whether the body may change `l` where the flow doesn't see it: in a
+// closure, in a `defer`, or through a pointer to it kept somewhere. Asked
+// only when an error depends on it.
+Checker.may_change := proc(this: *mut Self, l: *mut Local) -> Result(AllocError, bool) {
+    if this*.unseen&.get(l)? => known: {
+        return known;
+    }
+    body := this*.flow.body? orelse return true;
+    hidden := try changed_unseen(body, l*.name);
+    try this*.unseen mut&.put(this*.a, l, hidden);
+    return hidden;
+};
+
+changed_unseen := proc(body: *A.Block, name: *str) -> Result(AllocError, bool) {
+    handed: usize = 0;                           // `x mut&`, anywhere
+    given: usize = 0;                            // and as an argument or a receiver of a call
+    hidden := false;
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        if hands_out(n, name) {
+            handed += 1;
+        }
+        if n.kind.call => c: {
+            if c*.func.kind.member => m: and hands_out(m*.target, name) {
+                given += 1;
+            }
+            for arg: in c*.args {
+                if hands_out(arg*, name) {
+                    given += 1;
+                }
+            }
+        }
+        inner: ?Node = null;
+        if n.kind.@"defer" => d: {
+            inner = d*.body;
+        } else if n.kind == .proc_lit {
+            inner = n;
+        }
+        if inner? => x: {
+            try lint.nodes(Node, x, proc(y:) -> {
+                if y.kind.assign => asg: and (root_of(asg*.target)? orelse ""&).eq(name) and asg*.value.kind != .@"undefined" {
+                    hidden = true;
+                }
+                if n.kind == .proc_lit and hands_out(y, name) {
+                    hidden = true;
+                }
+                return true;
+            });
+        }
+        return true;
+    });
+    return hidden or handed != given;
+};
+
+// `x mut&`, `x.f mut&`, of the variable `name`.
+hands_out := proc(n: Node, name: *str) -> bool {
+    ad := n.kind.addr_of orelse return false;
+    return ad*.@"mut" and (root_of(ad*.target)? orelse ""&).eq(name);
+};
+
+// The variable whose own memory the place `n` is in (`x`, `x.f`, `x.f[2]`).
+root_of := proc(n: Node) -> ?*str {
+    x := n;
+    while true {
+        if x.kind.member => m: {
+            x = m*.target;
+        } else if x.kind.index => i: {
+            x = i*.target;
+        } else {
+            nm := x.kind.name orelse return null;
+            return nm.name;
+        }
+    }
+};
+
+// `defer list mut&.drop(a); return list.elems;`: the value is made before
+// the `defer`s run, so what they free is gone by the time the caller has
+// it.
+Checker.returned_freed := proc(this: *mut Self, e: *Expr, pos: Pos) -> Result(CheckError) {
+    if this*.quiet or this*.compile_time or this*.flow.dead {
+        return .ok;
+    }
+    any := false;
+    f: ?*Frame = this*.frame;
+    while f? => frame: {
+        any = any or frame*.pending.elems.len > 0;
+        f = null if frame*.closure else frame*.parent;
+    }
+    if !any {
+        return .ok;
+    }
+    this.settle_handed();
+    return this.returned_part(e, pos);
+};
+
+Checker.returned_part := proc(this: *mut Self, e: *Expr, pos: Pos) -> Result(CheckError) {
+    x := through(e);
+    items: ?*[]T.Item = null;
+    parts: ?*[]*Expr = null;
+    switch x*.kind {
+        .literal, .anon => it: do { items = it }
+        .array_anon, .tuple_anon => list: do { parts = list }
+        .if_expr => i: do { parts = try this*.a.dupe([i*.then, i*.else_]&) }
+        .or_else => o: do { parts = try this*.a.dupe([o*.value*.subject, o*.default]&) }
+        else { }
+    }
+    if items? => list: {
+        for it: in list {
+            try this.returned_part(it*.value, it*.value*.pos);
+        }
+        return .ok;
+    }
+    if parts? => list: {
+        for v: in list {
+            try this.returned_part(v*, v**.pos);
+        }
+        return .ok;
+    }
+    o := (try this.origin(x))? orelse return .ok;
+    t := settle(x*.type_of);
+    whole := t*.kind == .@"struct";              // `return list;`: with all its fields
+    if !whole and !pointer_like(t) and t*.kind != .opt or is_numeric(settle(e*.type_of)) {
+        return .ok;                              // (`return usize.from(p);`: only a number)
+    }
+    f: ?*Frame = this*.frame;
+    while f? => frame: {
+        for p: in frame*.pending.elems {
+            freed := p*.of;
+            if whole {
+                if freed.local != o.local or freed.fields.len <= o.fields.len or !same_origin(o, .{ .local = freed.local, .fields = freed.fields[..o.fields.len] }) {
+                    continue;
+                }
+            } else if !this.same_memory(o, freed, this.loops_here()) {
+                continue;
+            }
+            if try this.may_change(freed.local) or try this.may_change(o.local) {
+                continue;
+            }
+            a := this*.a;
+            held := try origin_text(a, freed);
+            at := try this.location(p*.at);
+            notes: List(*str) = .{ };
+            try notes mut&.append(a, try f"the value is made first, then the `defer` at {at} runs '{p*.freer}', which frees what '{held}' points to".allocate(a));
+            try notes mut&.append(a, "to give the memory to the caller, free it only when the procedure fails (`@failure defer ...;`, then `break @failure;` before the `return`), or return a copy (`a.dupe(...)`)"&);
+            return this.fail(pos, try f"returns memory that is freed when '{this*.def*.name}' returns".allocate(a), notes.elems);
+        }
+        f = null if frame*.closure else frame*.parent;
+    }
+    return .ok;
+};
+
+// A block ends: its `defer`s free what they free, and the copies made in
+// it are no longer followed.
+Checker.end_copies := proc(this: *mut Self, frame: *Frame) -> Result(CheckError) {
+    if frame*.pending.elems.len > 0 and !this*.flow.dead {
+        this.settle_handed();
+        for p: in frame*.pending.elems {
+            try this.stale_copies(p*.of, p*.freer, p*.at, p*.loops, frame);
+        }
+    }
+    copies := this*.flow.copies mut&;
+    k: usize = 0;
+    while k < copies*.elems.len {
+        if copies*.elems[k]*.frame == frame {
+            copies*.elems[k]* = copies*.elems[copies*.elems.len - 1]*;
+            copies*.elems = copies*.elems[..copies*.elems.len - 1];
+        } else {
+            k += 1;
         }
     }
     return .ok;
