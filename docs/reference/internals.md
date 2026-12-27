@@ -90,7 +90,7 @@ open document.
 | File | Contents |
 |---|---|
 | `nox.nox` | the command line: `build`, `run`, `test`, `c`, `check`, `fmt`, `lsp`, `audit`, `stack`, and the views that print what one stage made (`tokens`, `ast`, `typed`) |
-| `memory.nox` | where the compiler's arenas take memory from: std's heap, asking Linux for huge pages (2 MiB) for blocks of 2 MiB or more, which halves the time the kernel spends mapping it |
+| `memory.nox` | where the compiler's arenas take memory from: std's heap, asking Linux for huge pages (2 MiB) for blocks of 2 MiB or more, which halves the time the kernel spends mapping it; `Notes`, memory that each step of the optimizer takes and gives back, so that the next one writes over what the processor's caches hold already |
 | `grammar.nox` | generated from `grammar/*.json` by `tools/gen_grammar.nox` (don't edit): keywords, symbols, operators and their levels, builtin types and their members, the C backend's names, the known targets |
 | **Front end** | |
 | `lexer.nox` | source text to tokens, one line at a time (no token spans two lines); an f-string's `{ }` expressions are lexed in place |
