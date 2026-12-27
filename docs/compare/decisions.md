@@ -1,9 +1,10 @@
 # Why Nox is the way it is
 
-The choices that set Nox apart, or that it deliberately borrowed, from
-Zig, Odin, Rust and C. Each is a one-line position; [Nox and Zig](zig.md) goes through
-Zig feature by feature, and [the blogs](https://neperion.github.io/noxlang/blog/index.html) argues some of them at
-length.
+The choices that set Nox apart, or that it deliberately borrowed, from Zig,
+Odin, Rust and C. Each is a short position; [Nox and Zig](zig.md) goes
+through Zig feature by feature, and [the
+blogs](https://neperion.github.io/noxlang/blog/index.html) argue some of
+them at length.
 
 ## The list
 
@@ -26,7 +27,7 @@ length.
   behind pointers, and the pointer is always visible in the syntax.
 - `==` doesn't compare slices (nor values containing them): use
   `a.eq(b)` for contents or `.ptr` for identity. Nox has no operator
-  overloading, so `==` never hides a loop.
+  overloading, so `==` never runs code that a type's author wrote.
 - Types are nominal: two `struct { }` with the same fields are different
   types (anonymous `.{ }` literals are structural).
 - Tests are top-level procedures named `test...`, with no special syntax.
@@ -36,8 +37,8 @@ length.
   compiler (a procedure called for a constant) has compile-time variables,
   as in C++'s `constexpr` functions and Rust's `const fn`. (Zig's
   `comptime var` has no equivalent.)
-- Closures only while they run (decided 2026-12-08, replacing "no
-  closures, ever"): a procedure literal may use the locals of the
+- Closures, but only while the procedure they are written in runs (decided
+  2026-12-08): a procedure literal may use the locals of the
   procedure it is written in, by reference, but it has no address, so it
   is only called there or passed down to procedure parameters (Swift's
   non-escaping closures, with nothing allocated). A closure that outlives
@@ -45,8 +46,9 @@ length.
   instead (a struct with a method, `builtin.call(f, args)`). A closure
   that writes a local can't be given in a call that also passes a pointer
   into that local (Swift's exclusivity, checked at compile time).
-- A struct literal must set every field that has no default: there is no
-  `undefined` default, and leaving a field unset stays an error.
+- A struct literal must set every field that has no default: leaving one
+  out is an error, never a silent `undefined`. A field that may start
+  without a value says so, with `= undefined` as its default.
 - Not wanted from Zig: doc comments (`///`), multiline strings, immutable
   locals (every runtime local is a variable), blocks and loops as
   expressions (`break @blk value`, loop `else`). [Nox and Zig](zig.md) compares the two
