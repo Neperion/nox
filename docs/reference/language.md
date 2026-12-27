@@ -691,9 +691,15 @@ matters in one case only:
   A typed capture over an array literal types its items (`for n: usize in
   [0, 2, 100]`); over anything else it must be the items' own type.
   A range in a `for` always gives its start: `for i: in ..n` is an error
-  (write `0..n`). `by step` sets a stride; a negative step walks a range
-  backwards from its high bound (`for i: in 0..n by -1` is n - 1 down to
-  0), so there the high bound is the start and the low one may be left
+  (write `0..n`). `by step` sets a stride, an integer known at compile time
+  and not 0, on anything a `for` goes over: `xs by 3` visits the first item
+  and every third after it. A negative step goes backwards from the end:
+  `xs by -1` visits the last item down to the first, `xs by -3` the last and
+  every third before it, whether `xs` is an array, a slice, a string or a
+  range (`for i: in 0..n by -1` is n - 1 down to 0). Each sequence of a loop
+  has its own step, and `i: in 0..` beside `x: in xs by -1` still counts the
+  passes up from 0 (`i: in 0..xs.len by -1` gives the items' indexes). A
+  range going down starts at its high bound, and the low one may be left
   out: `..n by -1` counts down from n - 1 without an end, like `0..` counts
   up, and `n.. by -1` is an error. An open range only goes beside a
   sequence that ends the loop. `for _ in` ignores the item.
@@ -1017,7 +1023,8 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   `if f.value_type == i32` are resolved for each item. Ranges beside it
   give an index, a compile-time integer too (`for v: in T.variants, i: in
   0.. { }`; the shorter one ends the loop, as in any `for`); other
-  run-time lists can't go beside it.
+  run-time lists can't go beside it. `by` works on the list and on the
+  ranges, as in any `for` (`T.fields by -1`: the last field first).
 - `x.type` always means the type of `x`, so a plain `type` can't name
   anything after a dot: struct fields, union variants, field names in
   literals and declarations attached to types (`T.type := ...`) are

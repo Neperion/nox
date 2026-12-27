@@ -629,6 +629,9 @@ test_for := proc() -> Result(Error) {
         n += 1;
     }
     try expect(down[0] == 9 and down[3] == 0);
+    last := 0;
+    for value: in items by -2 { last = last * 10 + value }     // 0, 3, 4
+    try expect(last == 34);
     return .ok;
 };
 
