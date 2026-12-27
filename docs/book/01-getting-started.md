@@ -210,10 +210,11 @@ declared after its use, and that's fine
 ## Trying things out
 
 On the website, every complete program in this book has a ▶ button at
-its top right. It opens the program in the playground, where the
-compiler runs in your browser and checks your changes as you type.
-Changing a block and reading what the compiler says is the fastest way to
-learn what it accepts.
+its top right. It runs the program in the playground: the compiler works
+in your browser, checks your changes as you type, and runs them when you
+press `Ctrl`+`Enter`. Changing a block and seeing what happens is the
+fastest way to learn. (A program there has no threads, network or C
+libraries.)
 
 On your own machine, `playground/` is a scratch area: `nox run
 playground/play.nox` watches a file and reruns it every time you save, and

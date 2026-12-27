@@ -7,8 +7,8 @@ after a program must match what it prints. The [language reference](../reference
 gives the precise rules, and [the book](../book/README.md) covers the same ground slowly,
 chapter by chapter, with the reasons behind each feature. To try things
 out as you read, use the ▶ button at the top right of a block (on the
-website): it opens the program in the playground, where the compiler
-checks your changes as you type.
+website): it runs the program in the playground, in your browser, where
+you can change it and run it again.
 
 ## Hello world
 

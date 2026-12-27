@@ -11,6 +11,7 @@ bin/nox run   examples/hello.nox          compile and run (args after --)
 bin/nox build examples/hello.nox -o hello build an executable
 bin/nox build main.nox start.s glue.c     ... with assembly and C files linked in (-l NAME: a C library)
 bin/nox build lib.nox --lib               a static library of its `extern f := proc` (--shared: .so/.dll)
+bin/nox build file.nox --test -o tests    the program `nox test` would run, to run yourself
 bin/nox test  file.nox                    run its `test...` procedures (--fuzz, --coverage, --bench: see Tests)
 bin/nox check file.nox                    type-check every declaration
 bin/nox audit file.nox                    list the unsafe sites (--std: the library's too)
@@ -389,6 +390,8 @@ takes no parameters. `--filter TEXT` runs only those whose name contains
 TEXT. A test fails when it returns an `err` or leaves allocations of
 `std.testing.allocator` unfreed, and is skipped when it returns
 `std.testing.skip(reason)`. Failing tests print an error return trace.
+`nox build file.nox --test -o tests` makes that program without running
+it: to run it elsewhere (another machine, a browser), or under a debugger.
 
 **Fuzzing.** A test can hand `std.testing.fuzz` a procedure taking bytes
 (`proc(input: *[]u8) -> Result(Error)`): `nox test` runs it on the inputs
