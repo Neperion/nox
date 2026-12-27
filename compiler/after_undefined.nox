@@ -1,0 +1,1072 @@
+// The checker (compiler/check.nox): what a body does with memory after it
+// was made undefined (`x = undefined;`, `list mut&.drop(a);`) or its
+// pointer freed (`a.free(this*.buf);`). Reads of a whole variable further
+// down are errors as they are checked (Checker.uninitialized); this looks
+// at the checked body once more, in the order it runs, for the rest:
+// fields and what pointers lead to (`this*.list`), a variable handed to a
+// procedure that reads it before it writes it (`list mut&.append(a, 1)`,
+// a second `drop`), what a `defer` made undefined when its block ended,
+// and the next turn of a loop.
+//
+// It only reports what is wrong however the program goes, once it gets
+// there. Memory made undefined on some paths only (`if c { ... }`) counts
+// where the paths have met again, but not inside another branch, which
+// may be taken only on the others (`if !done { list mut&.drop(a); }`).
+std := import("std.nox");
+using std.prelude;
+A := import("ast.nox");
+T := import("typed.nox");
+lint := import("lint.nox");
+after_call := import("after_call.nox");
+check := import("check.nox");
+using check;
+export { look }
+
+// A place, from a local: its fields, and "*" for what the pointer there
+// points to (`this*.list`: `this`, then "*" and "list").
+Spot := struct { local: *mut Local, path: *[]*str };
+
+// A place without a value.
+Gone := struct {
+    at: Spot,
+    types: *[]Type,          // its type, and those of what it is a part of, up to a pointer or the local
+    pos: Pos,                // where it lost it
+    freer: ?*str = null,     // it is a pointer, whose memory this procedure freed there
+    never: bool = false,     // it never had one (`x: T;`)
+    maybe: bool = false,     // only on some of the paths here
+    quiet: bool = false,     // and this branch may be for the others
+};
+
+State := struct { dead: bool, gone: *[]Gone };
+
+// Where a `break` or `continue` goes, with what is known at each.
+Goal := struct {
+    label: ?*str,
+    is_loop: bool,
+    blocks: usize,           // how many are around it
+    breaks: List(State) = .{ },
+    continues: List(State) = .{ },
+};
+
+Block := struct { defers: List(*T.Defer) = .{ }, locals: List(*mut Local) = .{ } };
+
+Walk := struct {
+    c: *mut Checker,
+    a: Allocator,
+    def: *ProcDef,
+    gone: List(Gone) = .{ },
+    dead: bool = false,
+    goals: List(Goal) = .{ },
+    blocks: List(Block) = .{ },
+    // `p := s.list mut&;` with `p` never assigned: what `p*` is
+    aliases: std.HashMap(*Local, Spot) = .{ },
+    // names that closures use: they may change them at any call
+    closed: lint.Names = .{ },
+    // locals a pointer to which is kept somewhere
+    kept: std.HashMap(*Local, bool) = .{ },
+    // variables that were written in part: they have a value from there
+    // on, whatever the path (as Flow.touched)
+    filled: std.HashMap(*Local, bool) = .{ },
+    reads: std.HashMap(usize, bool) = .{ },
+    said: List(Pos) = .{ },
+    deferred: bool = false,  // in a `defer`, as its block ends
+    again: bool = false,     // in a loop's next turn
+    muted: bool = false,
+};
+
+// Checks the body `stmts` of `def`: `c` has just checked it, without an
+// error.
+look := proc(c: *mut Checker, def: *ProcDef, body: *A.Block, stmts: *[]Stmt) -> Result(CheckError) {
+    w := Walk{ .c = c, .a = c*.a, .def = def };
+    try lint.nodes(*A.Block, body, proc(n:) -> {
+        if n.kind == .proc_lit {
+            try lint.nodes(Node, n, proc(x:) -> {
+                if x.kind.name => nm: {
+                    _ = try w.closed mut&.insert(c*.a, nm.name);
+                }
+                return true;
+            });
+            return false;
+        }
+        return true;
+    });
+    return w mut&.block(stmts);
+};
+
+// ------------------------------------------------------------ paths
+
+Walk.now := proc(this: *Self) -> Result(AllocError, State) {
+    return State{ .dead = this*.dead, .gone = try this*.a.dupe(this*.gone.elems) };
+};
+
+Walk.go := proc(this: *mut Self, s: State) -> Result(CheckError) {
+    this*.dead = s.dead;
+    this*.gone mut&.truncate(0);
+    try this*.gone mut&.extend(this*.a, s.gone);
+    return .ok;
+};
+
+// A branch begins: what is gone on some paths only may be there on the
+// ones that take it.
+Walk.fork := proc(this: *mut Self, from: State) -> Result(CheckError) {
+    try this.go(from);
+    for g: in this*.gone.elems {
+        g*.quiet = g*.quiet or g*.maybe;
+    }
+    return .ok;
+};
+
+// After branches that began at `from`: what is gone after each that goes
+// on, or after some.
+Walk.join := proc(this: *mut Self, ends: *[]State, from: State) -> Result(CheckError) {
+    out: List(Gone) = .{ };
+    live: usize = 0;
+    for s: in ends {
+        live += 0 if s*.dead else 1;
+    }
+    for s: in ends {
+        if s*.dead {
+            continue;
+        }
+        for g: in s*.gone {
+            if find(out.elems, g*.at) != null or (this*.filled&.contains(g*.at.local) and g*.at.path.len == 0) {
+                continue;
+            }
+            k := g*;
+            n: usize = 0;
+            for t: in ends {
+                if !t*.dead and find(t*.gone, k.at)? => other: {
+                    n += 1;
+                    k.maybe = k.maybe or other*.maybe;
+                }
+            }
+            before := find(from.gone, k.at);
+            k.quiet = false;
+            if before? => b: {
+                k.quiet = b*.quiet;
+                if n < live and b*.maybe {
+                    continue;                    // (given a value on what may be the paths it had none)
+                }
+            }
+            k.maybe = k.maybe or n < live;
+            try out mut&.append(this*.a, k);
+        }
+    }
+    return this.go(.{ .dead = live == 0, .gone = out.elems });
+};
+
+find := proc(list: *[]Gone, at: Spot) -> ?*Gone {
+    for g: in list {
+        if g*.at.local == at.local and g*.at.path.len == at.path.len and leads(g*.at, at) {
+            return g;
+        }
+    }
+    return null;
+};
+
+// Whether `y` is `x` or a part of it, or what it points to.
+leads := proc(x: Spot, y: Spot) -> bool {
+    if x.local != y.local or x.path.len > y.path.len {
+        return false;
+    }
+    for name: in x.path, k: usize in 0.. {
+        if !name*.eq(y.path[k]*) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ places
+
+// The place `e` is, when its way from a local is by names alone.
+Walk.spot := proc(this: *mut Self, e: *Expr) -> Result(AllocError, ?Spot) {
+    switch e*.kind {
+        .local => l: do { return Spot{ .local = l, .path = []& } }
+        .member => m: do { return try this.longer((try this.spot(m.value))? orelse return null, m.name) }
+        .deref => p: do { return try this.pointed((try this.spot(plain(p)))? orelse return null) }
+        else { return null }
+    }
+};
+
+Walk.longer := proc(this: *Self, at: Spot, name: *str) -> Result(AllocError, Spot) {
+    path := try this*.a.alloc(*str, at.path.len + 1);
+    std.mem.copy(path[..at.path.len], at.path);
+    path[at.path.len]* = name;
+    return Spot{ .local = at.local, .path = path };
+};
+
+// What the pointer at `at` points to.
+Walk.pointed := proc(this: *Self, at: Spot) -> Result(AllocError, Spot) {
+    if at.path.len == 0 and this*.aliases&.get(at.local)? => known: {
+        return known;
+    }
+    return this.longer(at, "*"&);
+};
+
+// `e` without the conversions of a pointer to another kind of pointer.
+plain := proc(e: *Expr) -> *Expr {
+    x := e;
+    while x*.kind.convert => cv: {
+        if cv.how != .ptr and !(cv.how.slice => _) and cv.how != .unconst {
+            break;
+        }
+        x = cv.value;
+    }
+    return x;
+};
+
+// The type of `at`, and those of what it is a part of (Gone.types), the
+// innermost last; null when a step isn't a struct's field.
+Walk.types_of := proc(this: *mut Self, at: Spot) -> Result(CheckError, ?*[]Type) {
+    out: List(Type) = .{ };
+    t := settle(at.local*.type_of);
+    try out mut&.append(this*.a, t);
+    for name: in at.path {
+        if name*.eq("*"&) {
+            p := t*.kind.ptr orelse return null;
+            t = settle(p.elem);
+            out mut&.truncate(0);
+        } else {
+            t = (try this*.c.field_at(t, one(name*)&))? orelse return null;
+        }
+        try out mut&.append(this*.a, t);
+    }
+    return out.elems;
+};
+
+one := proc(name: *str) -> [1]*str {
+    return [name];
+};
+
+// `this*.list.elems`
+Walk.text := proc(this: *Self, at: Spot) -> Result(AllocError, *str) {
+    out := at.local*.name;
+    for name: in at.path {
+        out = try (f"{out}*" if name*.eq("*"&) else f"{out}.{name*}").allocate(this*.a);
+    }
+    return out;
+};
+
+// ------------------------------------------------------------ what is gone
+
+// `at` has no value from here on.
+Walk.lose := proc(this: *mut Self, g: Gone) -> Result(CheckError) {
+    if this*.closed&.contains(g.at.local*.name) {
+        return .ok;
+    }
+    this.gained(g.at);
+    if g.at.path.len == 0 {
+        _ = this*.filled mut&.remove(g.at.local);
+    }
+    kept := g;
+    kept.types = (try this.types_of(g.at))? orelse return .ok;
+    try this*.gone mut&.append(this*.a, kept);
+    return .ok;
+};
+
+// `at`, or a part of it, was given a value.
+Walk.gained := proc(this: *mut Self, at: Spot) {
+    k: usize = 0;
+    while k < this*.gone.elems.len {
+        g := this*.gone.elems[k]*;
+        if leads(at, g.at) or leads(g.at, at) {
+            _ = this*.gone mut&.swap_remove(k);
+        } else {
+            k += 1;
+        }
+    }
+};
+
+// The place `e` was written, or a part of it, or may have been.
+Walk.wrote := proc(this: *mut Self, e: *Expr) -> Result(CheckError) {
+    if (try this.spot(e))? => at: {
+        if at.path.len > 0 {
+            for g: in this*.gone.elems {
+                if g*.at.path.len == 0 and leads(g*.at, at) {
+                    try this*.filled mut&.put(this*.a, at.local, true);
+                }
+            }
+        }
+        this.gained(at);
+        if !passes_pointer(at) {
+            return .ok;
+        }
+    }
+    // (another pointer may lead there too)
+    x := e;
+    while true {
+        try this.changed(settle(x*.type_of), true);
+        x = (x*.kind.member orelse return .ok).value;
+    }
+};
+
+passes_pointer := proc(at: Spot) -> bool {
+    for name: in at.path {
+        if name*.eq("*"&) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// A value of type `t` was handed to code that may write through the
+// pointers in it (`itself`: or to it, wherever it is): what other pointers
+// lead to may have a value again.
+Walk.changed := proc(this: *mut Self, t: Type, itself: bool) -> Result(CheckError) {
+    k: usize = 0;
+    while k < this*.gone.elems.len {
+        g := this*.gone.elems[k]*;
+        shared := passes_pointer(g.at) or this*.kept&.contains(g.at.local);
+        seen: List(Type) = .{ };
+        if shared and try this.reaches(t, g.types, itself, seen mut&) {
+            _ = this*.gone mut&.swap_remove(k);
+        } else {
+            k += 1;
+        }
+    }
+    return .ok;
+};
+
+// Whether a value of type `t` leads to one of a type among `want` through
+// its pointers (`itself`: or holds one).
+Walk.reaches := proc(this: *mut Self, t: Type, want: *[]Type, itself: bool, seen: *mut List(Type)) -> Result(CheckError, bool) {
+    s := settle(t);
+    if itself and is_among(want, s) {
+        return true;
+    }
+    switch s*.kind {
+        .ptr, .many_ptr => p: do { return this.reaches(p.elem, want, true, seen) }
+        .unsized, .opt => elem: do { return this.reaches(elem, want, itself, seen) }
+        .array => list: do { return this.reaches(list.elem, want, itself, seen) }
+        .tuple => list: do {
+            for x: in list {
+                if try this.reaches(x*, want, itself, seen) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .@"struct" => st: do {
+            if is_among(seen*.elems, s) {
+                return false;
+            }
+            try seen.append(this*.a, s);
+            try this*.c*.d.complete(s);
+            try this*.c.types().look(s);
+            for f: in st*.fields {
+                if try this.reaches(f*.type_of, want, itself, seen) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        .@"union" => u: do {
+            if is_among(seen*.elems, s) {
+                return false;
+            }
+            try seen.append(this*.a, s);
+            try this*.c*.d.complete(s);
+            try this*.c.types().look(s);
+            for v: in u*.variants {
+                if v*.payload? => x: and try this.reaches(x, want, itself, seen) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        else { return false }
+    }
+};
+
+is_among := proc(list: *[]Type, t: Type) -> bool {
+    for x: in list {
+        if x* == t {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Reports a use at `pos` of `at`, if it is gone. `reader`: `at` was handed
+// to that procedure, which reads it before it writes it (else the body
+// reads it itself).
+Walk.use := proc(this: *mut Self, at: Spot, pos: Pos, reader: ?*str) -> Result(CheckError) {
+    found: ?Gone = null;
+    for g: in this*.gone.elems {
+        if leads(g*.at, at) and (reader != null or !g*.never) {
+            found = g*;
+        }
+    }
+    g := found? orelse return .ok;
+    if g.quiet or this*.muted {
+        return .ok;
+    }
+    this.gained(g.at);                           // (said once)
+    for p: in this*.said.elems {
+        if p*.line == pos.line and p*.col == pos.col {
+            return .ok;
+        }
+    }
+    try this*.said mut&.append(this*.a, pos);
+    a := this*.a;
+    name := try this.text(g.at);
+    notes: List(*str) = .{ };
+    where := try this*.c.location(g.pos);
+    if g.never {
+        try notes mut&.append(a, try f"'{name}' is declared without a value at {where}, and '{reader? orelse ""&}' reads it before it writes it".allocate(a));
+    } else {
+        how := try f" (freed by '{g.freer? orelse ""&}')".allocate(a) if g.freer != null else ""&;
+        try notes mut&.append(a, try f"it became undefined at {where}{how}; assign it again first".allocate(a));
+        if reader? => r: {
+            try notes mut&.append(a, try f"'{r}' reads it before it writes it".allocate(a));
+        }
+    }
+    if this*.deferred {
+        try notes mut&.append(a, "this `defer` runs when its block ends, after that"&);
+    } else if this*.again {
+        try notes mut&.append(a, "the next turn of the loop gets here after that"&);
+    }
+    text := try (f"'{name}' is used before it is initialized" if g.never else f"'{name}' is used after it was made undefined").allocate(a);
+    failure := this*.c.fail(pos, text, notes.elems);
+    if !(try this*.c.kept(failure)) {
+        return failure;
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ statements
+
+Walk.block := proc(this: *mut Self, stmts: *[]Stmt) -> Result(CheckError) {
+    try this*.blocks mut&.append(this*.a, .{ });
+    for s: in stmts {
+        if this*.dead {
+            break;
+        }
+        try this.stmt(s);
+    }
+    try this.leave(this*.blocks.elems.len - 1);
+    b := this*.blocks mut&.pop()?;
+    for l: in b.locals.elems {
+        this.gained(.{ .local = l*, .path = []& });
+    }
+    return .ok;
+};
+
+// Runs what the blocks from the innermost to block `to` defer.
+Walk.leave := proc(this: *mut Self, to: usize) -> Result(CheckError) {
+    if this*.dead {
+        return .ok;
+    }
+    deferred := this*.deferred;
+    this*.deferred = true;
+    defer this*.deferred = deferred;
+    n := this*.blocks.elems.len;
+    all := this*.blocks.elems;
+    defer this*.blocks.elems = all;
+    while n > to {
+        n -= 1;
+        defers := all[n]*.defers.elems;
+        this*.blocks.elems = all[..n];           // (one of its own block isn't run again)
+        for i: in 0..defers.len by -1 { // (not `in defers by -1`: the seed doesn't know it)
+            d := defers[i];
+            if d**.label == null {
+                try this.block(d**.body);
+                continue;
+            }
+            // it may be cancelled: it gives values, but takes none
+            before := try this.now();
+            muted := this*.muted;
+            this*.muted = true;
+            try this.block(d**.body);
+            this*.muted = muted;
+            after := try this.now();
+            try this.go(before);
+            k: usize = 0;
+            while k < this*.gone.elems.len {
+                if find(after.gone, this*.gone.elems[k]*.at) == null {
+                    _ = this*.gone mut&.swap_remove(k);
+                } else {
+                    k += 1;
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+Walk.stmt := proc(this: *mut Self, s: *Stmt) -> Result(CheckError) {
+    switch s* {
+        .local => d: do { return this.declared(d) }
+        .assign => asg: do {
+            if asg.value*.kind == .@"undefined" {
+                if (try this.spot(asg.target))? => at: {
+                    return this.lose(.{ .at = at, .types = []&, .pos = asg.target*.pos });
+                }
+                return this.target(asg.target);
+            }
+            try this.expr(asg.value);
+            if asg.target == asg.value {
+                return .ok;                      // (`_ = f();`)
+            }
+            if !asg.op.eq("="&) {
+                return this.expr(asg.target);
+            }
+            return this.target(asg.target);
+        }
+        .expr => e: do { return this.expr(e) }
+        .block => list: do { return this.block(list) }
+        .labeled => x: do {
+            try this.enter(x*.label, false);
+            try this.block(x*.body);
+            goal := this*.goals mut&.pop()?;
+            try goal.breaks mut&.append(this*.a, try this.now());
+            return this.join(goal.breaks.elems, .{ .dead = false, .gone = []& });
+        }
+        .@"if" => i: do {
+            try this.conds(i*.conds);
+            from := try this.now();
+            try this.fork(from);
+            try this.block(i*.then);
+            then := try this.now();
+            try this.fork(from);
+            try this.block(i*.else_);
+            return this.join([then, try this.now()]&, from);
+        }
+        .@"while" => x: do { return this.loop(x*.conds, null, x*.body, x*.label) }
+        .loop => x: do {
+            for item: in x*.items {
+                try this.expr(item*.over);
+                if item*.end? => e: {
+                    try this.expr(e);
+                }
+            }
+            return this.loop([]&, x, x*.body, x*.label);
+        }
+        .unrolled => x: do {
+            from := try this.now();
+            try this.enter(x*.label, true);
+            for step: in x*.steps {
+                try this.block(step*);
+                try this.continued(from);
+            }
+            goal := this*.goals mut&.pop()?;
+            try goal.breaks mut&.append(this*.a, try this.now());
+            return this.join(goal.breaks.elems, from);
+        }
+        .@"switch" => sw: do {
+            try this.expr(sw*.subject);
+            from := try this.now();
+            try this.enter(sw*.label? orelse "a switch"&, false);
+            for arm: in sw*.arms {
+                try this.fork(from);
+                if arm*.capture? => l: {
+                    this.gained(.{ .local = l, .path = []& });
+                }
+                try this.block(arm*.body);
+                try this*.goals.elems[this*.goals.elems.len - 1]*.breaks mut&.append(this*.a, try this.now());
+            }
+            goal := this*.goals mut&.pop()?;
+            return this.join(goal.breaks.elems, from);
+        }
+        .destructure => d: do { return this.taken_apart(d) }
+        .@"return" => r: do {
+            if r.value? => v: {
+                try this.expr(v);
+            }
+            try this.leave(0);
+            this*.dead = true;
+            return .ok;
+        }
+        .@"break" => label: do { return this.jump(label, true) }
+        .@"continue" => label: do { return this.jump(label, false) }
+        .@"defer" => d: do {
+            try this*.blocks.elems[this*.blocks.elems.len - 1]*.defers mut&.append(this*.a, d);
+            return .ok;
+        }
+        .again => x: do {
+            try this.expr(x*.value);
+            this*.dead = true;                   // (goes on in another arm)
+            return .ok;
+        }
+        .cancel do { return .ok }
+    }
+};
+
+Walk.enter := proc(this: *mut Self, label: ?*str, is_loop: bool) -> Result(AllocError) {
+    return this*.goals mut&.append(this*.a, .{ .label = label, .is_loop = is_loop, .blocks = this*.blocks.elems.len });
+};
+
+Walk.jump := proc(this: *mut Self, label: ?*str, breaks: bool) -> Result(CheckError) {
+    for i: in 0..this*.goals.elems.len by -1 {
+        g := this*.goals.elems[i];
+        if label? => name: {
+            if g*.label == null or !g*.label?.eq(name) {
+                continue;
+            }
+        } else if !g*.is_loop {
+            continue;
+        }
+        try this.leave(g*.blocks);
+        if !this*.dead {
+            try (g*.breaks mut& if breaks else g*.continues mut&).append(this*.a, try this.now());
+        }
+        break;
+    }
+    this*.dead = true;
+    return .ok;
+};
+
+// The end of a loop's body: where its `continue`s go.
+Walk.continued := proc(this: *mut Self, from: State) -> Result(CheckError) {
+    goal := this*.goals.elems[this*.goals.elems.len - 1];
+    ends := goal*.continues;
+    goal*.continues = .{ };
+    try ends mut&.append(this*.a, try this.now());
+    return this.join(ends.elems, from);
+};
+
+Walk.loop := proc(this: *mut Self, conds: *[]T.Cond, items: ?*T.Loop, body: *[]Stmt, label: ?*str) -> Result(CheckError) {
+    endless := items == null and always(conds);
+    from := try this.now();
+    try this.enter(label, true);
+    leaves: List(State) = .{ };
+    saved := this*.again;
+    defer this*.again = saved;
+    for turn: u32 in 0..2 {
+        try this.conds(conds);
+        at := try this.now();
+        if !endless {
+            try leaves mut&.append(this*.a, at);
+            try this.fork(at);
+        }
+        if items? => x: {
+            for item: in x*.items {
+                if item*.local? => l: {
+                    this.gained(.{ .local = l, .path = []& });
+                }
+            }
+        }
+        try this.block(body);
+        try this.continued(at);
+        // once more, if a turn leaves something undefined that wasn't
+        if this*.dead or turn == 1 or !(try this.lost_more(from)) {
+            break;
+        }
+        this*.again = true;
+    }
+    goal := this*.goals mut&.pop()?;
+    if !endless {
+        try leaves mut&.append(this*.a, try this.now());
+    }
+    try leaves mut&.extend(this*.a, goal.breaks.elems);
+    return this.join(leaves.elems, from);
+};
+
+// Keeps what each turn of a loop that goes on leaves undefined, and says
+// whether that is more than before the loop.
+Walk.lost_more := proc(this: *mut Self, from: State) -> Result(AllocError, bool) {
+    more := false;
+    kept: List(Gone) = .{ };
+    for g: in this*.gone.elems {
+        old := find(from.gone, g*.at) != null;
+        if old or !g*.maybe {
+            try kept mut&.append(this*.a, g*);
+        }
+        more = more or !old and !g*.maybe;
+    }
+    this*.gone = kept;
+    return more;
+};
+
+always := proc(conds: *[]T.Cond) -> bool {
+    if conds.len != 1 {
+        return false;
+    }
+    e := conds[0]*.expr orelse return false;
+    v := e*.value? orelse return false;
+    return v.bool orelse false;
+};
+
+Walk.conds := proc(this: *mut Self, list: *[]T.Cond) -> Result(CheckError) {
+    from: ?State = null;
+    for c: in list {
+        if from == null and c != list[0] {
+            from = try this.now();
+            try this.fork(from?);                // (only if those before hold)
+        }
+        switch c* {
+            .expr => e: do { try this.expr(e) }
+            .bind => f: do { try this.fallible(f) }
+        }
+    }
+    if from? => f: {
+        try this.join([try this.now()]&, f);
+    }
+    return .ok;
+};
+
+Walk.declared := proc(this: *mut Self, d: T.LocalDecl) -> Result(CheckError) {
+    l := d.local;
+    here := Spot{ .local = l, .path = []& };
+    try this*.blocks.elems[this*.blocks.elems.len - 1]*.locals mut&.append(this*.a, l);
+    v := d.value? orelse return this.lose(.{ .at = here, .types = []&, .pos = l*.pos, .never = true });
+    if v*.kind == .@"undefined" {
+        return this.lose(.{ .at = here, .types = []&, .pos = l*.pos, .never = true });
+    }
+    this.gained(here);
+    x := plain(v);
+    if x*.kind.address => target: and !this*.c*.flow.assigned&.contains(l*.name) {
+        if (try this.spot(target))? => at: and (!passes_pointer(at) or !this*.c*.flow.assigned&.contains(at.local*.name)) {
+            // another name for it, and not a use of it
+            try this.inside(target);
+            if is_slice(settle(x*.type_of)) {
+                return .ok;
+            }
+            try this*.aliases mut&.put(this*.a, l, at);
+            return .ok;
+        }
+    }
+    return this.expr(v);
+};
+
+Walk.taken_apart := proc(this: *mut Self, d: *T.Destructure) -> Result(CheckError) {
+    try this.expr(d*.value);
+    for x: in d*.targets {
+        switch x* {
+            .ignore do { }
+            .local => l: do {
+                try this*.blocks.elems[this*.blocks.elems.len - 1]*.locals mut&.append(this*.a, l);
+                this.gained(.{ .local = l, .path = []& });
+            }
+            .place => e: do { try this.target(e) }
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ expressions
+
+// The place `e` is written.
+Walk.target := proc(this: *mut Self, e: *Expr) -> Result(CheckError) {
+    try this.inside(e);
+    return this.wrote(e);
+};
+
+// What finding the place `e` reads: the pointers on the way, the indexes.
+Walk.inside := proc(this: *mut Self, e: *Expr) -> Result(CheckError) {
+    switch e*.kind {
+        .member, .payload, .is_variant => m: do { return this.inside(m.value) }
+        .deref => p: do { return this.expr(p) }
+        .index => i: do {
+            try this.expr(i.index);
+            return this.inside(i.target) if i.target*.place and settle(i.target*.type_of)*.kind == .array else this.expr(i.target);
+        }
+        .slice => sl: do {
+            try this.bounds(sl);
+            return this.inside(sl*.target) if sl*.target*.place and settle(sl*.target*.type_of)*.kind == .array else this.expr(sl*.target);
+        }
+        .local, .global do { return .ok }
+        else { return this.expr(e) }
+    }
+};
+
+Walk.bounds := proc(this: *mut Self, sl: *T.Slice) -> Result(CheckError) {
+    if sl*.lo? => x: {
+        try this.expr(x);
+    }
+    if sl*.hi? => x: {
+        try this.expr(x);
+    }
+    return .ok;
+};
+
+// A value read, and what that runs.
+Walk.expr := proc(this: *mut Self, e: *Expr) -> Result(CheckError) {
+    if this*.dead {
+        return .ok;
+    }
+    switch e*.kind {
+        .constant, .@"undefined", .global do { return .ok }
+        .local, .member, .deref do {
+            if (try this.spot(e))? => at: {
+                return this.use(at, e*.pos, null);
+            }
+            if e*.kind.member => m: {
+                return this.expr(m.value);
+            }
+            return this.expr(e*.kind.deref orelse return .ok);
+        }
+        .payload, .is_variant => m: do { return this.expr(m.value) }
+        .@"tag", .unwrap, .@"try" => x: do { return this.expr(x) }
+        .len => x: do {
+            if settle(x*.type_of)*.kind == .array and x*.place {
+                return .ok;
+            }
+            if (try this.spot(x))? => at: and find(this*.gone.elems, at)? => g: and g*.freer != null {
+                return .ok;                      // (the length of what it pointed to is still there)
+            }
+            return this.expr(x);
+        }
+        .ptr_of => x: do { return this.address(x, e) if x*.place and settle(x*.type_of)*.kind == .array else this.expr(x) }
+        .address => x: do { return this.address(x, e) }
+        .unary => u: do { return this.expr(u.operand) }
+        .binary => b: do {
+            try this.expr(b.left);
+            if !b.op.eq("and"&) and !b.op.eq("or"&) {
+                return this.expr(b.right);
+            }
+            return this.perhaps(b.right);
+        }
+        .convert => cv: do { return this.expr(cv.value) }
+        .call => c: do { return this.call(c, e) }
+        .index => i: do {
+            try this.expr(i.target);
+            return this.expr(i.index);
+        }
+        .slice => sl: do {
+            try this.expr(sl*.target);
+            return this.bounds(sl);
+        }
+        .literal, .anon => items: do {
+            for it: in items {
+                try this.expr(it*.value);
+            }
+            return .ok;
+        }
+        .array_anon, .tuple_anon => items: do {
+            for x: in items {
+                try this.expr(x*);
+            }
+            return .ok;
+        }
+        .format => parts: do {
+            for p: in parts {
+                if p*.value => v: {
+                    try this.expr(v.value);
+                }
+            }
+            return .ok;
+        }
+        .or_else => o: do {
+            try this.fallible(o*.value);
+            return this.perhaps(o*.default);
+        }
+        .if_expr => i: do {
+            try this.expr(i*.cond);
+            from := try this.now();
+            try this.fork(from);
+            try this.expr(i*.then);
+            then := try this.now();
+            try this.fork(from);
+            try this.expr(i*.else_);
+            return this.join([then, try this.now()]&, from);
+        }
+        .matches => f: do { return this.fallible(f) }
+        .exit => s: do { return this.stmt(s) }
+    }
+};
+
+// `e`, which may not run.
+Walk.perhaps := proc(this: *mut Self, e: *Expr) -> Result(CheckError) {
+    from := try this.now();
+    try this.fork(from);
+    try this.expr(e);
+    return this.join([from, try this.now()]&, from);
+};
+
+Walk.fallible := proc(this: *mut Self, f: *T.Fallible) -> Result(CheckError) {
+    if f*.by_ref {
+        try this.inside(f*.subject);
+        try this.wrote(f*.subject);
+    } else {
+        try this.expr(f*.subject);
+    }
+    if f*.index? => i: {
+        try this.expr(i);
+    }
+    if f*.capture? => l: {
+        this.gained(.{ .local = l, .path = []& });
+    }
+    if f*.assign? => asg: {
+        try this.target(asg*.target);
+    }
+    if f*.unpack? => d: {
+        for x: in d*.targets {
+            if x*.place => p: {
+                try this.target(p);
+            }
+        }
+    }
+    return .ok;
+};
+
+// `x&`, `x mut&` (the value `e`), kept somewhere.
+Walk.address := proc(this: *mut Self, x: *Expr, e: *Expr) -> Result(CheckError) {
+    if !writable(e) {
+        return this.expr(x);
+    }
+    try this.inside(x);
+    root := x;
+    while true {
+        switch root*.kind {
+            .member, .payload => m: do { root = m.value }
+            .index => i: do { root = i.target }
+            .slice => sl: do { root = sl*.target }
+            else { break }
+        }
+    }
+    if root*.kind.local => l: {
+        try this*.kept mut&.put(this*.a, l, true);
+    }
+    return this.wrote(x);
+};
+
+writable := proc(e: *Expr) -> bool {
+    t := settle(e*.type_of);
+    if t*.kind.ptr => p: {
+        return p.is_mut;
+    }
+    p := t*.kind.many_ptr orelse return false;
+    return p.is_mut;
+};
+
+// ------------------------------------------------------------ calls
+
+// Memory an argument hands to a procedure that may write it.
+Handed := struct { at: Spot, param: usize, pos: Pos, of: Type };
+
+Walk.call := proc(this: *mut Self, c: *T.Call, e: *Expr) -> Result(CheckError) {
+    def: ?*mut ProcDef = null;
+    index: *[]usize = []&;
+    if c*.callee.@"proc" => d: {
+        def = d;
+        index = (try this*.c.signature(d)).index;
+    } else if c*.callee.pointer => p: {
+        try this.expr(p);
+    }
+    handed: List(Handed) = .{ };
+    for arg: in c*.args, k: usize in 0.. {
+        param := index[k]* if k < index.len else k;
+        x := plain(arg*);
+        t := settle(x*.type_of);
+        single: ?Type = null;                    // what `*mut T` points to
+        if t*.kind.ptr => p: and p.is_mut and !is_slice(t) {
+            single = p.elem;
+        }
+        if single? => elem: and x*.kind.address => target: {
+            try this.inside(target);
+            if (try this.spot(target))? => at: {
+                try handed mut&.append(this*.a, .{ .at = at, .param = param, .pos = x*.pos, .of = settle(elem) });
+            } else {
+                try this.wrote(target);
+            }
+            continue;
+        }
+        if single? => elem: and (try this.spot(x))? => at: {
+            try this.expr(x);
+            try handed mut&.append(this*.a, .{ .at = try this.pointed(at), .param = param, .pos = x*.pos, .of = settle(elem) });
+            continue;
+        }
+        if t*.kind.ptr => p: and !p.is_mut and (try this.spot(x))? => at: and !is_slice(t) {
+            try this.use(try this.pointed(at), x*.pos, null);
+        }
+        try this.expr(arg*);
+    }
+    // what it does with them
+    for h: in handed.elems {
+        if def? => d: and this.is_gone(h*.at) and (after_call.undefines(d*.lit, h*.param) or try this.reads_first(d, h*.param, h*.of, 0)) {
+            try this.use(h*.at, h*.pos, d*.name);
+        }
+        if h*.at.path.len == 0 {
+            if find(this*.gone.elems, h*.at) != null {
+                try this*.filled mut&.put(this*.a, h*.at.local, true);
+            }
+        }
+        this.gained(h*.at);
+    }
+    for arg: in c*.args {
+        t := settle(plain(arg*)*.type_of);
+        if plain(arg*)*.kind.address => target: and t*.kind.ptr => p: {
+            // (what it points to is known; not what that leads to)
+            try this.changed(p.elem, (try this.spot(target)) == null);
+        } else {
+            try this.changed(t, false);
+        }
+    }
+    if def? => d: {
+        for h: in handed.elems {
+            if after_call.undefines(d*.lit, h*.param) {
+                try this.lose(.{ .at = h*.at, .types = []&, .pos = h*.pos });
+            }
+        }
+        for arg: in c*.args, k: usize in 0.. {
+            if after_call.releases(d*.lit, index[k]*) {
+                x := plain(arg*);
+                if (try this.spot(x))? => at: {
+                    try this.lose(.{ .at = at, .types = []&, .pos = x*.pos, .freer = d*.name });
+                }
+            }
+        }
+    }
+    if settle(e*.type_of)*.kind == .never {
+        this*.dead = true;
+    }
+    return .ok;
+};
+
+Walk.is_gone := proc(this: *Self, at: Spot) -> bool {
+    for g: in this*.gone.elems {
+        if leads(g*.at, at) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Whether `def` reads what its parameter `k` points to, memory of type
+// `t`, before it writes any of it (after_call.first_use).
+Walk.reads_first := proc(this: *mut Self, def: *ProcDef, k: usize, t: Type, depth: u32) -> Result(CheckError, bool) {
+    if !def*.lit.has_body() or k >= def*.lit*.params.len or depth > 4 {
+        return false;
+    }
+    key := usize.from(def) + k;
+    if this*.reads&.get(key)? => known: {
+        return known;
+    }
+    answer := try this.reads_of(def, k, t, depth);
+    try this*.reads mut&.put(this*.a, key, answer);
+    return answer;
+};
+
+Walk.reads_of := proc(this: *mut Self, def: *ProcDef, k: usize, t: Type, depth: u32) -> Result(CheckError, bool) {
+    first := try after_call.first_use(this*.a, def*.lit, k);
+    for fields: in first.lens {
+        if try this.holds_pointer(t, fields*) {
+            return true;
+        }
+    }
+    switch first.use {
+        .unsure do { return false }
+        .reads do { return true }
+        .items => fields: do { return this.holds_pointer(t, fields) }
+        .given => g: do {
+            of := (try this*.c.field_at(t, g.fields))? orelse return false;
+            if g.arg? => n: {
+                // a procedure where `def` is
+                sym := (this*.c*.d.lookup(g.callee, def*.scope, def*.pos).ok orelse return false).sym orelse return false;
+                callee := (this*.c*.d.resolve(sym).ok orelse return false).@"proc" orelse return false;
+                return this.reads_first(callee, n, of, depth + 1);
+            }
+            method := (this*.c.method(of, g.callee, null, def*.pos).ok orelse return false)? orelse return false;
+            return after_call.undefines(method*.lit, 0) or try this.reads_first(method, 0, of, depth + 1);
+        }
+    }
+};
+
+// Whether the field `fields` lead to is a pointer: taking its length, or
+// an item, reads it.
+Walk.holds_pointer := proc(this: *mut Self, t: Type, fields: *[]*str) -> Result(CheckError, bool) {
+    at := (try this*.c.field_at(t, fields))? orelse return false;
+    return at*.kind == .ptr or at*.kind == .many_ptr or at*.kind == .@"struct";
+};
