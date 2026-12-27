@@ -1265,7 +1265,9 @@ static NOX_NORETURN void nox_panic_str(nox_str msg, const char *loc) {
 #else
 /* The C library's four, as the C compiler expects them (it calls them on
    its own for copies and zeroing). Byte loops: small, and a program that
-   needs speed links its own. */
+   needs speed links its own. (NOX_OWN_MEMORY: the machine code has them,
+   lib/std/start/arm_memory.nox.) */
+#if !defined(NOX_OWN_MEMORY)
 #if defined(__GNUC__) && !defined(__clang__)
 #define NOX_NO_LOOP_CALLS __attribute__((optimize("no-tree-loop-distribute-patterns")))
 #else
@@ -1292,6 +1294,7 @@ NOX_WEAK int memcmp(const void *a, const void *b, size_t n) {
     for (; n; n--, x++, y++) if (*x != *y) return *x < *y ? -1 : 1;
     return 0;
 }
+#endif
 #if defined(__ARM_EABI__)
 /* ARM's names for the same (what Clang calls for struct copies and
    zeroing on ARM): the arguments of memset are in another order */
