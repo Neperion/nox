@@ -5,7 +5,7 @@ at run time, and safety checks that cost something only where you ask for
 them. This page checks the promise. It compares Nox with C, C++, Rust and
 Zig on data layout, generated code and safety, says where Nox matches
 them and where it falls short, and what each shortfall would take to fix.
-The fixes are scheduled in the [roadmap](../reference/roadmap.md).
+What became of the fixes is in [How Nox got here](../reference/history.md#layout-and-code-zero-cost-settled-before-the-port).
 
 **How it was measured** (December 2026): a probe program printed the
 sizes below; the C that `nox` generates in `-O fast` and `-O safe`

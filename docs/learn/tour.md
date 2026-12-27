@@ -8,7 +8,9 @@ gives the precise rules, and [the book](../book/README.md) covers the same groun
 chapter by chapter, with the reasons behind each feature. To try things
 out as you read, use the ▶ button at the top right of a block (on the
 website): it runs the program in the playground, in your browser, where
-you can change it and run it again.
+you can change it and run it again. For exercises, take the
+[guided tour](https://neperion.github.io/noxlang/tour/index.html): short
+lessons, each with a program to finish on the page.
 
 ## Hello world
 

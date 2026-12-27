@@ -2137,7 +2137,3 @@ is Nox code in `lib/builtin.nox`.
   - Bits holding the missing value (written through a pointer cast, or by
     `X.from` in a fast build) are undefined behaviour, as for other
     niches.
-
-## Not implemented (yet)
-
-- (Zig's `comptime { }` blocks are top-level statements in Nox.)

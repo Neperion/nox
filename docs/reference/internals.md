@@ -118,6 +118,7 @@ open document.
 | `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |
 | `after_call.nox` | what a procedure's body tells its callers about memory, read from the syntax: what it frees, what the pointer it returns is into, which fields it changes, whether it reads what a `*mut` parameter points to before it writes it; part of the declaration's key (`pieces.nox`), so an edit of it checks the callers again |
 | `after_undefined.nox` | uses of what was made undefined (`list mut&.drop(a);`), followed through a checked body in the order it runs: fields, what pointers lead to, `defer`s, loops |
+| `used_at.nox` | the notes that say which instance of a generic procedure an error is in and where the program uses it (`in largest(T = *str), used at sort.nox:20:23`), from the uses each instance keeps (`Checker.used_here`) |
 | `check_flow.nox` | lifetimes: addresses of locals that must not outlive them (stored, returned, kept by a thread), seen through one call; pointers into containers that a call may move |
 | `cformat.nox` | printf and scanf calls checked against their format string |
 | `fstring.nox` | f-string format specifiers, and formatting values known at compile time |
@@ -516,7 +517,7 @@ and `stack`, for x86-64 Linux and Windows and AArch64 Linux and macOS
 so far, and the default there, `driver.backend_for`; also
 WebAssembly, see "WebAssembly" at the end)
 makes machine code itself, without the C compiler. It is built in stages
-(roadmap, "After self-hosting"). Stage 2 made every procedure of the
+([history](history.md#after-self-hosting)). Stage 2 made every procedure of the
 suite and of the compiler machine code; stage 3 made that code as fast
 as gcc's `-O0` build of it and the build quick (the compiler builds in
 1.5 s, 26 s through C at `-O0`); stage 4 gave it debug information;
@@ -855,6 +856,8 @@ its own linker.
   did check, or be named in one place of the program at most
   (`diagnose.sure_of_errors`); otherwise it looks at what the modules it
   skipped declare, which may name it, and at last checks the bodies too.
+  (An error in an instance of a generic procedure always takes that: any
+  body may have the use its note names, `used_at.nox`.)
   The declarations of a module whose key is the same (types,
   globals, statements run while compiling) aren't looked at either, if
   the check said nothing of them: they are when something needs one, as

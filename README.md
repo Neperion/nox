@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://neperion.github.io/noxlang/"><b>Website</b></a> ·
-  <a href="https://neperion.github.io/noxlang/learn/tour.html">Tour</a> ·
+  <a href="https://neperion.github.io/noxlang/tour/index.html">Tour</a> ·
   <a href="https://neperion.github.io/noxlang/book/index.html">Book</a> ·
   <a href="https://neperion.github.io/noxlang/play.html">Playground</a> ·
   <a href="https://neperion.github.io/noxlang/blog/index.html">Blogs</a>
@@ -98,7 +98,9 @@ nox c     file.nox -o out.c   write it as C
 
 - [The Nox book](docs/book/README.md): 18 chapters, from the first program to
   fibers and C headers.
-- [The tour](docs/learn/tour.md): the whole language in small programs.
+- [The guided tour](https://neperion.github.io/noxlang/tour/index.html): short lessons
+  with exercises, in the browser.
+- [Nox by example](docs/learn/tour.md): the whole language in small programs.
 - [Language reference](docs/reference/language.md),
   [standard library](docs/reference/stdlib.md),
   [tools](docs/reference/tooling.md),
