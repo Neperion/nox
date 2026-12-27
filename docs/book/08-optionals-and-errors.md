@@ -45,6 +45,9 @@ is in, even one that returns an optional itself: to give up there, write
 procedure unless `x` was compared with `null` before; where null can't
 happen, say so with `x? orelse std.unreachable()`.
 
+`x?` is the value inside `x`, not a copy of it, so it can be changed
+there: `config.port? = 8080`, `player?.health -= 1`, `list? mut&.append(a, 1)`.
+
 An optional pointer `?*T` costs nothing extra: `null` is the null
 address. Any other `?T` stores a flag next to the value.
 

@@ -626,7 +626,13 @@ matters in one case only:
   (or a pointer to an array) gives pointers to them, which is how a loop
   works by reference.
 - **Optionals**: `x?` unwraps (panics on null). `x == null` tests.
-  `x? orelse d` / `x? orelse return e` supply a default.
+  `x? orelse d` / `x? orelse return e` supply a default. Where `x` has an
+  address, `x?` is the value inside it, not a copy: `x? mut&` is a pointer
+  to it, `x?.n = 7`, `x?[i] = v` and `x? += 1` change it, and
+  `x? mut&.method()` works on it, as `u.name` does for a union's payload.
+  It changes where `x` may: not through a `*?T`. `y := x?` copies, as any
+  declaration does. A pointer to the value is good only as long as the
+  value is there: once `x` is null, what it points to means nothing.
 - **Equality**: `==` / `!=` compare numbers, bools, pointers (addresses),
   optionals, and structs, arrays, tuples and unions of one type member by
   member (`c := [1, 2]` takes the other side's item type). An optional

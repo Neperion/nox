@@ -97,7 +97,7 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | wrapping `+% -% *%`, saturating `+\| -\| *\| <<\|` | procedures instead: `T.wrapping.add/sub/mul/neg`, `T.saturating.add/sub/mul/shl`; `using T.wrapping;` or `with using T.wrapping { }` for unqualified names | ≈ |
 | `a ++ b` (arrays, at compile time) | `a.cat(b)` | ≈ |
 | `x.*`, `&x` | `x*`, `x&` (postfix); `x mut&` for a writable pointer, `x&` is read-only | ≈ |
-| `x.?` | `x?` | = |
+| `x.?` | `x?` | = (`x.?.n = 7` and `&x.?` too: `x?.n = 7`, `x? mut&`) |
 | `a orelse b` | `a? orelse b`: `orelse` falls back whenever its left side can't give a value, so it also works on `r.ok`, `array[i]` (bounds) and `u.variant` | + |
 | `a catch b`, `a catch \|err\| b` | `r.ok orelse b` (a Result is a union) | ≈ |
 | `try a` (prefix) | the same | = |
