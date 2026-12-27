@@ -69,14 +69,12 @@ length.
 - Wrapping and saturating arithmetic are namespaces of procedures, not
   operators (`using u32.wrapping; add(a, b)`), so the mode of a whole
   computation is chosen once and stays visible.
-- Assembly comes from files, either read by `builtin.assemble` or given on
-  the command line; never inline.
 - `builtin.caller_location()` as a default argument records where the
   caller is, so `std.panic` and `std.assert` are plain Nox procedures that
   still report the line that called them.
 - Build modes, error return traces and `builtin.target` follow Zig; the
-  facts about the target come from the C compiler, since it builds the
-  program.
+  facts about a target that Nox builds through C come from its C
+  compiler.
 - `extern` reads both ways: `extern f: proc(...)` uses a C function,
   `extern f := proc ...` gives one to C. And `import("x.h")` reads a C
   header like a Nox file: `import` stays one procedure.
