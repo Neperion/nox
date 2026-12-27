@@ -78,10 +78,11 @@ exit /b 1
 rem %1 builds compiler\nox.nox into bin\nox.exe, through bin\nox.new.exe so
 rem that a failed build leaves bin\nox.exe as it was. A running nox.exe (the
 rem editor's nox lsp) can't be replaced, but it can be renamed; the next
-rem build deletes it.
+rem build deletes it. The stack is the 8 MB of the programs it builds: an
+rem older compiler gives the linker's own 2 MB.
 :self_build
 del /q bin\nox.old*.exe 2>nul
-"%~1" build compiler/nox.nox !icon! -O safe -o bin\nox.new.exe
+"%~1" build compiler/nox.nox !icon! -O safe --cflag -Wl,--stack,8388608 -o bin\nox.new.exe
 if errorlevel 1 exit /b 1
 move /y bin\nox.new.exe bin\nox.exe >nul 2>nul
 if not errorlevel 1 exit /b 0
