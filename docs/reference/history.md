@@ -766,7 +766,7 @@ The redesigned middle: the larger part of the work.
   2026-12-12 `Evented` waits for pipes there too (looked at every 5 ms);
   regular files are still read in place on Windows.
 - **`Stream`**: done 2026-12-12: `Evented` on kqueue (macOS, FreeBSD;
-  tested on Linux through libkqueue, not yet on those systems), regular
+  tested on macOS, not yet on FreeBSD), regular
   files read in place there; a stack per task sized from `nox stack`'s
   worst case for the procedure it runs, plus 64 KiB for the C library
   (`builtin.stack_need`; no API, decided 2026-12-11), 256 KiB where it
