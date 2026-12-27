@@ -493,9 +493,11 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   default (`build`, `run`, `test` and `stack`;
   not with `--sanitize`, whose checks are compiled into the C, and an
   optimized one not with `--cpu`, nor with a `--cflag` that tells the C
-  compiler how to optimize, `-m…`, `-f…` or `-O…`), and so the modules of
-  `wasm32-freestanding`, a page's (see "WebAssembly"); `--backend c`
-  builds them through C instead. The other targets go through C. In an
+  compiler how to optimize, `-m…`, `-f…` or `-O…`, but for those that ask
+  what this code does anyway, such as `-fno-strict-aliasing`), and so the
+  modules of `wasm32-freestanding`, a page's (see "WebAssembly"), and
+  kernels (see "Without an OS"); `--backend c` builds them through C
+  instead. The other targets go through C. In an
   optimized mode Nox's own optimizer then works on the program
   (internals.md, "Optimized builds"): on x86-64, programs run about as fast as through gcc at
   `-O3` (a recursive Fibonacci takes twice as long) and are built eight
@@ -546,6 +548,20 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   ```sh
   nox build blink.nox --target arm-freestanding --cpu cortex-m4 -T board.ld -O small
   ```
+
+  A program for `x86_64-freestanding` or `aarch64-freestanding`, a kernel
+  say, is machine code made by nox itself, as this machine's programs are;
+  the C compiler assembles its `builtin.assemble` text, compiles the few
+  procedures below that C has (`memcpy`, `nox_rt_exit`...) and links it
+  all with the script. The machine code never writes below the stack
+  pointer (the C does unless a `--cflag -mno-red-zone` tells it not to,
+  as x86-64 kernels must), names code and data by their distance, and has
+  its 128-bit division and float conversions from std, not from libgcc.
+  It does use the vector registers, for copies too: a kernel whose
+  interrupts don't save them is built with `--cflag -mno-sse`
+  (`-mgeneral-regs-only` on AArch64). That flag, like any other `-m…`,
+  `-f…` or `-O…` that asks for what this code doesn't do already, leaves
+  the whole program to the C compiler, in debug builds too.
 
   There is no C `main`: the start-up code calls `nox_start`, which calls
   `main` (globals are data, set by the start-up code's copy of `.data`). On a Cortex-M (`--cpu
