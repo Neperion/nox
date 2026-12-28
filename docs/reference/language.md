@@ -611,8 +611,8 @@ matters in one case only:
 - **Bit casts**: `T.bitcast(x)` keeps the bits and changes the type
   (`u32.bitcast(f32.from(1.0)) == 0x3f800000`, `i8.bitcast(u8.from(255))`
   is `-1`). Both types need the same size in bits and a fixed memory
-  layout: numbers, `bool`, `struct.packed`, `struct.ordered`, `union.raw` and
-  arrays of those; never pointers (use `T.from`), plain structs, tagged
+  layout: numbers, `bool`, `struct.packed`, `struct.ordered`, `union.raw`, and
+  arrays and vectors of those; never pointers (use `T.from`), plain structs, tagged
   unions or optionals. The bytes are those in memory, so a packed struct
   of `u8`s reads an integer in the target's byte order. Known values are
   cast at compile time.
