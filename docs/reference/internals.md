@@ -1368,8 +1368,9 @@ its own linker.
   own, in registers that needn't be saved, and what goes on moves to its
   places when the frame is made (`Gen.late_enter`). A call that never
   returns, such as a failed check, only gets the two instructions that
-  make it part of the call stack, at the end of the code. (x86-64, not on
-  Windows, whose unwinding tables start with the frame.)
+  make it part of the call stack, at the end of the code. (Not on Windows,
+  whose unwinding tables start with the frame, and not with `-O small`:
+  the code gets longer.)
   In a frame, what is named most often lies nearest to `rbp`
   (`lay_out_frame`), where an address takes one byte. A value of 8 or 32
   bits keeps what is above it in its register unless something asks for
