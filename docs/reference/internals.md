@@ -189,6 +189,7 @@ open document.
 | `share.nox` | with `-O small`, machine code of either processor that ends alike made to share its end |
 | `opt_t32.nox` | the last shape for 32-bit Arm: addresses with an index, shifted and small operands, branches and choices, products added |
 | `opt_words.nox` | procedures for a processor of 32-bit words: numbers of 64 bits as two of 32, floats without an FPU as the integers of their bits, calls word by word as Arm's procedure call standard makes them, the C compiler's helpers for what the processor can't do; debug builds go through it too |
+| `opt_divide.nox` | whether something is a multiple of a constant (`n % 15 == 0`), asked without dividing |
 | `opt_shape.nox` | what the last shapes of all share: a branch on `x or y` as two, a comparison right before the branch that asks about it, a division and its remainder as one |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `thumb.nox` | the machine code of Cortex-M procedures, debug and optimized, their values in the registers `opt_regs.nox` gives them |
@@ -1253,6 +1254,13 @@ its own linker.
   work (`opt_checks.nox`). Otherwise the loop as it was does: it stops at
   the turn, the place and the message it always did, with what came before
   done. It is placed behind the rest like a panic (`ir.Block.rare`).
+  A division by a constant stays one until then, as what is left of it
+  is known to be less than that constant: `DIGITS[n % 10]` needs no check.
+  Only for the last shape of the procedure it becomes a product
+  (`Graph.late`, `Values.divided`), and before that `opt_divide.nox` looks
+  for what is only asked of it: `n % 15 == 0` is a product and a
+  comparison, without what is left. How often something goes in is asked
+  of the number itself (`n / 1000 == 7`, `Values.simpler_compare`).
   A loop over arrays gets another in front of it that does several turns
   at once on vectors of 16 bytes (`opt_vector.nox`; what it does with
   them has a name in the intermediate form, `ir.VecOp`, and each
