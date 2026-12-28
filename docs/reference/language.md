@@ -30,7 +30,10 @@ code, or to C (GNU C11) for gcc or Clang; the rules are the same.
   When every value in it is known at compile time, an f-string is a
   string value like a literal (`f"..."&` is a `*str`), which converts
   to a `Format` as every string value does; otherwise it is a
-  `Format` (see "Format strings at run time"). Its methods are a
+  `Format` (see "Format strings at run time"). What a top-level constant
+  holds is worked out while compiling, so there a constant's fields and
+  items and what a call returns are known too: `TITLE := f"at {SKY.at}";`
+  is a string. Its methods are a
   `Format`'s either way: `f"...".allocate(a)`, `.write_to(buf)` and
   `.len()` don't depend on what is known.
 - Keywords: `align and break by compl continue defer do else export extern
@@ -528,7 +531,9 @@ matters in one case only:
   `*`, `&`, `..`: postfix (`p*.x`, `arr&[..]`, `pp**`, `p*..q`);
 - `*` followed by `(` or `-`: both readings make sense (`f*(1)` and
   `a*(b + c)`, `p*-1` and `a*-b`), so the type of the left operand
-  decides: a pointer is dereferenced, anything else is multiplied. But
+  decides: a pointer is dereferenced, anything else is multiplied. That
+  holds for each of several (`a * b * (c) * f*(d)`; past eight in one
+  product, at most one more is a call). But
   `p* - 1`, with the `*` against its operand and a space after it, reads
   as a dereference and is one: an error when `p` isn't a pointer (a
   product is `a * -b`);
@@ -2091,7 +2096,11 @@ and their pointers are written out, `"..."&`, `f"..."&` (an f-string known
 at compile time), `[]&` (an empty slice), `.{ ... }&`.
 
 **Common type** (Zig's peer types), for array literal elements and
-`a if c else b`: untyped numbers take the other side's type; two integer
+`a if c else b`: untyped numbers take the other side's type, and where
+all are untyped, what the value is used for decides, as for a local
+(`s * (1.0 if c else 2.0)` is an `f32` when `s` is, and so is
+`x: f32 = [0.0, 1.5][k]`); a literal without a type (`[0.0, 1.0]`,
+`.{ .x = 1 }`, `.red`) takes the other side's type when it can; two integer
 types meet in the one the other widens to (a compile-time value adopts
 the other's type when it fits); two floats in the wider; an integer and a
 float in the float when every value of the integer fits it; `null` and
@@ -2104,7 +2113,9 @@ before types meet: `a if true else b` has `a`'s type.
 
 `x? orelse y` (and `x orelse y` on a result) has the expected type where
 there is one (`z: u32 = a? orelse b`), else the common type of the payload
-and `y`, as above: `a: ?u8` and `b: u16` give a `u16`.
+and `y`, as above: `a: ?u8` and `b: u16` give a `u16`. A payload that is
+an optional itself stays one with `null`: `r.ok orelse null` of a
+`Result(E, ?T)` is a `?T`.
 Arithmetic and comparison operands use the integer rule above; there is
 no implicit conversion between `u8` and `i8`, even for values known at
 compile time (`a: i8 = 64; b: u8 = 64; a + b` is an error either way
@@ -2219,7 +2230,8 @@ comparisons, reductions, printing, conversions and `store` see N items.
 - `== != < <= > >=` give a mask, `Vec(N, bool)`; masks take `and`, `or`,
   `!`, `.all()` and `.any()`. A mask isn't a `bool`: `if a == b` is an
   error.
-- `Vec(N, T).splat(x)`; `Vec(N, T).from(x)` from an array `[N]T`, a slice
+- `Vec(2, f32){ x, y }` writes one out where nothing gives its type (else
+  `[x, y]` does); `Vec(N, T).splat(x)`; `Vec(N, T).from(x)` from an array `[N]T`, a slice
   `*[]T` of exactly N items (checked), or a vector of N other items (each
   converted as `T.from` would, checked); `([N]T).from(v)`;
   `v.store(dst)` into a `*mut []T` of N items (checked).

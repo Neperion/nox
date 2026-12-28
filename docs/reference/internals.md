@@ -217,7 +217,7 @@ open document.
 | `link_macho.nox` | the linker of macOS programs on AArch64 (`program`): the Mach-O objects of the program's machine code, those of C files and the names other libraries have into one executable as Apple's linker lays it out, with its stubs, chained fixups, unwinding table, symbols and ad-hoc signature |
 | `macos_inputs.nox` | what a macOS program is linked with: the command of Apple's linker from `cc -###` (`plan`), and which of its libraries has each name, from the SDK's `.tbd` files or the library itself (`find`) |
 | `macos_object.nox` | a Mach-O object of the C compiler's (`read`) as the machine code's own are: its sections, symbols, relocations and unwinding entries |
-| `wasm.nox` | the intermediate form to WebAssembly: which values stay on its stack and which have a local, the blocks and loops its jumps leave |
+| `wasm.nox` | the intermediate form to WebAssembly: which values stay on its stack and which have a local, which small numbers have zeros above them, the blocks and loops its jumps leave |
 | `link_wasm.nox` | the linker of WebAssembly programs (`program`): the objects of the program (`elf.nox`'s, with relocations of its own) into one module: the numbers of its types, procedures and places in the table, what it imports and exports, the data after the stack, the debug information and the names of the procedures |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
@@ -600,7 +600,10 @@ its own linker.
   of a packed struct that doesn't fill whole bytes is read and written
   through the bytes it spans (`BitField`), and a volatile register (a
   packed struct of 1, 2, 4 or 8 bytes) in one access; a large
-  `[x].repeat(n)` is a loop. A procedure goes to C whole: what its
+  `[x].repeat(n)` is a loop. `place* = S{ .. }` works out the values
+  first and then stores them in place (`Lower.over`), where a field is
+  left `undefined` or an array repeats one item: a copy of such a struct
+  could be larger than the stack. A procedure goes to C whole: what its
   lowering added to the object (symbols, data) is taken back
   (`Native.mark`, `Native.undo`).
 - **Unreachable code.** Before its machine code is made, a procedure's
@@ -909,6 +912,17 @@ its own linker.
   makes it first. The edit rebuild of the 350,000-line program checks
   one module of 102 (0.42 s instead of 0.72); the compiler's, 1 of 73.
   `nox check` of the compiler after an edit takes 80 ms instead of 560.
+- **In any folder.** Paths in what is kept are relative to the current
+  folder, so a program built in another one (a second checkout, a
+  worktree) takes over what was lowered there: the folder is no part of
+  a lowered module's key (`reuse.open`). Of the check, each folder keeps
+  its own record; one without any starts from the last record that a
+  program of the same name, target and options wrote anywhere
+  (`Plan.last` is the file that names it), as if its files had been
+  edited since. Units of machine code name their files in full in the
+  debug information, so each folder has its own (`Store.unit_name`):
+  the first build there lays them out again. The compiler in a second
+  folder takes 1.1 s, not the 4.7 s of a build from nothing.
 - **Names followed across files.** `reach.nox` gives each declaration of
   the program's own modules a hash of its text and of that of all it
   names, in whichever file, and those name in turn; the bodies that only
@@ -1980,22 +1994,45 @@ its own linker.
   other by which of them dominates which (`Gen.structure`; Norman Ramsey,
   *Beyond Relooper*, 2022). 128-bit integers, `f80` and `f128` are two
   `i64` each; what they are computed with is
-  `lib/std/start/compiler_rt_64.nox`, as on AArch64. A procedure's
-  parameters and result are passed as Clang passes them (an aggregate
-  with a single number in it as that number, any other by its address),
-  so exports and imports mean the same through both.
+  `lib/std/start/compiler_rt_64.nox`, as on AArch64. The value of a
+  call that is read once, right after it, stays on the stack too, and a
+  load moves past stores to other places (`Gen.passes`). A procedure
+  with a frame has one end that gives it back, which every return leaves
+  its blocks for (`Gen.whole`).
+
+  Nox's own procedures take and give numbers: an aggregate of at most
+  four is those (`opt_wasm.pieces`; a slice is two parameters, or two
+  results), any other its address. A `struct.packed` is whole integers
+  (`Lower.bits_as_ints`). An integer after the second of a result
+  travels as an `i64` (`opt_wasm.back`): V8 writes four bytes of an
+  `i32` there and in some cases reads eight, and the wrong upper half
+  then ends in an address. That was seen in V8 12.4, in about one run of
+  three of a large module; `tests/wasm/values.mjs` looks for such types.
+  A `bool`, `u8` or `u16` has zeros above it in its `i32`, in
+  parameters, results and locals (`wasm.nox`, `Above`), so it needs no
+  mask where it is read; one that JavaScript gives gets its mask at the
+  start.
+
+  Exports and imports are passed as Clang passes them instead (an
+  aggregate with a single number in it as that number, a vector as its
+  items, any other by its address), so they mean the same through both:
+  `lower.nox` makes those procedures and calls of numbers itself
+  (`Lower.for_host`). A pointer to one is called as every pointer is, so
+  where the two ways differ for its types the C compiler makes the
+  program (`Lower.host_taken`).
 
   The optimizer works on addresses of 4 bytes there (`Func.ptr_size`,
   `Func.word`), and leaves out what WebAssembly hasn't got: vectors, and
-  the steps that fit code to registers. Its own part is `opt_wasm.nox`: a
-  struct with a single number in it is that number from the start, and
-  any other an address, so the passes see through calls as they do on the
-  other targets. `opt_steps.nox` makes more addresses variables of their
-  loop, as no load or store has an index; but the loop ends by one of
-  them only if that is read or written in every turn, as any other could
-  come around all 2^32 addresses to its end early. A load or store adds
-  its offset without wrapping, so one to more than `NEAR` is only part of
-  it where the address is known to be of something (`Gen.reaches`).
+  the steps that fit code to registers. Its own part is `opt_wasm.nox`: the
+  numbers of an aggregate are loaded before a call and stored after it,
+  and any other aggregate is an address, so the passes see through calls
+  as they do on the other targets. `opt_steps.nox` makes more addresses
+  variables of their loop, as no load or store has an index; but the
+  loop ends by one of them only if that is read or written in every
+  turn, as any other could come around all 2^32 addresses to its end
+  early. A load or store adds its offset without wrapping, so one to
+  more than `NEAR` is only part of it where the address is known to be
+  of something (`Gen.reaches`).
 
   Memory has the stack first (1 MB, growing down: a program that needs
   more reaches below 0, a trap), then the data. A procedure's variables
@@ -2008,11 +2045,13 @@ its own linker.
   targets are) leave room for the longest, five bytes, and have a
   relocation there (`link.R_WASM_CALL`, ...). `link_wasm.program` writes
   each as short as it is, except in a module with debug information,
-  whose addresses count the bytes of the code. The debug information is
-  the other targets' (`dwarf.nox`), with addresses of 4 bytes that start
-  at the code section, and variables found through the local that holds
-  the frame's address. `tests/wasm/lines.mjs` looks up an error's call
-  stack in it.
+  whose addresses count the bytes of the code. It also leaves out the
+  procedures nothing leads to from an export, and the imports only those
+  ask for (`Linker.drop_unused`): the optimizer has put many of them
+  where they were called. The debug information is the other targets'
+  (`dwarf.nox`), with addresses of 4 bytes that start at the code
+  section, and variables found through the local that holds the frame's
+  address. `tests/wasm/lines.mjs` looks up an error's call stack in it.
 
 - **Arm microcontrollers.** A program for `arm-freestanding` whose `--cpu`
   is a Cortex-M0, M0+, M1, M3, M4, M7 or M33 (`driver.chip_of`, `ir.Chip`)
