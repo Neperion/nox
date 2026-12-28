@@ -1604,6 +1604,12 @@ files is checked, used or not:
   two places (`p := a if x else b;`), a procedure that uses the locals
   around it.
 
+A procedure isn't given two pointers to one variable of the kernel's when
+it writes through one of them (`both(n&, n mut&)`): that is an error, since
+WGSL has no such pointers. Two items of an array (`swap(a[i] mut&, a[j]
+mut&)`) are fine while `i` and `j` differ, which debug and safe builds
+check. Buffers and workgroup memory have no such rule.
+
 A union with payloads takes more memory there than on the CPU: WGSL can't
 lay one payload over another, so it is a struct of the tag and a member for
 each type its variants hold (variants that hold the same type share one).
