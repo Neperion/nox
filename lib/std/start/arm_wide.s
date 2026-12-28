@@ -2,6 +2,7 @@
     .thumb
     @ Numbers of 64 bits: r1:r0 by r3:r2, the quotient in r1:r0, what is
     @ left in r3:r2.
+    @ stack 24: __aeabi_uldivmod
     .pushsection .text.__aeabi_uldivmod, "ax", %progbits
     .global __aeabi_uldivmod
     .thumb_func
@@ -82,6 +83,7 @@ __aeabi_uldivmod:
     .size __aeabi_uldivmod, . - __aeabi_uldivmod
     .popsection
     @ The low 64 bits of r1:r0 times r3:r2, in r1:r0.
+    @ stack 0: __aeabi_lmul
     .pushsection .text.__aeabi_lmul, "ax", %progbits
     .global __aeabi_lmul
     .thumb_func

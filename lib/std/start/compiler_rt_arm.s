@@ -3,6 +3,7 @@
     @ quotient r0, remainder r1. The divisor r1 moves up, four bits at a
     @ time and then one, until it is more than half of r0; the bit in r2
     @ moves down with it, and falls out at its end when the quotient is whole.
+    @ stack 0: __aeabi_uidiv __aeabi_uidivmod
     .pushsection .text.__aeabi_uidivmod, "ax", %progbits
     .global __aeabi_uidivmod
     .global __aeabi_uidiv
@@ -40,6 +41,7 @@ __aeabi_uidivmod:
     .size __aeabi_uidivmod, . - __aeabi_uidivmod
     .popsection
     @ The signs aside: the remainder has the dividend's.
+    @ stack 16: __aeabi_idiv __aeabi_idivmod
     .pushsection .text.__aeabi_idivmod, "ax", %progbits
     .global __aeabi_idivmod
     .global __aeabi_idiv
@@ -63,6 +65,7 @@ __aeabi_idivmod:
     pop {r4, r5, r6, pc}
     .size __aeabi_idivmod, . - __aeabi_idivmod
     .popsection
+    @ stack 40: __aeabi_ldivmod
     .pushsection .text.__aeabi_ldivmod, "ax", %progbits
     .global __aeabi_ldivmod
     .thumb_func
