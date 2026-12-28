@@ -217,7 +217,8 @@ open document.
 | `macos_inputs.nox` | what a macOS program is linked with: the command of Apple's linker from `cc -###` (`plan`), and which of its libraries has each name, from the SDK's `.tbd` files or the library itself (`find`) |
 | `macos_object.nox` | a Mach-O object of the C compiler's (`read`) as the machine code's own are: its sections, symbols, relocations and unwinding entries |
 | `wasm.nox` | the intermediate form to WebAssembly: which values stay on its stack and which have a local, which small numbers have zeros above them, the blocks and loops its jumps leave |
-| `link_wasm.nox` | the linker of WebAssembly programs (`program`): the objects of the program (`elf.nox`'s, with relocations of its own) into one module: the numbers of its types, procedures and places in the table, what it imports and exports, the data after the stack, the debug information and the names of the procedures |
+| `wasm_shape.nox` | the last step of `wasm.nox`: the same code with fewer blocks and jumps (`shape`): `if` and `else` for the blocks that only skip something, one end for a value that is set on several ways |
+| `link_wasm.nox` | the linker of WebAssembly programs (`program`): the objects of the program (`elf.nox`'s, with relocations of its own) into one module: the numbers of its types, procedures and places in the table, which of them are the same and kept once, what it imports and exports, the data after the stack, the debug information and the names of the procedures |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
 | `repair.nox` | a file with syntax errors: what doesn't parse set aside, the rest checked as usual |
@@ -1991,7 +1992,11 @@ its own linker.
   locals, which they share when no two of them are needed at a time
   (`Gen.place`). It puts the blocks of the intermediate form inside each
   other by which of them dominates which (`Gen.structure`; Norman Ramsey,
-  *Beyond Relooper*, 2022). 128-bit integers, `f80` and `f128` are two
+  *Beyond Relooper*, 2022), each in a `block` that ends where others jump
+  to; `wasm_shape.shape` then makes `if`s and `else`s of most of them,
+  going by where the code's blocks and jumps are (`Gen.marks`), and
+  leaves a value that every way out of one sets last on the stack.
+  128-bit integers, `f80` and `f128` are two
   `i64` each; what they are computed with is
   `lib/std/start/compiler_rt_64.nox`, as on AArch64. The value of a
   call that is read once, right after it, stays on the stack too, and a
@@ -2047,7 +2052,13 @@ its own linker.
   whose addresses count the bytes of the code. It also leaves out the
   procedures nothing leads to from an export, and the imports only those
   ask for (`Linker.drop_unused`): the optimizer has put many of them
-  where they were called. The debug information is the other targets'
+  where they were called. Procedures with the same code are one, as those
+  of a generic for several types of pointers (`Linker.find_same`): they
+  start out as the same if their bytes are, and are told apart by what
+  their relocations lead to until that tells no more of them apart. One
+  whose address is taken stays, as two procedures never have the same
+  address. A browser then shows the name of one for the other; a module
+  with debug information keeps all. The debug information is the other targets'
   (`dwarf.nox`), with addresses of 4 bytes that start at the code
   section, and variables found through the local that holds the frame's
   address. `tests/wasm/lines.mjs` looks up an error's call stack in it.
