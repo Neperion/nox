@@ -18,6 +18,12 @@ def edit(f,pat,add):
     global k; k+=1; s=open(f,encoding='utf-8',newline='').read(); i=s.index(pat)+1; j=s.index('\n',i)+1; open(f,'w',encoding='utf-8',newline='').write(s[:j]+add%k+s[j:])
 med=lambda v: '%d/%d'%(min(v),sorted(v)[len(v)//2])
 print(platform.platform(),os.cpu_count(),'cpus; ms, least/median')
+if len(sys.argv)>3:       # (where the time goes)
+    for m in ('debug','fast'):
+        for i in range(2):
+            shutil.rmtree(W+'/cache',ignore_errors=True); t,o=run(m,{'NOX_TIME':'1','NOX_REUSE_REPORT':'1'}); print(m,'nothing',int(t)); print(o.strip().replace('\r','')[:3000],flush=True)
+        for i in range(2): field(); t,o=run(m,{'NOX_TIME':'1','NOX_REUSE_REPORT':'1'}); print(m,'field',int(t)); print(o.strip().replace('\r','')[:3000],flush=True)
+    sys.exit()
 for m in ('debug','fast','check'):
     c=[]
     for i in range(2): shutil.rmtree(W+'/cache',ignore_errors=True); c.append(run(m)[0])
