@@ -323,6 +323,8 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   them, so `a: i32; b: i32; (a, b) = pair;` initializes both, and writing
   a field (`(p.x, b) = pair`) initializes it from there on, as `p.x = v`
   does. The value is read first: `(a, b) = (b, a)` needs both set.
+  A literal takes the type of what it is written to (`(b, p.x) = (5, 1)`);
+  the parts of any other value need to have it already.
 - **A type after every `name:`.** Wherever `name:` declares a name, a type
   may follow it, and it means the same everywhere: a local
   (`x: u8 = 1;`), a part taken apart (`(a: i32, b:) = pair;`, `for (a:
