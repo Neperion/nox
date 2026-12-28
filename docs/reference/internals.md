@@ -919,7 +919,7 @@ its own linker.
   edited since. Units of machine code name their files in full in the
   debug information, so each folder has its own (`Store.unit_name`):
   the first build there lays them out again. The compiler in a second
-  folder takes 1.1 s, not the 4.7 s of a build from nothing.
+  folder takes 0.8 s, half of what it takes from nothing.
 - **Names followed across files.** `reach.nox` gives each declaration of
   the program's own modules a hash of its text and of that of all it
   names, in whichever file, and those name in turn; the bodies that only

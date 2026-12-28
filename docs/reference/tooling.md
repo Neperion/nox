@@ -144,7 +144,7 @@ one per program and command line.
 What the cache keeps of the program's modules isn't tied to the folder:
 the first build in another checkout of a project, or a worktree, takes
 over what a build of the first one kept, for all that is the same. The
-compiler itself is built in 1.1 s that way, and in 4.7 s from nothing.
+compiler itself is built in 0.8 s that way, and in 1.6 s from nothing.
 
 `nox setup` tells the system that `.nox` files are Nox source files, so
 that file managers show them with the Nox icon. It is for an unpacked
