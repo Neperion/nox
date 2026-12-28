@@ -30,7 +30,10 @@ code, or to C (GNU C11) for gcc or Clang; the rules are the same.
   When every value in it is known at compile time, an f-string is a
   string value like a literal (`f"..."&` is a `*str`), which converts
   to a `Format` as every string value does; otherwise it is a
-  `Format` (see "Format strings at run time"). Its methods are a
+  `Format` (see "Format strings at run time"). What a top-level constant
+  holds is worked out while compiling, so there a constant's fields and
+  items and what a call returns are known too: `TITLE := f"at {SKY.at}";`
+  is a string. Its methods are a
   `Format`'s either way: `f"...".allocate(a)`, `.write_to(buf)` and
   `.len()` don't depend on what is known.
 - Keywords: `align and break by compl continue defer do else export extern
