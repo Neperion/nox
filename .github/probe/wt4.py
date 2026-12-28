@@ -27,6 +27,9 @@ for f,m,c in (('hello.nox','debug',9),('hello.nox','fast',9),(P,'debug',5),(P,'f
                 for b in BS: E[f,w](b); note(b,w,run(b,m,f)[0])
     for i in range(N):
         for b in BS: note(b,'same',run(b,m,f)[0])
-    for b in BS: print('TIMES',f,m,os.path.basename(b),' '.join(w+' '+med(T[b,w]) for w in ('nothing','body','field','same') if (b,w) in T),len(os.listdir(W[b]+'/cache/lowered')),'files',flush=True)
+    if f=='hello.nox':
+        for i in range(N):
+            for b in BS: h=open(W[b]+'/hello.nox').read(); n=f'other{m}{i}.nox'; open(W[b]+'/'+n,'w').write(h+f'// {i}\n'); note(b,'new',run(b,m,n)[0])
+    for b in BS: print('TIMES',f,m,os.path.basename(b),' '.join(w+' '+med(T[b,w]) for w in ('nothing','body','field','same','new') if (b,w) in T),len(os.listdir(W[b]+'/cache/lowered')),'files',flush=True)
 for f in ('hello.nox',P):
     for b in BS: shutil.rmtree(W[b]+'/cache',ignore_errors=True); t,o=run(b,'debug',f,{'NOX_TIME':'1'}); print(f,os.path.basename(b),int(t)); print(o.strip().replace('\r','')[:3000],flush=True)
