@@ -592,24 +592,34 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
 
 ## Numbers
 
-- `math`: on `f32` or `f64`, giving the same type (an untyped literal is
-  an `f64`; an integer is an error), `sqrt` (`builtin.sqrt`), `cbrt`,
-  `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`,
-  `tanh`, `exp`, `exp2`, `log`, `log2`, `log10`, `pow`, `fabs`, `floor`,
-  `ceil`, `round` (halves away from zero), `round_even` (halves to even,
-  C's `rint`), `hypot`: Nox code ported from musl 1.2.6 (an `f32` is
-  computed in `f64` and rounded once) (`lib/std/math/`, its licence
-  in `LICENSE-musl` there), which gives musl's results bit for bit on
-  every processor, about as fast as glibc's; `pi`, `e`, `tau` (as hex
-  float literals, so they are exactly the nearest `f64`), `min`, `max`,
-  `clamp`, `abs`; for
+- `math`: on `f16`, `f32` or `f64`, giving the same type (an untyped
+  literal is an `f64`; an integer is an error), `sqrt` (`builtin.sqrt`),
+  `inverse_sqrt`, `cbrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`,
+  `atan2`, `sinh`, `cosh`, `tanh`, `exp`, `exp2`, `log`, `log2`, `log10`,
+  `pow`, `fabs`, `floor`, `ceil`, `trunc` (towards zero), `fract`
+  (`x - floor(x)`), `round` (halves away from zero), `round_even` (halves
+  to even, C's `rint`), `hypot`, `fma(x, y, z)` (`x * y + z`, rounded
+  once): Nox code ported from musl 1.2.6 (an `f32` is computed in `f64`
+  and rounded once) (`lib/std/math/`, its licence in `LICENSE-musl`
+  there), which gives musl's results bit for bit on every processor, about
+  as fast as glibc's (in a kernel they are the GPU's own, which are less
+  exact); `copysign(x, y)`, `is_nan`, `lerp(a, b, t)`, `step(edge, x)`,
+  `smoothstep(from, to, x)`; `pi`, `e`, `tau` (as hex float literals, so
+  they are exactly the nearest `f64`); of any numbers `min`, `max`,
+  `clamp`, `abs`, `sign`; for
   integers up to 64 bits `pop_count`, `clz`, `ctz`, `byte_swap`,
   `bit_reverse`, `is_power_of_two`, and `div_floor`, `div_ceil`,
   `div_exact`, `modulo` (overflow-checked arithmetic is `T.checked`).
   `math.vec`: on vectors of `f32` or `f64` (`Vec(N, T)`), `dot`, `cross`
   (3 items), `length`, `length_squared`, `distance`, `normalize`, `lerp`,
-  `reflect`, and item by item `abs`, `floor`, `ceil`, `sqrt`, `min`,
-  `max`, `clamp`; `Mat4(T)`, column-major as GPUs read it (`cols[c]`,
+  `reflect`, and item by item `floor`, `ceil`, `trunc`, `fract`, `round`,
+  `round_even`, `sqrt`, `inverse_sqrt`, `exp`, `exp2`, `log`, `log2`,
+  `pow`, `sin`, `cos`, `fma`, `step`, `smoothstep`; on integers too `dot`,
+  `min`, `max`, `clamp`, `abs`, `sign`; small numbers side by side in a
+  `u32`, as WGSL names them: `pack4x8snorm`, `pack4x8unorm`, `pack4xi8`,
+  `pack4xu8`, `pack4xi8_clamp`, `pack4xu8_clamp`, `pack2x16snorm`,
+  `pack2x16unorm`, `pack2x16float`, and `unpack4x8snorm` and so on;
+  `Mat4(T)`, column-major as GPUs read it (`cols[c]`,
   `at(row, col)`, `row(r)`, `from_rows`): `identity`, `translation`,
   `scaling`, `rotation(axis, angle)`, `look_at` (right-handed),
   `perspective` and `orthographic` (depth 0 to 1, WebGPU and Vulkan),
