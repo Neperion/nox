@@ -30,7 +30,10 @@ code, or to C (GNU C11) for gcc or Clang; the rules are the same.
   When every value in it is known at compile time, an f-string is a
   string value like a literal (`f"..."&` is a `*str`), which converts
   to a `Format` as every string value does; otherwise it is a
-  `Format` (see "Format strings at run time"). Its methods are a
+  `Format` (see "Format strings at run time"). What a top-level constant
+  holds is worked out while compiling, so there a constant's fields and
+  items and what a call returns are known too: `TITLE := f"at {SKY.at}";`
+  is a string. Its methods are a
   `Format`'s either way: `f"...".allocate(a)`, `.write_to(buf)` and
   `.len()` don't depend on what is known.
 - Keywords: `align and break by compl continue defer do else export extern
@@ -118,7 +121,7 @@ name: Type;             // undefined until assigned (locals only); also `= undef
 name:;                  // type taken from the first assignment
 static name: T = v;     // mutable global / persistent local
 static.thread n: T = v; // one per thread (C's _Thread_local)
-static.group n: T;      // a GPU kernel's workgroup memory (see GPU kernels)
+static.group n: T;      // a GPU kernel's workgroup memory (see GPU kernels); also `= undefined`
 extern name: Type;      // C symbol (extern "lib" name: T; links -llib if used, imports from the module "lib" on wasm32-freestanding)
 extern name := proc...; // a procedure exported as the C symbol `name`
 x: align(16) T = v;     // a variable aligned to 16 bytes (also statics, fields)
@@ -528,7 +531,9 @@ matters in one case only:
   `*`, `&`, `..`: postfix (`p*.x`, `arr&[..]`, `pp**`, `p*..q`);
 - `*` followed by `(` or `-`: both readings make sense (`f*(1)` and
   `a*(b + c)`, `p*-1` and `a*-b`), so the type of the left operand
-  decides: a pointer is dereferenced, anything else is multiplied. But
+  decides: a pointer is dereferenced, anything else is multiplied. That
+  holds for each of several (`a * b * (c) * f*(d)`; past eight in one
+  product, at most one more is a call). But
   `p* - 1`, with the `*` against its operand and a space after it, reads
   as a dereference and is one: an error when `p` isn't a pointer (a
   product is `a * -b`);
@@ -606,8 +611,8 @@ matters in one case only:
 - **Bit casts**: `T.bitcast(x)` keeps the bits and changes the type
   (`u32.bitcast(f32.from(1.0)) == 0x3f800000`, `i8.bitcast(u8.from(255))`
   is `-1`). Both types need the same size in bits and a fixed memory
-  layout: numbers, `bool`, `struct.packed`, `struct.ordered`, `union.raw` and
-  arrays of those; never pointers (use `T.from`), plain structs, tagged
+  layout: numbers, `bool`, `struct.packed`, `struct.ordered`, `union.raw`, and
+  arrays and vectors of those; never pointers (use `T.from`), plain structs, tagged
   unions or optionals. The bytes are those in memory, so a packed struct
   of `u8`s reads an integer in the target's byte order. Known values are
   cast at compile time.
@@ -1456,6 +1461,13 @@ wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
   use the same type. A buffer can't hold a `bool`, a `usize` (32 bits on
   the GPU), a union whose tag isn't a `u32` (`union.tag(u32)`) or one with
   payloads.
+- **Uniform buffers**: `*gpu.Uniform(T)` is a buffer of one `T` too, bound
+  as WGSL's `var<uniform>`: `camera: *gpu.Uniform(Camera)` reads
+  `camera*.eye`, and the whole one is `camera*.value`. Some GPUs read one
+  faster, and it leaves the storage buffers, of which a device may have only
+  8, for others. It can't be written, holds 64 KiB at most, and the items of
+  an array and the structs in it start 16 bytes apart: a `T` where they
+  don't is an error, which names the field.
 - **Textures and samplers** are parameters too, behind a pointer (see
   below).
 - **Ids**: a parameter of type `builtin.gpu.Ids` takes no binding. It has
@@ -1464,13 +1476,32 @@ wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
   (`group`) and how many workgroups there are (`groups`).
 - **Workgroup memory** is a global `static.group tile: [64]u32;`, shared
   by the invocations of a workgroup and zeros when it starts. It has no
-  initial value, and code the CPU runs can't use it.
+  initial value, and code the CPU runs can't use it. `static.group tile:
+  [2000]u32 = undefined;` leaves the zeros out, for a kernel that fills it
+  before it reads (a page's WebGPU still writes them).
+- **A variable of each invocation**, outside procedures, is a
+  `static.thread steps: u32 = 0;` (WGSL's `var<private>`): the procedures
+  a kernel calls use it without passing it on, and each invocation starts
+  with the value written. On the CPU each thread has one, which keeps its
+  value from one call to the next.
 - **Barriers**: `builtin.gpu.barrier()` waits for the whole workgroup, and
   shows each invocation what the others wrote to workgroup memory;
   `builtin.gpu.storage_barrier()` does it for the buffers, and
-  `builtin.gpu.texture_barrier()` for storage textures.
+  `builtin.gpu.texture_barrier()` for storage textures. A barrier in a loop
+  or an `if` needs all of the workgroup to get there, and a browser refuses
+  a kernel where it can't see that they do. When they go by a number that one
+  of them put into workgroup memory, `n := builtin.gpu.group_load(count&)`
+  reads it for them all (WGSL's `workgroupUniformLoad`, a barrier itself).
 - **Atomics** are `builtin.atomic_*` and `std.atomic.Value`, on a `u32` or
   an `i32` in a buffer or in workgroup memory, always `.relaxed`.
+- **A struct of pointers** passes a kernel's buffers on together: `world :=
+  World{ .map = map, .pool = pool };` in the kernel, then `look(world, at)`
+  or `world&.look(at)`. It can have textures, other structs and plain fields
+  too. The GPU has no such pointers: the compiler writes `look` for the
+  buffers it is given, and nothing of them is left at run time. So it must
+  see where they go: the struct is a local or a parameter, and what its
+  pointers go to stays as it was made (its other fields can change). One
+  picked by an `if`, kept in an array or returned is an error.
 - **Subgroups** are the invocations a GPU runs in step, 4 to 128 of a
   workgroup (see below).
 
@@ -1594,12 +1625,17 @@ written, with the calls that lead there, and every kernel of the program's
 files is checked, used or not:
 
 - the GPU has none: integers and floats of 8, 16 (but `f16`) and 64 bits,
-  text, the heap, `static` variables, recursion, procedure values,
+  text, the heap, plain `static` variables, recursion, procedure values,
   `union.raw`. A number without a type is a `f64` if it has a point
   (`x := 0.5;`): write `x: f32 = 0.5`;
-- not yet: pointers in structs, a pointer as a result, a pointer to one of
-  two places (`p := a if x else b;`), a procedure that uses the locals
-  around it.
+- not yet: a pointer as a result, a pointer to one of two places (`p := a
+  if x else b;`), a procedure that uses the locals around it.
+
+A procedure isn't given two pointers to one variable of the kernel's when
+it writes through one of them (`both(n&, n mut&)`): that is an error, since
+WGSL has no such pointers. Two items of an array (`swap(a[i] mut&, a[j]
+mut&)`) are fine while `i` and `j` differ, which debug and safe builds
+check. Buffers and workgroup memory have no such rule.
 
 A union with payloads takes more memory there than on the CPU: WGSL can't
 lay one payload over another, so it is a struct of the tag and a member for
@@ -1992,7 +2028,11 @@ and their pointers are written out, `"..."&`, `f"..."&` (an f-string known
 at compile time), `[]&` (an empty slice), `.{ ... }&`.
 
 **Common type** (Zig's peer types), for array literal elements and
-`a if c else b`: untyped numbers take the other side's type; two integer
+`a if c else b`: untyped numbers take the other side's type, and where
+all are untyped, what the value is used for decides, as for a local
+(`s * (1.0 if c else 2.0)` is an `f32` when `s` is, and so is
+`x: f32 = [0.0, 1.5][k]`); a literal without a type (`[0.0, 1.0]`,
+`.{ .x = 1 }`, `.red`) takes the other side's type when it can; two integer
 types meet in the one the other widens to (a compile-time value adopts
 the other's type when it fits); two floats in the wider; an integer and a
 float in the float when every value of the integer fits it; `null` and
@@ -2005,7 +2045,9 @@ before types meet: `a if true else b` has `a`'s type.
 
 `x? orelse y` (and `x orelse y` on a result) has the expected type where
 there is one (`z: u32 = a? orelse b`), else the common type of the payload
-and `y`, as above: `a: ?u8` and `b: u16` give a `u16`.
+and `y`, as above: `a: ?u8` and `b: u16` give a `u16`. A payload that is
+an optional itself stays one with `null`: `r.ok orelse null` of a
+`Result(E, ?T)` is a `?T`.
 Arithmetic and comparison operands use the integer rule above; there is
 no implicit conversion between `u8` and `i8`, even for values known at
 compile time (`a: i8 = 64; b: u8 = 64; a + b` is an error either way
@@ -2120,7 +2162,8 @@ comparisons, reductions, printing, conversions and `store` see N items.
 - `== != < <= > >=` give a mask, `Vec(N, bool)`; masks take `and`, `or`,
   `!`, `.all()` and `.any()`. A mask isn't a `bool`: `if a == b` is an
   error.
-- `Vec(N, T).splat(x)`; `Vec(N, T).from(x)` from an array `[N]T`, a slice
+- `Vec(2, f32){ x, y }` writes one out where nothing gives its type (else
+  `[x, y]` does); `Vec(N, T).splat(x)`; `Vec(N, T).from(x)` from an array `[N]T`, a slice
   `*[]T` of exactly N items (checked), or a vector of N other items (each
   converted as `T.from` would, checked); `([N]T).from(v)`;
   `v.store(dst)` into a `*mut []T` of N items (checked).
