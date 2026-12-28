@@ -18,7 +18,7 @@ in the [roadmap](roadmap.md).
 | 2026-12-21 | Procedures that run on the GPU |
 | 2026-12-22 | Nox's own optimizer builds `-O safe` and `-O fast`, then `-O small` two days later |
 | 2026-12-24 | WebAssembly without clang, and WASI on the 26th |
-| 2026-12-28 | Machine code for Arm microcontrollers: Cortex-M3, M4, M7 and M33 |
+| 2026-12-28 | Machine code for Arm microcontrollers: Cortex-M0, M0+, M3, M4, M7 and M33 |
 
 ## The compiler now
 
@@ -513,7 +513,8 @@ The redesigned middle: the larger part of the work.
       too, as decided (2026-12-23), and `-O small` (2026-12-24).
     - [x] The Cortex-M3, M4, M7 and M33 (2026-12-28; decided the day
       before: ahead of the first release), debug builds and optimized ones
-      (`thumb.nox`, `opt_words.nox`). The Cortex-M0 family comes next.
+      (`thumb.nox`, `opt_words.nox`), and the Cortex-M0, M0+ and M1, whose
+      instructions have 16 bits (`t16_asm.nox`).
   - [x] Stage 5: no libc, with an own linker (2026-12-13). What
     native code leaves to procedures (128-bit
     division, `f128`, `f16` and `f80` conversions, `%` of floats) is Nox
