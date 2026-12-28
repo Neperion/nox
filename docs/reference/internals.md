@@ -1271,11 +1271,15 @@ its own linker.
   the rest, if there is any. Such a loop may choose between values
   (`and`, `or` and `else if` become one mask), add up what it reads or
   look for the largest, and have items of several sizes: it does as many
-  turns at once as its smallest items fit in a vector. Over structs, it
-  works on their numbers as they lie if all are treated alike (`p.at +=
-  p.speed * dt`), and otherwise sorts those of several structs by field
-  and puts what it writes back in their order (`Vectors.part` and
-  `between`; `ld2` to `ld4` on AArch64). That nothing is written where
+  turns at once as its smallest items fit in a vector. What it works out
+  of them takes as few bytes as the largest number it can be needs, or
+  the smallest and the largest if they have signs (`Vectors.span`):
+  the difference of two `u8`s fits an `i16`. A loop may go from the last
+  item to the first (`Vectors.turns_back`). Over structs, it works on
+  their numbers as they lie if all are treated alike (`p.at += p.speed *
+  dt`), and otherwise sorts those of several structs by field and puts
+  what it writes back in their order (`Vectors.part` and `between`; `ld2`
+  to `ld4` on AArch64). That nothing is written where
   another array is read is made sure of before it starts
   (`Vectors.build`), unless they are different variables; the memory a
   procedure's result goes to is its own until the procedure gives its
@@ -1332,6 +1336,9 @@ its own linker.
   A `Vec` of 16 bytes is one value from the start (`Lower.by_vectors`),
   and a local that holds one stays in a vector register, though its
   numbers are read, or written one by one (`opt_slots.nox`, `Wide`).
+  Three or more small numbers of a local that lie in 4 or 8 bytes, like a
+  colour's, are one number where the local is copied far more often than
+  one of them is read or written (`Split.together`).
   Where nothing but addresses asks for the counter of a loop, those that
   the processor hasn't got in its loads and stores (an array of structs,
   the rows of a table) are variables of the loop instead, which go up by a
@@ -1340,7 +1347,13 @@ its own linker.
   (`opt_regs.nox`): a value that lives across a call gets a register
   calls keep, or is saved around it if the call rarely runs. One that is
   left without takes the register of others, if it saves more there than
-  all of them do (`Regs.make_room`), and they look for another. A procedure
+  all of them do (`Regs.make_room`), and they look for another. What is
+  still in the frame then may be in a register for a loop or for some
+  instructions of a block: in a free one (`Regs.split_loops` and
+  `split_block`), or in that of something which is only needed later and
+  goes to the frame meanwhile (`Regs.lend` and `lend_block`). A comparison
+  that only the branch or the choices right after it ask for stays in the
+  flags and takes none (`Regs.in_flags`). A procedure
   that calls nothing and needs no place in memory has no frame, and a
   last call is a jump (`Gen.tails`), so neither shows its caller in
   `builtin.call_stack`; C at `-O3` does the same.
