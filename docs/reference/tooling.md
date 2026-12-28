@@ -570,18 +570,18 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   `-f…` or `-O…` that asks for what this code doesn't do already, leaves
   the whole program to the C compiler, in debug builds too.
 
-  So is a program for `arm-freestanding` with `--cpu cortex-m3`,
-  `cortex-m4`, `cortex-m7` or `cortex-m33`, in any mode: Roost, a small
-  system for a Cortex-M3, is built again in 0.05 s after a line is
-  changed, a debug build or one with `-O small` (through Clang: 0.15 to
-  0.3 s, and 0.6 s). With `-O small` its flash is 11.2 KiB, and 11.4 KiB
-  through Clang. Clang, or the compiler of `--cc`, still compiles the
-  start-up code, which the cache keeps, and the program's C files, and
-  is asked how it would link. Floats are computed in integer registers,
-  as Clang does it for these names; `--cflag -mfloat-abi=softfp` has
-  them computed by the FPU of a Cortex-M4, M7 or M33.
-  `-mfloat-abi=hard`, another `--cpu` or a flag of the kind above leaves
-  the program to the C compiler.
+  So is a program for `arm-freestanding` with `--cpu cortex-m0`,
+  `cortex-m0plus`, `cortex-m1`, `cortex-m3`, `cortex-m4`, `cortex-m7` or
+  `cortex-m33`, in any mode: Roost, a small system for a Cortex-M3, is
+  built again in 0.05 s after a line is changed, a debug build or one
+  with `-O small` (through Clang: 0.15 to 0.3 s, and 0.6 s). With
+  `-O small` its flash is 11.2 KiB, and 11.4 KiB through Clang. Clang, or
+  the compiler of `--cc`, still compiles the start-up code, which the
+  cache keeps, and the program's C files, and is asked how it would
+  link. Floats are computed in integer registers, as Clang does it for
+  these names; `--cflag -mfloat-abi=softfp` has them computed by the FPU
+  of a Cortex-M4, M7 or M33. `-mfloat-abi=hard`, another `--cpu` or a
+  flag of the kind above leaves the program to the C compiler.
 
   There is no C `main`: the start-up code calls `nox_start`, which calls
   `main` (globals are data, set by the start-up code's copy of `.data`). On a Cortex-M (`--cpu

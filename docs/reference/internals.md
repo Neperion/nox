@@ -193,8 +193,10 @@ open document.
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `thumb.nox` | the machine code of Cortex-M procedures, debug and optimized, their values in the registers `opt_regs.nox` gives them |
 | `t32_asm.nox` | the encoder of its Thumb instructions, each in 16 bits where those will do, with branches, tables and numbers behind the code as short as their distance allows |
+| `t16_asm.nox` | the same instructions as a Cortex-M0 has them: of 16 bits, on r0 to r7, two operands, so that some take several of them and a register to work in |
+| `t16_seen.nox` | what the registers and the frame hold while that code is written, so that nothing is put where it is already |
 | `t32_above.nox` | which registers hold something above the bits of a small integer, and who would mind: where to clear it |
-| `t32_text.nox` | an assembler of the text of inline assembly in such procedures (ARMv7-M's instructions, without the FPU's); what it doesn't know leaves the procedure to the C compiler |
+| `t32_text.nox` | an assembler of the text of inline assembly in such procedures (ARMv7-M's instructions, or ARMv6-M's, without the FPU's); what it doesn't know leaves the procedure to the C compiler |
 | `elf32.nox` | the ELF relocatable object of such a program, for the linker of its linker script |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `copies.nox` | copies of the compiler (C's `fork`; Linux and macOS) for work that fills the same tables as it goes, which threads can't share: making and ending them, the pipes between them, and the numbers of the modules to do, which each takes from as it goes (`Work`) |
@@ -1955,14 +1957,15 @@ its own linker.
   stack in it.
 
 - **Arm microcontrollers.** A program for `arm-freestanding` whose `--cpu`
-  is a Cortex-M3, M4, M7 or M33 (`driver.chip_of`, `ir.Chip`) is lowered with
-  addresses of 4 bytes, as one for WebAssembly is, and linked as a kernel is:
-  the C compiler makes the start-up code (`Reset_Handler`, the vector
-  table's weak handlers) and the program's C files, lld or GNU ld lays it
-  out. Other processors, `-mfloat-abi=hard`, and a `--cflag` that asks for
-  something else leave the whole program to the C compiler, as a procedure
-  goes to it alone for a 64-bit atomic or for inline assembly that
-  `t32_text.nox` doesn't know, such as the FPU's instructions.
+  is a Cortex-M0, M0+, M1, M3, M4, M7 or M33 (`driver.chip_of`, `ir.Chip`)
+  is lowered with addresses of 4 bytes, as one for WebAssembly is, and
+  linked as a kernel is: the C compiler makes the start-up code
+  (`Reset_Handler`, the vector table's weak handlers) and the program's C
+  files, lld or GNU ld lays it out. Other processors, `-mfloat-abi=hard`,
+  and a `--cflag` that asks for something else leave the whole program to
+  the C compiler, as a procedure goes to it alone for a 64-bit atomic or
+  for inline assembly that `t32_text.nox` doesn't know, such as the FPU's
+  instructions.
 
   `opt_words.nox` makes 32-bit words of everything wider. A number of 64
   bits is two values from there on, so each half has a register, or none
@@ -1988,12 +1991,30 @@ its own linker.
   there it is cleared. The caller's and the callee's side of a call always
   are, as C has it.
 
+  **ARMv6-M** (`Chip.v7` false: Cortex-M0, M0+ and M1) has little but the
+  short instructions. Values only get r0 to r7, and what the last shape
+  makes for the others, a shifted operand or a choice without a jump,
+  isn't made. An operation can need a register to work in: `opt_regs.nox`
+  tells which ones hold nothing at each instruction (`Placing.free`), and
+  where none is, `t16_asm.temp` moves the value asked for last to r12, or
+  to a word of the frame, until something asks for it. `t16_seen.nox`
+  follows the code from one label to the next and leaves out moves, loads
+  and numbers that would change nothing. A word that doesn't start at a
+  multiple of 4 is a fault there (`Module.strict`), so a copy says what
+  its addresses are a multiple of, and a field of a packed struct is read
+  in the pieces its place allows. Division is a call
+  (`compiler_rt_arm.s`), as is counting zeros. A branch that reaches too
+  far becomes a `bl`, and numbers stand between the instructions of a long
+  procedure (`Enc.numbers_here`), over which it jumps.
+
   memcpy, memmove, memset and memcmp are a few lines of assembly
-  (`lib/std/start/arm_memory.nox`). The encoder's test compares bytes with
-  those LLVM's assembler gave (`tests/compiler/t32_asm.nox`,
-  `t32_text.nox`). `tests/freestanding/` runs its programs on QEMU's
-  Cortex-M3 board in every mode, and one whose C file calls Nox and back
-  (`c_calls.nox`) on those of a Cortex-M4 and M7 with their FPU too.
+  (`lib/std/start/arm_memory.nox`, `arm_memory_v6.nox`). The encoder's
+  tests compare bytes with those LLVM's assembler gave
+  (`tests/compiler/t32_asm.nox`, `t16_asm.nox`, `t32_text.nox`).
+  `tests/freestanding/` runs its programs on QEMU's Cortex-M3 board in
+  every mode, those that name it (`// chip:`) on its micro:bit too, a real
+  Cortex-M0, and one whose C file calls Nox and back (`c_calls.nox`) on
+  the boards of a Cortex-M4 and M7 with their FPU.
 
 ## Bootstrapping
 
