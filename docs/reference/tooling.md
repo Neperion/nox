@@ -260,7 +260,9 @@ through a pointer (an arena on an arena: `Allocator` procedures calling
 `Allocator` procedures) is counted once and listed with what each extra
 round would add. Calls into C libraries aren't counted, and neither are
 procedures given to C code (a thread's entry, an `atexit` procedure),
-which are listed with their own worst case. `--limit BYTES` exits with 1
+which are listed with their own worst case. std's assembly for a chip
+(64-bit division, floats without an FPU) says what each procedure takes,
+so a program that calls it is counted whole. `--limit BYTES` exits with 1
 when the program can use more (or has no limit), for a build script;
 `--all` also lists every procedure with the most stack used from it.
 
@@ -599,13 +601,16 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   is one). The link gets `-nostdlib`, plus the matching GCC's libgcc when
   one is installed (`arm-none-eabi-gcc`), for what the processor lacks
   (64-bit division on a Cortex-M, floats without an FPU). Without one
-  (Clang alone), the program gets std's own helpers instead, written in
-  Nox under the names the C compiler calls on Arm and 32-bit RISC-V:
-  division, multiplication and shifts (std/start/compiler_rt.nox; on Arm
-  division is assembly, std/start/arm_wide.nox) and
+  (Clang alone), the program gets std's own helpers instead, under the
+  names the C compiler calls on Arm and 32-bit RISC-V:
+  division, multiplication and shifts (std/start/compiler_rt.nox) and
   `f32`, `f64` and `f16` arithmetic, comparisons and conversions
-  (std/start/compiler_rt_float.nox). The half-float conversions Clang
-  calls on Arm (`__aeabi_f2h`...) come from std with libgcc too, which
+  (std/start/compiler_rt_float.nox). These are written in Nox; on Arm
+  division and the arithmetic of `f32` and `f64` are assembly
+  (std/start/arm_wide.nox and arm_float.nox): on a Cortex-M3 an `f64`
+  addition or multiplication takes about 60 instructions, a division
+  about 100; on a Cortex-M0 about 90, 170 and 250. The half-float
+  conversions Clang calls on Arm (`__aeabi_f2h`...) come from std with libgcc too, which
   has them under GCC's names alone. On Arm and 32-bit RISC-V each
   procedure and static goes in a section of its own and the link keeps
   only what the program reaches (`--gc-sections`), so a helper takes

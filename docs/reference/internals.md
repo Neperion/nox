@@ -1972,10 +1972,13 @@ its own linker.
   if nothing reads it. A float is the integer of its bits where the
   processor has no registers for it (`Chip.single`, `Chip.double`), and
   arithmetic on it is a call of the run-time ABI's (`__aeabi_dadd`), which
-  std has in Nox (`lib/std/start/compiler_rt*.nox`), compiled into the program
-  like the rest (or libgcc's, where the bare-metal GCC is installed).
-  Division of 64 bits is a call too, of assembly (`arm_wide.s`). The
-  step also places arguments: r0 to r3 and the stack, word by word, floats
+  std has in assembly (`lib/std/start/arm_float.s` and `arm_double.s`, and
+  `arm_float_v6.s` and `arm_double_v6.s` for ARMv6-M), or libgcc's, where
+  the bare-metal GCC is installed. Division of 64 bits is a call too, of
+  assembly (`arm_wide.s`). `nox stack` can't measure an assembler's
+  procedures, so these files say what each one takes, with the ones it
+  calls: a comment `@ stack BYTES: NAMES`, which `stack.assembled` reads
+  from all the assembly of a program. The step also places arguments: r0 to r3 and the stack, word by word, floats
   among them (`softfp`), so Nox and C call each other.
 
   Unlike the other processors, these have one generator for all modes:
@@ -2013,6 +2016,9 @@ its own linker.
   (`lib/std/start/arm_memory.nox`, `arm_memory_v6.nox`). The encoder's
   tests compare bytes with those LLVM's assembler gave
   (`tests/compiler/t32_asm.nox`, `t16_asm.nox`, `t32_text.nox`).
+  The floats' assembly is compared, bit for bit, with the same operations
+  in Nox (`compiler_rt_float.nox`, which RISC-V uses):
+  `tests/freestanding/float_ops.nox` and `float_ops_v6.nox`.
   `tests/freestanding/` runs its programs on QEMU's Cortex-M3 board in
   every mode, those that name it (`// chip:`) on its micro:bit too, a real
   Cortex-M0, and one whose C file calls Nox and back (`c_calls.nox`) on
