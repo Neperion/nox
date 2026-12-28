@@ -599,7 +599,10 @@ its own linker.
   of a packed struct that doesn't fill whole bytes is read and written
   through the bytes it spans (`BitField`), and a volatile register (a
   packed struct of 1, 2, 4 or 8 bytes) in one access; a large
-  `[x].repeat(n)` is a loop. A procedure goes to C whole: what its
+  `[x].repeat(n)` is a loop. `place* = S{ .. }` works out the values
+  first and then stores them in place (`Lower.over`), where a field is
+  left `undefined` or an array repeats one item: a copy of such a struct
+  could be larger than the stack. A procedure goes to C whole: what its
   lowering added to the object (symbols, data) is taken back
   (`Native.mark`, `Native.undo`).
 - **Unreachable code.** Before its machine code is made, a procedure's
