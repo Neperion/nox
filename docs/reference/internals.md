@@ -1099,11 +1099,14 @@ its own linker.
   themselves and are from then on what copies are elsewhere. They are
   started while the program is still being loaded, once its files are 256
   KiB of source that no earlier build knows (`Program.much`), so that they
-  are there when it is. Then they are told, through a pipe, of a file
-  `checked/files-…` that says where the bodies of all files are, and leave
-  those out while they parse (as an edit rebuild does); each body is
-  parsed by the twin that checks it. Once the compiler knows what there is
-  to check, it says so with a hash of the files it loaded (`twins.Word`).
+  are there when it is; or, after an edit, as soon as the bodies to check
+  again are that much (`Plan.decide`). Then they are told, through a pipe,
+  of a file `checked/files-…` that says where the bodies of all files are,
+  and leave those out while they parse (as an edit rebuild does); each body
+  is parsed by the twin that checks it. Once the compiler knows what there
+  is to check, it writes that to `checked/decided-…`, which spares each
+  twin finding it out too, and says so with a hash of the files it loaded
+  (`twins.Word`).
   A twin that loaded other texts (a file was saved in between) ends, and
   so does one that is told nothing, as after a syntax error: what it would
   have checked is checked in the compiler's own process. Pipes and the
@@ -1218,7 +1221,10 @@ its own linker.
   Small constants are known by their bytes (`Native.find_known`,
   `ir.Known`), so `NONE := ir.NONE`, a field of a constant struct or an
   item of a constant array is a number like one written there, or the
-  address of something else, which may be a constant too. A call through
+  address of something else, which may be a constant too. (Not the text of
+  a place in the source, `lower.says_place`: with it, what the optimizer
+  made of a procedure would be made again whenever a line is added above
+  it.) A call through
   a pointer that is known to be a procedure's address becomes a call of
   that procedure (`Values.aim`): from a table of procedures, or because
   the procedure that was given the pointer has been taken in. That call
