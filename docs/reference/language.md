@@ -1612,6 +1612,70 @@ An invocation that doesn't get to a call, because of an `if` or a loop it
 left, isn't in it: the others do it without. Fragment shaders have subgroups
 too, vertex shaders don't.
 
+**WGSL of your own** goes into a kernel or a shader the way assembly goes
+into a program. Inside a procedure, `gpu.wgsl(text, inputs, Outputs)` puts
+the text into the procedure's own code:
+
+```nox
+add := proc(a: u32, b: u32) -> u32 {
+    return gpu.wgsl("%[sum] = %[a] + %[b];", .{ .a = a, .b = b }, struct { sum: u32 }).sum;
+};
+
+mark := proc(hits: *mut []u32, i: u32) {
+    gpu.wgsl("atomicOr(&%[hits][%[i] / 32], 1u << (%[i] % 32));", .{ .hits = hits, .i = i });
+};
+```
+
+- `text` is a `str` known at compile time: statements, whose last `;` can
+  be left out. A longer one can be a file of its own,
+  `builtin.read_file("step.wgsl")`.
+- `inputs` is a literal, and the text writes `%[name]` for its `.name`. A
+  value is worked out before the text, once, and in the order written; a
+  number without a type is one in WGSL too. A pointer is the place it
+  goes to, as a binding is in WGSL: `%[hits][3]` of a `*[]u32`,
+  `%[p].mass` of a `*Particle`, `&%[hits][3]` for a pointer. The text
+  writes to it when it is a `*mut`. A texture or sampler is its name:
+  `textureLoad(%[photo], at, 0)`. A part of an array isn't an input, only
+  the whole one.
+- `Outputs` is a struct type; the text writes each field as `%[name]`, a
+  variable that starts as zero, and the call gives the struct (nothing
+  without `Outputs`). A name in both is one variable, which starts as
+  the input.
+- What the text declares is its own, whatever else has the name. It can't
+  `return`, or `break` out of a loop around it: an output says so, and
+  the procedure does it.
+
+A whole file of WGSL is given at the top level, and the functions in it
+that the program calls are declared with `extern`:
+
+```nox
+gpu.wgsl(builtin.read_file("noise.wgsl"));
+extern simplex: proc(p: Vec(3, f32)) -> f32;
+extern splat: proc(out: *mut []Vec(4, f32), at: u32, color: Vec(4, f32)) -> ();
+```
+
+- A kernel that calls one gets it and what it uses of the file (functions,
+  constants, structs, variables), so a file can have more in it. Texts
+  inside the procedures of the same Nox file can call them too.
+- The compiler compares the types: a `*mut []Vec(4, f32)` is a
+  `ptr<storage, array<vec4f>, read_write>` there, a `*mut u32` to a
+  variable a `ptr<function, u32>`, a texture `texture_2d<f32>`. A struct
+  is the one of the text with the same fields, in any order.
+- A function with a pointer to a buffer or to workgroup memory, or with a
+  texture, is written once for each that it is given, since not every
+  WGSL compiler has such parameters. A binding of the file's own is an
+  error where a kernel would need it: a kernel's bindings are its
+  parameters. Workgroup memory is a `static.group`, given to the function
+  as a pointer: the file's own `var<workgroup>` isn't set to zero on every
+  device.
+
+Nothing checks what the text does: an index out of bounds is WebGPU's to
+deal with, and what is wrong with the WGSL itself is found by the GPU
+library as it makes the kernel, or by the browser. In debug and safe builds
+a text that writes to a buffer is skipped after a failed check, as other
+writes are, unless it has a barrier. WGSL isn't for code the CPU runs: that
+is an error.
+
 **What a kernel can use.** Most of the language, in the kernel and in any
 procedure it calls, the library's included (`std.math`, `std.math.vec`):
 `u32`, `i32`, `f32`, `f16`, `bool`, `usize`, vectors of 2 to 4 items,
@@ -1881,6 +1945,8 @@ declared, so the file is the full list. The rest is ordinary Nox:
   syntax: this one names registers by struct fields. std's Linux system
   calls are written with it (`std.os.linux.syscall(n, (a, b))`, the text
   of each CPU).
+- `gpu.wgsl(text)` and `gpu.wgsl(text, inputs, Outputs)`: the same for
+  WGSL in GPU code (see GPU kernels).
 - `read_file(path: str) -> str`: the contents of a file, read at compile
   time, relative to the file that calls it. Like a string literal, the
   result is a `str` (`data&` is a `*str`, and it converts to `[N]u8`; a
