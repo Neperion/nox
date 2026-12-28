@@ -1,6 +1,6 @@
 # wt5.py: what file operations cost on Windows, and hello world's steps
 import subprocess,os,time,shutil
-X='.exe'; B=os.path.abspath('bin/new.exe'); R=os.path.abspath('../nt'); shutil.rmtree(R,ignore_errors=True); os.makedirs(R)
+X='.exe'; B=os.path.abspath('bin/ins.exe'); R=os.path.abspath('../nt'); shutil.rmtree(R,ignore_errors=True); os.makedirs(R)
 print(subprocess.run([os.path.abspath('bin/probe.exe'),os.path.abspath('lib/std')],capture_output=True).stdout.decode())
 med=lambda v: '%.1f/%.1f'%(min(v),sorted(v)[len(v)//2])
 def t(a,n=15,**k):
