@@ -189,6 +189,7 @@ open document.
 | `share.nox` | with `-O small`, machine code of either processor that ends alike made to share its end |
 | `opt_t32.nox` | the last shape for 32-bit Arm: addresses with an index, shifted and small operands, branches and choices, products added |
 | `opt_words.nox` | procedures for a processor of 32-bit words: numbers of 64 bits as two of 32, floats without an FPU as the integers of their bits, calls word by word as Arm's procedure call standard makes them, the C compiler's helpers for what the processor can't do; debug builds go through it too |
+| `opt_divide.nox` | whether something is a multiple of a constant (`n % 15 == 0`), asked without dividing |
 | `opt_shape.nox` | what the last shapes of all share: a branch on `x or y` as two, a comparison right before the branch that asks about it, a division and its remainder as one |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
 | `thumb.nox` | the machine code of Cortex-M procedures, debug and optimized, their values in the registers `opt_regs.nox` gives them |
@@ -1165,7 +1166,10 @@ its own linker.
   is lowered (`Native.make_later`), then optimize them together, each
   after those it calls (`opt_program.nox`), so that what is inlined is
   what is left of the callee; those that call each other in a circle never take
-  one of the circle in. What nothing calls any more isn't in the program
+  one of the circle in. It comes after those it only names, too, and
+  those it finds in constants (`leads_to`): a call through a pointer may
+  turn out to be one of them (`Body.knows`). More are in a circle that
+  way (`Body.wide`), and then it takes none of those in. What nothing calls any more isn't in the program
   (`Program.drop_unused`). A thread takes a procedure whose callees are
   all done, of those the one the most work still waits for
   (`Program.ready`), so that a long chain of calls is begun early and
@@ -1188,8 +1192,14 @@ its own linker.
   that finds nothing takes as long as one that does.)
   Small constants are known by their bytes (`Native.find_known`,
   `ir.Known`), so `NONE := ir.NONE`, a field of a constant struct or an
-  item of a constant array is a number like one written there; an address
-  in one still has to be read. A branch
+  item of a constant array is a number like one written there, or the
+  address of something else, which may be a constant too. A call through
+  a pointer that is known to be a procedure's address becomes a call of
+  that procedure (`Values.aim`): from a table of procedures, or because
+  the procedure that was given the pointer has been taken in. That call
+  may be replaced by a body in turn (`Program.one`). (In WebAssembly a
+  pointer cast to another type may not be called: `link_wasm.nox` has the
+  program stop there, as a call through the pointer does.) A branch
   tells the blocks behind it what its condition was, as bounds of the
   values compared: that is what removes the checks of `-O safe`. (What is
   known of a value is known where it is: in a loop, not of what it was
@@ -1244,6 +1254,13 @@ its own linker.
   work (`opt_checks.nox`). Otherwise the loop as it was does: it stops at
   the turn, the place and the message it always did, with what came before
   done. It is placed behind the rest like a panic (`ir.Block.rare`).
+  A division by a constant stays one until then, as what is left of it
+  is known to be less than that constant: `DIGITS[n % 10]` needs no check.
+  Only for the last shape of the procedure it becomes a product
+  (`Graph.late`, `Values.divided`), and before that `opt_divide.nox` looks
+  for what is only asked of it: `n % 15 == 0` is a product and a
+  comparison, without what is left. How often something goes in is asked
+  of the number itself (`n / 1000 == 7`, `Values.simpler_compare`).
   A loop over arrays gets another in front of it that does several turns
   at once on vectors of 16 bytes (`opt_vector.nox`; what it does with
   them has a name in the intermediate form, `ir.VecOp`, and each
@@ -1355,10 +1372,12 @@ its own linker.
   depends on those it calls, and on who calls it. So the graph kept with
   a unit says of each of its procedures (`whole.Opt`) how often it was
   called (once, or more), whether the program still needed it after its
-  calls were replaced, which procedures it called as it was lowered and
-  what it could tell of them (`Keep.tell`: the size, whether it only
+  calls were replaced, which procedures it called or named as it was
+  lowered and what it could tell of them (`Keep.tell`: the size, whether it only
   gives a value, and its body if that may take the place of a call), and
-  what it names now. Once every procedure that must be is lowered, those
+  what it names now; and of each constant they name what that says, with
+  all that is found from it (`Keep.constant_tell`; one from which more
+  than 32 others are found isn't followed). Once every procedure that must be is lowered, those
   and the ones in the units are one graph, in which only the first are
   optimized: where one calls a procedure of a unit, what became of that
   is read from the cache (`Round.stub`). Then each unit is asked whether
