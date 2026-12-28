@@ -1,0 +1,2429 @@
+// The machine code of Arm microcontrollers (Cortex-M): Thumb instructions,
+// from procedures whose numbers have 32 bits (opt_words.nox), their values
+// in the registers opt_regs.nox gives them, in debug builds too.
+//
+// Calls follow Arm's procedure call standard (AAPCS) with floats in integer
+// registers (`softfp`): arguments word by word in r0 to r3 and on the
+// stack, r4 to r11 and d8 to d15 kept by calls. r12 and lr, d6 and d7 are
+// never given to a value: they hold what is in the frame, a constant, or a
+// value on its way (r12 is the assembler's for what is too far away,
+// t32_asm.nox: nothing stays in it past a store). The registers the
+// 16-bit instructions work with, r0 to r7, are given out first.
+//
+// The frame, from sp up: what is passed on the stack to calls, places for
+// values without a register, the slots, the registers saved, and what was
+// passed on the stack to the procedure. sp stays where it is after the
+// first instructions.
+//
+// Integers narrower than 32 bits are kept zero-extended.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+x := import("x64_asm.nox");
+x64 := import("x64.nox");
+t32_text := import("t32_text.nox");
+text_of := import("text.nox");
+e := import("t32_asm.nox");
+ra := import("regalloc.nox");
+opt_graph := import("opt_graph.nox");
+opt_proof := import("opt_proof.nox");
+opt_regs := import("opt_regs.nox");
+opt_wide := import("opt_wide.nox");
+opt_words := import("opt_words.nox");
+t32_above := import("t32_above.nox");
+Above := t32_above.Above;
+Enc := e.Enc;
+Val := ir.Val;
+NONE := ir.NONE;
+Fail := x64.Fail;
+Compiled := x64.Compiled;
+Effect := opt_regs.Effect;
+Wanted := opt_regs.Wanted;
+
+export { compile, own, may_fail, machine_for, asm_keeps, fit }
+
+// Those calls don't keep first, and of those the ones for the first
+// arguments last.
+INTS: [12]u8 = [3, 2, 1, 0, 4, 5, 6, 7, 8, 9, 10, 11];
+FLOATS: [14]u8 = [5, 4, 3, 2, 1, 0, 8, 9, 10, 11, 12, 13, 14, 15];
+
+// The registers for floats, after the others.
+BASE: u8 = 32;
+
+// The scratch registers.
+S1: u8 = e.LR;
+S2: u8 = e.IP;
+V1: u8 = 7;
+V2: u8 = 6;
+
+// What moves the bytes of a copy, one of the first eight.
+HELP: u8 = 3;
+
+KEPT: u64 = 0xFF0 | 0xFF00 << 32;
+CALL: u64 = 0xF | 0xFF << 32;
+
+machine := opt_regs.Machine{ .ints = INTS&, .kept = KEPT, .floats = FLOATS&, .base = BASE, .saving = 0.6, .word = 4, .effect = effect&, .wanted = wanted&, .likes = likes& };
+machine_small := opt_regs.Machine{ .small = true, .ints = INTS&, .kept = KEPT, .floats = FLOATS&, .base = BASE, .saving = 0.3, .word = 4, .effect = effect&, .wanted = wanted&, .likes = likes& };
+
+machine_for := proc(m: *ir.Module) -> *opt_regs.Machine {
+    return machine_small& if m*.small else machine&;
+};
+
+// Copies up to this size are loads and stores, larger ones calls.
+MOVES: u64 = 32;
+
+// What is passed on the stack has to be within what a load or store reaches
+// from sp.
+NEAR: u64 = 4000;
+
+NO_CC: u8 = 0xFF;
+BY_TEST: u8 = 0xFE;
+NO_REG: u8 = 0xFF;
+
+Gen := struct {
+    a: Allocator,
+    m: *ir.Module,
+    f: *mut ir.Func,
+    e: *mut Enc,
+    locs: *mut []ra.Loc,
+    reads: *[]u32,
+    above: Above,            // what is above the bits of a small number
+    val_at: *mut []u32,      // a value's place in the frame: [sp + val_at[v]]
+    slot_at: *mut []u32,
+    labels: *mut []u32,      // each block's
+    goes: *[]u32 = []&,      // the block a jump to each ends up at (Gen.find_ends)
+    frame: u32 = 0,          // the bytes below the registers saved
+    saved: u32 = 0,          // those, as a mask
+    room: u32 = 0,           // others pushed with them that are the frame
+    floats: u32 = 0,         // the first of d8 to d15 not used, less 8
+    lends: bool = false,     // lr is saved, so it may be used
+    touched: bool = false,   // it was, but it isn't saved
+    pushes: bool = false,    // 4 bytes below the frame are used now and then (Gen.far)
+    folded: ?*ir.Inst = null,        // the last one that is part of the one that uses it (ir.FOLDED)
+    after: *mut []ir.Inst = []mut&, // the instructions that follow in the block
+    ending: ir.Term = .none,
+    flags: Val = NONE,       // the value the flags say, which is 1 if
+    cc: u8 = NO_CC,          // this condition holds
+    ahead: *mut []i16,      // how much further an address' register is already (Gen.moves_on),
+    there: *mut []bool,           // and the values that are made so
+    test: Test = .{ },       // (BY_TEST: `flags` is for the branch alone, which asks this)
+};
+
+// The branch at the end of the block asks whether `reg` is 0, or isn't
+// (`set`).
+Test := struct { reg: u8 = NO_REG, set: bool = false };
+
+// Where a load or store goes: [base + disp], or [base + (index << shift)].
+Place := struct { base: u8, disp: i64 = 0, index: u8 = NO_REG, shift: u32 = 0 };
+
+whole := proc(t: ir.Ty) -> bool {
+    return t == .i8 or t == .i16 or t == .i32 or t == .ptr;
+};
+
+real := proc(t: ir.Ty) -> bool {
+    return t == .f32 or t == .f64;
+};
+
+no := proc(why: *str) -> Fail {
+    return .{ .unsupported = why };
+};
+
+// ------------------------------------------------------------ registers
+
+effect := proc(_f: *ir.Func, i: *ir.Inst, _win: bool) -> Effect {
+    switch i*.op {
+        .call do {
+            for arg: in i*.call?*.args {
+                if arg*.agg != null {
+                    return .{ .taken = CALL, .before = true };
+                }
+            }
+            return .{ .taken = CALL, .around = true };
+        }
+        .copy do { return .{ .taken = 1 << HELP if u64.bitcast(i*.imm) <= MOVES else CALL, .before = true } }
+        .fill do { return .{ .taken = 1 << HELP if u64.bitcast(i*.imm) <= MOVES else CALL, .before = true } }
+        .move, .assembly do { return .{ .taken = CALL, .before = true } }
+        .xchg, .fetch_add, .cmpxchg do { return .{ .taken = 0xE, .before = true } }
+        else { return .{ } }
+    }
+};
+
+likes := proc(_i: *ir.Inst) -> opt_regs.Like {
+    return .{ };
+};
+
+// The registers of arguments and results (`call` null: the procedure's
+// own).
+wanted := proc(a: Allocator, f: *ir.Func, call: ?*ir.Call, _win: bool, out: *mut List(Wanted)) -> Result(AllocError) {
+    if call? => c: {
+        for arg: in c*.args {
+            if arg*.word < 4 and arg*.agg == null {
+                try out.append(a, .{ .v = arg*.val, .reg = u8.truncate(arg*.word) });
+            }
+        }
+        for v: in c*.rets&, k: u8 in 0.. {
+            if v* != NONE {
+                try out.append(a, .{ .v = v*, .reg = k });
+            }
+        }
+        return .ok;
+    }
+    for b: in f*.blocks.elems {
+        v := b*.term.ret orelse continue;
+        if v != NONE {
+            try out.append(a, .{ .v = v, .reg = 0 });
+        }
+        for r: in b*.rets&, k: u8 in 0.. {
+            if r* != NONE {
+                try out.append(a, .{ .v = r*, .reg = k });
+            }
+        }
+    }
+    for p: in f*.params.elems {
+        try out.append(a, .{ .v = p*.val, .reg = u8.truncate(p*.word) });
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ operands
+
+Gen.width := proc(this: *Self, v: Val) -> u8 {
+    return u8.truncate(ir.ty_size(this*.f.ty(v), 4));
+};
+
+// lr, to work in.
+Gen.lend := proc(this: *mut Self) -> u8 {
+    if !this*.lends {
+        this*.touched = true;
+    }
+    return S1;
+};
+
+// The register value `v` is in, if it is in one.
+Gen.held := proc(this: *Self, v: Val) -> ?u8 {
+    return this*.locs[usize.from(v)]*.reg orelse null;
+};
+
+Gen.fheld := proc(this: *Self, v: Val) -> ?u8 {
+    return this*.locs[usize.from(v)]*.xmm orelse null;
+};
+
+// The low `w` bytes of `c`, zero-extended or (`signed`) sign-extended.
+fit := proc(c: i64, w: u8, signed: bool) -> u32 {
+    n := u32.truncate(u64.bitcast(c));
+    if w >= 4 {
+        return n;
+    }
+    bits := u5.truncate(u32.from(w) * 8);
+    n &= (u32.from(1) << bits) - 1;
+    if signed and n >> (bits - 1) != 0 {
+        n |= ~((u32.from(1) << bits) - 1);
+    }
+    return n;
+};
+
+// Value `v` as a constant, if it is one.
+Gen.konst := proc(this: *Self, v: Val, signed: bool = false) -> ?u32 {
+    if this*.locs[usize.from(v)]*.konst => c: {
+        return fit(c, this.width(v), signed);
+    }
+    return null;
+};
+
+// `reg` = the address of a slot plus an offset. (One aligned to more than 8
+// bytes has room for that before it.)
+Gen.slot_ptr := proc(this: *Self, reg: u8, at: ra.SlotAt) -> Result(AllocError) {
+    alignment := this*.f*.slots.elems[usize.from(at.slot)]*.alignment;
+    from := this*.slot_at[usize.from(at.slot)]*;
+    off := u32.truncate(u64.bitcast(at.offset));
+    if alignment <= 8 {
+        return this*.e.add_imm(reg, e.SP, u32.wrapping.add(from, off));
+    }
+    try this*.e.add_imm(reg, e.SP, from + alignment - 8);
+    try this*.e.logic_imm(.@"and", reg, reg, u32.wrapping.neg(alignment));
+    return this*.e.add_imm(reg, reg, off);
+};
+
+// `reg` = value `v`, zero-extended.
+Gen.bring := proc(this: *Self, reg: u8, v: Val) -> Result(AllocError) {
+    w := this.width(v);
+    switch this*.locs[usize.from(v)]* {
+        .reg => r: do { return this*.e.mov(reg, r) }
+        .konst => c: do { return this*.e.mov_imm(reg, fit(c, w, false)) }
+        .slot => at: do { return this.slot_ptr(reg, at) }
+        .sym => at: do { return this*.e.sym_addr(reg, at.sym, at.offset) }
+        .frame do { return this*.e.access(.load, w, reg, e.SP, i64.from(this*.val_at[usize.from(v)]*)) }       // (from far away by `reg` itself)
+        .xmm => r: do { return this*.e.fmov_from(reg, r) }
+        else { return .ok }
+    }
+};
+
+// The register an integer is in: its own, or `scratch`, where it is put.
+Gen.src := proc(this: *mut Self, v: Val, scratch: u8) -> Result(AllocError, u8) {
+    if this.held(v)? => r: {
+        return r;
+    }
+    reg := this.lend() if scratch == S1 else scratch;
+    try this.bring(reg, v);
+    return reg;
+};
+
+// The same extended to 32 bits as a number with a sign.
+Gen.extended := proc(this: *mut Self, v: Val, scratch: u8) -> Result(AllocError, u8) {
+    w := this.width(v);
+    if w >= 4 {
+        return this.src(v, scratch);
+    }
+    reg := this.lend() if scratch == S1 else scratch;
+    if this.konst(v, true)? => n: {
+        try this*.e.mov_imm(reg, n);
+        return reg;
+    }
+    from := try this.src(v, scratch);
+    try this*.e.extend(true, w, reg, from);
+    return reg;
+};
+
+Gen.operand := proc(this: *mut Self, v: Val, scratch: u8, signed: bool) -> Result(AllocError, u8) {
+    return this.extended(v, scratch) if signed else this.src(v, scratch);
+};
+
+// The register to make value `v` in: its own, or lr (Gen.made puts it
+// where it is kept).
+Gen.dest := proc(this: *mut Self, v: Val) -> u8 {
+    return this.held(v)? orelse this.lend();
+};
+
+// The low `w` bytes of `reg` stored `at` bytes from sp: in a frame so large
+// that one instruction doesn't reach there, through a register whose own
+// value is below the frame meanwhile (all may be in use here).
+Gen.keep := proc(this: *mut Self, w: u8, reg: u8, at: u32) -> Result(AllocError) {
+    if at < 4096 {
+        return this*.e.access(.store, w, reg, e.SP, i64.from(at));
+    }
+    via := try this.far(at, 3 if reg != 3 else 2);
+    try this*.e.access(.store, w, reg, via, 0);
+    return this*.e.pop(bit(via));
+};
+
+// The same for a float, or it loaded from there.
+Gen.fkeep := proc(this: *mut Self, load: bool, w: u8, vreg: u8, at: u32) -> Result(AllocError) {
+    if at <= 1020 {
+        return this*.e.faccess(load, w, vreg, e.SP, i64.from(at));
+    }
+    via := try this.far(at, 3);
+    try this*.e.faccess(load, w, vreg, via, 0);
+    return this*.e.pop(bit(via));
+};
+
+// `via` = the address `at` bytes from sp, its own value being the last on
+// the stack.
+Gen.far := proc(this: *mut Self, at: u32, via: u8) -> Result(AllocError, u8) {
+    this*.pushes = true;
+    try this*.e.push(bit(via));
+    try this*.e.add_imm(via, e.SP, at + 4);
+    return via;
+};
+
+// Value `v` was made in `reg`, zero-extended: kept.
+Gen.made := proc(this: *mut Self, v: Val, reg: u8) -> Result(AllocError) {
+    if this*.reads[usize.from(v)]* == 0 {
+        return .ok;
+    }
+    if this.held(v)? => r: {
+        return this*.e.mov(r, reg);
+    }
+    if this*.locs[usize.from(v)]* == .frame {
+        return this.keep(this.width(v), reg, this*.val_at[usize.from(v)]*);
+    }
+    return .ok;
+};
+
+// Value `v` was made in `reg` by an operation on 32 bits: those above its
+// own cleared (unless they are, or nothing reads them), and kept.
+Gen.narrowed := proc(this: *mut Self, v: Val, reg: u8) -> Result(AllocError) {
+    w := this.width(v);
+    k := usize.from(v);
+    if w < 4 and this*.locs[k]* != .frame and this*.above.cares[k]* and this*.above.raw[k]* > w * 8 {
+        d := this.dest(v);
+        try this*.e.extend(false, w, d, reg);
+        return this.made(v, d);
+    }
+    return this.made(v, reg);
+};
+
+// The same for floats: the register one is in, or `scratch`.
+Gen.fsrc := proc(this: *mut Self, v: Val, scratch: u8) -> Result(AllocError, u8) {
+    if this.fheld(v)? => r: {
+        return r;
+    }
+    try this.fbring(scratch, v);
+    return scratch;
+};
+
+Gen.fbring := proc(this: *mut Self, vreg: u8, v: Val) -> Result(AllocError) {
+    w := this.width(v);
+    switch this*.locs[usize.from(v)]* {
+        .xmm => r: do { return this*.e.fmov(w == 8, vreg, r) }
+        .konst => c: do { return this.real_const(vreg, u64.bitcast(c), w) }
+        .frame do { return this.fkeep(true, w, vreg, this*.val_at[usize.from(v)]*) }
+        else { return .ok }
+    }
+};
+
+// `vreg` = the float of `bits`.
+Gen.real_const := proc(this: *mut Self, vreg: u8, bits: u64, size: u8) -> Result(AllocError) {
+    if e.float_imm(bits, size == 8)? => imm: {
+        return this*.e.fmov_imm(size == 8, vreg, imm);
+    }
+    if size == 4 {
+        try this*.e.mov_imm(S2, u32.truncate(bits));
+        return this*.e.fmov_to(vreg, S2);
+    }
+    lr := this.lend();
+    try this*.e.mov_imm(S2, u32.truncate(bits));
+    try this*.e.mov_imm(lr, u32.truncate(bits >> 32));
+    return this*.e.fmov_pair_to(vreg, S2, lr);
+};
+
+Gen.fdest := proc(this: *Self, v: Val) -> u8 {
+    return this.fheld(v)? orelse V1;
+};
+
+Gen.fmade := proc(this: *mut Self, v: Val, vreg: u8) -> Result(AllocError) {
+    if this*.reads[usize.from(v)]* == 0 {
+        return .ok;
+    }
+    w := this.width(v);
+    if this.fheld(v)? => r: {
+        return this*.e.fmov(w == 8, r, vreg);
+    }
+    if this*.locs[usize.from(v)]* == .frame {
+        return this.fkeep(false, w, vreg, this*.val_at[usize.from(v)]*);
+    }
+    return .ok;
+};
+
+// The place `disp` bytes from the address `v`: what isn't in a register is
+// put in `scratch`.
+Gen.at_val := proc(this: *mut Self, v: Val, disp: i64, scratch: u8) -> Result(AllocError, Place) {
+    switch this*.locs[usize.from(v)]* {
+        .reg => r: do { return Place{ .base = r, .disp = disp - this*.ahead[usize.from(v)]* } }
+        .slot => at: do {
+            if this*.f*.slots.elems[usize.from(at.slot)]*.alignment <= 8 {
+                return Place{ .base = e.SP, .disp = i64.from(this*.slot_at[usize.from(at.slot)]*) + at.offset + disp };
+            }
+            try this.slot_ptr(scratch, at);
+            return Place{ .base = scratch, .disp = disp };
+        }
+        .sym => at: do {
+            try this*.e.sym_addr(scratch, at.sym, at.offset + disp);
+            return Place{ .base = scratch };
+        }
+        .konst => c: do {
+            n := u32.truncate(u64.bitcast(c + disp));
+            try this*.e.mov_imm(scratch, n & ~u32.from(0xFFF));
+            return Place{ .base = scratch, .disp = i64.from(n & 0xFFF) };
+        }
+        else {
+            try this.bring(scratch, v);
+            return Place{ .base = scratch, .disp = disp };
+        }
+    }
+};
+
+// Where the load or store `i` goes, within its reach; what has to be put in
+// a register for that in `scratch` (and `other`, for an index).
+Gen.place_of := proc(this: *mut Self, i: *ir.Inst, scratch: u8, other: u8) -> Result(AllocError, Place) {
+    if i*.flags & ir.INDEXED == 0 {
+        p := try this.at_val(i*.a, i*.imm, scratch);
+        if !e.holds(p.disp) {
+            try this*.e.add_imm(scratch, p.base, u32.truncate(u64.bitcast(p.disp)));
+            return Place{ .base = scratch };
+        }
+        return p;
+    }
+    // (a load's own register may be the index's)
+    base := try this.src(i*.a, scratch if this.held(i*.c) != scratch else other);
+    shift := u32.truncate(u64.bitcast(i*.imm2));
+    index := try this.src(i*.c, other);
+    if i*.imm == 0 {
+        return Place{ .base = base, .index = index, .shift = shift };
+    }
+    try this*.e.alu(.add, scratch, base, index, false, .lsl, shift);
+    if !e.holds(i*.imm) {
+        try this*.e.add_imm(scratch, scratch, u32.truncate(u64.bitcast(i*.imm)));
+        return Place{ .base = scratch };
+    }
+    return Place{ .base = scratch, .disp = i*.imm };
+};
+
+Gen.access := proc(this: *Self, how: e.Access, size: u8, rt: u8, p: Place) -> Result(AllocError) {
+    if p.index != NO_REG {
+        return this*.e.access_index(how, size, rt, p.base, p.index, p.shift);
+    }
+    return this*.e.access(how, size, rt, p.base, p.disp);
+};
+
+// ------------------------------------------------------------ flags
+
+// How many times the instructions right after this one, and the branch at
+// the end of the block, take value `v` from the flags, where condition `cc`
+// says it.
+Gen.asked := proc(this: *Self, v: Val, cc: u8) -> u32 {
+    count: u32 = 0;
+    for i: in this*.after {
+        if i*.op == .line {
+            continue;
+        }
+        if i*.op == .select and i*.a == v and i*.b != v and i*.c != v {
+            count += 1;
+            continue;
+        }
+        if i*.c == v and (i*.op == .adc and cc == e.HS or i*.op == .sbb and cc == e.LO) {
+            count += 1;
+        }
+        return count;
+    }
+    if this*.ending.branch => br: {
+        if br.cond == v {
+            count += 1;
+        }
+    }
+    return count;
+};
+
+// Value `v` = 1 if condition `cc` holds, else 0; or that is left to what
+// comes after it (the flags are kept).
+Gen.settles := proc(this: *mut Self, v: Val, cc: u8) -> Result(AllocError) {
+    if v == NONE or this*.reads[usize.from(v)]* == 0 {
+        return .ok;
+    }
+    n := this.asked(v, cc);
+    if n < this*.reads[usize.from(v)]* {
+        d := this.held(v)? orelse S2;
+        try this*.e.cset(d, cc);
+        try this.made(v, d);
+    }
+    if n > 0 {
+        this*.flags = v;
+        this*.cc = cc;
+    }
+    return .ok;
+};
+
+// The flags say whether `v` isn't 0 (Gen.cc: the condition for that).
+Gen.asks := proc(this: *mut Self, v: Val) -> Result(AllocError) {
+    if this*.flags == v and this*.cc != BY_TEST {
+        return .ok;
+    }
+    r := try this.src(v, S1);
+    try this*.e.cmp_imm(r, 0);
+    this*.flags = v;
+    this*.cc = e.NE;
+    return .ok;
+};
+
+int_cc := proc(op: ir.Op) -> u8 {
+    switch op {
+        .eq do { return e.EQ }
+        .ne do { return e.NE }
+        .slt do { return e.LT }
+        .sle do { return e.LE }
+        .sgt do { return e.GT }
+        .sge do { return e.GE }
+        .ult do { return e.LO }
+        .ule do { return e.LS }
+        .ugt do { return e.HI }
+        else { return e.HS }
+    }
+};
+
+// The condition after a comparison with the operands the other way around.
+turned := proc(cc: u8) -> u8 {
+    if cc == e.LT or cc == e.GT {
+        return e.GT if cc == e.LT else e.LT;
+    }
+    if cc == e.LE or cc == e.GE {
+        return e.GE if cc == e.LE else e.LE;
+    }
+    if cc == e.LO or cc == e.HI {
+        return e.HI if cc == e.LO else e.LO;
+    }
+    if cc == e.LS or cc == e.HS {
+        return e.HS if cc == e.LS else e.LS;
+    }
+    return cc;
+};
+
+float_cc := proc(op: ir.Op) -> u8 {
+    switch op {
+        .feq do { return e.EQ }
+        .fne do { return e.NE }
+        .flt do { return e.MI }
+        .fle do { return e.LS }
+        .fgt do { return e.GT }
+        else { return e.GE }
+    }
+};
+
+Gen.compares := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    cc := int_cc(i*.op);
+    signed := i*.op == .slt or i*.op == .sle or i*.op == .sgt or i*.op == .sge;
+    p := i*.a;
+    q := i*.b;
+    if this.konst(p) != null and this.konst(q) == null {
+        p = i*.b;
+        q = i*.a;
+        cc = turned(cc);
+    }
+    n := this.konst(q, signed);
+    if this.part(p)? => one: {
+        if one*.op == .band {
+            // (what two numbers have in common, compared with 0)
+            m := try this.src(one*.a, S1);
+            if this.konst(one*.b)? => k: and e.mod_imm(k) != null {
+                try this*.e.tst_imm(m, k);
+            } else {
+                try this*.e.tst(m, try this.src(one*.b, S2));
+            }
+            return this.settles(i*.dst, cc);
+        }
+        (p, q) = (q, p);
+        cc = turned(cc);
+    }
+    if this.part(q)? => one: {
+        r := try this.src(p, S1);
+        try this*.e.cmp(r, try this.src(one*.a, S2), shift_of(one*.op), u32.truncate(u64.bitcast(one*.imm)));
+        return this.settles(i*.dst, cc);
+    }
+    if n == 0 and (cc == e.EQ or cc == e.NE) and this*.reads[usize.from(i*.dst)]* == 1 and this.asked(i*.dst, cc) == 1 {
+        if this*.ending.branch => br: and br.cond == i*.dst {
+            // (the branch asks itself)
+            this*.test = .{ .reg = try this.src(p, S1), .set = cc == e.NE };
+            this*.flags = i*.dst;
+            this*.cc = BY_TEST;
+            return .ok;
+        }
+    }
+    r := try this.operand(p, S1, signed);
+    if n? => k: and e.is_cmp_imm(k) {
+        try this*.e.cmp_imm(r, k);
+    } else {
+        try this*.e.cmp(r, try this.operand(q, S2, signed));
+    }
+    return this.settles(i*.dst, cc);
+};
+
+// ------------------------------------------------------------ arithmetic
+
+// The instruction whose value `v` is made by the one that uses it, if that
+// is so (ir.FOLDED).
+Gen.part := proc(this: *Self, v: Val) -> ?*ir.Inst {
+    one := this*.folded? orelse return null;
+    return one if one*.dst == v and v != NONE else null;
+};
+
+// `i`, a sum or an `and`, `or` or `xor` with a number that is shifted, or
+// a product, by the same instruction. Whether it was one.
+Gen.with_part := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError, bool) {
+    en := this*.e;
+    p := i*.a;
+    one := this.part(i*.b)? orelse null;
+    if one == null {
+        one = this.part(i*.a)? orelse return false;
+        p = i*.b;
+    }
+    k := one?;
+    if k*.op == .mul {
+        d := this.dest(i*.dst);
+        if this.held(k*.b)? => m: {
+            other := try this.src(p, S1);
+            try en.mla(i*.op == .sub, d, try this.src(k*.a, S2), m, other);
+        } else {
+            n := try this.src(k*.a, S2);
+            try en.mul(S2, n, try this.src(k*.b, this.lend()));
+            other := try this.src(p, this.lend());
+            try en.alu(alu_of(i*.op), d, other, S2);
+        }
+        try this.made(i*.dst, d);
+        return true;
+    }
+    d := this.dest(i*.dst);
+    other := try this.src(p, S1);
+    m := try this.src(k*.a, S2);
+    op := alu_of(i*.op);
+    if i*.op == .sub and k*.dst == i*.a {
+        op = .rsb;
+    }
+    try en.alu(op, d, other, m, false, shift_of(k*.op), u32.truncate(u64.bitcast(k*.imm)));
+    try this.made(i*.dst, d);
+    return true;
+};
+
+alu_of := proc(op: ir.Op) -> e.Alu {
+    switch op {
+        .band do { return .@"and" }
+        .bor do { return .orr }
+        .bxor do { return .eor }
+        .sub do { return .sub }
+        else { return .add }
+    }
+};
+
+shift_of := proc(op: ir.Op) -> e.Shift {
+    switch op {
+        .shl do { return .lsl }
+        .shr do { return .lsr }
+        else { return .asr }
+    }
+};
+
+Gen.arith := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    if try this.with_part(i) {
+        return .ok;
+    }
+    en := this*.e;
+    p := i*.a;
+    q := i*.b;
+    if i*.op != .sub and this.konst(p) != null {
+        p = i*.b;
+        q = i*.a;
+    }
+    d := this.dest(i*.dst);
+    sums := i*.op == .add or i*.op == .sub;
+    if this.konst(q, sums)? => n: {
+        if sums and e.is_add_imm(n) {
+            r := try this.src(p, S1);
+            if i*.op == .add {
+                try en.add_imm(d, r, n);
+            } else {
+                try en.sub_imm(d, r, n);
+            }
+            return this.narrowed(i*.dst, d);
+        }
+        if !sums and e.is_logic_imm(alu_of(i*.op), n) {
+            try en.logic_imm(alu_of(i*.op), d, try this.src(p, S1), n);
+            return this.narrowed(i*.dst, d);
+        }
+    }
+    if i*.op == .sub and this.konst(p)? => n: and e.mod_imm(n) != null {
+        try en.from_imm(d, try this.src(q, S1), n);
+        return this.narrowed(i*.dst, d);
+    }
+    r := try this.src(p, S1);
+    try en.alu(alu_of(i*.op), d, r, try this.src(q, S2));
+    return this.narrowed(i*.dst, d);
+};
+
+Gen.shift := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    d := this.dest(i*.dst);
+    r := try this.operand(i*.a, S1, i*.op == .sar);
+    n: ?u32 = u32.truncate(u64.bitcast(i*.imm));
+    if i*.b != NONE {
+        n = this.konst(i*.b);
+    }
+    if n? => k: and k < 32 {
+        try this*.e.shift_imm(shift_of(i*.op), d, r, k);
+    } else {
+        try this*.e.shift(shift_of(i*.op), d, r, try this.src(i*.b, S2));
+    }
+    return this.made(i*.dst, d) if i*.op == .shr else this.narrowed(i*.dst, d);
+};
+
+Gen.funnel := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
+    // (a number turned around; other shifts of two are split before)
+    if i*.a != i*.b or this.width(i*.dst) != 4 {
+        return no("a shift of 64 bits on Arm"&);
+    }
+    en := this*.e;
+    left := i*.op == .fshl;
+    d := this.dest(i*.dst);
+    r := try this.src(i*.a, S1);
+    n: ?u32 = u32.truncate(u64.bitcast(i*.imm));
+    if i*.c != NONE {
+        n = this.konst(i*.c);
+    }
+    if n? => k: {
+        turn := k & 31;
+        try en.shift_imm(.ror, d, r, (32 - turn) & 31 if left else turn);
+        try this.made(i*.dst, d);
+        return .ok;
+    }
+    amount := try this.src(i*.c, S2);
+    if left {
+        try en.neg(S2, amount);
+        amount = S2;
+    }
+    try en.shift(.ror, d, r, amount);
+    try this.made(i*.dst, d);
+    return .ok;
+};
+
+Gen.division := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    en := this*.e;
+    signed := i*.op == .sdiv or i*.op == .srem;
+    n := try this.operand(i*.a, S1, signed);
+    over := try this.operand(i*.b, S2, signed);
+    d := this.dest(i*.dst);
+    if i*.op == .sdiv or i*.op == .udiv {
+        if i*.dst2 != NONE and this*.reads[usize.from(i*.dst2)]* > 0 {
+            // (and what is left)
+            q := d if d != n and d != over else NO_REG;
+            if q == NO_REG {
+                q = this.lend() if n != S1 and over != S1 else S2;
+            }
+            if q != n and q != over {
+                try en.div(signed, q, n, over);
+                left := this.held(i*.dst2)? orelse S2;
+                if left == q {
+                    left = S2;
+                }
+                try en.mla(true, left, q, over, n);
+                try this.narrowed(i*.dst, q);
+                return this.narrowed(i*.dst2, left);
+            }
+        }
+        try en.div(signed, d, n, over);
+        return this.narrowed(i*.dst, d);
+    }
+    // what is left: the number less the whole times
+    q := d;
+    if q == n or q == over {
+        q = this.lend() if n != S1 and over != S1 else S2 if n != S2 and over != S2 else NO_REG;
+    }
+    if q != NO_REG {
+        try en.div(signed, q, n, over);
+        try en.mla(true, d, q, over, n);
+        return this.narrowed(i*.dst, d);
+    }
+    // (both came from the frame, and `d` is lr: the number is read again)
+    try en.div(signed, S1, S1, S2);
+    try en.mul(S1, S1, S2);
+    again := try this.operand(i*.a, S2, signed);
+    try en.alu(.sub, d, again, S1);
+    return this.narrowed(i*.dst, d);
+};
+
+// Sums and differences that say whether they don't fit.
+Gen.checked := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    en := this*.e;
+    adds := i*.op == .add_ovf_s or i*.op == .add_ovf_u;
+    signed := i*.op == .add_ovf_s or i*.op == .sub_ovf_s;
+    w := this.width(i*.dst);
+    unread := this*.reads[usize.from(i*.dst)]* == 0;
+    p := i*.a;
+    q := i*.b;
+    if adds and this.konst(p) != null {
+        p = i*.b;
+        q = i*.a;
+    }
+    r := try this.operand(p, S1, signed);
+    n := this.konst(q, signed);
+    if w == 4 {
+        if unread and !adds {
+            if n? => k: and e.mod_imm(k) != null {
+                try en.cmp_imm(r, k);
+            } else {
+                try en.cmp(r, try this.src(q, S2));
+            }
+        } else {
+            d := S2 if unread else this.dest(i*.dst);
+            if n? => k: and e.mod_imm(k) != null {
+                if adds {
+                    try en.add_imm(d, r, k, true);
+                } else {
+                    try en.sub_imm(d, r, k, true);
+                }
+            } else {
+                try en.alu(.add if adds else .sub, d, r, try this.src(q, S2), true);
+            }
+            try this.made(i*.dst, d);
+        }
+        return this.settles(i*.dst2, e.VS if signed else e.HS if adds else e.LO);
+    }
+    // the exact result in 32 bits, and whether it is what is left of it
+    d := this.lend();
+    if n? => k: and e.is_add_imm(k) {
+        if adds {
+            try en.add_imm(d, r, k);
+        } else {
+            try en.sub_imm(d, r, k);
+        }
+    } else {
+        try en.alu(.add if adds else .sub, d, r, try this.operand(q, S2, signed));
+    }
+    return this.fits(i, d, signed);
+};
+
+// The exact result of `i`, of one or two bytes, is in `reg` (lr): kept, and
+// whether it doesn't fit.
+Gen.fits := proc(this: *mut Self, i: *ir.Inst, reg: u8, signed: bool) -> Result(AllocError) {
+    en := this*.e;
+    w := this.width(i*.dst);
+    asks := this*.reads[usize.from(i*.dst2)]* > 0;
+    if asks {
+        try en.extend(signed, w, S2, reg);
+        try en.cmp(S2, reg);
+    }
+    was := en*.live;
+    en*.live = asks;                         // (nothing here changes the flags)
+    try this.narrowed(i*.dst, reg);
+    en*.live = was;
+    return this.settles(i*.dst2, e.NE);
+};
+
+Gen.checked_product := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    en := this*.e;
+    signed := i*.op == .mul_ovf_s;
+    r := try this.operand(i*.a, S1, signed);
+    q := try this.operand(i*.b, S2, signed);
+    if this.width(i*.dst) < 4 {
+        d := this.lend();
+        try en.mul(d, r, q);
+        return this.fits(i, d, signed);
+    }
+    lo := this.dest(i*.dst);
+    hi := S2 if lo != S2 else this.lend();
+    try en.mul_long(signed, lo, hi, r, q);
+    if signed {
+        try en.cmp(hi, lo, .asr, 31);
+    } else {
+        try en.cmp_imm(hi, 0);
+    }
+    try this.made(i*.dst, lo);
+    return this.settles(i*.dst2, e.NE);
+};
+
+Gen.long_product := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    r := try this.src(i*.a, S1);
+    q := try this.src(i*.b, S2);
+    lo := this.dest(i*.dst);
+    hi := this.held(i*.dst2)? orelse S2;
+    if hi == lo {
+        // (one of them isn't read)
+        if this*.reads[usize.from(i*.dst)]* == 0 {
+            lo = S2 if hi != S2 else this.lend();
+        } else {
+            hi = S2 if lo != S2 else this.lend();
+        }
+    }
+    try this*.e.mul_long(i*.op == .mul_wide_s, lo, hi, r, q);
+    try this.made(i*.dst, lo);
+    return this.made(i*.dst2, hi);
+};
+
+// The high half of a sum or difference of 64 bits (opt_words.nox: what
+// `dst2` says).
+Gen.carried := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    en := this*.e;
+    adds := i*.op == .adc;
+    if this*.flags != i*.c or this*.cc != (e.HS if adds else e.LO) {
+        // (the carry flag is 1 when nothing was borrowed)
+        r := try this.src(i*.c, S1);
+        if adds {
+            try en.cmp_imm(r, 1);
+        } else {
+            try en.neg(S2, r, true);
+        }
+    }
+    en*.live = true;
+    defer en*.live = false;
+    asks := i*.dst2 != NONE and this*.reads[usize.from(i*.dst2)]* > 0;
+    r := try this.src(i*.a, S1);
+    d := this.dest(i*.dst) if this*.reads[usize.from(i*.dst)]* > 0 else S2;
+    if this.konst(i*.b)? => n: and (e.mod_imm(n) != null or e.mod_imm(~n) != null) {
+        code: u32 = 10 if adds else 11;
+        if e.mod_imm(n)? => fields: {
+            try en.alu_imm(code, asks, d, r, fields);
+        } else {
+            try en.alu_imm(21 - code, asks, d, r, e.mod_imm(~n)?);     // (the other one, of ~n)
+        }
+    } else {
+        q := try this.src(i*.b, S2);
+        en*.live = false;
+        try en.alu(.adc if adds else .sbc, d, r, q, true);
+        en*.live = true;
+    }
+    try this.made(i*.dst, d);
+    cc := e.HS if adds else e.LO;
+    if i*.imm == opt_words.FLAG_OVER {
+        cc = e.VS;
+    } else if i*.imm == opt_words.FLAG_LESS {
+        cc = e.LT;
+    } else if i*.imm == opt_words.FLAG_HIGHER {
+        cc = e.HS;
+    } else if i*.imm == opt_words.FLAG_AT_LEAST {
+        cc = e.GE;
+    }
+    return this.settles(i*.dst2, cc);
+};
+
+Gen.select := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
+    if real(this*.f.ty(i*.dst)) {
+        return this.fselect(i);
+    }
+    en := this*.e;
+    try this.asks(i*.a);
+    cc := this*.cc;
+    en*.live = true;
+    defer en*.live = false;
+    d := this.dest(i*.dst);
+    then := i*.b;
+    base := i*.c;
+    if this.held(then) == d {
+        // (it is there: the other one if the condition doesn't hold)
+        then = i*.c;
+        base = i*.b;
+        cc ^= 1;
+    }
+    n := this.konst(then);
+    small := n != null and (e.mod_imm(n?) != null);
+    r: u8 = NO_REG;
+    if !small {
+        r = try this.src(then, S2);
+    }
+    if r == d {
+        return .ok;                              // (both are)
+    }
+    try this.bring(d, base);
+    try en.it(cc);
+    if small {
+        try en.mov_if(d, n?);
+    } else {
+        try en.mov(d, r);
+    }
+    try this.made(i*.dst, d);
+    return .ok;
+};
+
+Gen.fselect := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
+    en := this*.e;
+    try this.asks(i*.a);
+    double := this.width(i*.dst) == 8;
+    en*.live = true;
+    defer en*.live = false;
+    p := try this.fsrc(i*.b, V2);
+    q := try this.fsrc(i*.c, V1);
+    d := this.fdest(i*.dst);
+    cc := this*.cc;
+    if d == p {
+        try en.it(cc ^ 1);
+        try en.fmov_always(double, d, q);
+    } else {
+        try en.fmov(double, d, q);
+        try en.it(cc);
+        try en.fmov_always(double, d, p);
+    }
+    try this.fmade(i*.dst, d);
+    return .ok;
+};
+
+// ------------------------------------------------------------ memory
+
+// Copies `size` bytes (at most MOVES) from one place to the other through
+// `help`.
+Gen.moves := proc(this: *Self, to: Place, from: Place, size: u64, help: u8) -> Result(AllocError) {
+    at: u64 = 0;
+    while at < size {
+        left := size - at;
+        n: u8 = 4 if left >= 4 else 2 if left >= 2 else 1;
+        try this*.e.access(.load, n, help, from.base, from.disp + i64.bitcast(at));
+        try this*.e.access(.store, n, help, to.base, to.disp + i64.bitcast(at));
+        at += u64.from(n);
+    }
+    return .ok;
+};
+
+// The place at address `v`, `size` bytes of which a load or store reaches.
+Gen.close := proc(this: *mut Self, v: Val, size: u64, scratch: u8) -> Result(AllocError, Place) {
+    p := try this.at_val(v, 0, scratch);
+    if !e.holds(p.disp) or !e.holds(p.disp + i64.bitcast(size)) {
+        try this*.e.add_imm(scratch, p.base, u32.truncate(u64.bitcast(p.disp)));
+        return Place{ .base = scratch };
+    }
+    return p;
+};
+
+Gen.copies := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    size := u64.bitcast(i*.imm);
+    if size == 0 {
+        return .ok;
+    }
+    if size > MOVES {
+        try this.bring(0, i*.a);
+        try this.bring(1, i*.b);
+        try this*.e.mov_imm(2, u32.truncate(size));
+        return this*.e.bl_sym(this.helper(.memcpy));
+    }
+    to := try this.close(i*.a, size, this.lend());
+    from := try this.close(i*.b, size, S2);
+    return this.moves(to, from, size, HELP);
+};
+
+Gen.fills := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    size := u64.bitcast(i*.imm);
+    byte := u32.truncate(u64.bitcast(i*.imm2)) & 0xFF;
+    if size == 0 {
+        return .ok;
+    }
+    if size > MOVES {
+        try this.bring(0, i*.a);
+        try this*.e.mov_imm(1, byte);
+        try this*.e.mov_imm(2, u32.truncate(size));
+        return this*.e.bl_sym(this.helper(.memset));
+    }
+    to := try this.close(i*.a, size, this.lend());
+    try this*.e.mov_imm(HELP, byte * 0x0101_0101);
+    at: u64 = 0;
+    while at < size {
+        left := size - at;
+        n: u8 = 4 if left >= 4 else 2 if left >= 2 else 1;
+        try this*.e.access(.store, n, HELP, to.base, to.disp + i64.bitcast(at));
+        at += u64.from(n);
+    }
+    return .ok;
+};
+
+Gen.helper := proc(this: *Self, which: opt_words.Rt) -> u32 {
+    return this*.m*.helpers[usize.from(opt_words.Rt.tag_of(which))]*;
+};
+
+orders := proc(order: i64, before: bool) -> bool {
+    if order == ir.ORDER_SEQ_CST or order == ir.ORDER_ACQ_REL {
+        return true;
+    }
+    return order == (ir.ORDER_RELEASE if before else ir.ORDER_ACQUIRE);
+};
+
+// A change of memory no other one comes between: tried until nothing did
+// (r1 to r3 are free, Effect).
+Gen.atomic := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
+    en := this*.e;
+    if !this*.m*.chip.v7 {
+        return no("an atomic on ARMv6-M"&);
+    }
+    w := this.width(i*.dst);
+    lr := this.lend();
+    at := try this.close(i*.a, 4, lr);
+    if at.disp != 0 or at.base == e.SP {
+        try en.add_imm(lr, at.base, u32.truncate(u64.bitcast(at.disp)));
+        at.base = lr;
+    }
+    b := try this.src(i*.b, S2);
+    c := try this.src(i*.c, 1) if i*.op == .cmpxchg else NO_REG;
+    if orders(i*.imm2, true) {
+        try en.dmb();
+    }
+    again := try en.label();
+    fail := try en.label();
+    en.place(again);
+    try en.ldrex(w, 3, at.base);
+    switch i*.op {
+        .xchg do { try en.strex(w, 2, b, at.base) }
+        .fetch_add do {
+            try en.alu(.add, 1, 3, b);
+            try en.strex(w, 2, 1, at.base);
+        }
+        else {
+            try en.cmp(3, b);
+            try en.bcond(e.NE, fail);
+            try en.strex(w, 2, c, at.base);
+        }
+    }
+    try en.cbz(true, 2, again);
+    if orders(i*.imm2, false) {
+        try en.dmb();
+    }
+    if i*.op == .cmpxchg {
+        done := try en.label();
+        asks := i*.dst2 != NONE and this*.reads[usize.from(i*.dst2)]* > 0;
+        if asks {
+            try en.mov_imm(2, 1);
+        }
+        try en.b(done);
+        en.place(fail);
+        try en.clrex();
+        if orders(i*.imm, false) {
+            try en.dmb();
+        }
+        if asks {
+            try en.mov_imm(2, 0);
+        }
+        en.place(done);
+        try this.made(i*.dst, 3);
+        if asks {
+            try this.made(i*.dst2, 2);
+        }
+        return .ok;
+    }
+    try this.made(i*.dst, 3);
+    return .ok;
+};
+
+// ------------------------------------------------------------ inline assembly
+
+// The registers an operand gets, first those a call changes, which hold
+// nothing then.
+PICKS: [12]u8 = [3, 2, 1, 0, 4, 5, 6, 7, 8, 9, 10, 11];
+
+// Inline assembly (ir.Assembly; lower.nox Lower.assembly), as x64.nox
+// Gen.assembly makes it: the inputs in their registers, the text's code
+// (t32_text.nox), then the outputs stored at the result. The registers
+// calls keep that it takes or changes are saved in its slot meanwhile.
+// Text that isn't understood there leaves the procedure to the C compiler.
+Gen.assembly := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
+    a := this*.a;
+    en := this*.e;
+    rec := this*.f*.assemblies.elems[usize.from(u64.bitcast(i*.imm))];
+    c := i*.call? orelse return no("inline assembly without its operands"&);
+    if c*.args.len != rec*.ins.len {
+        return no("inline assembly with an operand of 8 bytes on Arm"&);
+    }
+    taken: u32 = 0;
+    ins := try a.alloc(u8, rec*.ins.len);
+    outs := try a.alloc(u8, rec*.outs.len);
+    for op: in rec*.ins, k: usize in 0.. {
+        ins[k]* = try asm_register(op, false);
+        taken |= bit(ins[k]*);
+    }
+    for op: in rec*.outs, k: usize in 0.. {
+        outs[k]* = try asm_register(op, false);
+        taken |= bit(outs[k]*);
+    }
+    for name: in rec*.changes {
+        taken |= bit(try asm_register(.{ .name = name*, .register = name*, .bytes = 4, .float = false }&, true));
+    }
+    if taken >> e.LR & 1 == 1 {
+        _ = this.lend();                     // (saved by the procedure)
+    }
+    crowded := "inline assembly with more operands than registers"&;
+    for reg: in ins {
+        if reg* == NO_REG {
+            reg* = pick_register(taken mut&)? orelse return no(crowded);
+        }
+    }
+    for reg: in outs, op: in rec*.outs {
+        if reg* == NO_REG {
+            if op*.tied? => j: {
+                reg* = ins[j]*;
+            } else {
+                reg* = pick_register(taken mut&)? orelse return no(crowded);
+            }
+        }
+    }
+    // the text, each `%[name]` its operand's register
+    text: List(u8) = .{ };
+    k: usize = 0;
+    while k < rec*.text.len {
+        ch := rec*.text[k]*;
+        k += 1;
+        if ch != '%' {
+            try text mut&.append(a, ch);
+            continue;
+        }
+        if k >= rec*.text.len or rec*.text[k]* != '[' {
+            return no("inline assembly with a `%` that names no operand"&);
+        }
+        end := k + (rec*.text[k..].index_of("]"&)? orelse return no("inline assembly with a `%[` that isn't closed"&));
+        name := rec*.text[k + 1..end];
+        found := NO_REG;
+        for op: in rec*.outs, j: usize in 0.. {
+            if found == NO_REG and op*.name.eq(name) {
+                found = outs[j]*;
+            }
+        }
+        for op: in rec*.ins, j: usize in 0.. {
+            if found == NO_REG and op*.name.eq(name) {
+                found = ins[j]*;
+            }
+        }
+        if found == NO_REG {
+            return no("inline assembly naming an operand it doesn't have"&);
+        }
+        try text mut&.extend(a, try f"r{found}".allocate(a));
+        k = end + 1;
+    }
+    halves := (try t32_text.assemble(a, text_of.as_text(text.elems)))? orelse return no("inline assembly the assembler here doesn't take"&);
+    // the registers calls keep that it takes, kept meanwhile
+    save := i64.from(this*.slot_at[usize.from(rec*.save)]*);
+    for reg: u8 in 4..12 {
+        if taken & bit(reg) != 0 {
+            try en.access(.store, 4, reg, e.SP, save + i64.from(kept_below(taken, reg)) * 4);
+        }
+    }
+    for arg: in c*.args, n: usize in 0.. {
+        // (an input loaded before may be in the register this one was in)
+        if this.held(arg*.val)? => from: and from >= 4 and from < 12 and taken & bit(from) != 0 {
+            try en.access(.load, 4, ins[n]*, e.SP, save + i64.from(kept_below(taken, from)) * 4);
+        } else {
+            try this.bring(ins[n]*, arg*.val);
+        }
+    }
+    for h: in halves {
+        try en.half(h*);
+    }
+    if rec*.outs.len > 0 {
+        to := this*.locs[usize.from(c*.ret_to)]*.slot orelse return no("inline assembly with its result elsewhere"&);
+        if this*.f*.slots.elems[usize.from(to.slot)]*.alignment > 8 {
+            return no("inline assembly with its result elsewhere"&);
+        }
+        base := i64.from(this*.slot_at[usize.from(to.slot)]*) + to.offset;
+        for op: in rec*.outs, n: usize in 0.. {
+            try en.access(.store, op*.bytes, outs[n]*, e.SP, base + i64.bitcast(op*.offset));
+        }
+    }
+    for reg: u8 in 4..12 {
+        if taken & bit(reg) != 0 {
+            try en.access(.load, 4, reg, e.SP, save + i64.from(kept_below(taken, reg)) * 4);
+        }
+    }
+    return .ok;
+};
+
+bit := proc(reg: u8) -> u32 {
+    return u32.from(1) << u5.truncate(reg) if reg < 32 else 0;
+};
+
+// How many of the registers calls keep inline assembly with these operands
+// takes (Gen.assembly): each has 4 bytes in the frame meanwhile.
+asm_keeps := proc(ins: *[]ir.AsmOperand, outs: *[]ir.AsmOperand, changes: *[]*str) -> u32 {
+    taken: u32 = 0;
+    picked: u32 = 0;
+    for list: in [ins, outs]& {
+        for op: in list* {
+            if op*.register? => name: {
+                taken |= bit(u8.truncate(t32_text.register(name)? orelse continue));
+            } else if op*.tied == null {
+                picked += 1;
+            }
+        }
+    }
+    for name: in changes {
+        taken |= bit(u8.truncate(t32_text.register(name*)? orelse continue));
+    }
+    for _ in 0..picked {
+        _ = pick_register(taken mut&);
+    }
+    return kept_below(taken, 12);
+};
+
+// How many of r4 to r11 are in `taken` and before `reg`.
+kept_below := proc(taken: u32, reg: u8) -> u32 {
+    return std.math.pop_count((taken & (bit(reg) - 1)) >> 4);
+};
+
+// The register an operand names, or that the text says it changes, if it
+// names one.
+asm_register := proc(op: *ir.AsmOperand, changed: bool) -> Result(Fail, u8) {
+    name := op*.register? orelse return NO_REG;
+    n := t32_text.register(name)? orelse return no("inline assembly with a register the native code generator doesn't know"&);
+    // (r12 is worked with between them)
+    if op*.float or op*.bytes > 4 or n == e.SP or n == e.PC or n >= 12 and !changed {
+        return no("inline assembly with a register the native code generator keeps"&);
+    }
+    return u8.truncate(n);
+};
+
+// A register no operand has taken yet.
+pick_register := proc(taken: *mut u32) -> ?u8 {
+    for reg: u8 in PICKS {
+        if taken* & bit(reg) == 0 {
+            taken* |= bit(reg);
+            return reg;
+        }
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ an instruction
+
+Gen.inst := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
+    en := this*.e;
+    f := this*.f;
+    dt: ir.Ty = f.ty(i*.dst) if i*.dst != NONE else .none;
+    at: ir.Ty = f.ty(i*.a) if i*.a != NONE else .none;
+    if (i*.dst != NONE and i*.op != .call and !whole(dt) and !real(dt)) or (i*.a != NONE and !whole(at) and !real(at)) {
+        return Fail{ .unsupported = try f"`{i*.op}` of {dt} and {at} on Arm".allocate(this*.a) };
+    }
+    if i*.flags & ir.FOLDED != 0 {
+        this*.folded = i;
+        return .ok;
+    }
+    switch i*.op {
+        .iconst, .fconst, .slot do { }
+        .sym do {
+            if this*.locs[usize.from(i*.dst)]* == .reg or this*.locs[usize.from(i*.dst)]* == .frame {
+                d := this.dest(i*.dst);
+                try en.sym_addr(d, u32.truncate(i*.imm), i*.imm2);
+                try this.made(i*.dst, d);
+                return .ok;
+            }
+        }
+        .mov, .bits do { try this.bits(i) }
+        .add, .sub, .band, .bor, .bxor do {
+            if this*.there[usize.from(i*.dst)]* {
+                // (already: Gen.moves_on. The register is the sum's now; a
+                // loop laid out later may give the number it had again)
+                this*.ahead[usize.from(i*.a)]* = 0;
+                return .ok;
+            }
+            if this*.locs[usize.from(i*.dst)]* == .slot or this*.locs[usize.from(i*.dst)]* == .sym {
+                return .ok;                      // (made where it is used)
+            }
+            try this.arith(i);
+            return .ok;
+        }
+        .mul do {
+            d := this.dest(i*.dst);
+            r := try this.src(i*.a, S1);
+            try en.mul(d, r, try this.src(i*.b, S2));
+            try this.narrowed(i*.dst, d);
+            return .ok;
+        }
+        .sdiv, .udiv, .srem, .urem do { try this.division(i) }
+        .shl, .shr, .sar do { try this.shift(i) }
+        .fshl, .fshr do { return this.funnel(i) }
+        .neg do {
+            d := this.dest(i*.dst);
+            try en.neg(d, try this.src(i*.a, S1));
+            try this.narrowed(i*.dst, d);
+            return .ok;
+        }
+        .bnot do {
+            d := this.dest(i*.dst);
+            try en.mvn(d, try this.src(i*.a, S1));
+            try this.narrowed(i*.dst, d);
+            return .ok;
+        }
+        .add_ovf_s, .add_ovf_u, .sub_ovf_s, .sub_ovf_u do { try this.checked(i) }
+        .mul_ovf_s, .mul_ovf_u do { try this.checked_product(i) }
+        .mul_wide_s, .mul_wide_u do { try this.long_product(i) }
+        .adc, .sbb do { try this.carried(i) }
+        .select do { return this.select(i) }
+        .bswap do {
+            w := this.width(i*.dst);
+            d := this.dest(i*.dst);
+            try en.rev(w, d, try this.src(i*.a, S1));
+            try this.narrowed(i*.dst, d);
+            return .ok;
+        }
+        .clz, .ctz do {
+            if this.width(i*.dst) != 4 {
+                return no("bits counted of a small number on Arm"&);
+            }
+            d := this.dest(i*.dst);
+            r := try this.src(i*.a, S1);
+            if i*.op == .ctz {
+                try en.rbit(d, r);
+                r = d;
+            }
+            try en.clz(d, r);
+            try this.made(i*.dst, d);
+            return .ok;
+        }
+        .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge do { try this.compares(i) }
+        .sext do {
+            d := this.dest(i*.dst);
+            r := try this.src(i*.a, S1);
+            try en.extend(true, this.width(i*.a), d, r);
+            try this.narrowed(i*.dst, d);
+            return .ok;
+        }
+        .zext do {
+            if this.held(i*.dst)? => d: {
+                try this.bring(d, i*.a);
+                return .ok;
+            }
+            try this.made(i*.dst, try this.src(i*.a, S1));
+            return .ok;
+        }
+        .trunc do {
+            r := try this.src(i*.a, S1);
+            try this.narrowed(i*.dst, r);
+            return .ok;
+        }
+        .load do { try this.load(i) }
+        .store do { try this.store(i) }
+        .copy do { try this.copies(i) }
+        .move do {
+            // (all three wanted there: nothing is in those registers)
+            try this.bring(0, i*.a);
+            try this.bring(1, i*.b);
+            try this.bring(2, i*.c);
+            try en.bl_sym(this.helper(.memmove));
+            return .ok;
+        }
+        .fill do { try this.fills(i) }
+        .call do { try this.call(i) }
+        .trap do { try en.trap() }
+        .xchg, .fetch_add, .cmpxchg do { return this.atomic(i) }
+        .fence do {
+            if i*.imm2 != ir.ORDER_RELAXED {
+                try en.dmb();
+                return .ok;
+            }
+        }
+        .pause do { try en.yield() }
+        .line do { try en*.as.line(u32.truncate(u64.bitcast(i*.imm))) }
+        .fadd, .fsub, .fmul, .fdiv do {
+            r := try this.fsrc(i*.a, V1);
+            q := try this.fsrc(i*.b, V2);
+            d := this.fdest(i*.dst);
+            how: e.Fop = .add;
+            switch i*.op {
+                .fsub do { how = .sub }
+                .fmul do { how = .mul }
+                .fdiv do { how = .div }
+                else { }
+            }
+            try en.farith(how, dt == .f64, d, r, q);
+            try this.fmade(i*.dst, d);
+            return .ok;
+        }
+        .fneg, .fsqrt do {
+            r := try this.fsrc(i*.a, V1);
+            d := this.fdest(i*.dst);
+            if i*.op == .fneg {
+                try en.fneg(dt == .f64, d, r);
+            } else {
+                try en.fsqrt(dt == .f64, d, r);
+            }
+            try this.fmade(i*.dst, d);
+            return .ok;
+        }
+        .feq, .fne, .flt, .fle, .fgt, .fge do {
+            r := try this.fsrc(i*.a, V1);
+            try en.fcmp(at == .f64, r, try this.fsrc(i*.b, V2));
+            try this.settles(i*.dst, float_cc(i*.op));
+            return .ok;
+        }
+        .fext, .ftrunc do {
+            r := try this.fsrc(i*.a, V1);
+            d := this.fdest(i*.dst);
+            if dt == at {
+                try en.fmov(dt == .f64, d, r);
+            } else {
+                try en.fcvt(i*.op == .fext, d, r);
+            }
+            try this.fmade(i*.dst, d);
+            return .ok;
+        }
+        .s2f, .u2f do {
+            r := try this.operand(i*.a, S1, i*.op == .s2f);
+            d := this.fdest(i*.dst);
+            try en.fmov_to(d, r);
+            try en.int_to_float(i*.op == .s2f, dt == .f64, d, d);
+            try this.fmade(i*.dst, d);
+            return .ok;
+        }
+        .f2s, .f2u do {
+            r := try this.fsrc(i*.a, V1);
+            try en.float_to_int(i*.op == .f2s, at == .f64, V2, r);
+            d := this.dest(i*.dst);
+            try en.fmov_from(d, V2);
+            try this.narrowed(i*.dst, d);
+            return .ok;
+        }
+        .assembly do { return this.assembly(i) }
+        .frame do { return no("the frame pointer on Arm"&) }
+        else { return Fail{ .unsupported = try f"`{i*.op}` on Arm".allocate(this*.a) } }
+    }
+    return .ok;
+};
+
+// The same bits, in a register of the same or of the other kind.
+Gen.bits := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    en := this*.e;
+    f := this*.f;
+    to := real(f.ty(i*.dst));
+    from := real(f.ty(i*.a));
+    if i*.op == .mov and i*.flags & ir.HELD != 0 {
+        switch this*.locs[usize.from(i*.dst)]* {
+            .konst, .slot, .sym do { return .ok }
+            else { }
+        }
+    }
+    if i*.dst2 != NONE {
+        // an f64 as its two words
+        r := try this.fsrc(i*.a, V1);
+        lo := this.held(i*.dst)? orelse this.lend();
+        hi := this.held(i*.dst2)? orelse S2;
+        if lo == hi {
+            // (one isn't read)
+            if this*.reads[usize.from(i*.dst)]* == 0 {
+                lo = this.lend();
+            } else {
+                hi = S2;
+            }
+        }
+        try en.fmov_pair_from(lo, hi, r);
+        try this.made(i*.dst, lo);
+        return this.made(i*.dst2, hi);
+    }
+    if i*.b != NONE {
+        // and back
+        lo := try this.src(i*.a, S1);
+        hi := try this.src(i*.b, S2);
+        d := this.fdest(i*.dst);
+        try en.fmov_pair_to(d, lo, hi);
+        return this.fmade(i*.dst, d);
+    }
+    if to and from {
+        d := this.fdest(i*.dst);
+        try this.fbring(d, i*.a);
+        return this.fmade(i*.dst, d);
+    }
+    if to {
+        d := this.fdest(i*.dst);
+        try en.fmov_to(d, try this.src(i*.a, S1));
+        return this.fmade(i*.dst, d);
+    }
+    if from {
+        d := this.dest(i*.dst);
+        try en.fmov_from(d, try this.fsrc(i*.a, V1));
+        return this.made(i*.dst, d);
+    }
+    if this.held(i*.dst)? => d: {
+        return this.bring(d, i*.a);
+    }
+    return this.made(i*.dst, try this.src(i*.a, S1));
+};
+
+// A load or store (`rt`) at an address that goes on to the next one in the
+// same register, later in the block (`p += 4`): one instruction does both
+// (`ldr r3, [r1], #4`). Whether it's written; what else reads the address
+// until then counts on it (`ahead`).
+Gen.moves_on := proc(this: *mut Self, i: *ir.Inst, how: e.Access, rt: u8) -> Result(AllocError, bool) {
+    v := i*.a;
+    base := this.held(v)? orelse return false;
+    if i*.flags != 0 or this*.ahead[usize.from(v)]* != 0 or i*.imm < 0 or i*.imm > 255 {
+        return false;
+    }
+    least: i64 = 0;
+    most: i64 = 0;
+    for j: in this*.after {
+        if j*.op == .add and j*.a == v and j*.b != v and this.held(j*.dst) == base {
+            n := this.konst(j*.b, true)? orelse return false;
+            step := i64.from(i32.bitcast(n));
+            if step == 0 or step < -255 or step > 255 or (i*.imm != 0 and i*.imm != step) or !e.holds(least - step) or !e.holds(most - step) {
+                return false;
+            }
+            try this*.e.access_step(how, this.width(i*.dst if how == .load else i*.b), rt, base, i32.truncate(step), i*.imm != 0);
+            this*.ahead[usize.from(v)]* = i16.truncate(step);
+            this*.there[usize.from(j*.dst)]* = true;
+            return true;
+        }
+        if (j*.op == .load or j*.op == .store) and j*.a == v and j*.flags == 0 and (j*.op == .load or j*.b != v) {
+            least = std.math.min(least, j*.imm);
+            most = std.math.max(most, j*.imm);
+            continue;
+        }
+        s := Reads{ .v = v };
+        opt_graph.each_use(j, reads_it, s mut&);
+        if s.any {
+            return false;
+        }
+    }
+    return false;
+};
+
+Reads := struct { v: Val, any: bool = false };
+
+reads_it := proc(s: *mut Reads, v: *mut Val) {
+    s*.any = s*.any or v* == s*.v;
+};
+
+Gen.load := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    en := this*.e;
+    if real(this*.f.ty(i*.dst)) {
+        p := try this.place_of(i, S2, this.lend() if i*.flags & ir.INDEXED != 0 else S2);
+        d := this.fdest(i*.dst);
+        if p.index != NO_REG {
+            try en.alu(.add, S2, p.base, p.index, false, .lsl, p.shift);
+            p = .{ .base = S2 };
+        }
+        try en.faccess(true, this.width(i*.dst), d, p.base, p.disp);
+        return this.fmade(i*.dst, d);
+    }
+    unread := this*.reads[usize.from(i*.dst)]* == 0;
+    d := S2 if unread else this.dest(i*.dst);
+    if !unread and try this.moves_on(i, .load, d) {
+        return this.made(i*.dst, d);
+    }
+    p := try this.place_of(i, d, S2);
+    if i*.flags & (ir.ATOMIC | ir.VOLATILE) == 0 and p.base == e.SP and p.index == NO_REG and this*.locs[usize.from(i*.dst)]* == .frame and p.disp == i64.from(this*.val_at[usize.from(i*.dst)]*) {
+        return .ok;                          // (kept where it is read from)
+    }
+    try this.access(.load, this.width(i*.dst), d, p);
+    if i*.flags & ir.ATOMIC != 0 and orders(i*.imm2, false) {
+        try en.dmb();
+    }
+    return this.made(i*.dst, d);
+};
+
+Gen.store := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    en := this*.e;
+    w := this.width(i*.b);
+    atomic := i*.flags & ir.ATOMIC != 0;
+    if atomic and orders(i*.imm2, true) {
+        try en.dmb();
+    }
+    if real(this*.f.ty(i*.b)) {
+        r := try this.fsrc(i*.b, V1);
+        p := try this.place_of(i, S2, this.lend() if i*.flags & ir.INDEXED != 0 else S2);
+        if p.index != NO_REG {
+            try en.alu(.add, S2, p.base, p.index, false, .lsl, p.shift);
+            p = .{ .base = S2 };
+        }
+        return en.faccess(false, w, r, p.base, p.disp);
+    }
+    held := this.held(i*.b);
+    if held? => reg: and i*.b != i*.a and try this.moves_on(i, .store, reg) {
+        return .ok;
+    }
+    lr := NO_REG;
+    simple := i*.flags & ir.INDEXED == 0 and (this.held(i*.a) != null or this*.locs[usize.from(i*.a)]* == .slot) and e.holds(i*.imm);
+    p: Place = undefined;
+    if simple {
+        // (sp or a register is the base: nothing to make, or it is far away)
+        p = try this.place_of(i, S2, S2);
+        if p.base == S2 and held == null {
+            lr = this.lend();
+            try en.mov(lr, S2);
+            p.base = lr;
+        }
+    } else {
+        p = try this.place_of(i, this.lend(), S2);
+        if p.index != NO_REG and held == null and p.index == S2 {
+            try en.alu(.add, S1, p.base, p.index, false, .lsl, p.shift);
+            p = .{ .base = S1 };
+        }
+    }
+    r := try this.src(i*.b, S2);
+    try this.access(.store, w, r, p);
+    if atomic and i*.imm2 == ir.ORDER_SEQ_CST {
+        try en.dmb();
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ moves at once
+
+// A value from one place to another (`to_at`, `from_at`: a place in the
+// frame), of `size` bytes, or a float.
+Move := struct { size: u8, float: bool, to: ra.Loc, to_at: u32 = 0, from: ra.Loc, from_at: u32 = 0, done: bool = false, saved: bool = false };
+
+// The move of value `v` to register `reg`, of the value passed in `reg` to
+// where `v` is kept, and of value `v` to where `to` is.
+Gen.to_reg := proc(this: *Self, reg: u8, v: Val) -> Move {
+    k := usize.from(v);
+    return .{ .size = this.width(v), .float = false, .to = .{ .reg = reg }, .from = this*.locs[k]*, .from_at = this*.val_at[k]* };
+};
+
+Gen.from_reg := proc(this: *Self, v: Val, reg: u8) -> Move {
+    k := usize.from(v);
+    return .{ .size = this.width(v), .float = false, .from = .{ .reg = reg }, .to = this*.locs[k]*, .to_at = this*.val_at[k]* };
+};
+
+Gen.to_value := proc(this: *Self, to: Val, v: Val) -> Move {
+    k := usize.from(v);
+    n := usize.from(to);
+    return .{ .size = this.width(v), .float = real(this*.f.ty(v)), .to = this*.locs[n]*, .to_at = this*.val_at[n]*, .from = this*.locs[k]*, .from_at = this*.val_at[k]* };
+};
+
+same_place := proc(p: ra.Loc, p_at: u32, q: ra.Loc, q_at: u32) -> bool {
+    switch p {
+        .reg => r: do {
+            if q.reg => o: {
+                return r == o;
+            }
+        }
+        .xmm => r: do {
+            if q.xmm => o: {
+                return r == o;
+            }
+        }
+        .frame do { return q == .frame and p_at == q_at }
+        else { }
+    }
+    return false;
+};
+
+// The moves `list`, as if all at once: each is made when nothing else has
+// to read what it writes over any more; a ring of them through r12, or d6.
+Gen.move_all := proc(this: *mut Self, list: *mut []Move) -> Result(AllocError) {
+    left := list.len;
+    for m: in list {
+        if same_place(m*.to, m*.to_at, m*.from, m*.from_at) {
+            m*.done = true;
+            left -= 1;
+        }
+    }
+    while left > 0 {
+        moved := false;
+        for m: in list, k: usize in 0.. {
+            if m*.done or reads(list, k) {
+                continue;
+            }
+            try this.move_one(m);
+            m*.done = true;
+            left -= 1;
+            moved = true;
+        }
+        if moved {
+            continue;
+        }
+        // a ring: what the first of it writes over is saved for who reads it
+        for m: in list {
+            if m*.done {
+                continue;
+            }
+            kept := false;
+            for o: in list {
+                if o*.done or o*.saved or !same_place(m*.to, m*.to_at, o*.from, o*.from_at) {
+                    continue;
+                }
+                spare: ra.Loc = .{ .xmm = V2 } if o*.float else .{ .reg = S2 };
+                if !kept {
+                    kept = true;
+                    try this.move_one(.{ .size = o*.size, .float = o*.float, .to = spare, .from = o*.from, .from_at = o*.from_at }&);
+                }
+                o*.saved = true;
+                o*.from = spare;
+            }
+            break;
+        }
+    }
+    return .ok;
+};
+
+// Whether another move of `list` still has to read what the `k`th writes
+// over.
+reads := proc(list: *[]Move, k: usize) -> bool {
+    m := list[k];
+    for o: in list, j: usize in 0.. {
+        if j != k and !o*.done and same_place(m*.to, m*.to_at, o*.from, o*.from_at) {
+            return true;
+        }
+    }
+    return false;
+};
+
+Gen.move_one := proc(this: *mut Self, m: *Move) -> Result(AllocError) {
+    en := this*.e;
+    from_at := i64.from(m*.from_at);
+    if m*.float {
+        d := m*.to.xmm orelse V1;
+        switch m*.from {
+            .xmm => r: do {
+                if m*.to == .frame {
+                    return this.fkeep(false, m*.size, r, m*.to_at);
+                }
+                return en.fmov(m*.size == 8, d, r);
+            }
+            .konst => c: do { try this.real_const(d, u64.bitcast(c), m*.size) }
+            .frame do { try this.fkeep(true, m*.size, d, m*.from_at) }
+            else { }
+        }
+        return .ok if m*.to != .frame else this.fkeep(false, m*.size, d, m*.to_at);
+    }
+    if m*.to == .frame and m*.from.reg => r: {
+        return this.keep(m*.size, r, m*.to_at);
+    }
+    d := m*.to.reg orelse this.lend();
+    switch m*.from {
+        .reg => r: do { try en.mov(d, r) }
+        .frame do { try en.access(.load, m*.size, d, e.SP, from_at) }
+        .konst => c: do { try en.mov_imm(d, fit(c, m*.size, false)) }
+        .slot => at: do { try this.slot_ptr(d, at) }
+        .sym => at: do { try en.sym_addr(d, at.sym, at.offset) }
+        else { }
+    }
+    return .ok if m*.to != .frame else this.keep(m*.size, d, m*.to_at);
+};
+
+// ------------------------------------------------------------ calls
+
+// The bytes `c` passes on the stack.
+stack_of := proc(c: *ir.Call) -> u64 {
+    size: u64 = 0;
+    for arg: in c*.args {
+        if arg*.word >= 4 {
+            end := u64.from(arg*.word - 4) * 4 + (if_agg(arg*.agg) + 3) / 4 * 4;
+            size = std.math.max(size, end);
+        }
+    }
+    return size;
+};
+
+if_agg := proc(agg: ?*ir.Agg) -> u64 {
+    g := agg? orelse return 4;
+    return g*.size;
+};
+
+Gen.call := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    en := this*.e;
+    c := i*.call?;
+    list: List(Move) = .{ };
+    // what goes on the stack first: it takes registers
+    for arg: in c*.args {
+        g := arg*.agg? orelse continue;
+        off := i64.from(arg*.word - 4) * 4;
+        if g*.size > MOVES {
+            try en.add_imm(0, e.SP, u32.truncate(u64.bitcast(off)));
+            try this.bring(1, arg*.val);
+            try en.mov_imm(2, u32.truncate(g*.size));
+            try en.bl_sym(this.helper(.memcpy));
+        } else {
+            from := try this.close(arg*.val, g*.size, this.lend());
+            try this.moves(.{ .base = e.SP, .disp = off }, from, g*.size, S2);
+        }
+    }
+    for arg: in c*.args {
+        if arg*.agg == null and arg*.word >= 4 {
+            r := try this.src(arg*.val, S2);
+            try en.access(.store, 4, r, e.SP, i64.from(arg*.word - 4) * 4);
+        }
+    }
+    for arg: in c*.args {
+        if arg*.agg == null and arg*.word < 4 {
+            try list mut&.append(this*.a, this.to_reg(u8.truncate(arg*.word), arg*.val));
+        }
+    }
+    to: u8 = NO_REG;
+    if c*.callee != NONE {
+        // (an argument may take the place of its address)
+        to = this.held(c*.callee)? orelse e.LR;
+        taken := to == e.LR;
+        for arg: in c*.args {
+            taken = taken or arg*.agg == null and arg*.word == u32.from(to);
+        }
+        if taken {
+            to = this.lend();
+            try this.bring(to, c*.callee);
+        }
+    }
+    try this.move_all(list.elems);
+    if to != NO_REG {
+        try en.blx(to);
+    } else {
+        try en.bl_sym(c*.sym);
+    }
+    if i*.dst != NONE {
+        if this*.reads[usize.from(i*.dst)]* > 0 {
+            try this.made(i*.dst, 0);
+        }
+        return .ok;
+    }
+    back: List(Move) = .{ };
+    for v: in c*.rets&, k: u8 in 0.. {
+        if v* != NONE and this*.reads[usize.from(v*)]* > 0 {
+            try back mut&.append(this*.a, this.from_reg(v*, k));
+        }
+    }
+    return this.move_all(back.elems);
+};
+
+// ------------------------------------------------------------ the end of a block
+
+// Whether no code comes of `list`: constants, and values in the register of
+// what they are made from.
+Gen.does_nothing := proc(this: *Self, list: *[]ir.Inst) -> bool {
+    for i: in list {
+        switch i*.op {
+            .iconst, .fconst, .slot do { }
+            .mov, .zext do {
+                r := this.held(i*.dst)? orelse return false;
+                if this.held(i*.a) != r {
+                    return false;
+                }
+            }
+            else { return false }
+        }
+    }
+    return true;
+};
+
+// The block that block `b` does nothing but go on to, if so.
+Gen.only_goes := proc(this: *Self, g: *opt_graph.Graph, b: u32) -> ?u32 {
+    blk := this*.f*.blocks.elems[usize.from(b)];
+    to := blk*.term.jump orelse return null;
+    if b == 0 or !this.does_nothing(blk*.insts.elems) {
+        return null;
+    }
+    phis := this*.f*.blocks.elems[usize.from(to)]*.phis.elems;
+    if phis.len > 0 {
+        k := g.pred(b, to);
+        for phi: in phis {
+            m := this.to_value(phi*.dst, phi*.ins[k]*);
+            if !same_place(m.to, m.to_at, m.from, m.from_at) and this*.reads[usize.from(phi*.dst)]* > 0 {
+                return null;
+            }
+        }
+    }
+    return to;
+};
+
+// Where a jump to each block ends up (`Gen.goes`): past the blocks that
+// only go on, which have no code.
+Gen.find_ends := proc(this: *mut Self, g: *opt_graph.Graph) -> Result(AllocError) {
+    next := try this*.a.alloc(u32, this*.f*.blocks.elems.len);
+    for n: in next {
+        n* = NONE;
+    }
+    for b: in g*.order.elems {
+        next[usize.from(b*)]* = this.only_goes(g, b*)? orelse NONE;
+    }
+    this*.goes = try g.ends(this*.a, next);
+    return .ok;
+};
+
+Gen.label_of := proc(this: *Self, b: u32) -> u32 {
+    return this*.labels[usize.from(this*.goes[usize.from(b)]*)]*;
+};
+
+// A jump to block `to` when what the flags or the test say is so (`not`:
+// when it isn't).
+Gen.jumps := proc(this: *mut Self, not: bool, to: u32) -> Result(AllocError) {
+    if this*.cc == BY_TEST {
+        return this*.e.cbz(this*.test.set != not, this*.test.reg, this.label_of(to));
+    }
+    return this*.e.bcond(this*.cc ^ u8.from(not), this.label_of(to));
+};
+
+// The end of block `b` (`next` comes after it).
+Gen.end := proc(this: *mut Self, g: *opt_graph.Graph, p: *opt_regs.Placing, b: u32, next: u32) -> Result(Fail) {
+    en := this*.e;
+    f := this*.f;
+    blk := f*.blocks.elems[usize.from(b)];
+    switch blk*.term {
+        .none do { return no("a block without an end"&) }
+        .jump => t: do {
+            phis := f*.blocks.elems[usize.from(t)]*.phis.elems;
+            if phis.len > 0 {
+                k := g.pred(b, t);
+                list: List(Move) = .{ };
+                for phi: in phis {
+                    if this*.reads[usize.from(phi*.dst)]* > 0 {
+                        try list mut&.append(this*.a, this.to_value(phi*.dst, phi*.ins[k]*));
+                    }
+                }
+                try this.move_all(list.elems);
+            }
+            if this*.goes[usize.from(t)]* != next {
+                try en.b(this.label_of(t));
+            }
+        }
+        .branch => br: do {
+            if this*.flags != br.cond {
+                this*.test = .{ .reg = try this.src(br.cond, S1), .set = true };
+                this*.cc = BY_TEST;
+            }
+            yes := this*.goes[usize.from(br.yes)]*;
+            no_b := this*.goes[usize.from(br.no)]*;
+            if yes == no_b {
+                if yes != next {
+                    try en.b(this.label_of(yes));
+                }
+            } else if yes == next {
+                try this.jumps(true, no_b);
+            } else if no_b != next and p*.first[usize.from(no_b)]* < p*.first[usize.from(yes)]* {
+                try this.jumps(true, no_b);
+                try en.b(this.label_of(yes));
+            } else {
+                try this.jumps(false, yes);
+                if no_b != next {
+                    try en.b(this.label_of(no_b));
+                }
+            }
+        }
+        .table => tb: do {
+            n := tb.to.len - 1;
+            r := try this.src(tb.index, S1);
+            try en.cmp_imm(r, u32.truncate(n));
+            try en.bcond(e.HS, this.label_of(tb.to[n]*));
+            labels := try this*.a.alloc(u32, n);
+            for l: in labels, to: in tb.to[0..n] {
+                l* = this.label_of(to*);
+            }
+            try en.jump_table(r, labels);
+        }
+        .ret => v: do {
+            list: List(Move) = .{ };
+            if v != NONE {
+                try list mut&.append(this*.a, this.to_reg(0, v));
+            }
+            for r: in blk*.rets&, k: u8 in 0.. {
+                if r* != NONE {
+                    try list mut&.append(this*.a, this.to_reg(k, r*));
+                }
+            }
+            try this.move_all(list.elems);
+            try this.leaves();
+        }
+        .unreachable do { try en.trap() }
+    }
+    return .ok;
+};
+
+// The stack and the registers calls keep as the caller had them, and back
+// to it.
+Gen.leaves := proc(this: *Self) -> Result(AllocError) {
+    en := this*.e;
+    if this*.frame != 0 and this*.room == 0 {
+        try en.add_imm(e.SP, e.SP, this*.frame);
+    }
+    if this*.floats != 0 {
+        try en.fpop(8, this*.floats);
+    }
+    if this*.saved >> e.LR & 1 != 0 {
+        return en.pop(this*.room | this*.saved & ~(u32.from(1) << e.LR) | 1 << e.PC);
+    }
+    try en.pop(this*.room | this*.saved);
+    return en.bx(e.LR);
+};
+
+// ------------------------------------------------------------ procedures
+
+// Writes `f0`, which stays as it is (its code in `as`; `graph`: it is
+// optimized).
+// Whether machine code may be impossible to make of `f` (compile), besides
+// what x64.may_fail asks.
+may_fail := proc(m: *ir.Module, f: *ir.Func) -> bool {
+    for t: in f*.vals.elems {
+        if t* == .f128 or t* == .v128 {
+            return true;
+        }
+    }
+    for b: in f*.blocks.elems {
+        for i: in b*.insts.elems {
+            switch i*.op {
+                .frame do { return true }
+                .xchg, .fetch_add, .cmpxchg do {
+                    if !m*.chip.v7 or f.bytes(f.ty(i*.dst)) > 4 {
+                        return true;
+                    }
+                }
+                .load, .store do {
+                    if i*.flags & ir.ATOMIC != 0 and f.bytes(f.ty(i*.dst if i*.op == .load else i*.b)) > 4 {
+                        return true;
+                    }
+                }
+                .call do {
+                    passed: u64 = 0;
+                    for arg: in i*.call?*.args {
+                        passed += 8 if arg*.agg == null else arg*.agg?*.size + 8;
+                        if passed > NEAR {
+                            return true;
+                        }
+                    }
+                }
+                else { }
+            }
+        }
+    }
+    return false;
+};
+
+// `f` with lists and calls of its own, in memory from `a` (compile changes
+// both).
+own := proc(a: Allocator, f: *ir.Func) -> Result(AllocError, *mut ir.Func) {
+    new := try a.create(ir.Func);
+    new* = f*;
+    new*.a = a;
+    new*.params = try copied(ir.Param, a, f*.params.elems);
+    new*.vals = try copied(ir.Ty, a, f*.vals.elems);
+    new*.slots = try copied(ir.Slot, a, f*.slots.elems);
+    new*.blocks = try copied(ir.Block, a, f*.blocks.elems);
+    for b: in new*.blocks.elems {
+        b*.insts = try copied(ir.Inst, a, b*.insts.elems);
+        for i: in b*.insts.elems {
+            c := i*.call? orelse continue;
+            now := try a.create(ir.Call);
+            now* = c*;
+            now*.args = try a.dupe(c*.args);
+            i*.call = now;
+        }
+    }
+    return new;
+};
+
+compile := proc(a: Allocator, m: *ir.Module, f0: *mut ir.Func, as: *mut x.Asm, graph: ?*mut opt_graph.Graph = null) -> Result(Fail, Compiled) {
+    given := try a.create(opt_graph.Graph);
+    if graph? => g: {
+        given* = g*;
+    } else {
+        f := try a.create(ir.Func);
+        f* = f0*;
+        f*.a = a;
+        f*.params = try copied(ir.Param, a, f*.params.elems);
+        f*.vals = try copied(ir.Ty, a, f*.vals.elems);
+        f*.slots = try copied(ir.Slot, a, f*.slots.elems);
+        f*.blocks = try copied(ir.Block, a, f*.blocks.elems);
+        for b: in f*.blocks.elems {
+            // (`f0` may be kept for a later build: opt_wide.nox and
+            // opt_words.nox change what is passed)
+            b*.insts = try copied(ir.Inst, a, b*.insts.elems);
+            for i: in b*.insts.elems {
+                if i*.call? => c: {
+                    own := try a.create(ir.Call);
+                    own* = c*;
+                    own*.args = try opt_graph.args_of(a, c);
+                    i*.call = own;
+                }
+            }
+        }
+        given* = try opt_graph.Graph.new(a, f);
+    }
+    g := given;
+    f := g*.f;
+    if graph == null {
+        // (else opt.nox did)
+        try opt_wide.split(a, m, g);
+        try opt_words.settle(a, m, g);
+        try opt_words.split(a, m, g);
+    }
+    machine0 := machine_for(m);
+    placing := try opt_regs.place(a, g, m, machine0, .{ });
+    if m*.prove != null {
+        try opt_proof.prove(a, m, g, machine0, placing&);
+    }
+    // (lr is only saved if the code turns out to use it, and numbers stand
+    // behind the code unless that is too far away)
+    lends := false;
+    pool := m*.small;
+    while true {
+        switch try write(a, m, g, placing&, as, lends, pool) {
+            .done => made: do { return made }
+            .needs_lr do {
+                lends = true;
+            }
+            .too_far do {
+                if !pool {
+                    return no("a procedure too large for Arm"&);
+                }
+                pool = false;
+            }
+        }
+        as*.code mut&.truncate(0);
+        as*.relocs mut&.truncate(0);
+        as*.labels mut&.truncate(0);
+        as*.lines mut&.truncate(0);
+    }
+};
+
+Written := union { done: Compiled, needs_lr:, too_far: };
+
+copied := proc(T: type, a: Allocator, from: *[]T) -> Result(AllocError, List(T)) {
+    out: List(T) = .{ };
+    try out mut&.extend(a, from);
+    return out;
+};
+
+// `lends`: lr is saved, for the code to use. `pool`: Enc.pool.
+write := proc(a: Allocator, m: *ir.Module, g: *mut opt_graph.Graph, p: *opt_regs.Placing, as: *mut x.Asm, lends: bool, pool: bool) -> Result(Fail, Written) {
+    f := g*.f;
+    en := Enc{ .as = as, .pool = pool };
+    w := Gen{
+        .a = a,
+        .m = m,
+        .f = f,
+        .e = en mut&,
+        .locs = p*.locs,
+        .reads = p*.reads,
+        .above = try t32_above.above(a, f, g),
+        .val_at = try opt_graph.filled(u32, a, f*.vals.elems.len, 0),
+        .slot_at = try opt_graph.filled(u32, a, f*.slots.elems.len, 0),
+        .ahead = try opt_graph.filled(i16, a, f*.vals.elems.len, 0),
+        .there = try opt_graph.filled(bool, a, f*.vals.elems.len, false),
+        .labels = try opt_graph.filled(u32, a, f*.blocks.elems.len, 0),
+        .lends = lends,
+    };
+    this := w mut&;
+    for r: in p*.used {
+        if r* >= BASE {
+            this*.floats = std.math.max(this*.floats, u32.from(r* - BASE) - 7);
+        } else {
+            this*.saved |= u32.from(1) << r*;
+        }
+    }
+    // the frame
+    passes: u64 = 0;
+    calls := false;
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[usize.from(b*)]*.insts.elems {
+            if i*.op == .call {
+                passes = std.math.max(passes, stack_of(i*.call?));
+            }
+            calls = calls or i*.op == .call or i*.op == .move or (i*.op == .copy or i*.op == .fill) and u64.bitcast(i*.imm) > MOVES;
+        }
+    }
+    if calls {
+        this*.lends = true;
+    }
+    if this*.lends {
+        this*.saved |= 1 << e.LR;
+    }
+    at := passes + p*.room;
+    if passes > NEAR {
+        return no("too much passed on the stack for Arm"&);
+    }
+    for s: in f*.slots.elems, k: usize in 0.. {
+        if s*.caller != NONE {
+            continue;
+        }
+        // (words where the others are: they are copied so)
+        alignment := std.math.max(u64.from(s*.alignment), u64.from(s*.size >= 4) * 4);
+        if alignment > 8 {
+            at = (at + 7) / 8 * 8;
+            this*.slot_at[k]* = u32.truncate(at);
+            at += s*.size + alignment - 8;
+        } else {
+            at = (at + alignment - 1) / alignment * alignment;
+            this*.slot_at[k]* = u32.truncate(at);
+            at += s*.size;
+        }
+        if at > 0x1000_0000 {
+            return no("a frame over 256 MB"&);
+        }
+    }
+    kept := u64.from(ones(this*.saved)) * 4 + u64.from(this*.floats) * 8;
+    at = (at + 3) / 4 * 4;
+    if (at + kept) % 8 != 0 {
+        at += 4;
+    }
+    this*.frame = u32.truncate(at);
+    if this*.saved != 0 and this*.floats == 0 {
+        // (a word or two: registers nobody needs back, pushed with these)
+        this*.room = 1 << 3 if at == 4 else 3 << 2 if at == 8 else 0;
+    }
+    top := u32.truncate(at + kept);
+    for s: in f*.slots.elems, k: usize in 0.. {
+        if s*.caller != NONE {
+            this*.slot_at[k]* = top + s*.caller;
+        }
+    }
+    for v: in this*.val_at, k: usize in 0.. {
+        if p*.at[k]* != opt_regs.NOWHERE {
+            v* = u32.truncate(passes + p*.at[k]*);
+        }
+        if p*.homes[k]*? => home: {
+            v* = u32.wrapping.add(this*.slot_at[usize.from(home.slot)]*, u32.truncate(u64.bitcast(home.offset)));
+        }
+    }
+    for l: in this*.labels {
+        l* = try en mut&.label();
+    }
+    if f*.line != 0 {
+        try as.line(f*.line);                    // (the start: the procedure's own line)
+    }
+    rules := try this.enter();
+    list: List(Move) = .{ };
+    for param: in f*.params.elems {
+        if this*.reads[usize.from(param*.val)]* > 0 {
+            try list mut&.append(a, this.from_reg(param*.val, u8.truncate(param*.word)));
+        }
+    }
+    try this.move_all(list.elems);
+    try this.find_ends(g);
+    order: List(u32) = .{ };
+    for b: in p*.order {
+        if this*.goes[usize.from(b*)]* == b* {
+            try order mut&.append(a, b*);        // (the others have no code)
+        }
+    }
+    for b: in order.elems, n: usize in 0.. {
+        blk := f*.blocks.elems[usize.from(b*)];
+        this*.e.place(this*.labels[usize.from(b*)]*);
+        this*.ending = blk*.term;
+        this*.flags = NONE;
+        for i: in blk*.insts.elems, j: usize in 0.. {
+            this*.after = blk*.insts.elems[j + 1..];
+            goes_on := i*.op == .line or i*.op == .select and i*.a == this*.flags or (i*.op == .adc or i*.op == .sbb) and i*.c == this*.flags;
+            if !goes_on {
+                this*.flags = NONE;
+            }
+            try this.inst(i);
+            if (i*.op == .adc or i*.op == .sbb) and i*.dst2 != this*.flags {
+                this*.flags = NONE;
+            }
+        }
+        this*.after = []mut&;
+        try this.end(g, p, b*, order.elems[n + 1]* if n + 1 < order.elems.len else NONE);
+    }
+    if this*.touched {
+        return .needs_lr;
+    }
+    try en mut&.place_literals();
+    if !try en mut&.finish() {
+        return .too_far;
+    }
+    slots := try a.alloc(i32, f*.slots.elems.len);
+    for s: in slots, k: usize in 0.. {
+        s* = i32.truncate(i64.from(this*.slot_at[k]*) - i64.from(top));      // (from where the caller's sp was)
+    }
+    return Written{ .done = .{ .stack = u64.from(top) + u64.from(this*.pushes) * 4, .slot_at = slots, .unwind = rules } };
+};
+
+ones := proc(mask: u32) -> u32 {
+    n: u32 = 0;
+    rest := mask;
+    while rest != 0 {
+        rest &= rest - 1;
+        n += 1;
+    }
+    return n;
+};
+
+// Saves the registers calls keep that are used and makes the frame: how to
+// find the caller's sp and registers from anywhere after each of these
+// instructions (the rules of `.debug_frame`).
+Gen.enter := proc(this: *mut Self) -> Result(AllocError, *[]u8) {
+    en := this*.e;
+    a := this*.a;
+    rules: List(u8) = .{ };
+    size: u32 = 0;
+    if this*.saved != 0 {
+        try en.push(this*.room | this*.saved);
+        size += ones(this*.room | this*.saved) * 4;
+        try advance(a, rules mut&, en.pos());
+        try frame_at(a, rules mut&, size);
+        n: u8 = 0;
+        for r: u8 in 0..16 {
+            back := 15 - r;
+            if this*.saved >> back & 1 != 0 {
+                n += 1;
+                try rules mut&.append(a, 0x80 | back);       // DW_CFA_offset
+                try rules mut&.append(a, n);
+            }
+        }
+    }
+    if this*.floats != 0 {
+        try en.fpush(8, this*.floats);
+        size += this*.floats * 8;
+        try advance(a, rules mut&, 4);
+        try frame_at(a, rules mut&, size);
+    }
+    if this*.frame != 0 and this*.room == 0 {
+        was := en.pos();
+        try en.sub_imm(e.SP, e.SP, this*.frame);
+        try advance(a, rules mut&, en.pos() - was);
+        try frame_at(a, rules mut&, size + this*.frame);
+    }
+    return rules.elems;
+};
+
+advance := proc(a: Allocator, rules: *mut List(u8), bytes: u64) -> Result(AllocError) {
+    return rules.append(a, 0x40 | u8.truncate(bytes / 2));                    // DW_CFA_advance_loc
+};
+
+frame_at := proc(a: Allocator, rules: *mut List(u8), size: u32) -> Result(AllocError) {
+    try rules.append(a, 0x0E);                                                 // DW_CFA_def_cfa_offset
+    n := size;
+    while n >= 128 {
+        try rules.append(a, u8.truncate(n) | 0x80);
+        n >>= 7;
+    }
+    return rules.append(a, u8.truncate(n));
+};

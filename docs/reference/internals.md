@@ -53,23 +53,32 @@ twice. Builds that write what `nox stack` reads (`nox stack`, `nox size`,
 the second build of a program that asks `builtin.stack_need` and isn't all
 machine code) load the program again. A program
 that asks `builtin.stack_need(f&)` at compile time is made several times
-(`driver.compile_to_c`): once to learn which procedures it asks about
-(`Decls.stack_asked`, each answer `check_call.STACK_GUESS`), then
-measured as `nox stack` measures (`measure_stack_needs`: the C with its
-markers, the asked procedures kept and taken as pointers so that the C
-compiler keeps them, `Gen.take_asked`), then again with the answers
-(`Program.stack_known`, by "path:line:col"), measured again until no
-answer grows, and made one last time.
+(`driver.compile_to_c`). One that is all machine code here is measured
+in what a build of it made (`driver.native_rounds`, `measured_here`,
+`lower.Native.stack_needs`) and made again with the answers, until they
+are those it was made with. `stack_known.nox` keeps them in the cache,
+and the next build starts with them (`modules.Program.stack_known`), so
+one after an edit that leaves them as they were makes the program once.
+What is kept of the build has their hash in its key, and nothing is kept
+of one with a guess in it (`Decls.stack_guessed`). Other programs are
+made once to learn which procedures they ask about (`Decls.stack_asked`,
+each answer `check_call.STACK_GUESS`), then measured as `nox stack`
+measures (`measure_stack_needs`: the C with its markers, the asked
+procedures kept and taken as pointers so that the C compiler keeps them,
+`Gen.take_asked`), then again with the answers (`Program.stack_known`,
+by "path:line:col"), measured again until no answer grows, and made one
+last time.
 
-For a microcontroller those rounds are the build (`driver.in_rounds`):
-each compiles the program's C, in a debug build several files
-(`splits_c`), with the flags of the build and `-fstack-usage` and, beside
-it, runs the preprocessor whose output has the calls, and the objects of
-the last round, whose answers held, are the program's (`Built.objects`).
-What the C compiler made of a file is kept in the cache with its frames
-and calls (`driver.Made`), and a round takes the files it has in common
-with the first from that one. The rounds after the first parse the files
-that the first parsed lazily (`Program.parse_as`).
+For a microcontroller's program built through C those rounds are the
+build (`driver.in_rounds`): each compiles the program's C, in a debug
+build several files (`splits_c`), with the flags of the build and
+`-fstack-usage` and, beside it, runs the preprocessor whose output has
+the calls, and the objects of the last round, whose answers held, are
+the program's (`Built.objects`). What the C compiler made of a file is
+kept in the cache with its frames and calls (`driver.Made`), and a round
+takes the files it has in common with the first from that one. The
+rounds after the first parse the files that the first parsed lazily
+(`Program.parse_as`).
 
 The second round is begun with the first, with the answers that the last
 build's first round gave (kept in the cache by the procedures' names in C,
@@ -178,8 +187,15 @@ open document.
 | `opt_hold.nox` | constants that no instruction of a processor holds, kept in a register while a loop goes round |
 | `opt_a64.nox`, `a64_opt.nox` | the same for AArch64, with the same `opt_regs.nox`: the last shape (addresses with a shifted index, operands shifted or extended, products added), the instructions |
 | `share.nox` | with `-O small`, machine code of either processor that ends alike made to share its end |
-| `opt_shape.nox` | what the last shapes of both share: a branch on `x or y` as two, a comparison right before the branch that asks about it, a division and its remainder as one |
+| `opt_t32.nox` | the last shape for 32-bit Arm: addresses with an index, shifted and small operands, branches and choices, products added |
+| `opt_words.nox` | procedures for a processor of 32-bit words: numbers of 64 bits as two of 32, floats without an FPU as the integers of their bits, calls word by word as Arm's procedure call standard makes them, the C compiler's helpers for what the processor can't do; debug builds go through it too |
+| `opt_shape.nox` | what the last shapes of all share: a branch on `x or y` as two, a comparison right before the branch that asks about it, a division and its remainder as one |
 | `dwarf.nox` | the debug information of the machine code (DWARF 5): the unit, each procedure with its parameters and locals, their types (the C backend's, defined as the C defines them), the line table, the address ranges |
+| `thumb.nox` | the machine code of Cortex-M procedures, debug and optimized, their values in the registers `opt_regs.nox` gives them |
+| `t32_asm.nox` | the encoder of its Thumb instructions, each in 16 bits where those will do, with branches, tables and numbers behind the code as short as their distance allows |
+| `t32_above.nox` | which registers hold something above the bits of a small integer, and who would mind: where to clear it |
+| `t32_text.nox` | an assembler of the text of inline assembly in such procedures (ARMv7-M's instructions, without the FPU's); what it doesn't know leaves the procedure to the C compiler |
+| `elf32.nox` | the ELF relocatable object of such a program, for the linker of its linker script |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `copies.nox` | copies of the compiler (C's `fork`; Linux and macOS) for work that fills the same tables as it goes, which threads can't share: making and ending them, the pipes between them, and the numbers of the modules to do, which each takes from as it goes (`Work`) |
 | `checks_apart.nox` | the bodies of the program's own modules checked in such copies (`start`, `next`), when many need it, and what each found, told to the build as a record of an earlier check is (`tell`, `take`) |
@@ -205,6 +221,7 @@ open document.
 | `orders.nox` | the warning for Dekker's mistake: an atomic store, then a load of another variable without `.seq_cst` on both or a fence between, when the mirror pair is in the program too; uses `purple.calls_of` for the calls in run order |
 | `audit.nox` | `nox audit`: the sites of unchecked features ([safety catalogue](safety.md), section 3), found in the typed bodies |
 | `stack.nox` | `nox stack`: the worst-case stack from `main`: the calls read from the preprocessed C (`scan_c`), the frames from `-fstack-usage` (gcc, Clang), the calls through pointers the generator marked; with `--backend native`, the machine code's frames and calls first (`add_machine`, from `cgen.MachineProc`) |
+| `stack_known.nox` | the answers of `builtin.stack_need(f&)` that are known while compiling, kept in the cache from one build to the next |
 | `stack_tells.nox` | the table of `builtin.stack_need` for a program all in machine code: what each procedure's code tells of the stack a call needs, kept with the code (`ir.Func.tells`, `link.Object.stacks`), and the table made of it (`table`) |
 | `tdump.nox` | `nox typed`: the typed form of a file's procedures, one node per line (for debugging the back end) |
 | **Editors** | |
@@ -517,8 +534,8 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
 
 The native code generator (`--backend native`: `build`, `run`, `test`
 and `stack`, for x86-64 Linux and Windows and AArch64 Linux and macOS
-so far, and the default there, `driver.backend_for`; also
-WebAssembly, see "WebAssembly" at the end)
+so far, and the default there, `driver.backend_for`; also kernels,
+WebAssembly and Arm microcontrollers, see their parts at the end)
 makes machine code itself, without the C compiler. It is built in stages
 ([history](history.md#after-self-hosting)). Stage 2 made every procedure of the
 suite and of the compiler machine code; stage 3 made that code as fast
@@ -1936,6 +1953,47 @@ its own linker.
   at the code section, and variables found through the local that holds
   the frame's address. `tests/wasm/lines.mjs` looks up an error's call
   stack in it.
+
+- **Arm microcontrollers.** A program for `arm-freestanding` whose `--cpu`
+  is a Cortex-M3, M4, M7 or M33 (`driver.chip_of`, `ir.Chip`) is lowered with
+  addresses of 4 bytes, as one for WebAssembly is, and linked as a kernel is:
+  the C compiler makes the start-up code (`Reset_Handler`, the vector
+  table's weak handlers) and the program's C files, lld or GNU ld lays it
+  out. Other processors, `-mfloat-abi=hard`, and a `--cflag` that asks for
+  something else leave the whole program to the C compiler, as a procedure
+  goes to it alone for a 64-bit atomic or for inline assembly that
+  `t32_text.nox` doesn't know, such as the FPU's instructions.
+
+  `opt_words.nox` makes 32-bit words of everything wider. A number of 64
+  bits is two values from there on, so each half has a register, or none
+  if nothing reads it. A float is the integer of its bits where the
+  processor has no registers for it (`Chip.single`, `Chip.double`), and
+  arithmetic on it is a call of the run-time ABI's (`__aeabi_dadd`), which
+  std has in Nox (`lib/std/start/compiler_rt*.nox`), compiled into the program
+  like the rest (or libgcc's, where the bare-metal GCC is installed). The
+  step also places arguments: r0 to r3 and the stack, word by word, floats
+  among them (`softfp`), so Nox and C call each other.
+
+  Unlike the other processors, these have one generator for all modes:
+  `opt_regs.nox` gives registers to the values of a debug build too, in
+  which each variable still has its place in the frame: flash is small,
+  and what never leaves a register needs no code to store and load it. The
+  instructions have 16 or 32 bits; most of the short ones reach only r0 to
+  r7 and change the flags, so the registers are given out in that order
+  and `Enc.live` says where the flags hold something. With `-O small`, a
+  number of more than 16 bits stands behind the code, once.
+
+  An integer narrower than 32 bits may have anything above its bits in
+  its register; `t32_above.nox` finds who reads the register whole, and only
+  there it is cleared. The caller's and the callee's side of a call always
+  are, as C has it.
+
+  memcpy, memmove, memset and memcmp are a few lines of assembly
+  (`lib/std/start/arm_memory.nox`). The encoder's test compares bytes with
+  those LLVM's assembler gave (`tests/compiler/t32_asm.nox`,
+  `t32_text.nox`). `tests/freestanding/` runs its programs on QEMU's
+  Cortex-M3 board in every mode, and one whose C file calls Nox and back
+  (`c_calls.nox`) on those of a Cortex-M4 and M7 with their FPU too.
 
 ## Bootstrapping
 

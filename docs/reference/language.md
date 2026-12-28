@@ -1750,12 +1750,12 @@ declared, so the file is the full list. The rest is ordinary Nox:
   makes it again with the answers, measuring once more until none grows
   (the optimizer may inline differently); a procedure whose
   need has no limit (recursion, frames that grow at run time, a call
-  through a pointer C gave it) is a compile error there, and so is a C
-  compiler without `-fstack-usage`. A local array whose length depends on
-  it isn't followed. Of a pointer known only at run time it reads a table
-  the build fills in after compiling the program once more, 0 where the
-  need isn't known (and in C from `nox c`). `std.stream.Evented` sizes
-  each task's stack that way.
+  through a pointer C gave it) is a compile error there, and so is, in a
+  program built through C, a C compiler without `-fstack-usage`. A local
+  array whose length depends on it isn't followed. Of a pointer known
+  only at run time it reads a table the build fills in after compiling
+  the program once more, 0 where the need isn't known (and in C from
+  `nox c`). `std.stream.Evented` sizes each task's stack that way.
 - `call_stack(out: *mut []usize) -> usize`: the procedures on the call
   stack, innermost first (from the caller of `call_stack`), as the
   addresses where they start, written to `out`; how many. The machine

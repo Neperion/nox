@@ -112,10 +112,11 @@ several files only from about two megabytes of C on. A page or a kernel
 is several files like any other program: an `-O fast` page made with the
 `ui` library is built in 2.4 s instead of 10, and after an edit in 0.4 s.
 `--keep-c`,
-`--coverage`, fuzzing, libraries, programs for a microcontroller but in
-a debug build (the copies would fill its flash), and programs that ask `builtin.stack_need` at run time (std.Stream's
-evented tasks do) are one file; `NOX_C_UNITS=N` asks for about N files
-of procedures whatever the size (`1`: one).
+`--coverage`, fuzzing, libraries, programs for a microcontroller built
+through C but in a debug build (the copies would fill its flash), and
+programs that ask `builtin.stack_need` at run time (std.Stream's evented
+tasks do) are one file; `NOX_C_UNITS=N` asks for about N files of
+procedures whatever the size (`1`: one).
 
 A build whose files haven't changed since the last one of the same
 command line is skipped. A build that succeeds leaves an entry in the
@@ -235,22 +236,22 @@ deepest calls (bytes, procedure):
 not counted: calls into C (memmove, write): their own stack use comes on top
 ```
 
-The frames are the C compiler's (`-fstack-usage`, which gcc and Clang
-both have; for Clang on x86-64 the return address and, in a procedure
-that calls nothing, the 128-byte red zone are added, since it counts
-neither), measured on the build that would be made, so inlining and
-optimization are counted. The calls are those the program makes as
-written, read from its C after the preprocessor (`cc -E -C`), so a call
-the C compiler turns into a loop still counts as recursion. With
-`--backend native` the procedures in machine code count their own
-frames (the return address, the saved frame pointer, the locals and
-what a call passes on the stack) and the calls they make; what stays
-in C, the start-up and the runtime's C procedures, is measured as
-above. A call through a procedure pointer can reach
-every procedure taken as a pointer of its type (`f&`, an `Allocator`'s
-procedures); a Format can run only Formats made by the procedures above it,
-since a Format can't be kept. A panic counts with its printing, and a
-panic while printing one stops at once.
+In a program built through C the frames are the C compiler's
+(`-fstack-usage`, which gcc and Clang both have; for Clang on x86-64 the
+return address and, in a procedure that calls nothing, the 128-byte red
+zone are added, since it counts neither), measured on the build that
+would be made, so inlining and optimization are counted. The calls are
+those the program makes as written, read from its C after the
+preprocessor (`cc -E -C`), so a call the C compiler turns into a loop
+still counts as recursion. Where nox makes the machine code itself, the
+procedures count their own frames (the return address, the saved frame
+pointer, the locals and what a call passes on the stack) and the calls
+they make; what stays in C, the start-up and the runtime's C procedures,
+is measured as above. A call through a procedure pointer can reach every
+procedure taken as a pointer of its type (`f&`, an `Allocator`'s
+procedures); a Format can run only Formats made by the procedures above
+it, since a Format can't be kept. A panic counts with its printing, and
+a panic while printing one stops at once.
 
 When a procedure can call itself, directly or not, the stack has no limit:
 the report names the cycle and the bytes each round adds, and gives the
@@ -275,12 +276,13 @@ and its own stack use comes on top.
 The same numbers size the stacks of `std.stream.Evented`'s tasks:
 `builtin.stack_need(p)` asks for them in a program, and the build then
 compiles it once more with `-fstack-usage` to fill them in (0 where
-there is no limit or the C compiler can't tell); a build with
-`--backend native` takes the machine code's frames. Of a procedure
+there is no limit or the C compiler can't tell); a build whose machine
+code is nox's own takes that code's frames. Of a procedure
 named in the call (`builtin.stack_need(run&)`) the number is known
 while compiling, for a static stack without an OS: the build measures
 the program, then makes it again with the numbers (see the language
-reference).
+reference). The cache keeps them, so a build after an edit starts with
+the last ones, and makes the program once when they still hold.
 
 ## Size
 
@@ -502,30 +504,29 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   compiler how to optimize, `-m…`, `-f…` or `-O…`, but for those that ask
   what this code does anyway, such as `-fno-strict-aliasing`), and so the
   modules of `wasm32-freestanding`, a page's (see "WebAssembly"), and
-  kernels (see "Without an OS"); `--backend c` builds them through C
-  instead. The other targets go through C. In an
-  optimized mode Nox's own optimizer then works on the program
-  (internals.md, "Optimized builds"): on x86-64, programs run about as fast as through gcc at
-  `-O3` (a recursive Fibonacci takes twice as long) and are built eight
-  to eleven times faster (the compiler, 109,000 lines, in 4.7 s). With
-  `-O small` they are between a third smaller and 5% larger than through
-  gcc at `-Os` (hello world 11 KB, not 17; the compiler 13% smaller) and
-  run about as fast. On AArch64 they are
-  built four times faster and more (the compiler in 5 s, not 97), and run
-  about as many instructions as gcc's (recursion up to three times as
-  many with `-O safe`); with `-O small` they are up to 4% larger than
-  gcc's (the compiler 14% smaller, hello world 13 KB, not 68). The cache
-  keeps what became of each procedure, so after an edit only that
-  procedure is optimized again, and those it could be inlined into: the
-  compiler is then built in 1.1 s. On x86-64, arithmetic on several
-  numbers at once is SSE2's, as every such processor has it: for AVX,
-  `--cpu x86-64-v3` (or `native`),
-  through C. The machine code is made on every core once the
-  procedures are lowered. A debug build of the
-  compiler (80,000 lines) takes 2.7 s this way on four cores, and 14 s
-  through C.
-  `NOX_NATIVE_REPORT=1` prints how many procedures it made, and why any
-  others are C; `NOX_TIME=1` how long each step of the build took.
+  kernels and programs for the usual Arm microcontrollers (see "Without
+  an OS"); `--backend c` builds them through C instead. The other
+  targets go through C. In an optimized mode Nox's own optimizer then
+  works on the program (internals.md, "Optimized builds"): on x86-64,
+  programs run about as fast as through gcc at `-O3` (a recursive
+  Fibonacci takes twice as long) and are built eight to eleven times
+  faster (the compiler, 109,000 lines, in 4.7 s). With `-O small` they
+  are between a third smaller and 5% larger than through gcc at `-Os`
+  (hello world 11 KB, not 17; the compiler 13% smaller) and run about as
+  fast. On AArch64 they are built four times faster and more (the
+  compiler in 5 s, not 97), and run about as many instructions as gcc's
+  (recursion up to three times as many with `-O safe`); with `-O small`
+  they are up to 4% larger than gcc's (the compiler 14% smaller, hello
+  world 13 KB, not 68). The cache keeps what became of each procedure,
+  so after an edit only that procedure is optimized again, and those it
+  could be inlined into: the compiler is then built in 1.1 s. On x86-64,
+  arithmetic on several numbers at once is SSE2's, as every such
+  processor has it: for AVX, `--cpu x86-64-v3` (or `native`), through C.
+  The machine code is made on every core once the procedures are
+  lowered. A debug build of the compiler (80,000 lines) takes 2.7 s this
+  way on four cores, and 14 s through C. `NOX_NATIVE_REPORT=1` prints
+  how many procedures it made, and why any others are C; `NOX_TIME=1`
+  how long each step of the build took.
 - **The C compiler**: `--cc NAME`, else the first of `gcc`, `cc`, `clang`
   found on the `PATH` (a program that uses no C needs none on x86-64
   Linux, nor for WebAssembly). On Windows, when none is, nox looks in MSYS2's
@@ -568,6 +569,19 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   (`-mgeneral-regs-only` on AArch64). That flag, like any other `-m…`,
   `-f…` or `-O…` that asks for what this code doesn't do already, leaves
   the whole program to the C compiler, in debug builds too.
+
+  So is a program for `arm-freestanding` with `--cpu cortex-m3`,
+  `cortex-m4`, `cortex-m7` or `cortex-m33`, in any mode: Roost, a small
+  system for a Cortex-M3, is built again in 0.05 s after a line is
+  changed, a debug build or one with `-O small` (through Clang: 0.15 to
+  0.3 s, and 0.6 s). With `-O small` its flash is 11.2 KiB, and 11.4 KiB
+  through Clang. Clang, or the compiler of `--cc`, still compiles the
+  start-up code, which the cache keeps, and the program's C files, and
+  is asked how it would link. Floats are computed in integer registers,
+  as Clang does it for these names; `--cflag -mfloat-abi=softfp` has
+  them computed by the FPU of a Cortex-M4, M7 or M33.
+  `-mfloat-abi=hard`, another `--cpu` or a flag of the kind above leaves
+  the program to the C compiler.
 
   There is no C `main`: the start-up code calls `nox_start`, which calls
   `main` (globals are data, set by the start-up code's copy of `.data`). On a Cortex-M (`--cpu
