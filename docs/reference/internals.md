@@ -100,6 +100,7 @@ open document.
 |---|---|
 | `nox.nox` | the command line: `build`, `run`, `test`, `c`, `check`, `fmt`, `lsp`, `audit`, `stack`, and the views that print what one stage made (`tokens`, `ast`, `typed`) |
 | `memory.nox` | where the compiler's arenas take memory from: std's heap, asking Linux for huge pages (2 MiB) for blocks of 2 MiB or more, which halves the time the kernel spends mapping it; `Notes`, memory that each step of the optimizer takes and gives back, so that the next one writes over what the processor's caches hold already |
+| `ahead.nox` | the memory of the main thread while it checks and builds, on Linux: one large part of the address space, whose pages another thread has the kernel make ready before they are needed |
 | `grammar.nox` | generated from `grammar/*.json` by `tools/gen_grammar.nox` (don't edit): keywords, symbols, operators and their levels, builtin types and their members, the C backend's names, the known targets |
 | **Front end** | |
 | `lexer.nox` | source text to tokens, one line at a time (no token spans two lines); an f-string's `{ }` expressions are lexed in place |
@@ -158,6 +159,7 @@ open document.
 | `forms.nox` | the intermediate form of a procedure as bytes, for the cache's `lowered/` and `optimized/` (`write`, `read`): it names symbols and the places of failed checks by the order it first names them (`Refs`), so the same form is the same bytes in every build, and has the same hash (`Kept`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`), its declarations (`Plan.settled`), or the bodies of an edited one that the edit left as they were (`Plan.hold`) |
+| `outline.nox` | where the bodies of a library file's procedures are, told by its lines before it is lexed, for a build that no record tells (`bodies`) |
 | `lint_kept.nox` | what the lint found of a file, by its declarations, so that after an edit it reads only what the edit changed: what its top level names, and of each procedure that nothing was said of its text's hash, the names it reads and where its body is (`write`, `find`) |
 | `kept_data.nox` | the data of a program's globals, kept in the cache's `checked/` for the next build of the same program (`open`, `Data.save`), which takes that of a global whose value can't have changed instead of working it out (`lower.Native.kept_global`) |
 | `units_ahead.nox` | what the last build of a program used after its check, read on other threads while the next one checks: the units of machine code it kept, and the C headers its lowering asked for |
@@ -213,6 +215,7 @@ open document.
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
 | `link.nox` | the linker of Linux programs on x86-64 and AArch64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
 | `link_a64.nox` | AArch64 for `link.nox`: its relocations' values in its instructions, PLT entries, the instructions a Cortex-A53 may run wrongly |
+| `in_place.nox` | the file of the program built before, taken for the one being linked, on Linux: the linker writes straight into it (`Place`) |
 | `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too, whose objects of the C library's are kept between builds (`gather_kept`) |
 | `link_pe.nox` | the linker of Windows programs on x86-64 (`program`): the COFF objects of the program, of MinGW's start-up code and of its libraries (import libraries among them) into one PE file, laid out as GNU ld lays it out, with its imports, base relocations, unwinding table, thread-local data, debug information and symbols |
 | `link_macho.nox` | the linker of macOS programs on AArch64 (`program`): the Mach-O objects of the program's machine code, those of C files and the names other libraries have into one executable as Apple's linker lays it out, with its stubs, chained fixups, unwinding table, symbols and ad-hoc signature |
@@ -924,7 +927,7 @@ its own linker.
   edited since. Units of machine code name their files in full in the
   debug information, so each folder has its own (`Store.unit_name`):
   the first build there lays them out again. The compiler in a second
-  folder takes 1.1 s, not the 4.7 s of a build from nothing.
+  folder takes 0.8 s, half of what it takes from nothing.
 - **Names followed across files.** `reach.nox` gives each declaration of
   the program's own modules a hash of its text and of that of all it
   names, in whichever file, and those name in turn; the bodies that only
@@ -1692,6 +1695,59 @@ its own linker.
   `checked/` for all programs (`unchanged.Library`: where the bodies
   are, what each file shows): a program built for the first time parses
   those files lazily, all of them at once.
+- **The library known to no program.** The first build of all, or one
+  without a cache, has no such file either. Where the bodies of a library
+  file are, its lines tell then (`outline.nox`): the library is written as
+  `nox fmt` writes it, so a body ends at the first `}` as far to the left
+  as the line its procedure begins on. Half of the library's text is
+  bodies, and hello world needs a hundred of them. The rest of the
+  file must parse, or it is read whole. A body with a mistake, or that ends
+  elsewhere, is found when something needs it (`parser.statements`), and
+  what is wrong with its file is said then, as for one read whole
+  (`Lazy.broken`, `broken_library` in `nox.nox`); in the editor it is left
+  without statements. What a body tells its callers (`after_call.told`)
+  isn't asked of a file that no earlier build knew: what the file shows
+  the others has all its text (`pieces.read_text`), so the first edit of a
+  library file counts for all who see it, and those after as described
+  above.
+- **The library's files loaded when named.** Without a cache, what a file
+  of the library imports is loaded when the name it gives it is first
+  looked up (`Program.waits`), as C headers are: hello world needs 25 of
+  the 118 files that `std.nox` leads to. The files that attach something
+  to a type of another file are loaded with `std.nox`, since a call of
+  that names no import (`modules.ATTACHING`; a test finds them all). A
+  file may so be loaded while procedures are lowered: its top-level
+  statements run before the first of its own is (`Checker.safety_of`).
+  Whichever files are loaded, and when, the program is the same. With a
+  cache all are loaded: what is kept of a module says what the modules
+  it sees show, loaded or not.
+
+- **Attached declarations placed when named.** Of a file that comes from
+  the cache, `T.name := ..` isn't attached to its type until something
+  asks for one named so (`Decls.place_named`; `Decls.waiting` has them by
+  name): finding its type reads the declarations its path names, and an
+  edit asks for few of a program's thousands. What must know them all has
+  them all placed (`place_all`): `T.decls`, a module's list of what is
+  attached, and saying what is wrong, so that a name attached twice is
+  always found. The parser notes which declarations make a type or are
+  another name of something (`parser.Stated`), so that a path can be
+  followed without parsing what it names.
+- **Bodies of an edited file left unparsed.** What each of its
+  declarations says (`reach.nox`) comes from the record where its text is
+  the one the record knows (`pieces.Earlier`), and the rest of the file is
+  parsed for what is new.
+- **Memory made ready ahead.** A rebuild after an edit is mostly one
+  thread's work, and the kernel clears each page of memory when it is
+  first used, which was a sixth of that thread's time. On Linux another
+  thread now has the kernel make the pages ready a few megabytes ahead of
+  it (`ahead.nox`), once 4 MB are used.
+- **A program linked over the one before.** On Linux a program of 1 MB or
+  more is linked straight into the file of the one it replaces, if that
+  isn't running, has no other name and is on ext4, XFS or in memory
+  (`in_place.nox`): its pages and its blocks on the disk are there
+  already, and clearing, copying and allocating 30 MB took a third of the
+  time linking takes. The file has another name (`NAME.PID`) until all of
+  it is written.
 
 - **The C compiler asked once a day.** A build without `--target` is for
   what the C compiler it finds builds for (`target.query`: `cc -dM -E`).
@@ -2191,7 +2247,8 @@ is not changed: new features go into `compiler/` only.
 
 `bin/nox run tests/run.nox -- [filter]` builds `bin/nox` again if
 `compiler/` or `lib/` changed, then runs everything (the comment at its
-top has the full list), on all the processors at once (`-j N` for fewer):
+top has the full list), on all the processors at once (`-j N` for fewer;
+`--times` says at the end which cases took longest):
 
 - the `nox` blocks of `docs/learn/` and `docs/book/` (an
   `output` block right after a program must match what it prints);
