@@ -1759,7 +1759,11 @@ its own linker.
   they are kept under, which depend on what every body read: it lowers
   with those it can tell (`Store.guessing`) and changes them to what the
   build wrote in `lowered/keys-…` before it hands over the first module
-  (`Store.take_keys`). A copy lowers every
+  (`Store.take_keys`). After an edit that many modules depend on, though,
+  most of what these reach in others and in the library is kept. So if
+  there was a build before, a copy lowers only its modules' own procedures
+  until it knows the keys, then the rest (`Apart.later`) but for what it
+  finds there (`Native.is_kept`), which the build finds as well. A copy lowers every
   procedure its modules declare that isn't generic or run while compiling,
   and what those reach (the library's procedures, generics' instances,
   procedures inside others), but the procedures declared in the others'
