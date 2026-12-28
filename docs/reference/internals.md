@@ -365,6 +365,9 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   lines are taken out, or the declaration is, with one error. What follows
   from it isn't said (`Repaired.explains`): that a name declared there is
   missing, or that a variable read there is unused.
+  That takes some hundred parses at times, so it ends once it has read
+  32 MB in all (`Tries`), and what is wrong with a file is found out once,
+  not for each import of it (`Program.broken`).
 - **Notes for editors.** With `Checker.names` set, the checker records
   what each name of the file open there (`Checker.noted`) stands for
   (`check.NameNote`: the declaration, past aliases, inside generic
