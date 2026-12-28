@@ -2167,7 +2167,8 @@ is not changed: new features go into `compiler/` only.
 
 `bin/nox run tests/run.nox -- [filter]` builds `bin/nox` again if
 `compiler/` or `lib/` changed, then runs everything (the comment at its
-top has the full list), on all the processors at once (`-j N` for fewer):
+top has the full list), on all the processors at once (`-j N` for fewer;
+`--times` says at the end which cases took longest):
 
 - the `nox` blocks of `docs/learn/` and `docs/book/` (an
   `output` block right after a program must match what it prints);
