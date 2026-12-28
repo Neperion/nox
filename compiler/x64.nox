@@ -25,6 +25,7 @@ x := import("x64_asm.nox");
 ra := import("regalloc.nox");
 opt_graph := import("opt_graph.nox");
 opt_regs := import("opt_regs.nox");
+opt_late := import("opt_late.nox");
 opt_proof := import("opt_proof.nox");
 x64_opt := import("x64_opt.nox");
 share := import("share.nox");
@@ -521,20 +522,188 @@ Compiled := struct { stack: u64, slot_at: *[]i32, unwind: *[]u8 = []&, tells: *[
 
 NO_FRAME: [1]u8 = [0];
 
+// The blocks of `order` that have code: not those a jump to which ends up
+// elsewhere.
+Gen.with_code := proc(this: *Self, order: *[]u32) -> Result(AllocError, *mut []u32) {
+    out: List(u32) = .{ };
+    for b: in order {
+        if this*.goes[usize.from(b*)]* == b* {
+            try out mut&.append(this*.a, b*);
+        }
+    }
+    return out.elems;
+};
+
+// The code of block `b` of an optimized procedure, `next` coming after it.
+Gen.write_block := proc(this: *mut Self, graph: *mut opt_graph.Graph, p: *opt_regs.Placing, tails: *[]bool, b: u32, next: u32) -> Result(Fail) {
+    blk := this*.f*.blocks.elems[usize.from(b)];
+    this*.as.place(this*.labels[usize.from(b)]*);
+    this*.ending = blk*.term;
+    this*.cc = NO_CC;
+    this*.arrived = NONE;
+    this*.tail = false;
+    for i: in blk*.insts.elems, j: usize in 0.. {
+        this*.last = j + 1 == blk*.insts.elems.len;
+        this*.after = blk*.insts.elems[j + 1..];
+        this*.tail = this*.last and tails[usize.from(b)]*;
+        try this*.as.mark();
+        if !try x64_opt.quick(this, i) {
+            try this.inst(i);
+        }
+    }
+    this*.last = false;
+    if this*.tail {
+        return .ok;
+    }
+    return x64_opt.end(this, graph, p, b, next);
+};
+
+// Makes the frame, `frame` bytes in all, and saves the registers calls
+// keep: those of an optimized procedure by pushes, first (`pushed`: they
+// are, now or by the caller). `ends`: where the code for each ends; gives
+// where that of the frame does.
+Gen.enter := proc(this: *mut Self, frame: i64, pushed: bool, ends: *mut []u64) -> Result(AllocError, u64) {
+    as := this*.as;
+    if !this*.bare {
+        try as.push(x.RBP);
+        try as.mov(8, x.RBP, x.RSP);
+    }
+    if !this*.plain {
+        for r: in this*.saved, k: usize in 0.. {
+            try as.push(r*);
+            ends[k]* = as.pos();
+        }
+    }
+    below := frame - (8 * i64.from(this*.saved.len) if pushed else 0);
+    if this*.win and below >= 4096 {
+        // each page of the frame touched in turn: Windows grows the stack
+        // only into the page below the one in use
+        try as.mov_imm(x.RAX, u64.bitcast(below));
+        try as.call_sym(this*.m*.chkstk);
+    }
+    if below > 0 {
+        try as.alu_imm(.sub, 8, x.RSP, i32.truncate(below));
+    }
+    made := as.pos();
+    for r: in this*.vectors, k: usize in 0.. {
+        try as.movups_store(.{ .disp = this*.save_at + 16 * i32.truncate(k) }, r* - x64_opt.BASE);
+        ends[this*.saved.len + k]* = as.pos();
+    }
+    return made;
+};
+
+// How to find the caller's frame where the frame is made late: not made up
+// to the byte at 2 (4 of them), then as elsewhere (elf.nox, FDE_RULES).
+LATE_RULES: [16]u8 = [0x00, 0x04, 0, 0, 0, 0, 0x41, 0x0e, 0x10, 0x86, 0x02, 0x43, 0x0d, 0x06, 0x00, 0x00];
+
+// The code of an optimized procedure whose frame is made only where it is
+// needed (opt_late.nox): the blocks before, what makes it and those after,
+// and at the end what only goes wrong. Gives the label from which on there
+// is a frame.
+Gen.write_late := proc(this: *mut Self, graph: *mut opt_graph.Graph, p: *opt_regs.Placing, tails: *[]bool, l: *mut opt_late.Late, frame: i64, ends: *mut []u64) -> Result(Fail, u32) {
+    a := this*.a;
+    as := this*.as;
+    all := this*;                                // (the procedure as a whole; `this` is the part before now)
+    this*.f = l*.before.f;
+    this*.locs = l*.p.locs;
+    this*.reads = l*.p.reads;
+    this*.loose = l*.asks.known.loose;           // (what the values are read for anywhere, as opt_regs.nox was told)
+    this*.frame = 0;
+    this*.bare = true;
+    this*.labels = try alloc_u32(a, all.labels.len);
+    for to: in this*.labels {
+        to* = try as.label();
+    }
+    try this.find_ends(l*.before mut&);
+    first: List(u32) = .{ };                     // without a frame,
+    last: List(u32) = .{ };                      // with one of nothing,
+    rest: List(u32) = .{ };                      // and with it
+    for b: in try this.with_code(l*.p.order) {
+        if l*.early[usize.from(b*)]* {
+            try (last mut& if l*.asks.apart[usize.from(b*)]* else first mut&).append(a, b*);
+        }
+    }
+    main := NONE if l*.main == NONE else all.goes[usize.from(l*.main)]*;
+    if main != NONE {
+        try rest mut&.append(a, main);
+    }
+    for b: in try all&.with_code(p*.order) {
+        if l*.after[usize.from(b*)]* and b* != main {
+            try rest mut&.append(a, b*);
+        }
+    }
+    try x64_opt.held_params(this);
+    try this.write_blocks(l*.before mut&, l*.p&, l*.asks.tails, first.elems, l*.main);
+    from := try as.label();
+    as.place(from);
+    if main != NONE {
+        try this.late_enter(all mut&, l*.starts.elems[0], frame, ends);
+    }
+    try all mut&.write_blocks(graph, p, tails, rest.elems, NONE);
+    for s: in l*.starts.elems, k: usize in 0.. {
+        if k == 0 and main != NONE {
+            continue;
+        }
+        try this.late_enter(all mut&, s, frame, ends);
+        try as.jmp(all&.label_of(s*.block));
+    }
+    for b: in last.elems {
+        as.place(this*.labels[usize.from(b*)]*);
+        try as.push(x.RBP);
+        try as.mov(8, x.RBP, x.RSP);
+        this*.labels[usize.from(b*)]* = try as.label();
+        try this.write_block(l*.before mut&, l*.p&, l*.asks.tails, b*, NONE);
+    }
+    all.passed = std.math.max(all.passed, this*.passed);
+    this* = all;
+    return from;
+};
+
+// Blocks one after the other, `next` after the last.
+Gen.write_blocks := proc(this: *mut Self, graph: *mut opt_graph.Graph, p: *opt_regs.Placing, tails: *[]bool, order: *[]u32, next: u32) -> Result(Fail) {
+    loops := graph*.loops;
+    for b: in order, n: usize in 0.. {
+        if n > 0 and !this*.m*.small and loops[usize.from(b*)]* > loops[usize.from(order[n - 1]*)]* {
+            try this*.as*.heads mut&.append(this*.a, this*.as.pos());
+        }
+        try this.write_block(graph, p, tails, b*, order[n + 1]* if n + 1 < order.len else next);
+    }
+    return .ok;
+};
+
+// The frame made at `s`, and what goes on moved to its places. (`this`: the
+// code before, `all`: that after.)
+Gen.late_enter := proc(this: *mut Self, all: *mut Self, s: *opt_late.Start, frame: i64, ends: *mut []u64) -> Result(Fail) {
+    this*.as.place(this*.labels[usize.from(s*.block)]*);
+    _ = try all.enter(frame, true, ends);
+    try x64_opt.move_values(all, s*.values, this*.locs);
+    return x64_opt.stacked_params(all);
+};
+
 // Writes `f`.
 compile := proc(a: Allocator, m: *mut ir.Module, f: *mut ir.Func, as: *mut Asm, graph: ?*mut opt_graph.Graph = null) -> Result(Fail, Compiled) {
     win := m*.windows;
     // (an optimized procedure's by opt_regs.nox, its code by x64_opt.nox)
     placing: ?opt_regs.Placing = null;
+    known := opt_regs.Known{ .reg = x.RAX };
+    late: ?opt_late.Late = null;
+    own: usize = 0;                             // how many values there were before opt_regs.nox
     if graph? => o: {
         machine := x64_opt.machine_win& if win else x64_opt.machine&;
         if m*.small {
             machine = x64_opt.machine_win_small& if win else x64_opt.machine_small&;
         }
-        loose := try x64_opt.find_loose(a, m, f, o*.order.elems);
-        placing = try opt_regs.place(a, o, m, machine, .{ .loose = loose, .passed = try x64_opt.find_passed(a, m, o, loose), .reg = x.RAX });
+        known.loose = try x64_opt.find_loose(a, m, f, o*.order.elems);
+        known.passed = try x64_opt.find_passed(a, m, o, known.loose);
+        nothing: Gen = .{ .a = a, .m = m, .f = f, .as = as, .val_at = []mut&, .locs = []mut&, .saved = []&, .reads = []&, .slot_at = []mut&, .labels = []mut&, .win = win };
+        late = try x64_opt.late_frame(nothing mut&, o, known);
+        own = f*.vals.elems.len;
+        placing = try opt_regs.place(a, o, m, machine, known);
         if m*.prove != null {
             try opt_proof.prove(a, m, o, machine, placing?&);
+            if late? => l: {
+                try opt_proof.prove(a, m, l.before mut&, l.asks.machine, l.p&);
+            }
         }
     }
     kept := try ra.plan(a, f, m, POOL&) if placing == null else ra.Plan{ .locs = placing?.locs, .used = placing?.used, .reads = placing?.reads };
@@ -624,35 +793,15 @@ compile := proc(a: Allocator, m: *mut ir.Module, f: *mut ir.Func, as: *mut Asm, 
     g.frame = i32.truncate(frame);
     g.bare = frame == 0 and graph != null and (try x64_opt.needs_none(g mut&, tails));
     save_ends := try a.alloc(u64, g.saved.len + vectors.len);
-    if !g.bare {
-        try as.push(x.RBP);
-        try as.mov(8, x.RBP, x.RSP);
-    }
-    if placing != null {
-        for r: in g.saved, k: usize in 0.. {
-            try as.push(r*);
-            save_ends[k]* = as.pos();
+    alloc_end: u64 = 0;
+    if graph? => o: {
+        try g mut&.find_ends(o);
+        if late? => l: and (g.bare or !try opt_late.stands(a, o, l&, own)) {
+            late = null;
         }
     }
-    if pushed {
-        frame -= 8 * i64.from(g.saved.len);
-    }
-    if win and frame >= 4096 {
-        // each page of the frame touched in turn: Windows grows the stack
-        // only into the page below the one in use
-        try as.mov_imm(x.RAX, u64.bitcast(frame));
-        try as.call_sym(m*.chkstk);
-    }
-    if frame > 0 {
-        try as.alu_imm(.sub, 8, x.RSP, i32.truncate(frame));
-    }
-    alloc_end := as.pos();
-    for r: in vectors, k: usize in 0.. {
-        try as.movups_store(.{ .disp = g.save_at + 16 * i32.truncate(k) }, r* - x64_opt.BASE);
-        save_ends[g.saved.len + k]* = as.pos();
-    }
-    if pushed {
-        frame += 8 * i64.from(g.saved.len);
+    if late == null {
+        alloc_end = try g mut&.enter(frame, pushed, save_ends);
     }
     if placing == null {
         for r: in g.saved, k: usize in 0.. {
@@ -668,6 +817,18 @@ compile := proc(a: Allocator, m: *mut ir.Module, f: *mut ir.Func, as: *mut Asm, 
     if win and !g.bare {
         unwind = try g&.unwind_info(frame, room, alloc_end, save_ends, as.pos(), placing != null);
     }
+    if late? => l: {
+        g.literals = true;
+        from := try g mut&.write_late(graph?, placing?&, tails, l mut&, frame, save_ends);
+        try as.shorten();
+        try as.place_literals();
+        rules := try a.alloc(u8, LATE_RULES.len);
+        for r: in rules, v: in LATE_RULES {
+            r* = v;
+        }
+        u32.truncate(as*.labels.elems[usize.from(from)]*).write(rules[2..6], .little);
+        return Compiled{ .stack = u64.bitcast(16 + frame + g.passed), .slot_at = g.slot_at, .unwind = rules };
+    }
     if win and placing == null {
         try g mut&.win_params();
     } else {
@@ -680,39 +841,7 @@ compile := proc(a: Allocator, m: *mut ir.Module, f: *mut ir.Func, as: *mut Asm, 
     if placing? => p: {
         g.literals = true;
         as*.marking = m*.small;
-        try g mut&.find_ends(graph?);
-        order: List(u32) = .{ };
-        for b: in p.order {
-            if g.goes[usize.from(b*)]* == b* {
-                try order mut&.append(a, b*);        // (the others have no code)
-            }
-        }
-        for b: in order.elems, n: usize in 0.. {
-            blk := f*.blocks.elems[usize.from(b*)];
-            loops := graph?*.loops;
-            if n > 0 and !m*.small and loops[usize.from(b*)]* > loops[usize.from(order.elems[n - 1]*)]* {
-                try as*.heads mut&.append(a, as.pos());
-            }
-            as.place(g.labels[usize.from(b*)]*);
-            g.ending = blk*.term;
-            g.cc = NO_CC;
-            g.arrived = NONE;
-            g.tail = false;
-            for i: in blk*.insts.elems, j: usize in 0.. {
-                g.last = j + 1 == blk*.insts.elems.len;
-                g.after = blk*.insts.elems[j + 1..];
-                g.tail = g.last and tails[usize.from(b*)]*;
-                try as.mark();
-                if !try x64_opt.quick(g mut&, i) {
-                    try g mut&.inst(i);
-                }
-            }
-            g.last = false;
-            if g.tail {
-                continue;
-            }
-            try x64_opt.end(g mut&, graph?, p&, b*, order.elems[n + 1]* if n + 1 < order.elems.len else NONE);
-        }
+        try g mut&.write_blocks(graph?, p&, tails, try g&.with_code(p.order), NONE);
         if m*.small {
             try share.share(a, as, share.X86);
         }
