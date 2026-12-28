@@ -1973,7 +1973,8 @@ its own linker.
   processor has no registers for it (`Chip.single`, `Chip.double`), and
   arithmetic on it is a call of the run-time ABI's (`__aeabi_dadd`), which
   std has in Nox (`lib/std/start/compiler_rt*.nox`), compiled into the program
-  like the rest (or libgcc's, where the bare-metal GCC is installed). The
+  like the rest (or libgcc's, where the bare-metal GCC is installed).
+  Division of 64 bits is a call too, of assembly (`arm_wide.s`). The
   step also places arguments: r0 to r3 and the stack, word by word, floats
   among them (`softfp`), so Nox and C call each other.
 
@@ -1984,7 +1985,8 @@ its own linker.
   instructions have 16 or 32 bits; most of the short ones reach only r0 to
   r7 and change the flags, so the registers are given out in that order
   and `Enc.live` says where the flags hold something. With `-O small`, a
-  number of more than 16 bits stands behind the code, once.
+  number of more than 16 bits stands behind the code, once, and code that
+  ends alike shares its end (`share.nox`, as on x86-64).
 
   An integer narrower than 32 bits may have anything above its bits in
   its register; `t32_above.nox` finds who reads the register whole, and only
@@ -2003,7 +2005,7 @@ its own linker.
   multiple of 4 is a fault there (`Module.strict`), so a copy says what
   its addresses are a multiple of, and a field of a packed struct is read
   in the pieces its place allows. Division is a call
-  (`compiler_rt_arm.s`), as is counting zeros. A branch that reaches too
+  (`compiler_rt_arm.s`, `arm_wide_v6.s`), as is counting zeros. A branch that reaches too
   far becomes a `bl`, and numbers stand between the instructions of a long
   procedure (`Enc.numbers_here`), over which it jumps.
 
