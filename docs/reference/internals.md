@@ -117,6 +117,7 @@ open document.
 | `ccrun.nox` | runs the C compiler for untranslated messages (`LC_ALL=C`), where the compiler reads what it says, and several side by side (`Jobs`) |
 | `c_files.nox` | the C and assembly files of the command line: their objects from the cache, or compiled while the program itself is (`begin`, `finish`); what makes one be made again (`nearby`: a header that would be found first) |
 | `cache.nox` | the compiler's cache in the user's cache folder: preprocessed C headers, and the objects of the C that stays with `--backend native` (`driver.compiled_c`) and of the C files of the command line (`c_files.nox`), each with the files the C compiler read (`-MD`) and where it looked (`-v`), used only while those are unchanged; an entry is a file named by the hash of what made it, written whole, then renamed; using one sets its time (`used`). Once a day, or when builds have written an eighth of what the cache may hold (the size of the file `written` counts it), a thread beside the build (`trim`, `sweep`) removes those unused for five days and, if the rest is too much, those used longest ago; it ends 0.2 s after the build at the latest (`swept`), and the next build goes on |
+| `packs.nox` | the entries of the cache's `lowered/` and `optimized/`, hundreds for a build from nothing, in a few files: what a process keeps there goes into one new file, a pack, each entry after its name (`to_write`, `Job.write`), and an index says where each is (below) |
 | `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used, the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
 | `uptodate.nox` | skipping a build that would make what it made before, or a `nox check` that would say what it said: `find` names the build (command line, folder, compiler, target, variables) and looks at what its entry in `builds/` says it depended on; `keep` writes the entry once the build succeeds, with the program of `nox run` and `nox test` beside it |
 | **Checking** | |
@@ -1463,7 +1464,7 @@ its own linker.
   compiler takes 197 of its 202 units whole and optimizes 14 of its
   20,334 procedures, and that build takes 0.16 s instead of 3.7 s.
   A build that comes to a procedure in a unit it doesn't take still finds
-  most of what it needs. The cache's `optimized/` has a file for each unit
+  most of what it needs. The cache's `optimized/` has an entry for each unit
   (`opt_keep.nox`): for each procedure its optimized form, if a call may
   be replaced by it, and its machine code with its relocations, unless
   every call was. It is found by a hash (`Keep.find`) of its form before
@@ -1658,13 +1659,30 @@ its own linker.
   (below) is kept with its notes, and the names it declares are looked up
   by the thread that reads it (`modules.header_scope`).
 
+- **A few files for hundreds of entries.** The procedures of each module
+  and the machine code of each unit are entries of their own, 650 for the
+  compiler, but not files: Windows takes milliseconds for each file that
+  is made, written and renamed, more with a virus scanner looking on.
+  Each process of a build writes one file with all of its entries, a pack
+  (`lowered/NUMBER.pack`, packs.nox), and then adds a record for each to
+  `lowered/index-COMPILER`, in one write at its end: the hash of the
+  entry's name, the pack, where it is there, how long it is, and a hash of
+  these four. The last record of a name counts. Nothing locks and nothing
+  is written twice: an entry's name and what is in it say all that it was
+  made from, so any that is there whole is right, and a build that misses
+  a record another is just writing, or finds a pack cut short or gone, only
+  makes something again. A pack goes when later builds have kept each of its
+  entries anew (`finish`, at the end of a build) or when none was used
+  for five days, and the daily look for old entries writes an index without
+  the records that count no more (`clear`).
 - **Little else per file.** The record also keeps what each module
   showed (`reuse.interfaces`) with the hash of its text and of which of
   its procedures were read: the same again is taken as it was
   (`Memo.kept`), not worked out from the text. A module's text is
   hashed once, as it is loaded (`Module.hash`). The files of the
-  cache's `lowered/` are mapped, not read (`cache.file_bytes`, for shared libraries too; read on
-  Windows, where a mapped file can't be replaced), and a replayed
+  cache's `lowered/` are mapped, not read (packs.nox; `cache.file_bytes`
+  for others, shared libraries too; read on Windows, where a mapped file
+  can't be replaced or deleted), and a replayed
   procedure's symbols, places and debug types are mapped in flat tables
   (`reuse.Numbers`). Whether a build is up to date looks at the sizes of
   its files before hashing any (`uptodate.same_sizes`), and reads those
