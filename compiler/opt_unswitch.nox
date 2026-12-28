@@ -1,0 +1,436 @@
+// Loops that ask each turn what they needn't: part of the optimizer
+// (opt.nox).
+//
+//     for i: in 0..n { if add { sum += a[i]*; } else { sum -= a[i]*; } }
+//
+// `add` is the same in all turns, so it is asked once, and there are two
+// loops that no longer ask:
+//
+//     p:      branch add, h, other
+//     h:      the loop where `add` is true
+//     other:  a copy of it where it isn't
+//
+// Each of them may be done on vectors then (opt_vector.nox), or be laid
+// out turn after turn (opt_unroll.nox) without a branch in every one. What
+// follows from the answer (`k == 0`, so `k % 2 == 0` too) is found by the
+// passes after it; if another question is left, it is asked before the
+// loops the next time.
+//
+//     for i: in 0..n { left := a[i - step]* if i >= step else 0; ... }
+//
+// The answer to `i >= step` changes once: `i` goes up by one each turn and
+// stops at `n`, so when it's true it stays true. The loop is done until
+// then, and a copy that doesn't ask does the rest:
+//
+//     t:      branch i >= step, rest, h
+//     h:      the loop while it's false, back to `t`
+//     rest:   a copy of it where it's true, back to `rest`
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+opt_copy := import("opt_copy.nox");
+Graph := opt_graph.Graph;
+Copies := opt_copy.Copies;
+ix := opt_graph.ix;
+has := opt_graph.has;
+compares := opt_graph.compares;
+
+export { asked_once, TIMES }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// The most instructions of a loop that is copied for this, and how often
+// it is done (a loop has at most two to the power of that many copies).
+SIZE: usize = 80;
+LESS: usize = 20;                    // (fewer each time)
+TIMES: usize = 3;
+DEEP: usize = 3;                     // (how many comparisons are put together for a question)
+FEW: i64 = 16;                       // (a loop of so few turns may be laid out as them: opt_unroll.nox)
+
+// What a loop asks: `cond`. Its answer stays the same if `i` is null, else
+// from the turn on that begins with `i op at` (and `i than limit`, which is
+// where the loop ends: `i` doesn't go past the biggest number before): it
+// is `answer` then.
+Question := struct { cond: Val, i: ?Val = null, op: ir.Op = .eq, at: Val = NONE, than: ?ir.Op = null, limit: Val = NONE, answer: bool = true };
+
+Asks := struct {
+    f: *mut ir.Func,
+    g: *mut Graph,
+    c: Copies,                       // the loop
+    defs: *[]?ir.Inst = []&,         // what makes each value (null: a parameter or a phi)
+    cold: *[]bool = []&,             // the blocks that only lead to a panic
+};
+
+// Has each innermost loop ask one of those questions less. Whether there
+// was one: `g` is in order after it, and a pass is due. `parted`: the loops
+// left of those that were split at a turn, not to be split there again.
+asked_once := proc(a: Allocator, g: *mut Graph, time: usize, parted: *mut List(u32)) -> Result(AllocError, bool) {
+    f := g*.f;
+    heads: List(u32) = .{ };
+    for h: in g*.order.elems {
+        if g*.inner[ix(h*)]* == h* and h* != 0 {
+            try heads mut&.append(a, h*);
+        }
+    }
+    if heads.elems.len == 0 {
+        return false;
+    }
+    notes := std.heap.ArenaAllocator.new(a);
+    s := Asks{ .f = f, .g = g, .c = .{ .a = a, .notes = notes mut&.allocator(), .f = f, .g = g } };
+    this := s mut&;
+    seen := false;
+    any := false;
+    for h: in heads.elems {
+        if !try this*.c mut&.find(h*) {
+            continue;
+        }
+        size: usize = 0;
+        asks := false;
+        for b: in this*.c.blocks.elems {
+            blk := f*.blocks.elems[ix(b*)];
+            size += blk*.insts.elems.len;
+            asks = asks or this.either_way(b*) != null;
+        }
+        if !asks or size > SIZE - time * LESS {
+            continue;
+        }
+        if !seen {
+            notes mut&.reset(.retain_capacity);
+            this*.defs = try this*.c mut&.look();
+            this*.cold = try g.cold_blocks(this*.c.notes);
+            seen = true;
+        }
+        if this*.cold[ix(h*)]* or this.calls() {
+            continue;
+        }
+        q := this.steady();
+        if q == null and !has(parted*.elems, h*) {
+            q = this.flips(size);
+        }
+        if q? => one: {
+            if !try this*.c mut&.close() {
+                continue;
+            }
+            if one.i? => i: {
+                try parted.append(a, try this.part(one, i));
+            } else {
+                try this.twice(one);
+            }
+            try g.arrange();
+            seen = false;
+            any = true;
+            if !g.next_loop() {
+                break;
+            }
+        }
+    }
+    return any;
+};
+
+// The branch of block `b` that stays in the loop either way.
+Asks.either_way := proc(this: *Self, b: u32) -> ?ir.Branch {
+    br := this*.f*.blocks.elems[ix(b)]*.term.branch orelse return null;
+    h := this*.c.h;
+    return br if br.yes != br.no and this*.g.within(br.yes, h) and this*.g.within(br.no, h) else null;
+};
+
+// Whether the loop calls something: that takes longer than any question.
+Asks.calls := proc(this: *Self) -> bool {
+    for b: in this*.c.blocks.elems {
+        if this*.cold[ix(b*)]* {
+            continue;
+        }
+        for i: in this*.f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.op == .call {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+// ------------------------------------------------------------ the same answer in all turns
+
+// Something the loop asks and doesn't change.
+Asks.steady := proc(this: *Self) -> ?Question {
+    for b: in this*.c.blocks.elems {
+        if this.either_way(b*)? => br: and this.stays(br.cond, 0) {
+            return .{ .cond = br.cond };
+        }
+    }
+    return null;
+};
+
+// Whether `v` is the same in all turns: the loop doesn't make it, or by a
+// comparison of what it doesn't make. (Those stay where they are read
+// otherwise, see `opt_loops.hoist`.)
+Asks.stays := proc(this: *Self, v: Val, deep: usize) -> bool {
+    if !this*.c&.inside(v) {
+        return true;
+    }
+    if deep < DEEP and this*.defs[ix(v)]*? => d: {
+        if compares(d.op) or (this*.f.ty(v) == .i8 and (d.op == .band or d.op == .bor or d.op == .bxor)) {
+            return this.stays(d.a, deep + 1) and this.stays(d.b, deep + 1);
+        }
+    }
+    return false;
+};
+
+// Has `v`, that stays, made at the end of block `p` too.
+Asks.made_at := proc(this: *mut Self, v: Val, p: u32) -> Result(AllocError, Val) {
+    if !this*.c&.inside(v) {
+        return v;
+    }
+    i := this*.defs[ix(v)]*? orelse std.unreachable();
+    i.a = try this.made_at(i.a, p);
+    i.b = try this.made_at(i.b, p);
+    return this.put(p, this*.f.ty(v), i);
+};
+
+Asks.put := proc(this: *mut Self, p: u32, ty: ir.Ty, i: ir.Inst) -> Result(AllocError, Val) {
+    f := this*.f;
+    one := i;
+    one.dst = try f.val(ty);
+    try f*.blocks.elems[ix(p)]*.insts mut&.append(f*.a, one);
+    return one.dst;
+};
+
+// Makes the loop where `q.cond` is false, and the block before both that
+// asks.
+Asks.twice := proc(this: *mut Self, q: Question) -> Result(AllocError) {
+    f := this*.f;
+    g := this*.g;
+    c := this*.c mut&;
+    h := c*.h;
+    p := try f.block();
+    map := try this.copy(p, false);
+    this.answer(q.cond, map, p + 1, true, false);
+    asked := try this.made_at(q.cond, p);
+    f*.blocks.elems[ix(p)]*.term = .{ .branch = .{ .cond = asked, .yes = h, .no = p + 1 } };
+    try opt_copy.retarget(f, c*.before, h, p);
+    try g*.preds.elems[ix(p)].append(g*.a, c*.before);
+    g*.preds.elems[ix(h)]*.elems[g.pred(c*.before, h)]* = p;
+    return .ok;
+};
+
+// Copies the loop to the blocks after `p`, which leads to the copy: with
+// what the loop begins with, or (`on`) with what this turn of it does. The
+// copy's values, by the loop's.
+Asks.copy := proc(this: *mut Self, p: u32, on: bool) -> Result(AllocError, *[]Val) {
+    f := this*.f;
+    g := this*.g;
+    c := this*.c mut&;
+    h := c*.h;
+    nth := try c.places();
+    map := try c.names();
+    start := p + 1;
+    for _ in c*.blocks.elems {
+        _ = try f.block();
+    }
+    try g.room();
+    ways := g*.preds.elems[ix(h)]*.elems;
+    for q: in ways {
+        try g*.preds.elems[ix(start)].append(g*.a, p if q* == c*.before else start + nth[ix(q*)]*);
+    }
+    for phi: in f*.blocks.elems[ix(h)]*.phis.elems {
+        ins := try f*.a.dupe(phi*.ins);
+        for v: in ins, q: in ways {
+            if q* != c*.before {
+                v* = c.now(map, v*);
+            } else if on {
+                v* = phi*.dst;
+            }
+        }
+        try f*.blocks.elems[ix(start)]*.phis mut&.append(f*.a, .{ .dst = map[ix(phi*.dst)]*, .ins = ins });
+    }
+    try c.fill(start, nth, map, start);
+    return map;
+};
+
+// `cond` is known in the loop (`here`; null: it isn't), and in its copy from
+// block `start` on (`there`).
+Asks.answer := proc(this: *mut Self, cond: Val, map: *[]Val, start: u32, here: ?bool, there: bool) {
+    c := this*.c mut&;
+    for b: in c*.blocks.elems, k: u32 in 0.. {
+        if here? => yes: {
+            this.known(b*, cond, yes);
+        }
+        this.known(start + k, c.now(map, cond), there);
+    }
+};
+
+Asks.known := proc(this: *mut Self, b: u32, cond: Val, yes: bool) {
+    blk := this*.f*.blocks.elems[ix(b)];
+    br := blk*.term.branch orelse return;
+    if br.cond == cond and br.yes != br.no {
+        blk*.term = .{ .jump = br.yes if yes else br.no };
+        this*.g.drop_edge(b, br.no if yes else br.yes);
+    }
+};
+
+// ------------------------------------------------------------ an answer that changes once
+
+// Something the loop asks whose answer changes in one turn and stays so.
+// `size`: the instructions of the loop.
+Asks.flips := proc(this: *Self, size: usize) -> ?Question {
+    for b: in this*.c.blocks.elems {
+        br := this.either_way(b*)? orelse continue;
+        d := this*.defs[ix(br.cond)]*? orelse continue;
+        if !compares(d.op) or ir.ty_size(this*.f.ty(d.a), 8) > 8 {
+            continue;
+        }
+        q := Question{ .cond = br.cond, .i = d.a, .op = d.op, .at = d.b };
+        if !this.counts(d.a) {
+            q.i = d.b;
+            q.op = opt_graph.turned(d.op);
+            q.at = d.a;
+        }
+        i := q.i? orelse std.unreachable();
+        if !this.counts(i) or this*.c&.inside(q.at) {
+            continue;
+        }
+        signed: ?bool = null;
+        switch q.op {
+            .uge, .ugt do {
+                signed = false;
+            }
+            .sge, .sgt do {
+                signed = true;
+            }
+            .ult, .ule do {
+                signed = false;
+                q.answer = false;
+                q.op = opt_graph.opposite(q.op);
+            }
+            .slt, .sle do {
+                signed = true;
+                q.answer = false;
+                q.op = opt_graph.opposite(q.op);
+            }
+            else {
+                q.answer = q.op == .ne;
+            }
+        }
+        if this.ends(q mut&, signed, size) {
+            return q;
+        }
+    }
+    return null;
+};
+
+// Whether `v` is one more each turn.
+Asks.counts := proc(this: *Self, v: Val) -> bool {
+    h := this*.c.h;
+    for phi: in this*.f*.blocks.elems[ix(h)]*.phis.elems {
+        if phi*.dst != v {
+            continue;
+        }
+        for w: in phi*.ins, p: in this*.g*.preds.elems[ix(h)]*.elems {
+            if p* != this*.c.before and !this.next(w*, v) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+};
+
+// Whether `w` is `v` and one.
+Asks.next := proc(this: *Self, w: Val, v: Val) -> bool {
+    d := this*.defs[ix(w)]*? orelse return false;
+    return (d.op == .add or d.op == .add_ovf_s or d.op == .add_ovf_u) and d.dst == w and d.a == v and this.constant(d.b) == 1;
+};
+
+Asks.constant := proc(this: *Self, v: Val) -> ?i64 {
+    d := this*.defs[ix(v)]*? orelse return null;
+    return d.imm if d.op == .iconst else null;
+};
+
+// Whether every turn asks if `q.i` got to a number, and the loop ends
+// there, and isn't one of a few turns. Notes that number, and with which
+// sign it's compared.
+Asks.ends := proc(this: *Self, q: *mut Question, signed: ?bool, size: usize) -> bool {
+    g := this*.g;
+    h := this*.c.h;
+    i := q*.i?;
+    for b: in this*.c.blocks.elems {
+        br := this*.f*.blocks.elems[ix(b*)]*.term.branch orelse continue;
+        yes := g.within(br.yes, h);
+        if yes == g.within(br.no, h) {
+            continue;
+        }
+        every := true;
+        for l: in this*.c.latches.elems {
+            every = every and g.dominates(b*, l*);
+        }
+        d := this*.defs[ix(br.cond)]*? orelse continue;
+        if !every or !compares(d.op) {
+            continue;
+        }
+        (x:, y:, op:) = (d.a, d.b, d.op);
+        if x != i and !this.next(x, i) {
+            (x, y, op) = (y, x, opt_graph.turned(op));
+        }
+        if x != i and !this.next(x, i) or this*.c&.inside(y) {
+            continue;
+        }
+        if !yes {
+            op = opt_graph.opposite(op);
+        }
+        // `x op y`: it goes on
+        with_sign := signed? orelse (op == .slt);
+        if op != .ne and op != (.slt if with_sign else .ult) {
+            continue;
+        }
+        if x != i {
+            q*.than = .slt if with_sign else .ult;
+        } else if op == .ne {
+            q*.than = .sle if with_sign else .ule;
+        }
+        q*.limit = y;
+        if q*.op == .eq or q*.op == .ne {
+            q*.op = .sgt if with_sign else .ugt;
+        }
+        // (one of a few turns is better laid out as these)
+        for phi: in this*.f*.blocks.elems[ix(h)]*.phis.elems {
+            if phi*.dst == i {
+                from := this.constant(phi*.ins[g.pred(this*.c.before, h)]*)? orelse return true;
+                to := this.constant(y)? orelse return true;
+                turns := i64.wrapping.sub(to, from);
+                return turns < 0 or turns > FEW or u64.bitcast(turns) * u64.from(size) > 4 * u64.from(SIZE);
+            }
+        }
+    }
+    return false;
+};
+
+// Makes the loop that does the turns from where `q` has its last answer,
+// and the block at the start of each turn before that asks for it: the head
+// of the loop now.
+Asks.part := proc(this: *mut Self, q: Question, i: Val) -> Result(AllocError, u32) {
+    f := this*.f;
+    g := this*.g;
+    c := this*.c mut&;
+    h := c*.h;
+    t := try f.block();
+    map := try this.copy(t, true);
+    this.answer(q.cond, map, t + 1, null, q.answer);
+    asked := try this.put(t, .i8, .{ .op = q.op, .a = i, .b = q.at });
+    if q.than? => op: {
+        asked = try this.put(t, .i8, .{ .op = .band, .a = asked, .b = try this.put(t, .i8, .{ .op = op, .a = i, .b = q.limit }) });
+    }
+    now := f*.blocks.elems[ix(t)];
+    was := f*.blocks.elems[ix(h)];
+    now*.term = .{ .branch = .{ .cond = asked, .yes = t + 1, .no = h } };
+    now*.phis = was*.phis;
+    was*.phis = .{ };
+    for p: in g*.preds.elems[ix(h)]*.elems {
+        try opt_copy.retarget(f, p*, h, t);
+        try g*.preds.elems[ix(t)].append(g*.a, p*);
+    }
+    g*.preds.elems[ix(h)].truncate(0);
+    try g*.preds.elems[ix(h)].append(g*.a, t);
+    return t;
+};

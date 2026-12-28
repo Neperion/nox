@@ -175,6 +175,8 @@ open document.
 | `opt_bytes.nox` | copies, fills and comparisons of a few bytes, a number known here, as loads and stores instead of a call |
 | `opt_checks.nox`, `opt_copy.nox` | the checks of a loop done once before it, and a copy of the loop without them; the blocks of a loop copied, for that and for `opt_unroll.nox` |
 | `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox`, `opt_wasm.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address; what WebAssembly has of its own |
+| `opt_unswitch.nox` | what a loop asks each turn though the answer stays the same, or changes only once: asked before it, with a loop for either answer |
+| `opt_outer.nox` | loops that have loops in them, several turns at once on vectors |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
 | `opt_choose.nox` | branches that only choose a value as that choice, without a jump; two branches that ask whether a number is in a range as one |
 | `opt_chains.nox` | many tests of one number, one after another, as a jump table |
@@ -1278,8 +1280,24 @@ its own linker.
   (`Vectors.build`), unless they are different variables; the memory a
   procedure's result goes to is its own until the procedure gives its
   address away. A loop that always does the same few turns becomes those
-  turns, one after the other (`opt_unroll.nox`). The inner loops go
+  turns, one after the other (`opt_unroll.nox`), a shorter one if it may
+  be left before, as few of them are done then. The inner loops go
   first, as the ones around them may be on vectors then (`opt.loops`).
+  What a loop asks each turn and is always answered the same (`if add {
+  sum += x } else { sum -= x }`) is asked before it, and there is a loop
+  for either answer (`opt_unswitch.nox`): each may go on vectors. Where
+  the answer changes once (`i >= step`, as `i` only goes up), the loop is
+  done until then, and a copy that doesn't ask does the rest.
+  A loop with others in it goes on vectors as well (`opt_outer.nox`),
+  where they can't: `for k: in 0..n { sum += a[i][k] * b[k][j]; }` has
+  to add up floats in their order, but what the next turns of the loop
+  around it (`j`) read lies side by side, and each has a sum of its own.
+  All of them have to go the same way, so whatever the inner loops ask to
+  go on is the same number in each; what else they ask becomes a choice
+  between what either way gives, if both can be done. That what is
+  written is read nowhere else, and that no bounds check fails in any
+  turn, is asked before the loop, which is there as it was for the rest.
+  It comes before the loops in it are tried, as it does more at once.
   Once the loops are what they stay, what does the same to numbers side by
   side is one instruction on a vector too (`opt_lanes.nox`): from the
   stores of up to four of them back (or from where they are put together,
