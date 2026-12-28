@@ -908,6 +908,17 @@ its own linker.
   makes it first. The edit rebuild of the 350,000-line program checks
   one module of 102 (0.42 s instead of 0.72); the compiler's, 1 of 73.
   `nox check` of the compiler after an edit takes 80 ms instead of 560.
+- **In any folder.** Paths in what is kept are relative to the current
+  folder, so a program built in another one (a second checkout, a
+  worktree) takes over what was lowered there: the folder is no part of
+  a lowered module's key (`reuse.open`). Of the check, each folder keeps
+  its own record; one without any starts from the last record that a
+  program of the same name, target and options wrote anywhere
+  (`Plan.last` is the file that names it), as if its files had been
+  edited since. Units of machine code name their files in full in the
+  debug information, so each folder has its own (`Store.unit_name`):
+  the first build there lays them out again. The compiler in a second
+  folder takes 1.1 s, not the 4.7 s of a build from nothing.
 - **Names followed across files.** `reach.nox` gives each declaration of
   the program's own modules a hash of its text and of that of all it
   names, in whichever file, and those name in turn; the bodies that only
