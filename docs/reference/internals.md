@@ -157,6 +157,7 @@ open document.
 | `forms.nox` | the intermediate form of a procedure as bytes, for the cache's `lowered/` and `optimized/` (`write`, `read`): it names symbols and the places of failed checks by the order it first names them (`Refs`), so the same form is the same bytes in every build, and has the same hash (`Kept`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`), its declarations (`Plan.settled`), or the bodies of an edited one that the edit left as they were (`Plan.hold`) |
+| `outline.nox` | where the bodies of a library file's procedures are, told by its lines before it is lexed, for a build that no record tells (`bodies`) |
 | `lint_kept.nox` | what the lint found of a file, by its declarations, so that after an edit it reads only what the edit changed: what its top level names, and of each procedure that nothing was said of its text's hash, the names it reads and where its body is (`write`, `find`) |
 | `kept_data.nox` | the data of a program's globals, kept in the cache's `checked/` for the next build of the same program (`open`, `Data.save`), which takes that of a global whose value can't have changed instead of working it out (`lower.Native.kept_global`) |
 | `units_ahead.nox` | what the last build of a program used after its check, read on other threads while the next one checks: the units of machine code it kept, and the C headers its lowering asked for |
@@ -1676,6 +1677,32 @@ its own linker.
   `checked/` for all programs (`unchanged.Library`: where the bodies
   are, what each file shows): a program built for the first time parses
   those files lazily, all of them at once.
+- **The library known to no program.** The first build of all, or one
+  without a cache, has no such file either. Where the bodies of a library
+  file are, its lines tell then (`outline.nox`): the library is written as
+  `nox fmt` writes it, so a body ends at the first `}` as far to the left
+  as the line its procedure begins on. Half of the library's text is
+  bodies, and hello world needs a hundred of them. The rest of the
+  file must parse, or it is read whole. A body with a mistake, or that ends
+  elsewhere, is found when something needs it (`parser.statements`), and
+  what is wrong with its file is said then, as for one read whole
+  (`Lazy.broken`, `broken_library` in `nox.nox`); in the editor it is left
+  without statements. What a body tells its callers (`after_call.told`)
+  isn't asked of a file that no earlier build knew: what the file shows
+  the others has all its text (`pieces.read_text`), so the first edit of a
+  library file counts for all who see it, and those after as described
+  above.
+- **The library's files loaded when named.** Without a cache, what a file
+  of the library imports is loaded when the name it gives it is first
+  looked up (`Program.waits`), as C headers are: hello world needs 25 of
+  the 118 files that `std.nox` leads to. The files that attach something
+  to a type of another file are loaded with `std.nox`, since a call of
+  that names no import (`modules.ATTACHING`; a test finds them all). A
+  file may so be loaded while procedures are lowered: its top-level
+  statements run before the first of its own is (`Checker.safety_of`).
+  Whichever files are loaded, and when, the program is the same. With a
+  cache all are loaded: what is kept of a module says what the modules
+  it sees show, loaded or not.
 
 - **The C compiler asked once a day.** A build without `--target` is for
   what the C compiler it finds builds for (`target.query`: `cc -dM -E`).
