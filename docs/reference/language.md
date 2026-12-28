@@ -118,7 +118,7 @@ name: Type;             // undefined until assigned (locals only); also `= undef
 name:;                  // type taken from the first assignment
 static name: T = v;     // mutable global / persistent local
 static.thread n: T = v; // one per thread (C's _Thread_local)
-static.group n: T;      // a GPU kernel's workgroup memory (see GPU kernels)
+static.group n: T;      // a GPU kernel's workgroup memory (see GPU kernels); also `= undefined`
 extern name: Type;      // C symbol (extern "lib" name: T; links -llib if used, imports from the module "lib" on wasm32-freestanding)
 extern name := proc...; // a procedure exported as the C symbol `name`
 x: align(16) T = v;     // a variable aligned to 16 bytes (also statics, fields)
@@ -1456,6 +1456,13 @@ wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
   use the same type. A buffer can't hold a `bool`, a `usize` (32 bits on
   the GPU), a union whose tag isn't a `u32` (`union.tag(u32)`) or one with
   payloads.
+- **Uniform buffers**: `*gpu.Uniform(T)` is a buffer of one `T` too, bound
+  as WGSL's `var<uniform>`: `camera: *gpu.Uniform(Camera)` reads
+  `camera*.eye`, and the whole one is `camera*.value`. Some GPUs read one
+  faster, and it leaves the storage buffers, of which a device may have only
+  8, for others. It can't be written, holds 64 KiB at most, and the items of
+  an array and the structs in it start 16 bytes apart: a `T` where they
+  don't is an error, which names the field.
 - **Textures and samplers** are parameters too, behind a pointer (see
   below).
 - **Ids**: a parameter of type `builtin.gpu.Ids` takes no binding. It has
@@ -1464,11 +1471,22 @@ wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
   (`group`) and how many workgroups there are (`groups`).
 - **Workgroup memory** is a global `static.group tile: [64]u32;`, shared
   by the invocations of a workgroup and zeros when it starts. It has no
-  initial value, and code the CPU runs can't use it.
+  initial value, and code the CPU runs can't use it. `static.group tile:
+  [2000]u32 = undefined;` leaves the zeros out, for a kernel that fills it
+  before it reads (a page's WebGPU still writes them).
+- **A variable of each invocation**, outside procedures, is a
+  `static.thread steps: u32 = 0;` (WGSL's `var<private>`): the procedures
+  a kernel calls use it without passing it on, and each invocation starts
+  with the value written. On the CPU each thread has one, which keeps its
+  value from one call to the next.
 - **Barriers**: `builtin.gpu.barrier()` waits for the whole workgroup, and
   shows each invocation what the others wrote to workgroup memory;
   `builtin.gpu.storage_barrier()` does it for the buffers, and
-  `builtin.gpu.texture_barrier()` for storage textures.
+  `builtin.gpu.texture_barrier()` for storage textures. A barrier in a loop
+  or an `if` needs all of the workgroup to get there, and a browser refuses
+  a kernel where it can't see that they do. When they go by a number that one
+  of them put into workgroup memory, `n := builtin.gpu.group_load(count&)`
+  reads it for them all (WGSL's `workgroupUniformLoad`, a barrier itself).
 - **Atomics** are `builtin.atomic_*` and `std.atomic.Value`, on a `u32` or
   an `i32` in a buffer or in workgroup memory, always `.relaxed`.
 - **Subgroups** are the invocations a GPU runs in step, 4 to 128 of a
@@ -1594,7 +1612,7 @@ written, with the calls that lead there, and every kernel of the program's
 files is checked, used or not:
 
 - the GPU has none: integers and floats of 8, 16 (but `f16`) and 64 bits,
-  text, the heap, `static` variables, recursion, procedure values,
+  text, the heap, plain `static` variables, recursion, procedure values,
   `union.raw`. A number without a type is a `f64` if it has a point
   (`x := 0.5;`): write `x: f32 = 0.5`;
 - not yet: pointers in structs, a pointer as a result, a pointer to one of
