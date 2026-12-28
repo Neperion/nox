@@ -1489,6 +1489,14 @@ wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
   reads it for them all (WGSL's `workgroupUniformLoad`, a barrier itself).
 - **Atomics** are `builtin.atomic_*` and `std.atomic.Value`, on a `u32` or
   an `i32` in a buffer or in workgroup memory, always `.relaxed`.
+- **A struct of pointers** passes a kernel's buffers on together: `world :=
+  World{ .map = map, .pool = pool };` in the kernel, then `look(world, at)`
+  or `world&.look(at)`. It can have textures, other structs and plain fields
+  too. The GPU has no such pointers: the compiler writes `look` for the
+  buffers it is given, and nothing of them is left at run time. So it must
+  see where they go: the struct is a local or a parameter, and what its
+  pointers go to stays as it was made (its other fields can change). One
+  picked by an `if`, kept in an array or returned is an error.
 - **Subgroups** are the invocations a GPU runs in step, 4 to 128 of a
   workgroup (see below).
 
@@ -1615,9 +1623,8 @@ files is checked, used or not:
   text, the heap, plain `static` variables, recursion, procedure values,
   `union.raw`. A number without a type is a `f64` if it has a point
   (`x := 0.5;`): write `x: f32 = 0.5`;
-- not yet: pointers in structs, a pointer as a result, a pointer to one of
-  two places (`p := a if x else b;`), a procedure that uses the locals
-  around it.
+- not yet: a pointer as a result, a pointer to one of two places (`p := a
+  if x else b;`), a procedure that uses the locals around it.
 
 A procedure isn't given two pointers to one variable of the kernel's when
 it writes through one of them (`both(n&, n mut&)`): that is an error, since
