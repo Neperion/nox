@@ -14,6 +14,9 @@ print(platform.platform(),os.cpu_count(),'cpus; ms, least/median',flush=True)
 print('TIMES version',med([run(W,['--version'])[0] for _ in range(15)]))
 C=[('compiler check',W,['check','compiler/nox.nox']),('compiler debug',W,['build','compiler/nox.nox','-O','debug','-o','out'+X]),('compiler fast',W,['build','compiler/nox.nox','-O','fast','-o','out'+X]),('hello check',R+'/h',['check','hello.nox']),('hello debug',R+'/h',['build','hello.nox','-O','debug','-o','out'+X]),('hello fast',R+'/h',['build','hello.nox','-O','fast','-o','out'+X])]
 for n,w,a in C:
-    k=4 if 'compiler' in n else 12
-    print('TIMES',n,'nothing',med([run(w,a,cache=False)[0] for _ in range(k)]),'one core',med([run(w,a,{'NOX_APART':'1','NOX_NATIVE_THREADS':'1','NOX_CHECK_THREADS':'1'},cache=False)[0] for _ in range(k//2)]),flush=True)
-    t,o=run(w,a,{'NOX_TIME':'1'},cache=False); print(n,int(t)); print(o.strip().replace('\r','')[:4000],flush=True)
+    if n.endswith('check'): continue
+    for r in range(2 if 'compiler' in n else 3):
+        t,o=run(w,a,{'NOX_TIME':'1'},cache=False); print(n,int(t)); print(o.strip().replace('\r','')[:4000],flush=True)
+    f=w+('/compiler/check_stmt.nox' if 'compiler' in n else '/hello.nox')
+    for r in range(3):
+        open(f,'a').write('// x\n'); t,o=run(w,a,{'NOX_TIME':'1'}); print(n,'edit',int(t)); print(o.strip().replace('\r','')[:4000],flush=True)
