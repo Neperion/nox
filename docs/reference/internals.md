@@ -100,6 +100,7 @@ open document.
 |---|---|
 | `nox.nox` | the command line: `build`, `run`, `test`, `c`, `check`, `fmt`, `lsp`, `audit`, `stack`, and the views that print what one stage made (`tokens`, `ast`, `typed`) |
 | `memory.nox` | where the compiler's arenas take memory from: std's heap, asking Linux for huge pages (2 MiB) for blocks of 2 MiB or more, which halves the time the kernel spends mapping it; `Notes`, memory that each step of the optimizer takes and gives back, so that the next one writes over what the processor's caches hold already |
+| `ahead.nox` | the memory of the main thread while it checks and builds, on Linux: one large part of the address space, whose pages another thread has the kernel make ready before they are needed |
 | `grammar.nox` | generated from `grammar/*.json` by `tools/gen_grammar.nox` (don't edit): keywords, symbols, operators and their levels, builtin types and their members, the C backend's names, the known targets |
 | **Front end** | |
 | `lexer.nox` | source text to tokens, one line at a time (no token spans two lines); an f-string's `{ }` expressions are lexed in place |
@@ -214,6 +215,7 @@ open document.
 | `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
 | `link.nox` | the linker of Linux programs on x86-64 and AArch64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
 | `link_a64.nox` | AArch64 for `link.nox`: its relocations' values in its instructions, PLT entries, the instructions a Cortex-A53 may run wrongly |
+| `in_place.nox` | the file of the program built before, taken for the one being linked, on Linux: the linker writes straight into it (`Place`) |
 | `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too, whose objects of the C library's are kept between builds (`gather_kept`) |
 | `link_pe.nox` | the linker of Windows programs on x86-64 (`program`): the COFF objects of the program, of MinGW's start-up code and of its libraries (import libraries among them) into one PE file, laid out as GNU ld lays it out, with its imports, base relocations, unwinding table, thread-local data, debug information and symbols |
 | `link_macho.nox` | the linker of macOS programs on AArch64 (`program`): the Mach-O objects of the program's machine code, those of C files and the names other libraries have into one executable as Apple's linker lays it out, with its stubs, chained fixups, unwinding table, symbols and ad-hoc signature |
@@ -1719,6 +1721,33 @@ its own linker.
   Whichever files are loaded, and when, the program is the same. With a
   cache all are loaded: what is kept of a module says what the modules
   it sees show, loaded or not.
+
+- **Attached declarations placed when named.** Of a file that comes from
+  the cache, `T.name := ..` isn't attached to its type until something
+  asks for one named so (`Decls.place_named`; `Decls.waiting` has them by
+  name): finding its type reads the declarations its path names, and an
+  edit asks for few of a program's thousands. What must know them all has
+  them all placed (`place_all`): `T.decls`, a module's list of what is
+  attached, and saying what is wrong, so that a name attached twice is
+  always found. The parser notes which declarations make a type or are
+  another name of something (`parser.Stated`), so that a path can be
+  followed without parsing what it names.
+- **Bodies of an edited file left unparsed.** What each of its
+  declarations says (`reach.nox`) comes from the record where its text is
+  the one the record knows (`pieces.Earlier`), and the rest of the file is
+  parsed for what is new.
+- **Memory made ready ahead.** A rebuild after an edit is mostly one
+  thread's work, and the kernel clears each page of memory when it is
+  first used, which was a sixth of that thread's time. On Linux another
+  thread now has the kernel make the pages ready a few megabytes ahead of
+  it (`ahead.nox`), once 4 MB are used.
+- **A program linked over the one before.** On Linux a program of 1 MB or
+  more is linked straight into the file of the one it replaces, if that
+  isn't running, has no other name and is on ext4, XFS or in memory
+  (`in_place.nox`): its pages and its blocks on the disk are there
+  already, and clearing, copying and allocating 30 MB took a third of the
+  time linking takes. The file has another name (`NAME.PID`) until all of
+  it is written.
 
 - **The C compiler asked once a day.** A build without `--target` is for
   what the C compiler it finds builds for (`target.query`: `cc -dM -E`).
