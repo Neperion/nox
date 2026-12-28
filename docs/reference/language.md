@@ -624,7 +624,9 @@ matters in one case only:
   copy (a `[b - a]T` when the bounds are known at compile time); its
   address is a slice: `arr[a..b]&` or `arr&[a..b]` (`mut&` for a writable
   one). On a slice or a pointer to an array it gives a slice directly.
-  Assigning to a range copies: `dst[0..n] = src;`.
+  Assigning to a range copies: `dst[0..n] = src;`. So does assigning
+  through a slice, `dst* = src*;`, which is `dst[..] = src;` (`dst = src;`
+  makes `dst` point to other items). Both sides must have the same length.
 - **Iterating**: `for x: in array` gives the elements; `for p: in slice`
   (or a pointer to an array) gives pointers to them, which is how a loop
   works by reference.

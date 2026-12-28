@@ -163,7 +163,9 @@ test_by_reference := proc() -> Result(Error) {
 
 Copying into a slice or an array is an assignment to a range:
 `dst[0..n] = src;`. Bounds are checked, including that both sides have the
-same length.
+same length. `dst* = src*;` copies all the items of a slice, as
+`dst[..] = src;` does, while `dst = src;` copies none: it makes `dst` point
+to the items of `src`.
 
 ## Many-item pointers
 
