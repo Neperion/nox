@@ -186,6 +186,7 @@ open document.
 | `opt_keep.nox` | what the optimizer made of each procedure, and its machine code, kept by unit in the cache's `optimized/` and found there by what they were made of (`Keep.find`); what a caller can tell of an optimized procedure, as a number (`Keep.tell`) |
 | `opt_units.nox` | whether a unit an earlier build kept is right in this optimized program, whose other procedures decide what became of its own (`round`) |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory, numbers changed in memory), the registers, the instructions |
+| `opt_late.nox` | where the frame of a procedure is made, if only some of its ways need one |
 | `opt_proof.nox` | whether `opt_regs.nox` did right (`NOX_PROVE=1`): what each register and each place in the frame holds, followed through the code, and that whatever is read is there |
 | `opt_hold.nox` | constants that no instruction of a processor holds, kept in a register while a loop goes round |
 | `opt_a64.nox`, `a64_opt.nox` | the same for AArch64, with the same `opt_regs.nox`: the last shape (addresses with a shifted index, operands shifted or extended, products added), the instructions |
@@ -1372,6 +1373,16 @@ its own linker.
   that calls nothing and needs no place in memory has no frame, and a
   last call is a jump (`Gen.tails`), so neither shows its caller in
   `builtin.call_stack`; C at `-O3` does the same.
+  Where only some of its ways need a frame, it is made there
+  (`opt_late.nox`): a procedure that looks at something and mostly
+  returns, `if list.len == 0 { return; }`, saves and restores nothing for
+  that. The blocks before are placed and written as a procedure of their
+  own, in registers that needn't be saved, and what goes on moves to its
+  places when the frame is made (`Gen.late_enter`). A call that never
+  returns, such as a failed check, only gets the two instructions that
+  make it part of the call stack, at the end of the code. (Not on Windows,
+  whose unwinding tables start with the frame, and not with `-O small`:
+  the code gets longer.)
   In a frame, what is named most often lies nearest to `rbp`
   (`lay_out_frame`), where an address takes one byte. A value of 8 or 32
   bits keeps what is above it in its register unless something asks for
