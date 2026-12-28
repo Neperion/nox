@@ -187,6 +187,7 @@ open document.
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
 | `opt_keep.nox` | what the optimizer made of each procedure, and its machine code, kept by unit in the cache's `optimized/` and found there by what they were made of (`Keep.find`); what a caller can tell of an optimized procedure, as a number (`Keep.tell`) |
 | `opt_units.nox` | whether a unit an earlier build kept is right in this optimized program, whose other procedures decide what became of its own (`round`) |
+| `places.nox` | the places in the source that machine code names (`FILE.nox:LINE:COL`), told by the declaration they are in, and written again in a unit an earlier build kept when they are on other lines |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory, numbers changed in memory), the registers, the instructions |
 | `opt_late.nox` | where the frame of a procedure is made, if only some of its ways need one |
 | `opt_proof.nox` | whether `opt_regs.nox` did right (`NOX_PROVE=1`): what each register and each place in the frame holds, followed through the code, and that whatever is read is there |
@@ -1453,7 +1454,12 @@ its own linker.
   is read from the cache (`Round.stub`). Then each unit is asked whether
   all this still holds (`opt_units.nox`). One where it doesn't is given
   up: its procedures are lowered after all, and the rest is asked again,
-  until none is given up. After an edit of one of its procedures the
+  until none is given up. A line added above a procedure moves the places
+  its checks name (`"src/main.nox:3:7"`), also in the units of those that
+  took it in. So what is told of it has them by the declaration they are
+  in and how many lines below its first line (`places.nox`), and a unit is
+  taken with the numbers written again in its texts (`Places.fit`), unless
+  one has more digits or fewer now. After an edit of one of its procedures the
   compiler takes 197 of its 202 units whole and optimizes 14 of its
   20,334 procedures, and that build takes 0.16 s instead of 3.7 s.
   A build that comes to a procedure in a unit it doesn't take still finds
