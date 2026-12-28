@@ -37,6 +37,7 @@ __aeabi_uidivmod:
     mov r0, r2
     bx lr
 8:  udf #254
+    .size __aeabi_uidivmod, . - __aeabi_uidivmod
     .popsection
     @ The signs aside: the remainder has the dividend's.
     .pushsection .text.__aeabi_idivmod, "ax", %progbits
@@ -60,32 +61,33 @@ __aeabi_idivmod:
     eors r1, r4
     subs r1, r1, r4
     pop {r4, r5, r6, pc}
-    .popsection
-    .pushsection .text.__aeabi_uldivmod, "ax", %progbits
-    .global __aeabi_uldivmod
-    .thumb_func
-__aeabi_uldivmod:
-    push {r6, lr}
-    sub sp, sp, #16
-    add r6, sp, #8
-    str r6, [sp]
-    bl __udivmoddi4
-    ldr r2, [sp, #8]
-    ldr r3, [sp, #12]
-    add sp, sp, #16
-    pop {r6, pc}
+    .size __aeabi_idivmod, . - __aeabi_idivmod
     .popsection
     .pushsection .text.__aeabi_ldivmod, "ax", %progbits
     .global __aeabi_ldivmod
     .thumb_func
 __aeabi_ldivmod:
-    push {r6, lr}
-    sub sp, sp, #16
-    add r6, sp, #8
-    str r6, [sp]
-    bl __divmoddi4
-    ldr r2, [sp, #8]
-    ldr r3, [sp, #12]
-    add sp, sp, #16
-    pop {r6, pc}
+    push {r4, r5, r6, lr}
+    asrs r4, r1, #31
+    asrs r5, r3, #31
+    eors r0, r4
+    eors r1, r4
+    subs r0, r0, r4
+    sbcs r1, r4
+    eors r2, r5
+    eors r3, r5
+    subs r2, r2, r5
+    sbcs r3, r5
+    bl __aeabi_uldivmod
+    eors r2, r4
+    eors r3, r4
+    subs r2, r2, r4
+    sbcs r3, r4
+    eors r4, r5
+    eors r0, r4
+    eors r1, r4
+    subs r0, r0, r4
+    sbcs r1, r4
+    pop {r4, r5, r6, pc}
+    .size __aeabi_ldivmod, . - __aeabi_ldivmod
     .popsection

@@ -601,7 +601,8 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   (64-bit division on a Cortex-M, floats without an FPU). Without one
   (Clang alone), the program gets std's own helpers instead, written in
   Nox under the names the C compiler calls on Arm and 32-bit RISC-V:
-  division, multiplication and shifts (std/start/compiler_rt.nox) and
+  division, multiplication and shifts (std/start/compiler_rt.nox; on Arm
+  division is assembly, std/start/arm_wide.nox) and
   `f32`, `f64` and `f16` arithmetic, comparisons and conversions
   (std/start/compiler_rt_float.nox). The half-float conversions Clang
   calls on Arm (`__aeabi_f2h`...) come from std with libgcc too, which
