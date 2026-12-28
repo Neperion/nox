@@ -1448,7 +1448,9 @@ module, a constant of the program: `builtin.gpu.kernel(move)` is a
 `builtin.gpu.Kernel` with its `name`, `wgsl`, workgroup `size` and
 `checks`. A GPU library gives it to the GPU (the gpu library's
 `device.kernel(move)`); WebGPU takes WGSL in a page and, through
-wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
+wgpu-native, on Vulkan, Metal and Direct3D 12. (`fxc` is another text, for
+Direct3D's older compiler, when `wgsl` has a write that it refuses.) A
+kernel isn't called.
 
 - **Parameters** are the kernel's bindings, in order: `*[]T` a buffer it
   reads, `*mut []T` one it writes too, `*T` and `*mut T` a buffer of one
