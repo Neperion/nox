@@ -118,7 +118,7 @@ open document.
 | `c_files.nox` | the C and assembly files of the command line: their objects from the cache, or compiled while the program itself is (`begin`, `finish`); what makes one be made again (`nearby`: a header that would be found first) |
 | `cache.nox` | the compiler's cache in the user's cache folder: preprocessed C headers, and the objects of the C that stays with `--backend native` (`driver.compiled_c`) and of the C files of the command line (`c_files.nox`), each with the files the C compiler read (`-MD`) and where it looked (`-v`), used only while those are unchanged; an entry is a file named by the hash of what made it, written whole, then renamed; using one sets its time (`used`). Once a day, or when builds have written an eighth of what the cache may hold (the size of the file `written` counts it), a thread beside the build (`trim`, `sweep`) removes those unused for five days and, if the rest is too much, those used longest ago; it ends 0.2 s after the build at the latest (`swept`), and the next build goes on |
 | `packs.nox` | the entries of the cache's `lowered/` and `optimized/`, hundreds for a build from nothing, in a few files: what a process keeps there goes into one new file, a pack, each entry after its name (`to_write`, `Job.write`), and an index says where each is (below) |
-| `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used, the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
+| `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used (one of the library's also with the time it changed last, `settled`), the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
 | `uptodate.nox` | skipping a build that would make what it made before, or a `nox check` that would say what it said: `find` names the build (command line, folder, compiler, target, variables) and looks at what its entry in `builds/` says it depended on; `keep` writes the entry once the build succeeds, with the program of `nox run` and `nox test` beside it |
 | **Checking** | |
 | `typed.nox` | the typed form: `Expr` (type, kind, known value, whether it is a place), `Stmt`, `Body`, `Local`, `Global` |
@@ -1748,9 +1748,28 @@ its own linker.
   that names no import (`modules.ATTACHING`; a test finds them all). A
   file may so be loaded while procedures are lowered: its top-level
   statements run before the first of its own is (`Checker.safety_of`).
-  Whichever files are loaded, and when, the program is the same. With a
-  cache all are loaded: what is kept of a module says what the modules
-  it sees show, loaded or not.
+  Whichever files are loaded, and when, the program is the same.
+- **The library's files told unchanged without reading them.** With a
+  record (the program's, or in its first build the one for all programs)
+  nothing has to be read of a library file to know that it is as it was:
+  its size and the time it changed last say so (`unchanged.all_same`), and
+  `uptodate.fresh` goes by the same. As with Git and Go, a time counts
+  only if it was 2 seconds old when the file was read
+  (`inputs.settled`): a later change could have the same, on a disk that
+  tells whole seconds. Else the file is read and its hash compared.
+  If all are as they were, those that would wait (above) become modules
+  that aren't read (`Module.waits`), in the order in which loading all of
+  them would add them (`Program.place_imports`, from the imports that the
+  record has), with what they show, their hashes and where their bodies are
+  from the record. `Program.fill` reads one once something needs what it
+  declares or its text: a name looked up in it, a type kept with the
+  machine code, a generic method. The next record takes over what
+  the last one said of those that weren't. If a file read so isn't what its
+  time said, the record is deleted and the command run again in the
+  process's place (`Program.start_again`). When one of the
+  library's files did change, all are read. `NOX_REUSE_REPORT=1` says how
+  many weren't. `lib/builtin.nox`, which nearly every program needs, is
+  read and parsed on a thread from the start (`Program.read_builtin`).
 
 - **Attached declarations placed when named.** Of a file that comes from
   the cache, `T.name := ..` isn't attached to its type until something
