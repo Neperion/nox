@@ -11,6 +11,8 @@ compiler, so the extension always agrees with the Nox you build with.
 - **Errors as you type.** The open file is checked a moment after you stop
   typing and on save, like `nox check` does. You see every error, not just
   the first, underlined in the editor and listed in the Problems panel.
+  Once a file is saved, or changed by another program (`git checkout`),
+  the other open files that use it are checked again.
 - **Highlighting.** A TextMate grammar for instant colors, and semantic
   highlighting from the compiler for types, procedures, methods,
   parameters, constants, fields and variants, where they are declared and

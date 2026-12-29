@@ -418,6 +418,16 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   are sent as what is different from those the editor has
   (`on_semantic_tokens`), and the memory of a document's version is used
   again for the next one (`Server.spare`).
+- **Files that change on disk.** When a file is saved, or the editor says
+  that one changed (`workspace/didChangeWatchedFiles`, which the server asks
+  for), what is known of an open document goes if its check or its analysis
+  read that file, or looked for it (`Ide.outdated`), and it is checked again:
+  one document at a time, those being edited first, answering in between
+  (`Server.look_again`, `check_next`). Each open document is a program of
+  its own. Of one whose check found much (128 MB: a first check) and left a
+  record, all is given back at once and found again with the record when it
+  is asked for; and so is that of the documents not used for longest, while
+  all hold more than 1 GB (`Server.make_room`).
 - **The C file.** In order: `prelude.c`, the types (forward typedefs,
   then definitions in dependency order, each followed by a
   `_Static_assert` of the size and alignment `types.nox` computed), the C
@@ -972,6 +982,13 @@ its own linker.
   debug information, so each folder has its own (`Store.unit_name`):
   the first build there lays them out again. The compiler in a second
   folder takes 0.8 s, half of what it takes from nothing.
+- **A file of a program, as a program.** `nox check net.nox`, `nox test
+  net.nox` and a file opened in the editor check a program whose first file
+  another one imports. One without a record starts from that of the largest
+  program that has the file: a record leaves, for each folder that its
+  program's own files are in, a note with its name and those files
+  (`Plan.note_folders`, `Plan.holder`). Another file of the compiler takes
+  0.1 s that way instead of 0.5.
 - **Names followed across files.** `reach.nox` gives each declaration of
   the program's own modules a hash of its text and of that of all it
   names, in whichever file, and those name in turn; the bodies that only
