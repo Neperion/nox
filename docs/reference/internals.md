@@ -2510,7 +2510,7 @@ top has the full list), on all the processors at once (`-j N` for fewer;
   whether something calls it or not;
 - how the time grows: a program eight times as long, in which each
   procedure has thousands of statements, may not take 25 times as long
-  to check or build.
+  to check or build, nor `nox stack` for one with a chain of f-strings.
 
 A test file's first comment lines can set `// mode: fast`,
 `// link: x.c y.s`, and for a `main` ending in an error, `// exit: 1` and
