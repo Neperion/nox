@@ -1205,10 +1205,21 @@ its own linker.
   what its module shows, so its callers are checked again. If a procedure
   blocks now, or a pair has its mirror, the bodies skipped are checked
   after all and both lints read everything, so the warnings are those of
-  a whole check. Without notes (the lints said something, or the
-  library's text changed) every body is checked. The pairs of a generic
-  procedure's instances are kept even when its module is checked again:
-  the body that made the instance may not be.
+  a whole check. Without notes (the lints said something) every body is
+  checked. If a file of the library has another text, the library's
+  procedures noted are all followed again (`Lint.library_quiet`): one that
+  is as it was may call one that isn't. The pairs of a generic procedure's
+  instances are kept even when its module is checked again: the body that
+  made the instance may not be.
+- **An edit of the library.** The first time a file of the library is seen,
+  the record has only the hash of its text (`pieces.read_text`, `new`), so
+  its first edit counts for all who see the module. The later ones count
+  as those of the program's own files do: a body only if it is generic or
+  tells its callers something. A build after an edit of a body in
+  `std/str.nox` or `std/thread.nox` checks nothing of the compiler and
+  takes nearly all its units whole: 0.13 to 0.19 s. The start-up code
+  (`std/start/`) isn't among the files a check's record depends on, and
+  of the builtin module, which a check loads late, only its own files are.
 - **C procedures declared by hand.** One must agree with every header the
   program's own files import (`Checker.check_externs`), wherever that is.
   The record keeps those the bodies used (`Plan.externs`); when a file
