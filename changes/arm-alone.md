@@ -6,3 +6,6 @@
   and on an ARM machine its first build takes 30 ms instead of 44.
 - **The compiler for ARM Linux is one static program.** It runs on any
   64-bit ARM Linux, whichever C library that has.
+- **A C header that can't be read is asked for once.** The C compiler was
+  asked for it again wherever the program used it: `nox check` of a large
+  program that uses headers which aren't installed took 20 s, now 3.
