@@ -343,7 +343,7 @@ become type properties or library procedures.
 | `std.sort.pdq`, `std.sort.block` (stable) | `std.sort.sort_by` (introsort), `stable_sort_by` (merge sort, takes an allocator), `insertion_sort_by` (stable) | ≈ |
 | `std.fmt.parseInt`, `parseFloat` | `i32.parse(text)`, `f64.parse(text)` (methods) | = |
 | `std.Io` (files, directories, processes, the network, sleeping, clocks, all taking an `io`) | `std.Stream` (`Stream.blocking()`, `stream.Threaded`, `stream.Evented`), taken by `std.fs`, `std.process`, `std.net`, `std.time` | = |
-| `std.posix`, `std.Thread`, `std.atomic`, `std.json` | `std.os` (on x86-64 Linux without the C library, unless the program uses C), `std.thread`, `std.atomic`, `std.json` | ≈ |
+| `std.posix`, `std.Thread`, `std.atomic`, `std.json` | `std.os` (on x86-64 and AArch64 Linux without the C library, unless the program uses C), `std.thread`, `std.atomic`, `std.json` | ≈ |
 | errors: one global error set, `anyerror` | `std.Error`, a union of the library's errors (12 bytes, payloads kept); `try` puts each into its variant | ≈ |
 
 ## Compilation, C, targets
@@ -365,7 +365,7 @@ become type properties or library procedures.
 | export a C library | `nox build --lib` / `--shared` | = |
 | own code generators (x86-64, AArch64, WebAssembly) and LLVM for the rest | own code generator and optimizer for x86-64, AArch64 and WebAssembly; C for a C compiler for the rest, or with `--backend c` | ≈ |
 | linking Zig objects with C objects | the same | = |
-| `-target` cross-compilation, with a libc for every target | `--target ARCH-OS`; only x86-64 Linux, x86-64 Windows and WebAssembly programs that use no C need no C compiler for that target | ≈ |
+| `-target` cross-compilation, with a libc for every target | `--target ARCH-OS`; only programs for Linux (x86-64, AArch64), x86-64 Windows and WebAssembly that use no C need no C compiler for that target | ≈ |
 | `-fqemu`, `-fwine`, `-fwasmtime` to run foreign binaries | `run` / `test` use the emulator for the target when one is installed | = |
 | linking C sources and libraries (`zig build-exe main.zig x.c -lc -lfoo`) | `nox build main.nox x.c -l foo` | = |
 

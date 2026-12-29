@@ -497,10 +497,11 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   installed (`valgrind ./program`).
 - **The native code generator** makes the machine code of every
   procedure itself, without the C compiler (internals.md, "The native
-  code generator"). A program that uses no C (no C header, `extern` C
-  function, C or assembly file or `-l` library) is then assembled and
-  linked by nox too, into one static executable, so no C compiler is
-  needed at all (hello world: 56 KB; `NOX_LINK=cc` links it with the C
+  code generator"). A program for Linux on x86-64 or AArch64 that uses no
+  C (no C header, `extern` C function, C or assembly file or `-l`
+  library) is then assembled and linked by nox too, into one static
+  executable, so no C compiler is needed at all, whatever system it is
+  built on (hello world: 56 KB; `NOX_LINK=cc` links it with the C
   compiler instead: 93 KB). So is one for x86-64 Windows, with the C
   runtime that is part of Windows 10 and later (`ucrtbase.dll`), also if
   it declares `extern` procedures of Windows' DLLs or of that runtime. One

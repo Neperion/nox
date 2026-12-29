@@ -992,6 +992,15 @@ NOX_WEAK NOX_NO_LOOP_CALLS size_t strlen(const char *s) {
     while (s[n]) n++;
     return n;
 }
+#if defined(__aarch64__)
+/* libgcc's atomic operations ask it whether the processor has its own
+   instructions for them, before `main`: no code runs there in a program
+   without the C library, so they do without */
+NOX_WEAK unsigned long __getauxval(unsigned long type) {
+    (void)type;
+    return 0;
+}
+#endif
 
 #if defined(NOX_CALL_STACK)
 /* builtin.call_stack walks the stack with the C compiler's unwinder
@@ -1067,6 +1076,13 @@ NOX_WEAK int dl_iterate_phdr(int (*f)(struct dl_phdr_info *, size_t, void *), vo
     info.dlpi_name = "";
     info.dlpi_phnum = (uint16_t)n;
     return f(&info, sizeof info, data);
+}
+/* (the unwinder's, looking at how a table is written) */
+NOX_WEAK NOX_NO_LOOP_CALLS char *strchr(const char *s, int c) {
+    for (;; s++) {
+        if (*s == (char)c) return (char *)s;
+        if (!*s) return NULL;
+    }
 }
 /* the unwinder's memory, if it is ever asked to keep tables (no one
    registers any here): its own pages, the size before them */
