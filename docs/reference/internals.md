@@ -237,6 +237,7 @@ open document.
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
 | `repair.nox` | a file with syntax errors: what doesn't parse set aside, the rest checked as usual |
+| `last_text.nox` | the text of each of the program's files as the last check without an error read it, and from it the declarations of a file that don't parse now |
 | `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
 | `is_used.nox` | whether the program uses a procedure with a mistake, told by the words of its texts and the names an earlier check found in pruned branches (`all_used`), when most bodies weren't checked (`diagnose.sure_of_errors`) |
 | `purple.nox` | the warnings for code taking a `Stream`: calls that block the thread (followed into the library, bodies checked quietly with `Checker.quiet_body`), locks held across a wait, `Stream.blocking()`; run by `diagnose.nox` on the bodies the checker kept |
@@ -378,10 +379,18 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   which is never shown. No warning is given on a line that failed.
 - **What doesn't parse** is set aside, declaration by declaration
   (`repair.nox`; one begins with a name or a keyword in the first column):
-  a missing `}` is written where the lines' indentation says, one or two
-  lines are taken out, or the declaration is, with one error. What follows
-  from it isn't said (`Repaired.explains`): that a name declared there is
-  missing, or that a variable read there is unused.
+  a missing `}` is written where the lines' indentation says, a `;` at the
+  end of a line that lacks one, one or two lines are taken out (a line
+  that was to begin a block is taken for one), or the declaration is, with
+  one error. The parser says where a line ends too early at the end of that
+  line (`Parser.goes_on`, `Parser.unfinished`), not in the one after it,
+  which it would have taken for the rest of it. What follows from a mistake
+  isn't said (`Repaired.explains`): that a name declared there is missing,
+  or that a variable read there is unused.
+  A declaration whose first line doesn't parse stands as it was at the last
+  check without an error (`last_text.nox`), after the last line of the
+  file, so that the others stay on their lines: what uses it is neither
+  checked again nor reported while that line is typed.
   That takes some hundred parses at times, so it ends once it has read
   32 MB in all (`Tries`), and what is wrong with a file is found out once,
   not for each import of it (`Program.broken`).
