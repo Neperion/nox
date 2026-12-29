@@ -940,7 +940,8 @@ its own linker.
   count in what their modules show), the files it read (each must be as
   it was, and is noted as this build's, `inputs.nox`). A check that finds
   an error must still say what a whole check says, which leaves out the
-  errors of procedures only pruned code names (`diagnose.held_errors`).
+  errors of procedures only pruned code names, and of what is in a
+  namespace only such code names (`diagnose.held_errors`).
   So whatever it has something to say about must be used by a body it
   did check (`diagnose.sure_of_errors`), or by one that the texts of the
   program show is used: the record also has the names in pruned branches,
