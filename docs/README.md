@@ -11,10 +11,11 @@ Precise, complete, no persuasion. When the docs disagree, these win.
 | Page | Contents |
 |---|---|
 | [Language reference](reference/language.md) | the language: syntax, types, expressions, compile time, guards, modules, runtime safety, builtins |
-| [Standard library reference](reference/stdlib.md) | the standard library, namespace by namespace |
+| [Guide to the standard library](reference/stdlib.md) | the standard library, subject by subject; [name by name](https://neperion.github.io/noxlang/std/index.html) |
 | [Tooling reference](reference/tooling.md) | `nox` commands, build modes and targets, tests, formatter, warnings, editors |
 | [Compiler internals](reference/internals.md) | how the compiler is organized, and how to extend it |
-| [Roadmap](reference/roadmap.md) | what's done, what's next, what's been decided against |
+| [Roadmap](reference/roadmap.md) | what's planned, what's waiting, what's been decided against |
+| [How Nox got here](reference/history.md) | the port from Python, self-hosting, and the machine code, step by step |
 | [Friction log](reference/friction.md) | what writing the compiler in Nox showed about the language |
 
 ## Learn: the book, the tour, the examples
@@ -24,7 +25,8 @@ Every `nox` block on these pages is compiled and run by the test suite.
 | Page | Contents |
 |---|---|
 | [The book](book/README.md) | **The Nox book**: 18 chapters from the first program to fibers and C headers, with the reasons behind each feature and exercises. Start here. |
-| [The tour](learn/tour.md) | the whole language through small, complete programs: the book's ground in a fifth of the words |
+| [The guided tour](https://neperion.github.io/noxlang/tour/index.html) | short lessons with exercises, run in the browser |
+| [Nox by example](learn/tour.md) | the whole language through small, complete programs: the book's ground in a fifth of the words |
 | [The examples](learn/examples.md) | a guided reading of the programs in `examples/`, with exercises |
 | [Bytes to text](learn/bytes-to-text.md) | moving code to `str` as UTF-8 text: what to do with each kind of data, by where it comes from |
 
@@ -47,9 +49,9 @@ website's build compiles and runs their code.
 
 ## Playground: try things
 
-The playground on the website runs the compiler in your browser: it
-checks a program as you type, formats it and shows its C. Every complete
-example of the tour, the book and the blogs opens there from the ▶
-button at its top right. In the repository, [playground/](../playground/README.md) has
+The playground on the website runs the compiler in your browser, and the
+programs it makes: it checks a program as you type, runs it, formats it
+and shows its C. Every complete example of the tour, the book and the
+blogs runs there from the ▶ button at its top right. In the repository, [playground/](../playground/README.md) has
 runnable starters with suggestions to break them, and `play.nox`, which
 reruns your program every time you save it.

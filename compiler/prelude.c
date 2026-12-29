@@ -992,6 +992,15 @@ NOX_WEAK NOX_NO_LOOP_CALLS size_t strlen(const char *s) {
     while (s[n]) n++;
     return n;
 }
+#if defined(__aarch64__)
+/* libgcc's atomic operations ask it whether the processor has its own
+   instructions for them, before `main`: no code runs there in a program
+   without the C library, so they do without */
+NOX_WEAK unsigned long __getauxval(unsigned long type) {
+    (void)type;
+    return 0;
+}
+#endif
 
 #if defined(NOX_CALL_STACK)
 /* builtin.call_stack walks the stack with the C compiler's unwinder
@@ -1067,6 +1076,13 @@ NOX_WEAK int dl_iterate_phdr(int (*f)(struct dl_phdr_info *, size_t, void *), vo
     info.dlpi_name = "";
     info.dlpi_phnum = (uint16_t)n;
     return f(&info, sizeof info, data);
+}
+/* (the unwinder's, looking at how a table is written) */
+NOX_WEAK NOX_NO_LOOP_CALLS char *strchr(const char *s, int c) {
+    for (;; s++) {
+        if (*s == (char)c) return (char *)s;
+        if (!*s) return NULL;
+    }
 }
 /* the unwinder's memory, if it is ever asked to keep tables (no one
    registers any here): its own pages, the size before them */
@@ -1265,7 +1281,9 @@ static NOX_NORETURN void nox_panic_str(nox_str msg, const char *loc) {
 #else
 /* The C library's four, as the C compiler expects them (it calls them on
    its own for copies and zeroing). Byte loops: small, and a program that
-   needs speed links its own. */
+   needs speed links its own. (NOX_OWN_MEMORY: the machine code has them,
+   lib/std/start/arm_memory.nox.) */
+#if !defined(NOX_OWN_MEMORY)
 #if defined(__GNUC__) && !defined(__clang__)
 #define NOX_NO_LOOP_CALLS __attribute__((optimize("no-tree-loop-distribute-patterns")))
 #else
@@ -1292,6 +1310,7 @@ NOX_WEAK int memcmp(const void *a, const void *b, size_t n) {
     for (; n; n--, x++, y++) if (*x != *y) return *x < *y ? -1 : 1;
     return 0;
 }
+#endif
 #if defined(__ARM_EABI__)
 /* ARM's names for the same (what Clang calls for struct copies and
    zeroing on ARM): the arguments of memset are in another order */
@@ -1534,8 +1553,6 @@ void nox_rt_fiber_guard(void *at, size_t size) {
 void nox_rt_fiber_guard(void *at, size_t size);
 #endif
 
-/* called first by every thread std.thread starts (an `extern` there):
-   the crash handler's stack for that thread */
 /* std.panic while it prints a panic (the printing failed): stops at once,
    without flushing or atexit procedures, which may be what failed */
 #if defined(NOX_OWN_START)
@@ -1559,12 +1576,19 @@ NOX_NORETURN void nox_rt_panic_again(void);
 #if defined(NOX_OWN_START)
 /* lib/std/start/with_c.nox's */
 #elif NOX_ONCE
+/* called first by every thread std.thread starts (an `extern` there), and
+   by each fiber's: the crash handler's stack for that thread */
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
 void nox_rt_thread_start(void) {
     char here;
     nox_crash_thread_init(&here);
+#if defined(_WIN32) && defined(__x86_64__)
+    /* Windows starts a thread with the x87's results rounded to a double's
+       53 bits; an f80 has 64 (MinGW's start-up code sees to the first) */
+    __asm__ __volatile__("fninit");
+#endif
 }
 #else
 void nox_rt_thread_start(void);

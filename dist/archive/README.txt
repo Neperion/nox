@@ -11,7 +11,8 @@ Then, once, to show .nox files with the Nox icon in your file manager:
 
   nox setup              (nox setup --remove takes it back)
 
-Nox compiles through C, so it needs a C compiler:
+A program that uses no C is built without a C compiler on Windows and on
+x86-64 Linux. For the others, and on other systems, Nox needs one:
 
   Linux:    gcc or clang from your distribution (apt install gcc, dnf install gcc)
   macOS:    xcode-select --install

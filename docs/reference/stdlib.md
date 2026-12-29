@@ -1,13 +1,16 @@
-# Nox standard library reference
+# Guide to the standard library
 
-What `import("std.nox")` provides, namespace by namespace. The language
-itself is in the [language reference](language.md); the [tour](../learn/tour.md) shows the
-library at work in its last chapters.
+What `import("std.nox")` provides, subject by subject, and why it is the
+way it is. [The library, name by name](https://neperion.github.io/noxlang/std/index.html) has an entry for each
+procedure and type, made from the comments in `lib/`. The language itself
+is in the [language reference](language.md); the [tour](../learn/tour.md)
+shows the library at work in its last chapters.
 
 ## Layout
 
-`lib/std.nox` gathers the namespaces, one file each in `lib/std/` (`io`
-keeps its readers and writers in `lib/std/io/`), and
+`lib/std.nox` gathers the namespaces, one file each in `lib/std/` (a
+large one keeps its parts in a folder of its name, as `io` its readers
+and writers in `lib/std/io/`), and
 holds the core: `panic`, `assert`, `unreachable`, `exit`, `Error`,
 `Result(E, T = ())`, `Format` (the type of runtime f-strings, from
 `builtin`), `ParseIntError` and `ParseFloatError`, and `u.tag_name()`
@@ -49,14 +52,17 @@ need no namespace: `x.hash()`, `name.eq("nox"&)`, `i32.parse(text)`,
 
 Everything is written in Nox. On Linux, files, directories, processes,
 sockets, clocks and memory mappings are the kernel's own system calls
-(`std/os/linux.nox`, on its `syscall`, inline assembly); elsewhere, and on Linux for
-what is still left (the environment, threads, `exit`), the C library,
-which only `std/libc.nox` declares (used by `std/os.nox` and a few
-low-level places). Host names go through the C library's `getaddrinfo`
-while a program links it (every program does for now), else, on Linux,
-through std's own resolver (`os.resolver`). On a target without an OS its names are
-compile errors that say so, so what doesn't reach them (numbers to text
-and back, allocators on a buffer, containers) works there unchanged.
+(`std/os/linux.nox`, on its `syscall`, inline assembly). A program for
+Linux on x86-64 or AArch64 that uses no C has no C library in it at all: std
+keeps the environment, makes the threads and ends the program itself
+(`std/os/linux_process.nox`), and looks host names up with its own resolver
+(`os.resolver`). For WebAssembly's WASI, too, such a program calls the
+system directly (`std/os/wasi.nox`). Elsewhere, and in a program that uses
+C, std goes through the C library for these, which only `std/libc.nox`
+declares (used by `std/os.nox` and a few low-level places). On a target
+without an OS its names are compile errors that say so, so what doesn't
+reach them (numbers to text and back, allocators on a buffer, containers)
+works there unchanged.
 
 Conventions, after Zig: whatever allocates takes an `Allocator` argument
 (containers don't store one), and procedures that can fail return a
@@ -64,6 +70,12 @@ Conventions, after Zig: whatever allocates takes an `Allocator` argument
 from its parts and `T.from(...)` from a value of another type (where a
 literal `.{ }` isn't enough; either may allocate); `x mut&.drop(...)`
 frees what it holds. There is no `init` or `deinit`.
+
+## The prelude and errors
+
+Errors follow Rust: an error is any type, usually a union of the ways
+something can fail (`ParseError := union { alloc: AllocError, empty: }`),
+and `try` converts errors into a union that has a variant holding them.
 
 - `prelude`: the everyday names, for `using std.prelude;`: `print`,
   `println`, `eprint`, `eprintln` (also `std.eprint`, `std.eprintln`), `panic`, `assert`, `unreachable`, `Error`, `Result`,
@@ -83,11 +95,43 @@ frees what it holds. There is no `init` or `deinit`.
   Every error union of the library, and `Error`, has `e.describe()`: what
   it means in a few words (a `*str` of static text; payloads such as
   positions are left to the caller).
+
+## Collections
+
+Iterators are structs with a `next` method returning an optional, used
+with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
+
 - `List(T)`: a growable array: `elems` (a slice) and `capacity`;
   `List(T).from(a, elems)` (a copy), `append`, `extend` (a slice),
   `append_n`, `insert`, `pop`, `remove` (keeping the order),
   `swap_remove`, `resize`, `truncate`, `clear`, `last`, `reserve(a, n)`
   (room for `n` more), `to_owned_slice`, `clone`, `drop`.
+- `HashMap(K, V)`: open addressing (linear probing; each slot keeps 7
+  bits of its key's hash, so a lookup compares only the keys whose bits
+  match); keys are hashed and compared through
+  their types (`key.hash()`, `hash.equal`), so strings compare by
+  contents and structs field by field: `put`, `get`, `get_ptr`,
+  `get_or_put`, `contains`, `remove`, `count`, `iterator()` (entries with
+  `key` and `value` pointers), `clear`, `clone`, `drop`.
+- `HashSet(T)`: a `HashMap(T, ())`: `insert` (true if it was new),
+  `contains`, `get` (the stored value equal to it), `remove`, `count`,
+  `iterator()` (pointers to the values), `clear`, `clone`, `drop`.
+- `sort`: `sort` (by `<`, or `a.order(b)` for types without `<`, so
+  text and bytes too), `sort_by(items, less_than)` (introsort, not
+  stable, no allocation), `stable_sort(a, items)` and
+  `stable_sort_by(a, items, less_than)` (merge sort, `O(n log n)`, equal
+  items keep their order; it needs `n / 2` items of room, from `a`),
+  `insertion_sort_by` (stable, for short slices), `is_sorted`,
+  `binary_search`.
+- `hash`: `x.hash()` (a method of every type that `T.is.hashable()`:
+  any value, through its type), `equal(a, b)` (`==` with slices compared
+  by contents), `bytes` (as wyhash hashes them: not the same across
+  Nox versions), `mix`. `sha256(bytes)` (a `[32]u8`, the same on
+  every machine; `Sha256` to hash in pieces: `update`, `final`) and
+  `hex(digest)` (64 lowercase digits).
+
+## Text
+
 - `String`: growable text, built as `List` is: `text` (a `*mut str`,
   what it holds) and `capacity`. There is no implicit `*String` to
   `*str`: read it through `s.text` (`s.text.starts_with("#"&)`,
@@ -117,21 +161,76 @@ frees what it holds. There is no `init` or `deinit`.
   `*mut str` copy). `(*str).from_unchecked(bytes)` takes bytes as text
   without looking and `text.bytes_unchecked()` gives a `*mut str`'s
   bytes to write: `nox audit` lists both (safety.md, U15).
-- `HashMap(K, V)`: open addressing (linear probing; each slot keeps 7
-  bits of its key's hash, so a lookup compares only the keys whose bits
-  match); keys are hashed and compared through
-  their types (`key.hash()`, `hash.equal`), so strings compare by
-  contents and structs field by field: `put`, `get`, `get_ptr`,
-  `get_or_put`, `contains`, `remove`, `count`, `iterator()` (entries with
-  `key` and `value` pointers), `clear`, `clone`, `drop`.
-- `HashSet(T)`: a `HashMap(T, ())`: `insert` (true if it was new),
-  `contains`, `get` (the stored value equal to it), `remove`, `count`,
-  `iterator()` (pointers to the values), `clear`, `clone`, `drop`.
+- Text and numbers (`std/parse.nox`, methods): `i32.parse(text, base =
+  10)` for every integer type (base 0 reads a `0x`/`0o`/`0b` prefix; `_`
+  between digits; a `ParseIntError`), `f64.parse(text)` for floats (a
+  `ParseFloatError`; decimal or `0x` hexadecimal, `inf`, `nan`, rounded
+  exactly to the nearest value, in Nox for every float type;
+  whitespace around the number is an error), `T.parse_prefix(text)`
+  (and `(text, base)` for integers) for the number at the start of a
+  text, C's `strtod`/`strtol`: `?(value, bytes used)`, null when there
+  is none or it doesn't fit, `c.digit_value()` on a `u8`. Numbers to text are
+  f-strings, and f-strings to text are methods of `Format`
+  (`std/io/reader_writer.nox`): `f.allocate(a)` (new memory),
+  `f.write_to(buf)` (the start of `buf`, or `.no_space`), `f.len()` (the
+  length only). Floats are written in the shortest text that reads back
+  as the same value, with a precision (`{x#.2}`, `{x#.3e}`) rounded
+  exactly, `{x#a}` in hexadecimal (C's `%a`, always `0x1.` and the bits
+  after it, an `f80` too), all in Nox for every float type (`f80` and
+  `f128` with big integers, about 10 KB of stack). An `f16` is written
+  in its own shortest text (`0.1`; its largest, 65504, as `65500.0`).
+- Your own types' text: a method returning `Format.from(self, write&)`,
+  where `write` is a `proc(value: *T, out: *mut Formatter)` writing with
+  `out.write(bytes)` and `out.print(f"...")`. Nothing calls it for you:
+  `f"{p&.fmt()}"` asks for it, and `f"{p}"` prints the fields as for any
+  struct. The procedure runs when the receiving procedure formats the
+  text, as an f-string's formatting does.
 - `StringPool`: one copy of each string (`intern(a, text)` gives the
   pool's copy, so two interned strings are equal when their pointers
   are), and a small number for each (`intern_id`, `id(text)`,
   `string(id)`), `get`, `count`, `drop(a)`. The copies are kept in blocks
   of 4 KiB, so interning allocates rarely.
+- `unicode`: `utf8_encode`, `utf8_decode`, `utf8_len`, `utf8_validate`,
+  `utf8_count`, `code_points(text)` (an iterator; invalid bytes give
+  U+FFFD), `Utf8Error`. Grapheme clusters (UAX #29): `graphemes(text)`
+  (an iterator of `*[]u8`), `grapheme_end(text, start)`. Terminal
+  columns: `width(cp)` (0, 1 or 2; East Asian ambiguous counts 1),
+  `grapheme_width(cluster)` (an emoji with U+FE0F and a flag take 2) and
+  `text_width(text)` (by cluster; controls and tab take 0).
+  `next_case(cp)`: the next code point that is the same letter in another
+  case, by simple case folding (`k`, `K`, the Kelvin sign `K`, then `k`
+  again; `cp` itself when it has none). `VERSION`: the Unicode version of
+  the tables (18.0.0, from tools/gen_unicode.nox).
+- `ascii`: byte classes (`is_digit`, `is_hex_digit`, `is_alpha`,
+  `is_alnum`, `is_ident_start`, `is_ident`, `is_space`, `is_upper`,
+  `is_lower`, `is_print`, `is_control`), `to_upper`, `to_lower`,
+  `eq_ignore_case`, `order_ignore_case` (an `Order`, C's
+  `strcasecmp`), `starts_with_ignore_case`, `index_of_ignore_case`,
+  `lower_in_place`, `upper_in_place`, and `Scanner`
+  (`.{ .text = t }`, for small parsers in place of regular expressions):
+  `peek`, `peek_at(n)`, `next`, `at_end`, `eat(c)`, `eat_str(s)`,
+  `take_while(pred)`, `take_until(c)`, `skip_spaces`, `take_number(T)`
+  (`T.parse_prefix`), `rest`.
+- `regex`: regular expressions in RE2's syntax, matched in time linear
+  in the text (no back references or look-around), over UTF-8 one code
+  point at a time; groups as RE2 and Go's regexp give them.
+  `compile(a, pattern)` gives a `Regex` or a `SyntaxError` (`problem`, a
+  `Problem` such as `.missing_paren`, and `at`, the byte; `describe()`);
+  `must(a, pattern)` panics instead, so a pattern in a top-level
+  constant is compiled while building, a mistake in it is a build error
+  and the program starts with the compiled pattern as data. Matching
+  takes an allocator for its work memory: `is_match(a, text)`,
+  `find(a, text)` (a `?Span`, bytes `start..end`), `find_at(a, text,
+  start)`, `captures(a, text, groups)` (fills a `*mut []?Span`: the whole
+  match, then each group), `find_all(a, text)` (new memory),
+  `matches(a, text)` (an iterator with each match's groups: `next()`,
+  `group(k)`, `drop(a)`) and `replace_all(a, text, template)` (`$1`,
+  `${name}`, `$0`, `$$`). `group(name)` gives a named group's number;
+  `drop(a)` frees a pattern compiled at run time. `(?i)` uses Unicode's
+  simple case folding; `\d \w \s \b` are ASCII.
+
+## Input, output and waiting
+
 - `io`: input and output, after Zig's IO interfaces.
   - Readers and writers: A `Writer` (buffer, `end`, a vtable with
     `drain`) and a `Reader` (buffer, `seek`, `end`, a vtable with `read`)
@@ -182,10 +281,9 @@ frees what it holds. There is no `init` or `deinit`.
   `stream.Evented.new(a, .{ .completions = false })`; `loop&.backend()`
   says which (`.io_uring`, `.iocp`, `.kqueue`, `.poll`). Fibers are `ucontext` on
   POSIX, Win32 fibers on Windows. Each fiber's stack is what its task can
-  use at most, as `nox stack` counts it from gcc's call graph of the
-  program (`builtin.stack_need`), plus 64 KiB for the C library's frames,
-  or 256 KiB where that isn't known (recursion, a C compiler other than
-  gcc); no API sets it. It sits above a guard page (mapped,
+  use at most, as `nox stack` counts it (`builtin.stack_need`), plus
+  64 KiB for the C library's frames, or 256 KiB where that isn't known
+  (recursion); no API sets it. It sits above a guard page (mapped,
   so only the pages it touches use memory): an overflow is a crash,
   reported as "stack overflow" in checked builds, never a silent write
   past the end. A fiber whose task has finished keeps its stack for the
@@ -250,6 +348,79 @@ frees what it holds. There is no `init` or `deinit`.
   a random name: `path`, `join(a, name)`, and `drop(s, a)`, which deletes
   it with its contents) and `TempFile.create(s, a, prefix)` (`file` open
   for writing, `path`, `drop(s, a)` closes and deletes it).
+- `path`: paths as bytes (`*[]u8`), nothing touching the disk: `join(a, parts)`,
+  `basename`, `parent` (null at the top), `extension` (with its dot),
+  `stem`, `is_absolute`, `separator`, `is_separator` (`/`, and `\` too on
+  Windows).
+- `process`: through a Stream. `run(s, a, argv, options)` runs a program
+  to its end and gives a `RunResult` (`term`, `stdout`, `stderr`, read at
+  once: stderr in a task of `s` (`s.concur`), or on a thread of its own
+  where `s` runs no tasks; `drop(a)`); `Child.spawn(s, a, argv, options)`
+  (`SpawnOptions`: `stdin`, `stdout`, `stderr` each `.inherit`, `.pipe`
+  or `.ignore`, `cwd`, `env`, `group`, and `pass_fds`, descriptors kept
+  open in the child at their numbers, on POSIX) gives a `Child` whose piped streams are
+  `File`s, `close_stdin(s)`, `wait(s)` (a `Term`: `.exited(code)`,
+  `.signal(n)`). `RunOptions.stdin` gives `run` the program's input
+  (written by another task or thread in the same way, so a program
+  reading and writing a lot doesn't block). `find_program(s, a, name)` looks for a program on the
+  `PATH` (also with `.exe`, `.cmd` or `.bat` on Windows), null if it isn't there. `args`,
+  `exit`.
+- `net`: TCP through a Stream, IPv4 and IPv6. `Address` (`ipv4(...)`,
+  `localhost(port)`, `any(port)`, `parse(text, port)`), `resolve(s, a,
+  host, port)`, `connect(s, address)`, `connect_host(s, a, host, port)`
+  (the first address that answers), a `Connection` (`read`, `write_all`,
+  `writer(s, buffer)` and `reader(s, buffer)` as for files, `close`);
+  `listen(s, address, options)` gives a `Server` (`address`, with the
+  port the OS picked for port 0; `accept(s)`, `close`); UDP with
+  `udp_bind(s, address, options)` (`UdpOptions`: `.broadcast = true` to
+  send to 255.255.255.255 or a subnet's broadcast address), a `UdpSocket` (`send_to(s, bytes, to)`,
+  `receive_from(s, buffer)`, a `Received`: `len`, `from`). Errors are
+  `os.Error`, which has the network's (`connection_refused`,
+  `address_in_use`, `unknown_host`, ...). `net.unix`: Unix domain
+  sockets (Linux, macOS, the BSDs; `.unsupported` on Windows):
+  `listen(s, path)` gives a `Server` (`accept(s)`, `close`),
+  `connect(s, path)` and `pair(s)` (two ends) a `Connection` (`read`,
+  `write_all`, `shutdown`, `close`, and `send(s, bytes, fds)` /
+  `receive(s, into, fds)`, a `Received`: `len`, `fds`, which hand over
+  open files with the bytes, at most `max_fds` at once;
+  `peer_process()`, the other side's process id on Linux and macOS). A
+  path starting with a 0 byte is a Linux abstract name.
+- `term`: the terminal a program runs in. `Terminal.open(s, a, options)`
+  (`Options`: `alternate_screen` (default on), `mouse`, `mouse_moves`,
+  `paste` (default on), `focus`) puts it in raw mode (each key as it is
+  pressed, no echo, Ctrl+C a key) and says `.not_a_terminal` when
+  standard input or output isn't one; `t mut&.close(s)` gives it back
+  (a panic does too, through `std.panic_cleanup`; `term.restore()` for
+  another panic handler). `t&.size()` (`cols`, `rows`); `t mut&.next(s,
+  ns)` waits at most `ns` (null: no limit) for an `Event`: `.key`
+  (`Key`: a `Code`, `.char = cp`, `.enter`, `.tab`, `.backspace`,
+  `.escape`, arrows, `.home`, `.end`, `.page_up`, `.page_down`,
+  `.insert`, `.delete`, `.f = n`, and `Mods` `shift`, `alt`, `ctrl`),
+  `.mouse` (`Mouse`: `kind` press, release, drag, move, scroll_up,
+  scroll_down; `button`, `col`, `row` from 0, `mods`), `.paste` (the
+  text, bracketed paste, a `*str`: bytes that aren't UTF-8 become U+FFFD), `.resize` (a `Size`) and `.focus` (bool); null
+  when `ns` passes. A lone Escape is told from the start of a sequence by
+  waiting `ESCAPE_WAIT_MS` (30) for more. Output gathers in a buffer:
+  `t mut&.write(s, bytes)`, `t mut&.print(s, f"...")`, `t mut&.flush(s)`.
+  Linux (termios through `ioctl`, SIGWINCH through a signalfd) and Windows
+  (the console in virtual terminal mode) for now; `Parser` reads VT input
+  from any bytes (`feed(a, bytes, now_ms)`, `next(a, now_ms)`). Waiting goes
+  through the Stream, so on `stream.Evented` a terminal program waits on
+  keys, sockets and timers at once (examples/term_events.nox).
+- `signal`: signals as values read through a Stream, not handlers.
+  `Signals.open([.interrupt, .terminate]&)` (a `Signal`: `.interrupt`
+  Ctrl+C, `.terminate`, `.hangup`, `.quit`, `.user1`, `.user2`) turns
+  their default action (ending the program) off; `sigs mut&.next(s, ns)`
+  gives the next one, or null once `ns` passes (null: no limit); `sigs
+  mut&.close()` turns the default back on. One open at a time (else
+  `.already_exists`). Linux (x86-64, AArch64, RISC-V 64): a handler per
+  signal that only writes its number to a pipe, whichever thread it
+  interrupts, and calls it interrupts go on (`SA_RESTART`). Windows: the
+  console's control handler (Ctrl+C `.interrupt`, Ctrl+Break `.quit`,
+  closing the window `.hangup`, logging off or shutting down `.terminate`,
+  where Windows ends the program a few seconds later whatever it does;
+  `.user1` and `.user2` never come). Elsewhere `open` says `.unsupported`
+  for now.
 - `os`: the operating system under `fs` and `io`: `Error` (one set of
   names for every OS: `not_found`, `access_denied`, ...,
   `unexpected: i32`), `Handle`, `open`, `close`, `read`, `write`, `seek`,
@@ -294,6 +465,9 @@ frees what it holds. There is no `init` or `deinit`.
   With an IPv6 address among them they are sorted as RFC 6724 says,
   those with a route first; IPv4 alone keeps the order DNS round robin
   gives.
+
+## Memory
+
 - `mem`: the allocator interface `Allocator` (a context `ctx: usize` and a
   vtable of `alloc`, `resize`, `free`) with `alloc(T, n)`, `create(T)`,
   `free` (a read-only slice: `a.free(text)` frees a `*mut str` too),
@@ -363,167 +537,89 @@ frees what it holds. There is no `init` or `deinit`.
   `.traces = false` turns that off) and
   `FailingAllocator.new(child, n)` (fails after `n` allocations, for
   testing). Call `.allocator()` on a pointer to them (`fba mut&.allocator()`).
-- Text and numbers (`std/parse.nox`, methods): `i32.parse(text, base =
-  10)` for every integer type (base 0 reads a `0x`/`0o`/`0b` prefix; `_`
-  between digits; a `ParseIntError`), `f64.parse(text)` for floats (a
-  `ParseFloatError`; decimal or `0x` hexadecimal, `inf`, `nan`, rounded
-  exactly to the nearest value, in Nox for every float type;
-  whitespace around the number is an error), `T.parse_prefix(text)`
-  (and `(text, base)` for integers) for the number at the start of a
-  text, C's `strtod`/`strtol`: `?(value, bytes used)`, null when there
-  is none or it doesn't fit, `c.digit_value()` on a `u8`. Numbers to text are
-  f-strings, and f-strings to text are methods of `Format`
-  (`std/io/reader_writer.nox`): `f.allocate(a)` (new memory),
-  `f.write_to(buf)` (the start of `buf`, or `.no_space`), `f.len()` (the
-  length only). Floats are written in the shortest text that reads back
-  as the same value, with a precision (`{x#.2}`, `{x#.3e}`) rounded
-  exactly, `{x#a}` in hexadecimal (C's `%a`, always `0x1.` and the bits
-  after it, an `f80` too), all in Nox for every float type (`f80` and
-  `f128` with big integers, about 10 KB of stack). An `f16` is written
-  in its own shortest text (`0.1`; its largest, 65504, as `65500.0`).
-- Your own types' text: a method returning `Format.from(self, write&)`,
-  where `write` is a `proc(value: *T, out: *mut Formatter)` writing with
-  `out.write(bytes)` and `out.print(f"...")`. Nothing calls it for you:
-  `f"{p&.fmt()}"` asks for it, and `f"{p}"` prints the fields as for any
-  struct. The procedure runs when the receiving procedure formats the
-  text, as an f-string's formatting does.
-- `unicode`: `utf8_encode`, `utf8_decode`, `utf8_len`, `utf8_validate`,
-  `utf8_count`, `code_points(text)` (an iterator; invalid bytes give
-  U+FFFD), `Utf8Error`. Grapheme clusters (UAX #29): `graphemes(text)`
-  (an iterator of `*[]u8`), `grapheme_end(text, start)`. Terminal
-  columns: `width(cp)` (0, 1 or 2; East Asian ambiguous counts 1),
-  `grapheme_width(cluster)` (an emoji with U+FE0F and a flag take 2) and
-  `text_width(text)` (by cluster; controls and tab take 0).
-  `next_case(cp)`: the next code point that is the same letter in another
-  case, by simple case folding (`k`, `K`, the Kelvin sign `K`, then `k`
-  again; `cp` itself when it has none). `VERSION`: the Unicode version of
-  the tables (18.0.0, from tools/gen_unicode.nox).
-- `regex`: regular expressions in RE2's syntax, matched in time linear
-  in the text (no back references or look-around), over UTF-8 one code
-  point at a time; groups as RE2 and Go's regexp give them.
-  `compile(a, pattern)` gives a `Regex` or a `SyntaxError` (`problem`, a
-  `Problem` such as `.missing_paren`, and `at`, the byte; `describe()`);
-  `must(a, pattern)` panics instead, so a pattern in a top-level
-  constant is compiled while building, a mistake in it is a build error
-  and the program starts with the compiled pattern as data. Matching
-  takes an allocator for its work memory: `is_match(a, text)`,
-  `find(a, text)` (a `?Span`, bytes `start..end`), `find_at(a, text,
-  start)`, `captures(a, text, groups)` (fills a `*mut []?Span`: the whole
-  match, then each group), `find_all(a, text)` (new memory),
-  `matches(a, text)` (an iterator with each match's groups: `next()`,
-  `group(k)`, `drop(a)`) and `replace_all(a, text, template)` (`$1`,
-  `${name}`, `$0`, `$$`). `group(name)` gives a named group's number;
-  `drop(a)` frees a pattern compiled at run time. `(?i)` uses Unicode's
-  simple case folding; `\d \w \s \b` are ASCII.
-- `sort`: `sort` (by `<`, or `a.order(b)` for types without `<`, so
-  text and bytes too), `sort_by(items, less_than)` (introsort, not
-  stable, no allocation), `stable_sort(a, items)` and
-  `stable_sort_by(a, items, less_than)` (merge sort, `O(n log n)`, equal
-  items keep their order; it needs `n / 2` items of room, from `a`),
-  `insertion_sort_by` (stable, for short slices), `is_sorted`,
-  `binary_search`.
-- `hash`: `x.hash()` (a method of every type that `T.is.hashable()`:
-  any value, through its type), `equal(a, b)` (`==` with slices compared
-  by contents), `bytes` (as wyhash hashes them: not the same across
-  Nox versions), `mix`. `sha256(bytes)` (a `[32]u8`, the same on
-  every machine; `Sha256` to hash in pieces: `update`, `final`) and
-  `hex(digest)` (64 lowercase digits).
-- `archive`: reading `.tar` (ustar, pax headers, GNU long names,
-  base-256 sizes), `.tar.gz` and `.zip` (stored or deflated, ZIP64,
-  CRC-checked). `tar.iterate(bytes)` and `zip.open(bytes)` walk the
-  entries (`name`, `kind`: `.file`, `.directory`, `.symlink`,
-  `.hard_link`, `.other`; `mode`; the data, or `zip.Archive.extract(a,
-  e)`); `zip.open_file(s, a, file)` reads only the central directory of
-  an archive in a `fs.File` (`ArchiveFile`: `iterator()`, `extract(s, a,
-  e)` reads that member from the file, `drop()`; the file stays yours to
-  close); `format_of(bytes)` tells them apart; `unpack(s, a, bytes, dir,
-  .{ .strip = N })` writes one out into `dir`, dropping N leading folders.
-  It refuses absolute paths and `..` (`.unsafe_path`) and writes links as
-  copies of their target. Errors: `archive.Error` (`.truncated`,
-  `.corrupt`, `.unsupported`, `.checksum`, `.unsafe_path`, `.compress`,
-  `.os`, `.alloc`; `describe()`).
-- `compress`: DEFLATE decompression and the formats around it:
-  `flate` (raw DEFLATE, RFC 1951), `zlib` (RFC 1950, an Adler-32 check)
-  and `gzip` (RFC 1952, a CRC-32 check; members one after the other read
-  as one). Each has `decompress(a, bytes)` (everything in memory) and a
-  `Decompressor`: `d.init(input)` over a `*mut io.Reader`, then
-  `d.read(dest)`, or `d.reader(buffer)` to read it as an `io.Reader` (when
-  that fails with `.failed = .input_output`, `d.err` says why). Errors:
-  `flate.Error` (`.corrupt` with a `flate.Corrupt` saying how, `.truncated`,
-  `.checksum`, `.read`, `.alloc`; small, so `std.Error` holds it), shared by the three. `Adler32` and `Crc32` compute
-  the checksums in pieces (`update`, `value`). No compressor yet.
-- `crypto`: hashes, MACs, ciphers and signatures, all in Nox and
-  written to run in constant time where secrets are involved. Hashes:
-  `Sha1`, `Sha256`, `Sha384`, `Sha512`, `Blake3` (also keyed and
-  `derive_key`, any output length); each has `new`, `update`, `final`
-  and a one-shot `hash`, plus `digest_length` and `block_length`, so
-  `Hmac(H)` and `Hkdf(H)` (`extract`, `expand`) take any of them.
-  `timing_safe.equal`/`is_zero`/`select`. AEADs: `ChaCha20Poly1305`,
-  `Aes128Gcm`, `Aes256Gcm` (`encrypt(cipher, plain, ad, nonce, key)`
-  returns the 16-byte tag; `decrypt` checks it and fails with
-  `AuthenticationError`); AES is bitsliced (no AES-NI yet).
-  `x25519` (key exchange), `ed25519` (sign, verify), `rsa`
-  (PKCS #1 v1.5 and PSS verification, 2048 to 4096 bits) and `ecdsa`
-  (P-256, P-384: `verify`, and `PrivateKey.sign` with RFC 6979 nonces, in
-  constant time). `PrivateKey.parse_pem` reads PKCS #8 and SEC 1 keys
-  (Ed25519, P-256, P-384); `pem.Blocks` walks the blocks of PEM text. `der` parses DER, `x509` parses
-  certificates and checks chains (`verify_chain(chain, roots, host,
-  now)`: signatures, validity, host names from subjectAltName,
-  name constraints, key usage), and `Bundle` holds trusted roots:
-  `Bundle.system(s, a)` loads the system store (`SSL_CERT_FILE`, the
-  usual Unix files, the Windows `ROOT` store), `add_pem`, `add_der`.
-- `base64`: `standard` and `url` codecs (`encode`, `decode`, with
-  `_alloc` forms and `encoded_length`/`decoded_length`), RFC 4648.
-- `tls`: TLS 1.3, both sides, over any `io.Reader`/`io.Writer` pair
-  (usually a socket). `tls.Connection.connect(a, input, output, options)`
-  runs a client's handshake and checks the server's chain against
-  `options.roots` (from a `crypto.Bundle`) and `options.host`;
-  `tls.Connection.accept(a, input, output, server_options)` runs a
-  server's, with a certificate chain and its key: `tls.Identity.from_files(s,
-  a, chain_path, key_path)` (or `from_pem`) loads them and checks that they
-  match, and `id&.options()` gives the server options. Then `read`,
-  `write_all`, `close`, `protocol()` (ALPN), `server_name()` (SNI, on a
-  server), or `reader`/`writer` adapters. X25519 key exchange (a server
-  asks again for it with a HelloRetryRequest), AES-GCM and
-  ChaCha20-Poly1305. Errors are a `tls.TlsError` (alerts, certificate
-  failures, `.truncated` when the peer closes without `close_notify`). No
-  TLS 1.2, no RSA server keys, no session resumption yet.
-- `http`: HTTP/1.1. `Uri.parse`, `percent_encode`/`percent_decode`;
-  `Request` and `Response` heads parsed in place; `BodyReader` (length,
-  chunked or until close) and `ChunkedWriter`; `date` (IMF-fixdate);
-  `status.reason`. `http.Client` opens exchanges (`open(a, method, url,
-  options)`, then `response()` and `body()`) over plain TCP or TLS,
-  honours `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` (CONNECT tunnels), and
-  `fetch(a, url, options)` does a whole request in one call, following
-  redirects. Errors are an `http.HttpError`.
-- `ascii`: byte classes (`is_digit`, `is_hex_digit`, `is_alpha`,
-  `is_alnum`, `is_ident_start`, `is_ident`, `is_space`, `is_upper`,
-  `is_lower`, `is_print`, `is_control`), `to_upper`, `to_lower`,
-  `eq_ignore_case`, `order_ignore_case` (an `Order`, C's
-  `strcasecmp`), `starts_with_ignore_case`, `index_of_ignore_case`,
-  `lower_in_place`, `upper_in_place`, and `Scanner`
-  (`.{ .text = t }`, for small parsers in place of regular expressions):
-  `peek`, `peek_at(n)`, `next`, `at_end`, `eat(c)`, `eat_str(s)`,
-  `take_while(pred)`, `take_until(c)`, `skip_spaces`, `take_number(T)`
-  (`T.parse_prefix`), `rest`.
-- `math`: on `f32` or `f64`, giving the same type (an untyped literal is
-  an `f64`; an integer is an error), `sqrt` (`builtin.sqrt`), `cbrt`,
-  `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`,
-  `tanh`, `exp`, `exp2`, `log`, `log2`, `log10`, `pow`, `fabs`, `floor`,
-  `ceil`, `round` (halves away from zero), `round_even` (halves to even,
-  C's `rint`), `hypot`: Nox code ported from musl 1.2.6 (an `f32` is
-  computed in `f64` and rounded once) (`lib/std/math/`, its licence
-  in `LICENSE-musl` there), which gives musl's results bit for bit on
-  every processor, about as fast as glibc's; `pi`, `e`, `tau` (as hex
-  float literals, so they are exactly the nearest `f64`), `min`, `max`,
-  `clamp`, `abs`; for
+
+## Threads and time
+
+- `thread`: `Thread.spawn(a, f, (args...))` runs `f` on a new OS thread
+  (POSIX threads, or Win32's), `t.join()`, `t.detach()`, `cpu_count()`;
+  `Mutex` (`new`, `lock`, `try_lock`, `unlock`, `drop`) and `Condition`
+  (`wait(m)`, `signal`, `broadcast`). Set both up in their final place and
+  don't copy them once used. `SpawnError` is in `std.Error`. WASI and
+  targets without an OS have one thread (`has_threads` is false): there
+  `spawn`, `Mutex` and `Condition` are compile errors, and `cpu_count()`
+  is 1.
+- `atomic`: `SpinLock` (`lock`, `try_lock`, `unlock`; `.{ }` is
+  unlocked; who waits for it for more than a few microseconds sleeps in
+  between), `Value(T)` (`.{ .raw = v }`) with `load`, `store`, `swap`,
+  `cmpxchg`, `cmpxchg_weak`, and for integers `fetch_add`, `fetch_sub`,
+  `fetch_and`, `fetch_or`, `fetch_xor`, `fetch_max`, `fetch_min`; `Order`
+  (`builtin.AtomicOrder`), `fence`, `spin_hint`. `testing.allocator` and
+  `DebugAllocator` can be shared between threads.
+- `jobs`: a job system. `jobs.Pool.start(a, .{ })` starts worker threads
+  (one per CPU less one; `.threads = N`), `pool.stop()` waits for the
+  queue and ends them. `pool.spawn(group mut&, f, (args...))` queues
+  `f(args...)` as a job of a `jobs.Group{ }`; `pool.wait(group mut&)`
+  returns when all of the group's jobs are done, running queued jobs
+  meanwhile (so jobs can spawn jobs and wait for them);
+  `pool.each(count, grain, f, args)` cuts `0..count` into jobs of `grain`
+  items, `f(start, end, args)`, and waits for them. The allocator holds
+  each job's arguments and must be safe across threads. Without threads
+  (wasm32, freestanding) the pool has no workers and `spawn` runs the job
+  at once.
+- `time`: through a Stream: `timestamp(s)`, `milli_timestamp(s)`,
+  `nano_timestamp(s)` (the wall clock), `sleep(s, ns)`, `Timer` (`start(s)`,
+  `read(s)`, `lap(s)`, on the monotonic clock), `ns_per_ms` and friends.
+  Dates, proleptic Gregorian: `Date` (`year`, `month`, `day`; `from_days`,
+  `days` since 1970-01-01, `weekday` (a `Weekday`), `day_of_year`,
+  `is_valid`, `fmt`, `parse`), `is_leap_year`, `days_in_month`;
+  `DateTime` (a `date`, `hour`, `minute`, `second`, `nanosecond` and an
+  `offset` in seconds east of UTC): `from_unix(ns, offset)`,
+  `from_unix_seconds`, `unix()` (nanoseconds, years 1677 to 2262),
+  `unix_seconds()` (any year), and RFC 3339 text: `fmt()`
+  (`2026-12-13T14:30:00.25+01:00`, `Z` at offset 0) and `parse(text)`
+  (`t` or a space for the `T`, a leap second's `:60`). Time zones: `Zone`
+  (`time.Zone.load(s, a, "Europe/Berlin"&)` from the system's IANA
+  database, `TZDIR` first; `Zone.local(s, a)`: `TZ`, /etc/localtime, or
+  Windows's own setting; `Zone.from_rule(a, "CET-1CEST,M3.5.0,M10.5.0/3"&)`,
+  `Zone.from_tzif(a, bytes)`, `Zone.utc()`, `drop(a)`):
+  `z&.offset_at(unix_seconds)` gives an `Offset` (`seconds`, `dst`,
+  `abbreviation`), `z&.date_time(ns)` the moment there, and `z&.at(local)`
+  the offset a local time has (a repeated hour: the first; a skipped one:
+  read with the offset before, so it lands after the change). Windows
+  keeps no IANA database: `load` reads one only from `TZDIR` there.
+  Errors: `time.Error` (`syntax: u32`, the byte where the text stops being
+  RFC 3339; `out_of_range`; `bad_zone_data`), in `std.Error`.
+
+## Numbers
+
+- `math`: on `f16`, `f32` or `f64`, giving the same type (an untyped
+  literal is an `f64`; an integer is an error), `sqrt` (`builtin.sqrt`),
+  `inverse_sqrt`, `cbrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`,
+  `atan2`, `sinh`, `cosh`, `tanh`, `exp`, `exp2`, `log`, `log2`, `log10`,
+  `pow`, `fabs`, `floor`, `ceil`, `trunc` (towards zero), `fract`
+  (`x - floor(x)`), `round` (halves away from zero), `round_even` (halves
+  to even, C's `rint`), `hypot`, `fma(x, y, z)` (`x * y + z`, rounded
+  once): Nox code ported from musl 1.2.6 (an `f32` is computed in `f64`
+  and rounded once) (`lib/std/math/`, its licence in `LICENSE-musl`
+  there), which gives musl's results bit for bit on every processor, about
+  as fast as glibc's (in a kernel they are the GPU's own, which are less
+  exact); `copysign(x, y)`, `is_nan`, `lerp(a, b, t)`, `step(edge, x)`,
+  `smoothstep(from, to, x)`; `pi`, `e`, `tau` (as hex float literals, so
+  they are exactly the nearest `f64`); of any numbers `min`, `max`,
+  `clamp`, `abs`, `sign`; for
   integers up to 64 bits `pop_count`, `clz`, `ctz`, `byte_swap`,
   `bit_reverse`, `is_power_of_two`, and `div_floor`, `div_ceil`,
   `div_exact`, `modulo` (overflow-checked arithmetic is `T.checked`).
   `math.vec`: on vectors of `f32` or `f64` (`Vec(N, T)`), `dot`, `cross`
   (3 items), `length`, `length_squared`, `distance`, `normalize`, `lerp`,
-  `reflect`, and item by item `abs`, `floor`, `ceil`, `sqrt`, `min`,
-  `max`, `clamp`; `Mat4(T)`, column-major as GPUs read it (`cols[c]`,
+  `reflect`, and item by item `floor`, `ceil`, `trunc`, `fract`, `round`,
+  `round_even`, `sqrt`, `inverse_sqrt`, `exp`, `exp2`, `log`, `log2`,
+  `pow`, `sin`, `cos`, `fma`, `step`, `smoothstep`; on integers too `dot`,
+  `min`, `max`, `clamp`, `abs`, `sign`; small numbers side by side in a
+  `u32`, as WGSL names them: `pack4x8snorm`, `pack4x8unorm`, `pack4xi8`,
+  `pack4xu8`, `pack4xi8_clamp`, `pack4xu8_clamp`, `pack2x16snorm`,
+  `pack2x16unorm`, `pack2x16float`, and `unpack4x8snorm` and so on;
+  `Mat4(T)`, column-major as GPUs read it (`cols[c]`,
   `at(row, col)`, `row(r)`, `from_rows`): `identity`, `translation`,
   `scaling`, `rotation(axis, angle)`, `look_at` (right-handed),
   `perspective` and `orthographic` (depth 0 to 1, WebGPU and Vulkan),
@@ -548,63 +644,9 @@ frees what it holds. There is no `init` or `deinit`.
   nothing to set up) and `Xoshiro256.new(seed)` (xoshiro256++, fast and
   reproducible; `.random()` gives its `Random`); `seed()` is 64 bits from
   the OS.
-- `thread`: `Thread.spawn(a, f, (args...))` runs `f` on a new OS thread
-  (POSIX threads, or Win32's), `t.join()`, `t.detach()`, `cpu_count()`;
-  `Mutex` (`new`, `lock`, `try_lock`, `unlock`, `drop`) and `Condition`
-  (`wait(m)`, `signal`, `broadcast`). Set both up in their final place and
-  don't copy them once used. `SpawnError` is in `std.Error`. WASI and
-  targets without an OS have one thread (`has_threads` is false): there
-  `spawn`, `Mutex` and `Condition` are compile errors, and `cpu_count()`
-  is 1.
-- `process`: through a Stream. `run(s, a, argv, options)` runs a program
-  to its end and gives a `RunResult` (`term`, `stdout`, `stderr`, read at
-  once: stderr in a task of `s` (`s.concur`), or on a thread of its own
-  where `s` runs no tasks; `drop(a)`); `Child.spawn(s, a, argv, options)`
-  (`SpawnOptions`: `stdin`, `stdout`, `stderr` each `.inherit`, `.pipe`
-  or `.ignore`, `cwd`, `env`, `group`, and `pass_fds`, descriptors kept
-  open in the child at their numbers, on POSIX) gives a `Child` whose piped streams are
-  `File`s, `close_stdin(s)`, `wait(s)` (a `Term`: `.exited(code)`,
-  `.signal(n)`). `RunOptions.stdin` gives `run` the program's input
-  (written by another task or thread in the same way, so a program
-  reading and writing a lot doesn't block). `find_program(s, a, name)` looks for a program on the
-  `PATH` (also with `.exe`, `.cmd` or `.bat` on Windows), null if it isn't there. `args`,
-  `exit`.
-- `net`: TCP through a Stream, IPv4 and IPv6. `Address` (`ipv4(...)`,
-  `localhost(port)`, `any(port)`, `parse(text, port)`), `resolve(s, a,
-  host, port)`, `connect(s, address)`, `connect_host(s, a, host, port)`
-  (the first address that answers), a `Connection` (`read`, `write_all`,
-  `writer(s, buffer)` and `reader(s, buffer)` as for files, `close`);
-  `listen(s, address, options)` gives a `Server` (`address`, with the
-  port the OS picked for port 0; `accept(s)`, `close`); UDP with
-  `udp_bind(s, address, options)` (`UdpOptions`: `.broadcast = true` to
-  send to 255.255.255.255 or a subnet's broadcast address), a `UdpSocket` (`send_to(s, bytes, to)`,
-  `receive_from(s, buffer)`, a `Received`: `len`, `from`). Errors are
-  `os.Error`, which has the network's (`connection_refused`,
-  `address_in_use`, `unknown_host`, ...). `net.unix`: Unix domain
-  sockets (Linux, macOS, the BSDs; `.unsupported` on Windows):
-  `listen(s, path)` gives a `Server` (`accept(s)`, `close`),
-  `connect(s, path)` and `pair(s)` (two ends) a `Connection` (`read`,
-  `write_all`, `shutdown`, `close`, and `send(s, bytes, fds)` /
-  `receive(s, into, fds)`, a `Received`: `len`, `fds`, which hand over
-  open files with the bytes, at most `max_fds` at once;
-  `peer_process()`, the other side's process id on Linux and macOS). A
-  path starting with a 0 byte is a Linux abstract name.
-- `jobs`: a job system. `jobs.Pool.start(a, .{ })` starts worker threads
-  (one per CPU less one; `.threads = N`), `pool.stop()` waits for the
-  queue and ends them. `pool.spawn(group mut&, f, (args...))` queues
-  `f(args...)` as a job of a `jobs.Group{ }`; `pool.wait(group mut&)`
-  returns when all of the group's jobs are done, running queued jobs
-  meanwhile (so jobs can spawn jobs and wait for them);
-  `pool.each(count, grain, f, args)` cuts `0..count` into jobs of `grain`
-  items, `f(start, end, args)`, and waits for them. The allocator holds
-  each job's arguments and must be safe across threads. Without threads
-  (wasm32, freestanding) the pool has no workers and `spawn` runs the job
-  at once.
-- `js`: JavaScript's values in a program for a page (wasm32-freestanding),
-  with the glue `nox build --js` writes (tooling.md, "JavaScript glue"):
-  `Object`, a value the page holds for the program (`drop()`,
-  `text(a)`: `String(value)` copied in, a `*mut str`), and `Bytes` (`.{ .data = b }`),
-  bytes JavaScript gets as a Uint8Array (every other `*[]u8` is a string).
+
+## Formats
+
 - `json`: the input is bytes (`*[]u8`), and the strings in it must be
   UTF-8 (a syntax error where they stop being; a `\u` escape of half a
   surrogate pair gives U+FFFD).
@@ -632,109 +674,80 @@ frees what it holds. There is no `init` or `deinit`.
   offset, `unexpected_end`, `type_mismatch`, `overflow`,
   `missing_field: u32`, the index in `T.fields`, `value_too_long`,
   `read`, ...) is in `std.Error`.
-- `cli`: `parse(T, a, args)` reads command-line options into a struct,
-  by reflection: field `dry_run` is `--dry-run`; `--name value` or
-  `--name=value`; bools are flags (`--no-name` for false); numbers,
-  `*str` (an argument that isn't UTF-8 is an `invalid_value`), `*[]u8`
-  (any bytes, for paths), unions without payloads (by variant name) and
-  optionals of them; a field without a default and not optional must be
-  given. `args` is the program's, `*[]*[]u8`. A `Parsed(T)` holds
-  `options` and `positional` (the other arguments, as bytes, all of
-  them after `--`; `drop(a)`); a `CliError` gives the index of the
-  argument at fault. `usage(T)` is a `Format` listing the options, their
-  values and defaults.
-- `path`: paths as bytes (`*[]u8`), nothing touching the disk: `join(a, parts)`,
-  `basename`, `parent` (null at the top), `extension` (with its dot),
-  `stem`, `is_absolute`, `separator`, `is_separator` (`/`, and `\` too on
-  Windows).
-- `atomic`: `SpinLock` (`lock`, `try_lock`, `unlock`; `.{ }` is
-  unlocked), `Value(T)` (`.{ .raw = v }`) with `load`, `store`, `swap`,
-  `cmpxchg`, `cmpxchg_weak`, and for integers `fetch_add`, `fetch_sub`,
-  `fetch_and`, `fetch_or`, `fetch_xor`, `fetch_max`, `fetch_min`; `Order`
-  (`builtin.AtomicOrder`), `fence`, `spin_hint`. `testing.allocator` and
-  `DebugAllocator` can be shared between threads.
-- `time`: through a Stream: `timestamp(s)`, `milli_timestamp(s)`,
-  `nano_timestamp(s)` (the wall clock), `sleep(s, ns)`, `Timer` (`start(s)`,
-  `read(s)`, `lap(s)`, on the monotonic clock), `ns_per_ms` and friends.
-  Dates, proleptic Gregorian: `Date` (`year`, `month`, `day`; `from_days`,
-  `days` since 1970-01-01, `weekday` (a `Weekday`), `day_of_year`,
-  `is_valid`, `fmt`, `parse`), `is_leap_year`, `days_in_month`;
-  `DateTime` (a `date`, `hour`, `minute`, `second`, `nanosecond` and an
-  `offset` in seconds east of UTC): `from_unix(ns, offset)`,
-  `from_unix_seconds`, `unix()` (nanoseconds, years 1677 to 2262),
-  `unix_seconds()` (any year), and RFC 3339 text: `fmt()`
-  (`2026-12-13T14:30:00.25+01:00`, `Z` at offset 0) and `parse(text)`
-  (`t` or a space for the `T`, a leap second's `:60`). Time zones: `Zone`
-  (`time.Zone.load(s, a, "Europe/Berlin"&)` from the system's IANA
-  database, `TZDIR` first; `Zone.local(s, a)`: `TZ`, /etc/localtime, or
-  Windows's own setting; `Zone.from_rule(a, "CET-1CEST,M3.5.0,M10.5.0/3"&)`,
-  `Zone.from_tzif(a, bytes)`, `Zone.utc()`, `drop(a)`):
-  `z&.offset_at(unix_seconds)` gives an `Offset` (`seconds`, `dst`,
-  `abbreviation`), `z&.date_time(ns)` the moment there, and `z&.at(local)`
-  the offset a local time has (a repeated hour: the first; a skipped one:
-  read with the offset before, so it lands after the change). Windows
-  keeps no IANA database: `load` reads one only from `TZDIR` there.
-  Errors: `time.Error` (`syntax: u32`, the byte where the text stops being
-  RFC 3339; `out_of_range`; `bad_zone_data`), in `std.Error`.
-- `term`: the terminal a program runs in. `Terminal.open(s, a, options)`
-  (`Options`: `alternate_screen` (default on), `mouse`, `mouse_moves`,
-  `paste` (default on), `focus`) puts it in raw mode (each key as it is
-  pressed, no echo, Ctrl+C a key) and says `.not_a_terminal` when
-  standard input or output isn't one; `t mut&.close(s)` gives it back
-  (a panic does too, through `std.panic_cleanup`; `term.restore()` for
-  another panic handler). `t&.size()` (`cols`, `rows`); `t mut&.next(s,
-  ns)` waits at most `ns` (null: no limit) for an `Event`: `.key`
-  (`Key`: a `Code`, `.char = cp`, `.enter`, `.tab`, `.backspace`,
-  `.escape`, arrows, `.home`, `.end`, `.page_up`, `.page_down`,
-  `.insert`, `.delete`, `.f = n`, and `Mods` `shift`, `alt`, `ctrl`),
-  `.mouse` (`Mouse`: `kind` press, release, drag, move, scroll_up,
-  scroll_down; `button`, `col`, `row` from 0, `mods`), `.paste` (the
-  text, bracketed paste, a `*str`: bytes that aren't UTF-8 become U+FFFD), `.resize` (a `Size`) and `.focus` (bool); null
-  when `ns` passes. A lone Escape is told from the start of a sequence by
-  waiting `ESCAPE_WAIT_MS` (30) for more. Output gathers in a buffer:
-  `t mut&.write(s, bytes)`, `t mut&.print(s, f"...")`, `t mut&.flush(s)`.
-  Linux (termios through `ioctl`, SIGWINCH through a signalfd) and Windows
-  (the console in virtual terminal mode) for now; `Parser` reads VT input
-  from any bytes (`feed(a, bytes, now_ms)`, `next(a, now_ms)`). Waiting goes
-  through the Stream, so on `stream.Evented` a terminal program waits on
-  keys, sockets and timers at once (examples/term_events.nox).
-- `signal`: signals as values read through a Stream, not handlers.
-  `Signals.open([.interrupt, .terminate]&)` (a `Signal`: `.interrupt`
-  Ctrl+C, `.terminate`, `.hangup`, `.quit`, `.user1`, `.user2`) turns
-  their default action (ending the program) off; `sigs mut&.next(s, ns)`
-  gives the next one, or null once `ns` passes (null: no limit); `sigs
-  mut&.close()` turns the default back on. One open at a time (else
-  `.already_exists`). Linux (x86-64, AArch64, RISC-V 64): a handler per
-  signal that only writes its number to a pipe, whichever thread it
-  interrupts, and calls it interrupts go on (`SA_RESTART`). Windows: the
-  console's control handler (Ctrl+C `.interrupt`, Ctrl+Break `.quit`,
-  closing the window `.hangup`, logging off or shutting down `.terminate`,
-  where Windows ends the program a few seconds later whatever it does;
-  `.user1` and `.user2` never come). Elsewhere `open` says `.unsupported`
-  for now.
-- `profile`: where time goes. `Profiler.new(a, s, capacity)` sets aside
-  room for `capacity` events; recording then allocates nothing and takes
-  no lock (an atomic index), from any thread. `begin(name)` gives a
-  `Span` whose `end()` records it (`defer span.end();`), `mark(name)` a
-  moment, `count(name, value)` a value over time, `record(track, name,
-  start, duration)` work timed elsewhere (a GPU's timestamp queries) on a
-  row made by `track(name)`; `now()` is the profiler's clock (ns, the
-  stream's monotonic clock). Each thread gets a row, named with
-  `name_thread`. Names are `*str` that outlive the profiler. A full
-  buffer drops later events and counts them (`dropped`); `clear()`
-  starts a new capture. `write_trace(w)` writes Chrome's trace format
-  (JSON), which Perfetto, chrome://tracing and Speedscope open;
-  `totals(a)` and `write_summary(a, w)` sum spans by name (count, total,
-  mean, max, in ms). `Profiler.off()` records nothing and reads no clock.
-- `WindowHandle` (std/window_handle.nox): what a GPU needs from a window,
-  the window system's own handles (Rust's raw-window-handle): `.xcb`
-  (`connection`, `window`), `.xlib` (`display`, `window`), `.wayland`
-  (`display`, `surface`), `.win32` (`hinstance`, `hwnd`), `.metal_layer`
-  (a `CAMetalLayer`) or `.canvas` (a page's canvas, by the number its glue
-  gives it). A window library gives one and a GPU library takes it, so
-  neither imports the other; std calls nothing through its pointers.
-- `require` (from `lib/builtin.nox`): compile-time guards, see Guards in
-  the [language reference](language.md) (the predicates they use are `T.is` and `T.has`).
+- `base64`: `standard` and `url` codecs (`encode`, `decode`, with
+  `_alloc` forms and `encoded_length`/`decoded_length`), RFC 4648.
+- `archive`: reading `.tar` (ustar, pax headers, GNU long names,
+  base-256 sizes), `.tar.gz` and `.zip` (stored or deflated, ZIP64,
+  CRC-checked). `tar.iterate(bytes)` and `zip.open(bytes)` walk the
+  entries (`name`, `kind`: `.file`, `.directory`, `.symlink`,
+  `.hard_link`, `.other`; `mode`; the data, or `zip.Archive.extract(a,
+  e)`); `zip.open_file(s, a, file)` reads only the central directory of
+  an archive in a `fs.File` (`ArchiveFile`: `iterator()`, `extract(s, a,
+  e)` reads that member from the file, `drop()`; the file stays yours to
+  close); `format_of(bytes)` tells them apart; `unpack(s, a, bytes, dir,
+  .{ .strip = N })` writes one out into `dir`, dropping N leading folders.
+  It refuses absolute paths and `..` (`.unsafe_path`) and writes links as
+  copies of their target. Errors: `archive.Error` (`.truncated`,
+  `.corrupt`, `.unsupported`, `.checksum`, `.unsafe_path`, `.compress`,
+  `.os`, `.alloc`; `describe()`).
+- `compress`: DEFLATE decompression and the formats around it:
+  `flate` (raw DEFLATE, RFC 1951), `zlib` (RFC 1950, an Adler-32 check)
+  and `gzip` (RFC 1952, a CRC-32 check; members one after the other read
+  as one). Each has `decompress(a, bytes)` (everything in memory) and a
+  `Decompressor`: `d.init(input)` over a `*mut io.Reader`, then
+  `d.read(dest)`, or `d.reader(buffer)` to read it as an `io.Reader` (when
+  that fails with `.failed = .input_output`, `d.err` says why). Errors:
+  `flate.Error` (`.corrupt` with a `flate.Corrupt` saying how, `.truncated`,
+  `.checksum`, `.read`, `.alloc`; small, so `std.Error` holds it), shared by the three. `Adler32` and `Crc32` compute
+  the checksums in pieces (`update`, `value`). No compressor yet.
+
+## The web and cryptography
+
+- `http`: HTTP/1.1. `Uri.parse`, `percent_encode`/`percent_decode`;
+  `Request` and `Response` heads parsed in place; `BodyReader` (length,
+  chunked or until close) and `ChunkedWriter`; `date` (IMF-fixdate);
+  `status.reason`. `http.Client` opens exchanges (`open(a, method, url,
+  options)`, then `response()` and `body()`) over plain TCP or TLS,
+  honours `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` (CONNECT tunnels), and
+  `fetch(a, url, options)` does a whole request in one call, following
+  redirects. Errors are an `http.HttpError`.
+- `tls`: TLS 1.3, both sides, over any `io.Reader`/`io.Writer` pair
+  (usually a socket). `tls.Connection.connect(a, input, output, options)`
+  runs a client's handshake and checks the server's chain against
+  `options.roots` (from a `crypto.Bundle`) and `options.host`;
+  `tls.Connection.accept(a, input, output, server_options)` runs a
+  server's, with a certificate chain and its key: `tls.Identity.from_files(s,
+  a, chain_path, key_path)` (or `from_pem`) loads them and checks that they
+  match, and `id&.options()` gives the server options. Then `read`,
+  `write_all`, `close`, `protocol()` (ALPN), `server_name()` (SNI, on a
+  server), or `reader`/`writer` adapters. X25519 key exchange (a server
+  asks again for it with a HelloRetryRequest), AES-GCM and
+  ChaCha20-Poly1305. Errors are a `tls.TlsError` (alerts, certificate
+  failures, `.truncated` when the peer closes without `close_notify`). No
+  TLS 1.2, no RSA server keys, no session resumption yet.
+- `crypto`: hashes, MACs, ciphers and signatures, all in Nox and
+  written to run in constant time where secrets are involved. Hashes:
+  `Sha1`, `Sha256`, `Sha384`, `Sha512`, `Blake3` (also keyed and
+  `derive_key`, any output length); each has `new`, `update`, `final`
+  and a one-shot `hash`, plus `digest_length` and `block_length`, so
+  `Hmac(H)` and `Hkdf(H)` (`extract`, `expand`) take any of them.
+  `timing_safe.equal`/`is_zero`/`select`. AEADs: `ChaCha20Poly1305`,
+  `Aes128Gcm`, `Aes256Gcm` (`encrypt(cipher, plain, ad, nonce, key)`
+  returns the 16-byte tag; `decrypt` checks it and fails with
+  `AuthenticationError`); AES is bitsliced (no AES-NI yet).
+  `x25519` (key exchange), `ed25519` (sign, verify), `rsa`
+  (PKCS #1 v1.5 and PSS verification, 2048 to 4096 bits) and `ecdsa`
+  (P-256, P-384: `verify`, and `PrivateKey.sign` with RFC 6979 nonces, in
+  constant time). `PrivateKey.parse_pem` reads PKCS #8 and SEC 1 keys
+  (Ed25519, P-256, P-384); `pem.Blocks` walks the blocks of PEM text. `der` parses DER, `x509` parses
+  certificates and checks chains (`verify_chain(chain, roots, host,
+  now)`: signatures, validity, host names from subjectAltName,
+  name constraints, key usage), and `Bundle` holds trusted roots:
+  `Bundle.system(s, a)` loads the system store (`SSL_CERT_FILE`, the
+  usual Unix files, the Windows `ROOT` store), `add_pem`, `add_der`.
+
+## Tests and tools
+
 - `testing`: `allocator` (`nox test` fails a test that leaves allocations
   unfreed; it sits on a `DebugAllocator`, so double frees panic), `expect`, `expect_equal`, `expect_equal_slices`,
   `expect_equal_strings` (bytes; shown quoted when they are UTF-8),
@@ -753,10 +766,45 @@ frees what it holds. There is no `init` or `deinit`.
   `doNotOptimizeAway`: the value is computed even if nothing uses it).
 - `debug` (`print`, `println` to stderr, `assert`), `log` (`debug`, only
   in debug builds, `info`, `warn`, `err`).
+- `profile`: where time goes. `Profiler.new(a, s, capacity)` sets aside
+  room for `capacity` events; recording then allocates nothing and takes
+  no lock (an atomic index), from any thread. `begin(name)` gives a
+  `Span` whose `end()` records it (`defer span.end();`), `mark(name)` a
+  moment, `count(name, value)` a value over time, `record(track, name,
+  start, duration)` work timed elsewhere (a GPU's timestamp queries) on a
+  row made by `track(name)`; `now()` is the profiler's clock (ns, the
+  stream's monotonic clock). Each thread gets a row, named with
+  `name_thread`. Names are `*str` that outlive the profiler. A full
+  buffer drops later events and counts them (`dropped`); `clear()`
+  starts a new capture. `write_trace(w)` writes Chrome's trace format
+  (JSON), which Perfetto, chrome://tracing and Speedscope open;
+  `totals(a)` and `write_summary(a, w)` sum spans by name (count, total,
+  mean, max, in ms). `Profiler.off()` records nothing and reads no clock.
+- `cli`: `parse(T, a, args)` reads command-line options into a struct,
+  by reflection: field `dry_run` is `--dry-run`; `--name value` or
+  `--name=value`; bools are flags (`--no-name` for false); numbers,
+  `*str` (an argument that isn't UTF-8 is an `invalid_value`), `*[]u8`
+  (any bytes, for paths), unions without payloads (by variant name) and
+  optionals of them; a field without a default and not optional must be
+  given. `args` is the program's, `*[]*[]u8`. A `Parsed(T)` holds
+  `options` and `positional` (the other arguments, as bytes, all of
+  them after `--`; `drop(a)`); a `CliError` gives the index of the
+  argument at fault. `usage(T)` is a `Format` listing the options, their
+  values and defaults.
+- `require` (from `lib/builtin.nox`): compile-time guards, see Guards in
+  the [language reference](language.md) (the predicates they use are `T.is` and `T.has`).
 
-Errors follow Rust: an error is any type, usually a union of the ways
-something can fail (`ParseError := union { alloc: AllocError, empty: }`),
-and `try` converts errors into a union that has a variant holding them.
+## Pages and windows
 
-Iterators are structs with a `next` method returning an optional, used
-with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
+- `js`: JavaScript's values in a program for a page (wasm32-freestanding),
+  with the glue `nox build --js` writes (tooling.md, "JavaScript glue"):
+  `Object`, a value the page holds for the program (`drop()`,
+  `text(a)`: `String(value)` copied in, a `*mut str`), and `Bytes` (`.{ .data = b }`),
+  bytes JavaScript gets as a Uint8Array (every other `*[]u8` is a string).
+- `WindowHandle` (std/window_handle.nox): what a GPU needs from a window,
+  the window system's own handles (Rust's raw-window-handle): `.xcb`
+  (`connection`, `window`), `.xlib` (`display`, `window`), `.wayland`
+  (`display`, `surface`), `.win32` (`hinstance`, `hwnd`), `.metal_layer`
+  (a `CAMetalLayer`) or `.canvas` (a page's canvas, by the number its glue
+  gives it). A window library gives one and a GPU library takes it, so
+  neither imports the other; std calls nothing through its pointers.

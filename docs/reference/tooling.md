@@ -11,6 +11,7 @@ bin/nox run   examples/hello.nox          compile and run (args after --)
 bin/nox build examples/hello.nox -o hello build an executable
 bin/nox build main.nox start.s glue.c     ... with assembly and C files linked in (-l NAME: a C library)
 bin/nox build lib.nox --lib               a static library of its `extern f := proc` (--shared: .so/.dll)
+bin/nox build file.nox --test -o tests    the program `nox test` would run, to run yourself
 bin/nox test  file.nox                    run its `test...` procedures (--fuzz, --coverage, --bench: see Tests)
 bin/nox check file.nox                    type-check every declaration
 bin/nox audit file.nox                    list the unsafe sites (--std: the library's too)
@@ -111,10 +112,11 @@ several files only from about two megabytes of C on. A page or a kernel
 is several files like any other program: an `-O fast` page made with the
 `ui` library is built in 2.4 s instead of 10, and after an edit in 0.4 s.
 `--keep-c`,
-`--coverage`, fuzzing, libraries, programs for a microcontroller but in
-a debug build (the copies would fill its flash), and programs that ask `builtin.stack_need` at run time (std.Stream's
-evented tasks do) are one file; `NOX_C_UNITS=N` asks for about N files
-of procedures whatever the size (`1`: one).
+`--coverage`, fuzzing, libraries, programs for a microcontroller built
+through C but in a debug build (the copies would fill its flash), and
+programs that ask `builtin.stack_need` at run time (std.Stream's evented
+tasks do) are one file; `NOX_C_UNITS=N` asks for about N files of
+procedures whatever the size (`1`: one).
 
 A build whose files haven't changed since the last one of the same
 command line is skipped. A build that succeeds leaves an entry in the
@@ -138,6 +140,11 @@ everything. `--keep-c`, `--js` and the variables that print what a build
 does (`NOX_DUMP_IR`, `NOX_NATIVE_REPORT`, `NOX_PROVE`, `NOX_GAPS`) always build. A
 later build of the same command line replaces the entry, so there is
 one per program and command line.
+
+What the cache keeps of the program's modules isn't tied to the folder:
+the first build in another checkout of a project, or a worktree, takes
+over what a build of the first one kept, for all that is the same. The
+compiler itself is built in 0.8 s that way, and in 1.6 s from nothing.
 
 `nox setup` tells the system that `.nox` files are Nox source files, so
 that file managers show them with the Nox icon. It is for an unpacked
@@ -234,22 +241,22 @@ deepest calls (bytes, procedure):
 not counted: calls into C (memmove, write): their own stack use comes on top
 ```
 
-The frames are the C compiler's (`-fstack-usage`, which gcc and Clang
-both have; for Clang on x86-64 the return address and, in a procedure
-that calls nothing, the 128-byte red zone are added, since it counts
-neither), measured on the build that would be made, so inlining and
-optimization are counted. The calls are those the program makes as
-written, read from its C after the preprocessor (`cc -E -C`), so a call
-the C compiler turns into a loop still counts as recursion. With
-`--backend native` the procedures in machine code count their own
-frames (the return address, the saved frame pointer, the locals and
-what a call passes on the stack) and the calls they make; what stays
-in C, the start-up and the runtime's C procedures, is measured as
-above. A call through a procedure pointer can reach
-every procedure taken as a pointer of its type (`f&`, an `Allocator`'s
-procedures); a Format can run only Formats made by the procedures above it,
-since a Format can't be kept. A panic counts with its printing, and a
-panic while printing one stops at once.
+In a program built through C the frames are the C compiler's
+(`-fstack-usage`, which gcc and Clang both have; for Clang on x86-64 the
+return address and, in a procedure that calls nothing, the 128-byte red
+zone are added, since it counts neither), measured on the build that
+would be made, so inlining and optimization are counted. The calls are
+those the program makes as written, read from its C after the
+preprocessor (`cc -E -C`), so a call the C compiler turns into a loop
+still counts as recursion. Where nox makes the machine code itself, the
+procedures count their own frames (the return address, the saved frame
+pointer, the locals and what a call passes on the stack) and the calls
+they make; what stays in C, the start-up and the runtime's C procedures,
+is measured as above. A call through a procedure pointer can reach every
+procedure taken as a pointer of its type (`f&`, an `Allocator`'s
+procedures); a Format can run only Formats made by the procedures above
+it, since a Format can't be kept. A panic counts with its printing, and
+a panic while printing one stops at once.
 
 When a procedure can call itself, directly or not, the stack has no limit:
 the report names the cycle and the bytes each round adds, and gives the
@@ -258,7 +265,9 @@ through a pointer (an arena on an arena: `Allocator` procedures calling
 `Allocator` procedures) is counted once and listed with what each extra
 round would add. Calls into C libraries aren't counted, and neither are
 procedures given to C code (a thread's entry, an `atexit` procedure),
-which are listed with their own worst case. `--limit BYTES` exits with 1
+which are listed with their own worst case. std's assembly for a chip
+(64-bit division, floats without an FPU) says what each procedure takes,
+so a program that calls it is counted whole. `--limit BYTES` exits with 1
 when the program can use more (or has no limit), for a build script;
 `--all` also lists every procedure with the most stack used from it.
 
@@ -274,12 +283,13 @@ and its own stack use comes on top.
 The same numbers size the stacks of `std.stream.Evented`'s tasks:
 `builtin.stack_need(p)` asks for them in a program, and the build then
 compiles it once more with `-fstack-usage` to fill them in (0 where
-there is no limit or the C compiler can't tell); a build with
-`--backend native` takes the machine code's frames. Of a procedure
+there is no limit or the C compiler can't tell); a build whose machine
+code is nox's own takes that code's frames. Of a procedure
 named in the call (`builtin.stack_need(run&)`) the number is known
 while compiling, for a static stack without an OS: the build measures
 the program, then makes it again with the numbers (see the language
-reference).
+reference). The cache keeps them, so a build after an edit starts with
+the last ones, and makes the program once when they still hold.
 
 ## Size
 
@@ -389,6 +399,8 @@ takes no parameters. `--filter TEXT` runs only those whose name contains
 TEXT. A test fails when it returns an `err` or leaves allocations of
 `std.testing.allocator` unfreed, and is skipped when it returns
 `std.testing.skip(reason)`. Failing tests print an error return trace.
+`nox build file.nox --test -o tests` makes that program without running
+it: to run it elsewhere (another machine, a browser), or under a debugger.
 
 **Fuzzing.** A test can hand `std.testing.fuzz` a procedure taking bytes
 (`proc(input: *[]u8) -> Result(Error)`): `nox test` runs it on the inputs
@@ -485,11 +497,15 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   installed (`valgrind ./program`).
 - **The native code generator** makes the machine code of every
   procedure itself, without the C compiler (internals.md, "The native
-  code generator"). A program that uses no C (no C header, `extern` C
-  function, C or assembly file or `-l` library) is then assembled and
-  linked by nox too, into one static executable, so no C compiler is
-  needed at all (hello world: 56 KB; `NOX_LINK=cc` links it with the C
-  compiler instead: 93 KB); one that uses C, nox links with the C
+  code generator"). A program for Linux on x86-64 or AArch64 that uses no
+  C (no C header, `extern` C function, C or assembly file or `-l`
+  library) is then assembled and linked by nox too, into one static
+  executable, so no C compiler is needed at all, whatever system it is
+  built on (hello world: 56 KB; `NOX_LINK=cc` links it with the C
+  compiler instead: 93 KB). So is one for x86-64 Windows, with the C
+  runtime that is part of Windows 10 and later (`ucrtbase.dll`), also if
+  it declares `extern` procedures of Windows' DLLs or of that runtime. One
+  that uses more of C, nox links with the C
   library itself, and the C compiler compiles only what is C in it (C
   files, a header's inline functions). It builds the programs for x86-64
   Linux, x86-64 Windows, AArch64 Linux and macOS on Apple silicon by
@@ -499,33 +515,32 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   compiler how to optimize, `-m…`, `-f…` or `-O…`, but for those that ask
   what this code does anyway, such as `-fno-strict-aliasing`), and so the
   modules of `wasm32-freestanding`, a page's (see "WebAssembly"), and
-  kernels (see "Without an OS"); `--backend c` builds them through C
-  instead. The other targets go through C. In an
-  optimized mode Nox's own optimizer then works on the program
-  (internals.md, "Optimized builds"): on x86-64, programs run about as fast as through gcc at
-  `-O3` (a recursive Fibonacci takes twice as long) and are built eight
-  to eleven times faster (the compiler, 109,000 lines, in 4.7 s). With
-  `-O small` they are between a third smaller and 5% larger than through
-  gcc at `-Os` (hello world 11 KB, not 17; the compiler 13% smaller) and
-  run about as fast. On AArch64 they are
-  built four times faster and more (the compiler in 5 s, not 97), and run
-  about as many instructions as gcc's (recursion up to three times as
-  many with `-O safe`); with `-O small` they are up to 4% larger than
-  gcc's (the compiler 14% smaller, hello world 13 KB, not 68). The cache
-  keeps what became of each procedure, so after an edit only that
-  procedure is optimized again, and those it could be inlined into: the
-  compiler is then built in 1.1 s. On x86-64, arithmetic on several
-  numbers at once is SSE2's, as every such processor has it: for AVX,
-  `--cpu x86-64-v3` (or `native`),
-  through C. The machine code is made on every core once the
-  procedures are lowered. A debug build of the
-  compiler (80,000 lines) takes 2.7 s this way on four cores, and 14 s
-  through C.
-  `NOX_NATIVE_REPORT=1` prints how many procedures it made, and why any
-  others are C; `NOX_TIME=1` how long each step of the build took.
+  kernels and programs for the usual Arm microcontrollers (see "Without
+  an OS"); `--backend c` builds them through C instead. The other
+  targets go through C. In an optimized mode Nox's own optimizer then
+  works on the program (internals.md, "Optimized builds"): on x86-64,
+  programs run about as fast as through gcc at `-O3` (a recursive
+  Fibonacci takes twice as long) and are built eight to eleven times
+  faster (the compiler, 109,000 lines, in 4.7 s). With `-O small` they
+  are between a third smaller and 5% larger than through gcc at `-Os`
+  (hello world 11 KB, not 17; the compiler 13% smaller) and run about as
+  fast. On AArch64 they are built four times faster and more (the
+  compiler in 5 s, not 97), and run about as many instructions as gcc's
+  (recursion up to three times as many with `-O safe`); with `-O small`
+  they are up to 4% larger than gcc's (the compiler 14% smaller, hello
+  world 13 KB, not 68). The cache keeps what became of each procedure,
+  so after an edit only that procedure is optimized again, and those it
+  could be inlined into: the compiler is then built in 1.1 s. On x86-64,
+  arithmetic on several numbers at once is SSE2's, as every such
+  processor has it: for AVX, `--cpu x86-64-v3` (or `native`), through C.
+  The machine code is made on every core once the procedures are
+  lowered. A debug build of the compiler (80,000 lines) takes 2.7 s this
+  way on four cores, and 14 s through C. `NOX_NATIVE_REPORT=1` prints
+  how many procedures it made, and why any others are C; `NOX_TIME=1`
+  how long each step of the build took.
 - **The C compiler**: `--cc NAME`, else the first of `gcc`, `cc`, `clang`
-  found on the `PATH` (a debug build of a program that uses no C, on
-  x86-64 Linux, needs none). On Windows, when none is, nox looks in MSYS2's
+  found on the `PATH` (a program that uses no C needs none on x86-64
+  Linux, nor for WebAssembly). On Windows, when none is, nox looks in MSYS2's
   environments (`MSYS2_ROOT`, else `C:\msys64`, ...: `ucrt64`, `clang64`,
   `mingw64`, ... in that order) and puts the one it uses on the `PATH` of
   the programs it runs, which need its DLLs.
@@ -566,6 +581,19 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   `-f…` or `-O…` that asks for what this code doesn't do already, leaves
   the whole program to the C compiler, in debug builds too.
 
+  So is a program for `arm-freestanding` with `--cpu cortex-m0`,
+  `cortex-m0plus`, `cortex-m1`, `cortex-m3`, `cortex-m4`, `cortex-m7` or
+  `cortex-m33`, in any mode: Roost, a small system for a Cortex-M3, is
+  built again in 0.05 s after a line is changed, a debug build or one
+  with `-O small` (through Clang: 0.15 to 0.3 s, and 0.6 s). With
+  `-O small` its flash is 11.2 KiB, and 11.4 KiB through Clang. Clang, or
+  the compiler of `--cc`, still compiles the start-up code, which the
+  cache keeps, and the program's C files, and is asked how it would
+  link. Floats are computed in integer registers, as Clang does it for
+  these names; `--cflag -mfloat-abi=softfp` has them computed by the FPU
+  of a Cortex-M4, M7 or M33. `-mfloat-abi=hard`, another `--cpu` or a
+  flag of the kind above leaves the program to the C compiler.
+
   There is no C `main`: the start-up code calls `nox_start`, which calls
   `main` (globals are data, set by the start-up code's copy of `.data`). On a Cortex-M (`--cpu
   cortex-m...`, or `-mcpu=cortex-m...` in a `--cflag`) the start-up is
@@ -582,12 +610,16 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   is one). The link gets `-nostdlib`, plus the matching GCC's libgcc when
   one is installed (`arm-none-eabi-gcc`), for what the processor lacks
   (64-bit division on a Cortex-M, floats without an FPU). Without one
-  (Clang alone), the program gets std's own helpers instead, written in
-  Nox under the names the C compiler calls on Arm and 32-bit RISC-V:
+  (Clang alone), the program gets std's own helpers instead, under the
+  names the C compiler calls on Arm and 32-bit RISC-V:
   division, multiplication and shifts (std/start/compiler_rt.nox) and
   `f32`, `f64` and `f16` arithmetic, comparisons and conversions
-  (std/start/compiler_rt_float.nox). The half-float conversions Clang
-  calls on Arm (`__aeabi_f2h`...) come from std with libgcc too, which
+  (std/start/compiler_rt_float.nox). These are written in Nox; on Arm
+  division and the arithmetic of `f32` and `f64` are assembly
+  (std/start/arm_wide.nox and arm_float.nox): on a Cortex-M3 an `f64`
+  addition or multiplication takes about 60 instructions, a division
+  about 100; on a Cortex-M0 about 90, 170 and 250. The half-float
+  conversions Clang calls on Arm (`__aeabi_f2h`...) come from std with libgcc too, which
   has them under GCC's names alone. On Arm and 32-bit RISC-V each
   procedure and static goes in a section of its own and the link keeps
   only what the program reaches (`--gc-sections`), so a helper takes
@@ -1003,24 +1035,26 @@ rename, formatting, signature help inside a call, quick fixes for the
 explicit `&`, `mut&` and `*` Nox asks for (and `_` for an unused name),
 symbol search across the workspace, call hierarchy and Run/Test code
 lenses. One process lives as long as the editor and checks each version of
-a file once, after a short pause in typing (0.2 to 0.4 s, longer for a
-program that takes longer to check); it looks again only at the files that
-changed, as `nox check` does. The check is `nox check`'s, and
+a file once, after a short pause in typing (0.05 s, up to 0.4 s for a
+program that takes longer to check); it looks again only at what changed,
+as `nox check` does. An editor sends it only what was typed, and gets only
+the colors that changed (`semanticTokens/full/delta`). The check is `nox check`'s, and
 hover and go to definition ask it what each name stands for (past aliases,
 with the values known at compile time), falling back on a name resolution
 that works on any text where the check didn't go (a generic never used, a
 line that doesn't parse). Build `bin/nox` first (`sh
 bootstrap/build.sh`); it finds `lib/` next to itself, so any working
-folder will do. For files with the `.nox` extension:
+folder will do. After `bin/nox install`, plain `nox` works in place of
+the paths below. For files with the `.nox` extension:
 
 - **Neovim** (0.11+): `vim.lsp.config('nox', { cmd = {
-  '/path/to/nox-vibe/bin/nox', 'lsp' }, filetypes = { 'nox' } })`,
+  '/path/to/nox/bin/nox', 'lsp' }, filetypes = { 'nox' } })`,
   `vim.lsp.enable('nox')`, and `vim.filetype.add({ extension = { nox = 'nox' } })`.
 - **Helix** (`languages.toml`): a `[language-server.nox]` with
-  `command = "/path/to/nox-vibe/bin/nox"`, `args = ["lsp"]`, and a `[[language]]`
+  `command = "/path/to/nox/bin/nox"`, `args = ["lsp"]`, and a `[[language]]`
   `name = "nox"` with `file-types = ["nox"]` and `language-servers = ["nox"]`.
 - **Kate**: in the LSP Client's user server settings, `"nox": { "command":
-  ["/path/to/nox-vibe/bin/nox", "lsp"], "highlightingModeRegex": "^Nox$" }`
+  ["/path/to/nox/bin/nox", "lsp"], "highlightingModeRegex": "^Nox$" }`
   (the syntax file is in `editors/kate`).
 - **Zed** and others: the same command, for `*.nox`.
 

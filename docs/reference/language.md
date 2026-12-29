@@ -3,8 +3,8 @@
 The precise rules of Nox, as implemented by `nox`. The standard library
 has its own [reference](stdlib.md), and so do the command line and the
 build ([tooling](tooling.md)). For the language by example, see the [tour](../learn/tour.md). The lexical rules, operator precedence and builtin
-types are defined as data in `grammar/*.json`. Nox compiles to C
-(GNU C11) and is built with gcc.
+types are defined as data in `grammar/*.json`. Nox compiles to machine
+code, or to C (GNU C11) for gcc or Clang; the rules are the same.
 
 ## Lexical structure
 
@@ -30,7 +30,10 @@ types are defined as data in `grammar/*.json`. Nox compiles to C
   When every value in it is known at compile time, an f-string is a
   string value like a literal (`f"..."&` is a `*str`), which converts
   to a `Format` as every string value does; otherwise it is a
-  `Format` (see "Format strings at run time"). Its methods are a
+  `Format` (see "Format strings at run time"). What a top-level constant
+  holds is worked out while compiling, so there a constant's fields and
+  items and what a call returns are known too: `TITLE := f"at {SKY.at}";`
+  is a string. Its methods are a
   `Format`'s either way: `f"...".allocate(a)`, `.write_to(buf)` and
   `.len()` don't depend on what is known.
 - Keywords: `align and break by compl continue defer do else export extern
@@ -118,7 +121,7 @@ name: Type;             // undefined until assigned (locals only); also `= undef
 name:;                  // type taken from the first assignment
 static name: T = v;     // mutable global / persistent local
 static.thread n: T = v; // one per thread (C's _Thread_local)
-static.group n: T;      // a GPU kernel's workgroup memory (see GPU kernels)
+static.group n: T;      // a GPU kernel's workgroup memory (see GPU kernels); also `= undefined`
 extern name: Type;      // C symbol (extern "lib" name: T; links -llib if used, imports from the module "lib" on wasm32-freestanding)
 extern name := proc...; // a procedure exported as the C symbol `name`
 x: align(16) T = v;     // a variable aligned to 16 bytes (also statics, fields)
@@ -200,7 +203,10 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   variable from then on, even inside a loop or a branch. That keeps
   fill-a-buffer loops legal, but it means the compiler doesn't catch a
   partly written struct or array: the unwritten parts stay undefined.
-  `buf.len` and `x.type` are not reads. Use `std.mem.zeroes(T)` for a
+  `buf.len` of an array and `x.type` are not reads. What leads to the
+  place handed out is read, though: `p` in `p*.x mut&`, a slice `s` in
+  `s[..2]` and `s.len`, an optional `x` in `x? mut&`, a union `u` in
+  `u.name mut&`, the index in `a[i] mut&`. Use `std.mem.zeroes(T)` for a
   zeroed value.
 - **`undefined`** is not a value but the absence of one, only ever
   assigned: `x: T = undefined;` is `x: T;`, and `x = undefined;` makes a
@@ -226,8 +232,47 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   your own that frees its parameter ends with the same line to give its
   callers the check.
 
-  Like the rest of this check, only what the compiler sees within one
-  procedure counts (not a copy of the pointer, not a loop's next turn).
+  What was made undefined is followed through the whole procedure, not
+  only to a plain read of the variable:
+
+  ```nox
+  s.list mut&.drop(a);
+  print(s.list.elems.len);     // error: a field
+
+  this*.list mut&.drop(a);
+  return this*.list.elems.len; // error: behind a pointer
+
+  list mut&.drop(a);
+  try list mut&.append(a, 1);  // error: `append` reads the list first
+
+  { defer list mut&.drop(a); }
+  print(list.elems.len);       // error: the block's `defer` dropped it
+
+  for k: in 0..3 {
+      try list mut&.append(a, k);  // error: dropped by the turn before
+      list mut&.drop(a);
+  }
+  ```
+
+  Handing a variable to a procedure as `x mut&` may be how it gets a
+  value, so that is an error only when the procedure's body reads what the
+  pointer points to before it writes any of it (read from the body, up to
+  four calls deep), or ends by making it undefined again (a second
+  `drop`). The same goes for a variable that never had a value
+  (`list: List(i32); try list mut&.append(a, 1);`).
+
+  What is undefined on one path only (`if c { list mut&.drop(a); }`) is an
+  error to use where the paths have met again. Inside another branch
+  (`if !c { try list mut&.append(a, 1); }`) only a plain read of a whole
+  variable is one: the compiler doesn't compare conditions.
+
+  Only what the compiler sees within one procedure counts, and only
+  places it can name: not an item of an array (`lists[i] mut&.drop(a)`),
+  nor a variable that a closure uses. What a pointer leads to counts as
+  assigned again once something else that may point there is written or
+  handed to a procedure. For copies of a pointer, see Lifetimes under
+  Statements.
+
   A `static` (global or local, `static.thread` too) may also start
   undefined: `static buffer: [4096]u8 = undefined;` takes no bytes in the
   executable; reading it before writing it is then the program's mistake.
@@ -281,6 +326,8 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   them, so `a: i32; b: i32; (a, b) = pair;` initializes both, and writing
   a field (`(p.x, b) = pair`) initializes it from there on, as `p.x = v`
   does. The value is read first: `(a, b) = (b, a)` needs both set.
+  A literal takes the type of what it is written to (`(b, p.x) = (5, 1)`);
+  the parts of any other value need to have it already.
 - **A type after every `name:`.** Wherever `name:` declares a name, a type
   may follow it, and it means the same everywhere: a local
   (`x: u8 = 1;`), a part taken apart (`(a: i32, b:) = pair;`, `for (a:
@@ -484,7 +531,9 @@ matters in one case only:
   `*`, `&`, `..`: postfix (`p*.x`, `arr&[..]`, `pp**`, `p*..q`);
 - `*` followed by `(` or `-`: both readings make sense (`f*(1)` and
   `a*(b + c)`, `p*-1` and `a*-b`), so the type of the left operand
-  decides: a pointer is dereferenced, anything else is multiplied. But
+  decides: a pointer is dereferenced, anything else is multiplied. That
+  holds for each of several (`a * b * (c) * f*(d)`; past eight in one
+  product, at most one more is a call). But
   `p* - 1`, with the `*` against its operand and a space after it, reads
   as a dereference and is one: an error when `p` isn't a pointer (a
   product is `a * -b`);
@@ -562,8 +611,8 @@ matters in one case only:
 - **Bit casts**: `T.bitcast(x)` keeps the bits and changes the type
   (`u32.bitcast(f32.from(1.0)) == 0x3f800000`, `i8.bitcast(u8.from(255))`
   is `-1`). Both types need the same size in bits and a fixed memory
-  layout: numbers, `bool`, `struct.packed`, `struct.ordered`, `union.raw` and
-  arrays of those; never pointers (use `T.from`), plain structs, tagged
+  layout: numbers, `bool`, `struct.packed`, `struct.ordered`, `union.raw`, and
+  arrays and vectors of those; never pointers (use `T.from`), plain structs, tagged
   unions or optionals. The bytes are those in memory, so a packed struct
   of `u8`s reads an integer in the target's byte order. Known values are
   cast at compile time.
@@ -582,12 +631,37 @@ matters in one case only:
   copy (a `[b - a]T` when the bounds are known at compile time); its
   address is a slice: `arr[a..b]&` or `arr&[a..b]` (`mut&` for a writable
   one). On a slice or a pointer to an array it gives a slice directly.
-  Assigning to a range copies: `dst[0..n] = src;`.
+  Assigning to a range copies: `dst[0..n] = src;`. So does assigning
+  through a slice, `dst* = src*;`, which is `dst[..] = src;` (`dst = src;`
+  makes `dst` point to other items). Both sides must have the same length.
 - **Iterating**: `for x: in array` gives the elements; `for p: in slice`
   (or a pointer to an array) gives pointers to them, which is how a loop
   works by reference.
 - **Optionals**: `x?` unwraps (panics on null). `x == null` tests.
-  `x? orelse d` / `x? orelse return e` supply a default.
+  `x? orelse d` / `x? orelse return e` supply a default. Where `x` has an
+  address, `x?` is the value inside it, not a copy: `x? mut&` is a pointer
+  to it, `x?.n = 7`, `x?[i] = v` and `x? += 1` change it, and
+  `x? mut&.method()` works on it, as `u.name` does for a union's payload.
+  It changes where `x` may: not through a `*?T`. `y := x?` copies, as any
+  declaration does. A pointer to the value is good only as long as the
+  value is there: once `x` is null, what it points to means nothing, and
+  using it is an error where the compiler can tell, as for a union that
+  became another variant:
+
+  ```nox
+  s := stage? mut&;
+  stage = null;
+  s*.score += 1;               // error: 's' points to a value 'stage' no longer has
+
+  if shape.circle mut& => c: {
+      shape = .{ .rect = r };
+      c* = 2.0;                // error: 'shape' became '.rect'
+  }
+  ```
+
+  After a new value (`stage = Stage{ };`) the pointer leads to that one.
+  The compiler follows both within one procedure, and says nothing once
+  `x` was tested or handed on (`x mut&`) since.
 - **Equality**: `==` / `!=` compare numbers, bools, pointers (addresses),
   optionals, and structs, arrays, tuples and unions of one type member by
   member (`c := [1, 2]` takes the other side's item type). An optional
@@ -691,9 +765,15 @@ matters in one case only:
   A typed capture over an array literal types its items (`for n: usize in
   [0, 2, 100]`); over anything else it must be the items' own type.
   A range in a `for` always gives its start: `for i: in ..n` is an error
-  (write `0..n`). `by step` sets a stride; a negative step walks a range
-  backwards from its high bound (`for i: in 0..n by -1` is n - 1 down to
-  0), so there the high bound is the start and the low one may be left
+  (write `0..n`). `by step` sets a stride, an integer known at compile time
+  and not 0, on anything a `for` goes over: `xs by 3` visits the first item
+  and every third after it. A negative step goes backwards from the end:
+  `xs by -1` visits the last item down to the first, `xs by -3` the last and
+  every third before it, whether `xs` is an array, a slice, a string or a
+  range (`for i: in 0..n by -1` is n - 1 down to 0). Each sequence of a loop
+  has its own step, and `i: in 0..` beside `x: in xs by -1` still counts the
+  passes up from 0 (`i: in 0..xs.len by -1` gives the items' indexes). A
+  range going down starts at its high bound, and the low one may be left
   out: `..n by -1` counts down from n - 1 without an end, like `0..` counts
   up, and `n.. by -1` is an error. An open range only goes beside a
   sequence that ends the loop. `for _ in` ignores the item.
@@ -785,12 +865,22 @@ matters in one case only:
     `h*.next = id(x&);` are errors too (when every argument it may return
     from is a local's address). No annotations: the compiler reads the
     procedure's returns;
-  - using a pointer into a local container (`p := m&.get_ptr(k)?;`,
+  - using a pointer into a container (`p := m&.get_ptr(k)?;`,
     `p := list.elems;`) after a call on the same container that takes an
     allocator and so may move its memory (`m mut&.put(a, k, v)`), anywhere
     later in the procedure on a path through that call (after an `if`
     whose branch made it, after a loop whose body did; not in the other
-    branch): get the pointer again after it;
+    branch): get the pointer again after it. However it was unwrapped
+    (`orelse return`, `if m&.get_ptr(k)? => p:`), through copies
+    (`q := p;`), items and slices of it, an iterator, and the pointers in
+    what a call returns (`r := try m mut&.get_or_put(a, k)`: `r.value`,
+    but not `r.found_existing`). The container is a local, a field of one,
+    or what a pointer leads to (`m: *mut HashMap(K, V)`, `this*.items`);
+  - making a container grow while a loop goes over it, when there may be a
+    next turn (`for x: in list.elems { try list mut&.append(a, x*); }`,
+    `while it mut&.next()? => e: { try m mut&.put(a, k, v); }`): go over
+    the places (`for i: in 0..list.elems.len`), or do it after the loop. A
+    `break` or a `return` after the call is fine;
   - using a pointer to a block's local after the block ended
     (`if c { y := 3; p = y&; } print(p*);`), as long as it wasn't
     reassigned;
@@ -798,6 +888,23 @@ matters in one case only:
     (`t := try Thread.spawn(a, f, (x mut&,));`) without calling `t.join()`
     later in the procedure, dropping the `Thread`, or detaching it: the
     local is gone once the procedure returns;
+  - returning memory that a `defer` frees (`defer list mut&.drop(a);`,
+    then `return list.elems;`, `return list;` or `return m&.get_ptr(k);`;
+    `defer a.free(s); return s[1..];`): the value is made before the
+    `defer` runs, so the caller would get a pointer to freed memory. A
+    labeled `defer` may be cancelled, so it doesn't count: free on failure
+    only (`@failure defer list mut&.drop(a);`, and `break @failure;`
+    before the `return`), or return a copy;
+  - using a copy of a pointer after its memory was freed
+    (`s := list.elems; list mut&.drop(a); print(s[0]*);`,
+    `q := p; a.destroy(p); print(q*);`), also when a `defer` freed it as
+    its block ended. The compiler reads which fields a `drop` frees (its
+    `a.free(this*.elems)`, and the `drop`s it calls on fields), if it ends
+    with `this* = undefined;`, and leaves out what it frees only sometimes
+    (when the last owner goes). It follows locals (`t := s;`), not pointers
+    kept in arrays, structs or behind other pointers, and lets go when the
+    variable copied from may have changed since (assigned, or handed out
+    with `mut&`);
   - using a local handed to a thread as `*mut`
     (`t := try Thread.spawn(a, f, (x mut&,));`) before `t.join()` on some
     path: reading or writing `x`, taking its address, or handing it to
@@ -1018,7 +1125,8 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   `if f.value_type == i32` are resolved for each item. Ranges beside it
   give an index, a compile-time integer too (`for v: in T.variants, i: in
   0.. { }`; the shorter one ends the loop, as in any `for`); other
-  run-time lists can't go beside it.
+  run-time lists can't go beside it. `by` works on the list and on the
+  ranges, as in any `for` (`T.fields by -1`: the last field first).
 - `x.type` always means the type of `x`, so a plain `type` can't name
   anything after a dot: struct fields, union variants, field names in
   literals and declarations attached to types (`T.type := ...`) are
@@ -1310,7 +1418,7 @@ still a plain crash). `std.panic(msg)` (which, like
 `std.assert`, reports the location of its caller) panics in every mode.
 
 In `fast` and `small` builds, the checks are gone and breaking those
-rules is undefined behavior, as in Zig: the C compiler may assume it never
+rules is undefined behavior, as in Zig: the optimizer may assume it never
 happens. `builtin.set_runtime_safety(enabled)` turns the checks on or off
 for the rest of the enclosing block, whatever the mode (Zig's
 `@setRuntimeSafety`). At a file's top level, it does so in every
@@ -1345,7 +1453,9 @@ module, a constant of the program: `builtin.gpu.kernel(move)` is a
 `builtin.gpu.Kernel` with its `name`, `wgsl`, workgroup `size` and
 `checks`. A GPU library gives it to the GPU (the gpu library's
 `device.kernel(move)`); WebGPU takes WGSL in a page and, through
-wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
+wgpu-native, on Vulkan, Metal and Direct3D 12. (`fxc` is another text, for
+Direct3D's older compiler, when `wgsl` has a write that it refuses.) A
+kernel isn't called.
 
 - **Parameters** are the kernel's bindings, in order: `*[]T` a buffer it
   reads, `*mut []T` one it writes too, `*T` and `*mut T` a buffer of one
@@ -1353,6 +1463,13 @@ wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
   use the same type. A buffer can't hold a `bool`, a `usize` (32 bits on
   the GPU), a union whose tag isn't a `u32` (`union.tag(u32)`) or one with
   payloads.
+- **Uniform buffers**: `*gpu.Uniform(T)` is a buffer of one `T` too, bound
+  as WGSL's `var<uniform>`: `camera: *gpu.Uniform(Camera)` reads
+  `camera*.eye`, and the whole one is `camera*.value`. Some GPUs read one
+  faster, and it leaves the storage buffers, of which a device may have only
+  8, for others. It can't be written, holds 64 KiB at most, and the items of
+  an array and the structs in it start 16 bytes apart: a `T` where they
+  don't is an error, which names the field.
 - **Textures and samplers** are parameters too, behind a pointer (see
   below).
 - **Ids**: a parameter of type `builtin.gpu.Ids` takes no binding. It has
@@ -1361,13 +1478,32 @@ wgpu-native, on Vulkan, Metal and Direct3D 12. A kernel isn't called.
   (`group`) and how many workgroups there are (`groups`).
 - **Workgroup memory** is a global `static.group tile: [64]u32;`, shared
   by the invocations of a workgroup and zeros when it starts. It has no
-  initial value, and code the CPU runs can't use it.
+  initial value, and code the CPU runs can't use it. `static.group tile:
+  [2000]u32 = undefined;` leaves the zeros out, for a kernel that fills it
+  before it reads (a page's WebGPU still writes them).
+- **A variable of each invocation**, outside procedures, is a
+  `static.thread steps: u32 = 0;` (WGSL's `var<private>`): the procedures
+  a kernel calls use it without passing it on, and each invocation starts
+  with the value written. On the CPU each thread has one, which keeps its
+  value from one call to the next.
 - **Barriers**: `builtin.gpu.barrier()` waits for the whole workgroup, and
   shows each invocation what the others wrote to workgroup memory;
   `builtin.gpu.storage_barrier()` does it for the buffers, and
-  `builtin.gpu.texture_barrier()` for storage textures.
+  `builtin.gpu.texture_barrier()` for storage textures. A barrier in a loop
+  or an `if` needs all of the workgroup to get there, and a browser refuses
+  a kernel where it can't see that they do. When they go by a number that one
+  of them put into workgroup memory, `n := builtin.gpu.group_load(count&)`
+  reads it for them all (WGSL's `workgroupUniformLoad`, a barrier itself).
 - **Atomics** are `builtin.atomic_*` and `std.atomic.Value`, on a `u32` or
   an `i32` in a buffer or in workgroup memory, always `.relaxed`.
+- **A struct of pointers** passes a kernel's buffers on together: `world :=
+  World{ .map = map, .pool = pool };` in the kernel, then `look(world, at)`
+  or `world&.look(at)`. It can have textures, other structs and plain fields
+  too. The GPU has no such pointers: the compiler writes `look` for the
+  buffers it is given, and nothing of them is left at run time. So it must
+  see where they go: the struct is a local or a parameter, and what its
+  pointers go to stays as it was made (its other fields can change). One
+  picked by an `if`, kept in an array or returned is an error.
 - **Subgroups** are the invocations a GPU runs in step, 4 to 128 of a
   workgroup (see below).
 
@@ -1481,6 +1617,70 @@ An invocation that doesn't get to a call, because of an `if` or a loop it
 left, isn't in it: the others do it without. Fragment shaders have subgroups
 too, vertex shaders don't.
 
+**WGSL of your own** goes into a kernel or a shader the way assembly goes
+into a program. Inside a procedure, `gpu.wgsl(text, inputs, Outputs)` puts
+the text into the procedure's own code:
+
+```nox
+add := proc(a: u32, b: u32) -> u32 {
+    return gpu.wgsl("%[sum] = %[a] + %[b];", .{ .a = a, .b = b }, struct { sum: u32 }).sum;
+};
+
+mark := proc(hits: *mut []u32, i: u32) {
+    gpu.wgsl("atomicOr(&%[hits][%[i] / 32], 1u << (%[i] % 32));", .{ .hits = hits, .i = i });
+};
+```
+
+- `text` is a `str` known at compile time: statements, whose last `;` can
+  be left out. A longer one can be a file of its own,
+  `builtin.read_file("step.wgsl")`.
+- `inputs` is a literal, and the text writes `%[name]` for its `.name`. A
+  value is worked out before the text, once, and in the order written; a
+  number without a type is one in WGSL too. A pointer is the place it
+  goes to, as a binding is in WGSL: `%[hits][3]` of a `*[]u32`,
+  `%[p].mass` of a `*Particle`, `&%[hits][3]` for a pointer. The text
+  writes to it when it is a `*mut`. A texture or sampler is its name:
+  `textureLoad(%[photo], at, 0)`. A part of an array isn't an input, only
+  the whole one.
+- `Outputs` is a struct type; the text writes each field as `%[name]`, a
+  variable that starts as zero, and the call gives the struct (nothing
+  without `Outputs`). A name in both is one variable, which starts as
+  the input.
+- What the text declares is its own, whatever else has the name. It can't
+  `return`, or `break` out of a loop around it: an output says so, and
+  the procedure does it.
+
+A whole file of WGSL is given at the top level, and the functions in it
+that the program calls are declared with `extern`:
+
+```nox
+gpu.wgsl(builtin.read_file("noise.wgsl"));
+extern simplex: proc(p: Vec(3, f32)) -> f32;
+extern splat: proc(out: *mut []Vec(4, f32), at: u32, color: Vec(4, f32)) -> ();
+```
+
+- A kernel that calls one gets it and what it uses of the file (functions,
+  constants, structs, variables), so a file can have more in it. Texts
+  inside the procedures of the same Nox file can call them too.
+- The compiler compares the types: a `*mut []Vec(4, f32)` is a
+  `ptr<storage, array<vec4f>, read_write>` there, a `*mut u32` to a
+  variable a `ptr<function, u32>`, a texture `texture_2d<f32>`. A struct
+  is the one of the text with the same fields, in any order.
+- A function with a pointer to a buffer or to workgroup memory, or with a
+  texture, is written once for each that it is given, since not every
+  WGSL compiler has such parameters. A binding of the file's own is an
+  error where a kernel would need it: a kernel's bindings are its
+  parameters. Workgroup memory is a `static.group`, given to the function
+  as a pointer: the file's own `var<workgroup>` isn't set to zero on every
+  device.
+
+Nothing checks what the text does: an index out of bounds is WebGPU's to
+deal with, and what is wrong with the WGSL itself is found by the GPU
+library as it makes the kernel, or by the browser. In debug and safe builds
+a text that writes to a buffer is skipped after a failed check, as other
+writes are, unless it has a barrier. WGSL isn't for code the CPU runs: that
+is an error.
+
 **What a kernel can use.** Most of the language, in the kernel and in any
 procedure it calls, the library's included (`std.math`, `std.math.vec`):
 `u32`, `i32`, `f32`, `f16`, `bool`, `usize`, vectors of 2 to 4 items,
@@ -1491,12 +1691,17 @@ written, with the calls that lead there, and every kernel of the program's
 files is checked, used or not:
 
 - the GPU has none: integers and floats of 8, 16 (but `f16`) and 64 bits,
-  text, the heap, `static` variables, recursion, procedure values,
+  text, the heap, plain `static` variables, recursion, procedure values,
   `union.raw`. A number without a type is a `f64` if it has a point
   (`x := 0.5;`): write `x: f32 = 0.5`;
-- not yet: pointers in structs, a pointer as a result, a pointer to one of
-  two places (`p := a if x else b;`), a procedure that uses the locals
-  around it.
+- not yet: a pointer as a result, a pointer to one of two places (`p := a
+  if x else b;`), a procedure that uses the locals around it.
+
+A procedure isn't given two pointers to one variable of the kernel's when
+it writes through one of them (`both(n&, n mut&)`): that is an error, since
+WGSL has no such pointers. Two items of an array (`swap(a[i] mut&, a[j]
+mut&)`) are fine while `i` and `j` differ, which debug and safe builds
+check. Buffers and workgroup memory have no such rule.
 
 A union with payloads takes more memory there than on the CPU: WGSL can't
 lay one payload over another, so it is a struct of the tag and a member for
@@ -1623,8 +1828,9 @@ declared, so the file is the full list. The rest is ordinary Nox:
   wraps them.
 - `branch_hint(hint)`, the first statement of a block: how often the
   block runs (`builtin.BranchHint`: `.likely`, `.unlikely`, `.cold`).
-  In an `if`/`else` branch, a `switch` prong or a loop body it becomes a hot
-  or cold label in C (GCC; ignored with Clang); first in a procedure body,
+  In an `if`/`else` branch, a `switch` prong or a loop body it says how
+  the block's code is placed (through C, a hot or cold label for GCC;
+  Clang ignores it); first in a procedure body,
   a hot or cold procedure. Elsewhere it's an error.
 - `args()`: the command line arguments.
 - `caller_location()`: `"file:line:col"` of the call; used as a default
@@ -1642,26 +1848,26 @@ declared, so the file is the full list. The rest is ordinary Nox:
   time. Zig's `@compileLog` stops the build instead.
 - `stack_need(p)`: the most stack a call through the procedure pointer
   `p` can use, in bytes, as `nox stack` counts it on the program built
-  (the C compiler's frames, calls into C libraries left out).
+  (calls into C libraries left out).
   Of a procedure named there (`stack_need(run&)`) it is known at compile
   time, so it can size a static array, a task's own stack:
   `static stack: align(8) [builtin.stack_need(run&) + 72]u8`. The build
   measures the program first (each such answer 4096 until then), then
   makes it again with the answers, measuring once more until none grows
-  (an optimizing C compiler may inline differently); a procedure whose
+  (the optimizer may inline differently); a procedure whose
   need has no limit (recursion, frames that grow at run time, a call
-  through a pointer C gave it) is a compile error there, and so is a C
-  compiler without `-fstack-usage`. A local array whose length depends on
-  it isn't followed. Of a pointer known only at run time it reads a table
-  the build fills in after compiling the program once more, 0 where the
-  need isn't known (and in C from `nox c`). `std.stream.Evented` sizes
-  each task's stack that way.
+  through a pointer C gave it) is a compile error there, and so is, in a
+  program built through C, a C compiler without `-fstack-usage`. A local
+  array whose length depends on it isn't followed. Of a pointer known
+  only at run time it reads a table the build fills in after compiling
+  the program once more, 0 where the need isn't known (and in C from
+  `nox c`). `std.stream.Evented` sizes each task's stack that way.
 - `call_stack(out: *mut []usize) -> usize`: the procedures on the call
   stack, innermost first (from the caller of `call_stack`), as the
-  addresses where they start, written to `out`; how many. Read with
-  libgcc's unwinder (gcc and Clang); 0 on bare metal and WebAssembly.
-  Machine code (`--backend native`) follows its frame pointers instead,
-  up to the first caller that isn't machine code (C's `main`). In an
+  addresses where they start, written to `out`; how many. The machine
+  code Nox makes follows its frame pointers, up to the first caller that
+  isn't Nox's (C's `main`); a build through C reads the stack with
+  libgcc's unwinder. 0 on bare metal and WebAssembly. In an
   optimized build, a procedure that became part of its caller, or whose
   last act was the call, isn't there.
 - `proc_name(start: usize) -> *str`: the procedure of the program that
@@ -1744,6 +1950,8 @@ declared, so the file is the full list. The rest is ordinary Nox:
   syntax: this one names registers by struct fields. std's Linux system
   calls are written with it (`std.os.linux.syscall(n, (a, b))`, the text
   of each CPU).
+- `gpu.wgsl(text)` and `gpu.wgsl(text, inputs, Outputs)`: the same for
+  WGSL in GPU code (see GPU kernels).
 - `read_file(path: str) -> str`: the contents of a file, read at compile
   time, relative to the file that calls it. Like a string literal, the
   result is a `str` (`data&` is a `*str`, and it converts to `[N]u8`; a
@@ -1888,7 +2096,11 @@ and their pointers are written out, `"..."&`, `f"..."&` (an f-string known
 at compile time), `[]&` (an empty slice), `.{ ... }&`.
 
 **Common type** (Zig's peer types), for array literal elements and
-`a if c else b`: untyped numbers take the other side's type; two integer
+`a if c else b`: untyped numbers take the other side's type, and where
+all are untyped, what the value is used for decides, as for a local
+(`s * (1.0 if c else 2.0)` is an `f32` when `s` is, and so is
+`x: f32 = [0.0, 1.5][k]`); a literal without a type (`[0.0, 1.0]`,
+`.{ .x = 1 }`, `.red`) takes the other side's type when it can; two integer
 types meet in the one the other widens to (a compile-time value adopts
 the other's type when it fits); two floats in the wider; an integer and a
 float in the float when every value of the integer fits it; `null` and
@@ -1901,7 +2113,9 @@ before types meet: `a if true else b` has `a`'s type.
 
 `x? orelse y` (and `x orelse y` on a result) has the expected type where
 there is one (`z: u32 = a? orelse b`), else the common type of the payload
-and `y`, as above: `a: ?u8` and `b: u16` give a `u16`.
+and `y`, as above: `a: ?u8` and `b: u16` give a `u16`. A payload that is
+an optional itself stays one with `null`: `r.ok orelse null` of a
+`Result(E, ?T)` is a `?T`.
 Arithmetic and comparison operands use the integer rule above; there is
 no implicit conversion between `u8` and `i8`, even for values known at
 compile time (`a: i8 = 64; b: u8 = 64; a + b` is an error either way
@@ -2000,11 +2214,11 @@ line `file:line:col: error: message`, then the source line, a caret, and
 
 ### SIMD vectors
 
-`Vec(N, T)` (in the prelude, from `builtin`) is a GCC/Clang vector of
-N items, 1 to 256. It is stored in the next power of two of lanes, as in
-Zig: a `Vec(3, f32)` takes 16 bytes, aligned to 16. The lanes past N
-are padding that nothing reads as items: comparisons, reductions,
-printing, conversions and `store` see N items.
+`Vec(N, T)` (in the prelude, from `builtin`) is a vector of N items, 1 to
+256, in the processor's vector registers where it has them. It is stored in
+the next power of two of lanes, as in Zig: a `Vec(3, f32)` takes 16 bytes,
+aligned to 16. The lanes past N are padding that nothing reads as items:
+comparisons, reductions, printing, conversions and `store` see N items.
 
 - Arithmetic, bitwise and shift operators work item by item, on two
   vectors of the same type or a vector and an untyped number, a value of
@@ -2016,7 +2230,8 @@ printing, conversions and `store` see N items.
 - `== != < <= > >=` give a mask, `Vec(N, bool)`; masks take `and`, `or`,
   `!`, `.all()` and `.any()`. A mask isn't a `bool`: `if a == b` is an
   error.
-- `Vec(N, T).splat(x)`; `Vec(N, T).from(x)` from an array `[N]T`, a slice
+- `Vec(2, f32){ x, y }` writes one out where nothing gives its type (else
+  `[x, y]` does); `Vec(N, T).splat(x)`; `Vec(N, T).from(x)` from an array `[N]T`, a slice
   `*[]T` of exactly N items (checked), or a vector of N other items (each
   converted as `T.from` would, checked); `([N]T).from(v)`;
   `v.store(dst)` into a `*mut []T` of N items (checked).
@@ -2063,7 +2278,3 @@ is Nox code in `lib/builtin.nox`.
   - Bits holding the missing value (written through a pointer cast, or by
     `X.from` in a fast build) are undefined behaviour, as for other
     niches.
-
-## Not implemented (yet)
-
-- (Zig's `comptime { }` blocks are top-level statements in Nox.)

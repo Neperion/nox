@@ -3,9 +3,9 @@
 Part III is about the part of Nox that runs *before* your program does.
 The compiler doesn't just translate Nox: it can run it. Ordinary Nox
 procedures compute constants, build types, check invariants and choose
-code, while compiling. That one ability replaces what other languages
-spread over templates, macros, generics syntax, `constexpr` and build
-scripts.
+code, while compiling. That one ability does most of what other languages
+spread over templates, macros, generics syntax, `constexpr` and code
+generators.
 
 ## Constants computed by procedures
 

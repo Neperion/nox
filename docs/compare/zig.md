@@ -24,13 +24,13 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | `///` doc comments, `//!` top-level doc comments | none: a comment is a comment | − |
 | identifiers, `@"any text"` identifiers | the same | = |
 | labels `blk:` | `@blk`, and string labels `@@"Some label"` | + |
-| `i0`..`u65535`, `isize`, `usize` | `i1`..`u128` (odd widths stored in the next C type), `isize`, `usize` | ≈ |
+| `u0`..`u65535`, `i1`..`i65535`, `isize`, `usize` | `i1`..`u128` (odd widths stored in the next C type), `isize`, `usize` | ≈ |
 | `c_int`, `c_long`, ... | `import("c")`: `c.int`, `c.long`, ..., distinct types with the C size on the target; implicit conversions use only what C guarantees on every target (`i16` → `c.int` yes, `i32` → `c.int` needs `.from`) | ≈ |
 | `f16` `f32` `f64` `f80` `f128`, `bool`, `type` | the same | = |
 | `noreturn` | `builtin.Never`, defined in Nox as `union { }`: a union without variants has no values, and converts to any type | ≈ |
 | `comptime_int`, `comptime_float` | `int`, `compl f128` (exact while folded, `f128` precision) | = |
 | `anyopaque`, `anyerror` | no equivalent (errors are ordinary unions, see Errors) | − |
-| | `str` (`[]u8`), `namespace` | + |
+| | `str` (text: bytes that are valid UTF-8), `namespace` | + |
 | `true`, `false`, `null` | the same | = |
 | `undefined` (and `self.* = undefined` in `deinit`) | `undefined` too, `x: T;` for short; reading an undefined local, also after a call whose body does `p* = undefined;` to it (every `drop`), is a compile error, and the bytes are 0xAA in debug and safe builds | + |
 
@@ -97,7 +97,7 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | wrapping `+% -% *%`, saturating `+\| -\| *\| <<\|` | procedures instead: `T.wrapping.add/sub/mul/neg`, `T.saturating.add/sub/mul/shl`; `using T.wrapping;` or `with using T.wrapping { }` for unqualified names | ≈ |
 | `a ++ b` (arrays, at compile time) | `a.cat(b)` | ≈ |
 | `x.*`, `&x` | `x*`, `x&` (postfix); `x mut&` for a writable pointer, `x&` is read-only | ≈ |
-| `x.?` | `x?` | = |
+| `x.?` | `x?` | = (`x.?.n = 7` and `&x.?` too: `x?.n = 7`, `x? mut&`) |
 | `a orelse b` | `a? orelse b`: `orelse` falls back whenever its left side can't give a value, so it also works on `r.ok`, `array[i]` (bounds) and `u.variant` | + |
 | `a catch b`, `a catch \|err\| b` | `r.ok orelse b` (a Result is a union) | ≈ |
 | `try a` (prefix) | the same | = |
@@ -119,9 +119,9 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | `[*]T` with `ptr + n`, `ptr - n`, ordering | the same, plus `p - q`; the only pointer with arithmetic | = |
 | `*T` and `*[N]T` support subtraction | no: arithmetic is for `[*]T` only | − |
 | `*[N]T`: indexing, slicing, `.len` through the pointer | indexing gives a pointer to the element; `ap*[i]`, `ap*.len` | ≈ |
-| `[]T` slice | `*[]T`: a pointer to an array whose length isn't in its type; `str` is `[]u8` | ≈ |
+| `[]T` slice | `*[]T`: a pointer to an array whose length isn't in its type; text is a `*str`, which reads as a `*[]u8` | ≈ |
 | `ptr.*` needed only for whole values; fields reached through pointers (`p.x`) | nothing implicit: `p*.x`, `p*.m()`, `x&.m()` | ≈ |
-| bounds checks on indexing and slicing | the same, always on | = |
+| bounds checks on indexing and slicing, in Debug and ReleaseSafe | the same, in `debug` and `safe` | = |
 | `arr[a..b]` with compile-time bounds is a `*[N]T` | `arr[a..b]` is that part of the array (a `[N]T`, so a copy as a value); `arr[a..b]&` is a slice | ≈ |
 | slicing by length, `ptr[a..][0..n]` | `ptr[a..a + n]` | ≈ |
 | `noalias` parameters | the same (`noalias dst: *mut []u8`), and checked at the call in `debug` and `safe` builds (a panic on overlap) | + |
@@ -141,13 +141,13 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | tuples (`.{ 1, "x" }`, `.len`, `t[0]` at compile time, `++`) | tuple type `(A, B)`, literal `(1, "x"&)`, fields `t.0` | ≈ |
 | `enum(u2) { a, b }`, explicit values, methods | no separate enums: a union whose variants have no payload, `union { a:, b: }`, with `union.tag(u2) { a: = 1 }` for the tag type and values, and methods | ≈ |
 | enum literals `.name` | the same, also for union variants (`return .out_of_memory;`) | = |
-| non-exhaustive enums (`_`) | none | … |
+| non-exhaustive enums (`_`) | `union.open(u8) { a:, b: }`: also holds the values it doesn't name | = |
 | `@tagName(x)` | `u.tag_name()` (written with reflection) | ≈ |
 | bare `union` (safety-checked active field) | every `union` is tagged and checked; `union.raw { }` is a C union | ≈ |
 | `union(enum)` tagged unions | `union { }` | = |
 | `extern union` | `union.raw { }` | = |
 | `packed union` | none | … |
-| `opaque {}` | none | … |
+| `opaque {}` | `struct.opaque` | = |
 | struct names inferred from the declaration | the same (`P := struct { }` is named `P`) | = |
 
 ## Blocks and control flow
@@ -166,13 +166,13 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | `while` and `for` with `else`, loops as expressions | none | − |
 | `while (it.next()) \|x\|` | `while it.next()? => x:` | = |
 | `for (a, b, 0..) \|x, y, i\|` (lengths must match) | `for x: in a, y: in b, i: in 0..` (stops at the shortest) | ≈ |
-| | `by step`, also negative: `for i: in 0..n by -1` | + |
+| | `by step`, also negative: `for i: in 0..n by -1`, `for x: in xs by -1` | + |
 | `for (items) \|*x\|` | `for p: in items mut&` (iterating a pointer or slice gives pointers) | ≈ |
 | `inline for`, `inline while` | a `for` over a compile-time list is unrolled, no marker; no `inline while` | ≈ |
 | `if (opt) \|x\|`, `if (eu) \|x\| else \|err\|` | `if x? => v:`, `if r.ok => v: ... else` | ≈ |
 | `defer`, `errdefer` | `defer`, and labeled defers cancelled with `break @label` instead of `errdefer` | ≈ |
 | `unreachable` | `builtin.unreachable()`, or `std.unreachable()` (which reports the caller's location); like `std.assert`, a panic in `debug`/`safe`, an assumption in `fast`/`small` | = |
-| `noreturn` | the same | = |
+| `noreturn` | `builtin.Never` | ≈ |
 
 ## Functions
 
@@ -260,11 +260,11 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | inline `asm` (an expression with inputs, outputs, clobbers) | `builtin.assemble(text, inputs, Outputs, changes)` inside a procedure: the inputs a literal of registers (`.dx = port`) and `%[name]`s, the outputs a struct type the call gives, the clobbers a literal (`.{ .rcx = true }`, as Zig 0.15's); memory counts as changed unless `.memory = false`, and outputs never share a register with inputs (Zig's `=r` may) | ≈ |
 | global assembly (`asm` in a container-level `comptime` block) | `builtin.assemble(text);` at the top level, the text usually from `builtin.read_file("x.s")`, or `.s` files on the command line; its procedures declared `extern` | = |
 | atomics (`@atomicLoad`, `@cmpxchgStrong`, ...) | `builtin.atomic_load`, `atomic_store`, `atomic_rmw`, `atomic_cmpxchg` (and `_weak`), `fence`; `std.atomic.Value(T)` | = |
-| `io.async(f, .{args})`, `io.concurrent`, `future.await(io)`, `future.cancel(io)` (Zig 0.16's `Io`) | `s.async(f, (args))`, `s.concur`, `fut mut&.await(s)`, `fut mut&.cancel(s)`, `s` a `std.Stream`: blocking, a thread pool, or an event loop of fibers (`stream.Evented`, on io_uring, IOCP or `poll`); `s.select`, `Group`, `wait_for` | ≈ |
+| `io.async(f, .{args})`, `io.concurrent`, `future.await(io)`, `future.cancel(io)` (Zig 0.16's `Io`) | `s.async(f, (args))`, `s.concur`, `fut mut&.await(s)`, `fut mut&.cancel(s)`, `s` a `std.Stream`: blocking, a thread pool, or an event loop of fibers (`stream.Evented`, on io_uring, IOCP, kqueue or `poll`); `s.select`, `Group`, `wait_for` | ≈ |
 
 ## Builtin functions
 
-Zig has about 120 `@` builtins. Nox keeps the compiler's builtins to the
+Zig has 128 `@` builtins. Nox keeps the compiler's builtins to the
 few that Nox code can't express (declared in `lib/builtin.nox`); most of Zig's
 become type properties or library procedures.
 
@@ -279,13 +279,14 @@ become type properties or library procedures.
 | | `T.supports(.add)`: which operations a type accepts | + |
 | `@This()` | `Self` inside declarations attached to a type | ≈ |
 | primitive types can't get methods | every number type has its operators as methods (`a.add(b)`, `a.order(b)`), and a file can add methods to `i32` that stay local unless its `i32` is imported | + |
-| primitive type names are keywords-like, can't be shadowed | the same: `i32 := ...` is an error, except binding an extended `i32` (`i32 := import("m.nox").i32`) | = |
+| primitive type names can't be shadowed | the same: `i32 := ...` is an error, except binding an extended `i32` (`i32 := import("m.nox").i32`) | = |
 | `@Int`, `@Struct`, `@Fn`, ... (building types from descriptions) | none: types are built by procedures returning `type` | … |
 | `@tagName`, `@unionInit` | `u.tag_name()`, `.{ .name = v }` | ≈ |
-| `@offsetOf`, `@bitOffsetOf`, `@fieldParentPtr` | none | … |
+| `@offsetOf` | `f.offset`, with `f` from `T.fields` | ≈ |
+| `@bitOffsetOf`, `@fieldParentPtr` | none | … |
 | `@src()` | `builtin.caller_location()`, which as a default argument gives the caller's location | + |
 | `@compileError`, `@inComptime` | `builtin.compile_error`, `builtin.compile_time` | = |
-| `@compileLog` | none | … |
+| `@compileLog` | `builtin.compile_log(f"...")`, a warning | = |
 | `@embedFile` | `builtin.read_file("data.txt")`, a `str` | = |
 | `@panic`, `@trap`, `@breakpoint` | `std.panic` (written in Nox), `builtin.trap`; no breakpoint | ≈ |
 | `@as(T, x)` | `x: T = ...`, or a typed context | ≈ |
@@ -299,11 +300,12 @@ become type properties or library procedures.
 | `@branchHint(.cold)` | `builtin.branch_hint(.cold)`: `.likely`, `.unlikely`, `.cold` | ≈ |
 | `@prefetch` | none | … |
 | `@setRuntimeSafety` | `builtin.set_runtime_safety(b)` | = |
-| `@setFloatMode`, `@setEvalBranchQuota` | none | … |
+| `@setFloatMode` | none | … |
 | `@export`, `@extern` | `extern name := proc ...`, `extern name: T` | ≈ |
 | `@cVa*` (defining variadic functions) | none: only calling C's | − |
 | `@atomic*`, `@cmpxchg*` | `builtin.atomic_*` | = |
-| `@reduce`, `@shuffle`, `@select` | `.sum()`, `.min()`, `.max()`, `.all()`, `.any()`; no shuffle or select | − |
+| `@reduce`, `@shuffle` | `.sum()`, `.min()`, `.max()`, `.all()`, `.any()`; `v.shuffle([2, 0, 1])`, of one vector | ≈ |
+| `@select` | none | … |
 | GPU builtins (`@workGroupId`, `callconv(.spirv_kernel)`, `.spirv_vertex`, `.spirv_fragment`) | `proc.kernel(64)`, `proc.vertex`, `proc.fragment`, `builtin.gpu`, as WGSL | ≈ |
 | wasm builtins | none | … |
 
@@ -313,7 +315,7 @@ become type properties or library procedures.
 |---|---|---|
 | Debug, ReleaseSafe, ReleaseFast, ReleaseSmall | the same four, named `debug`, `safe`, `fast`, `small` (`-O fast`, `builtin.mode == .fast`) | = |
 | `@setRuntimeSafety(false)` per block | `builtin.set_runtime_safety(false)` | = |
-| illegal behavior: a compile error at compile time, a panic when checked | the same, and always checked | = |
+| illegal behavior: a compile error at compile time, a panic when checked | the same | = |
 | checked: bounds, overflow, division by zero, `null` unwrap, error unwrap, inactive union field, casts that lose data, float → int out of range | the same list | = |
 | `<<` overflow is illegal; `@shlExact` | Rust's rule: the shift amount must be below the bit width, bits shifted out are lost | ≈ |
 | unchecked illegal behavior (in fast modes) | the same: a failed check becomes `__builtin_unreachable()` | = |
@@ -338,10 +340,10 @@ become type properties or library procedures.
 | `w.print("{d}", .{x})` | `w.print(f"{x}")` | ≈ |
 | `ArrayList(T)` (unmanaged), `[]u8` for strings | `List(T)` (unmanaged), plus `String` (UTF-8 checked) | + |
 | `AutoHashMap`, `StringHashMap`, contexts for custom keys | one `HashMap(K, V)` that hashes any key through its type (`*str` by contents) | ≈ |
-| `std.sort.pdq`, `std.sort.block` (stable) | `std.sort.sort_by` (introsort), `insertion_sort_by` (stable) | ≈ |
+| `std.sort.pdq`, `std.sort.block` (stable) | `std.sort.sort_by` (introsort), `stable_sort_by` (merge sort, takes an allocator), `insertion_sort_by` (stable) | ≈ |
 | `std.fmt.parseInt`, `parseFloat` | `i32.parse(text)`, `f64.parse(text)` (methods) | = |
 | `std.Io` (files, directories, processes, the network, sleeping, clocks, all taking an `io`) | `std.Stream` (`Stream.blocking()`, `stream.Threaded`, `stream.Evented`), taken by `std.fs`, `std.process`, `std.net`, `std.time` | = |
-| `std.posix`, `std.Thread`, `std.atomic`, `std.json` | `std.os` (on the C library for now), `std.thread`, `std.atomic`, `std.json` | ≈ |
+| `std.posix`, `std.Thread`, `std.atomic`, `std.json` | `std.os` (on x86-64 and AArch64 Linux without the C library, unless the program uses C), `std.thread`, `std.atomic`, `std.json` | ≈ |
 | errors: one global error set, `anyerror` | `std.Error`, a union of the library's errors (12 bytes, payloads kept); `try` puts each into its variant | ≈ |
 
 ## Compilation, C, targets
@@ -351,17 +353,19 @@ become type properties or library procedures.
 | `@import("builtin")`: target, OS, optimize mode, ... | `builtin.target` (`.os`, `.arch`, `.endian`, `.pointer_bits`) and `builtin.mode` | = |
 | a file is a struct (it can have fields) | a file is a namespace | ≈ |
 | no prelude: `const std = @import("std");` and full names | the same, plus `using std.prelude;` for the everyday names (`print`, `Error`, `Result`, `Allocator`, ...) | + |
-| `@import("root")`, `std_options`, a root `panic` handler | none | … |
+| `@import("root")`, `std_options` (with a `panic` handler) | `import("root")`; `options := std.Options{ ... };`, exported by the root file | = |
 | entry point `main` | `main`, which may return a `Result` or take `argv` | = |
-| `build.zig` build system | `nox build` / `run` / `test` on one Nox file, plus assembly files to link (`nox build main.nox start.s`); no build scripts | … |
+| `build.zig` build system | `nox build` / `run` / `test` on one Nox file, plus C and assembly files to link (`nox build main.nox start.s`); no build scripts | … |
+| `build.zig.zon`, `zig fetch --save` | `build.nox` names the packages, by address and hash or by path; `nox fetch --save NAME URL` | = |
 | `c_int`, `c_long`, ... | `c.int`, `c.long`, ... from `import("c")`, distinct types | ≈ |
-| `@cImport`, `zig translate-c` on headers | `import("stdio.h")`: the header translated into a namespace (functions, variables, structs, unions, enums, typedefs, constant macros); what can't be expressed is an error only when used | = |
+| `zig translate-c` on headers, from the command line or `build.zig` (`@cImport` is gone since 0.17) | `import("stdio.h")`: the header translated into a namespace (functions, variables, structs, unions, enums, typedefs, constant macros); what can't be expressed is an error only when used | = |
 | `zig translate-c` on `.c` files | `nox translate-c`: C functions become Nox, literally, with the C names; variadic and `setjmp` functions stay in a `.c` file built beside them | = |
 | C pointers `[*c]T` | none: `[*]T` and `?*T` | − |
 | calling extern variadic C functions (`printf`) | `extern printf: proc(format: [*]u8, ..) -> c.int;` (Nox procedures stay non-variadic) | = |
 | export a C library | `nox build --lib` / `--shared` | = |
-| linking Zig objects with C objects | Nox compiles to C, built and linked by a C compiler (`--cc`) | + |
-| `-target` cross-compilation, WebAssembly | `--target ARCH-OS`, with a C compiler for that target (its facts come from the C compiler) | ≈ |
+| own code generators (x86-64, AArch64, WebAssembly) and LLVM for the rest | own code generator and optimizer for x86-64, AArch64 and WebAssembly; C for a C compiler for the rest, or with `--backend c` | ≈ |
+| linking Zig objects with C objects | the same | = |
+| `-target` cross-compilation, with a libc for every target | `--target ARCH-OS`; only programs for Linux (x86-64, AArch64), x86-64 Windows and WebAssembly that use no C need no C compiler for that target | ≈ |
 | `-fqemu`, `-fwine`, `-fwasmtime` to run foreign binaries | `run` / `test` use the emulator for the target when one is installed | = |
 | linking C sources and libraries (`zig build-exe main.zig x.c -lc -lfoo`) | `nox build main.nox x.c -l foo` | = |
 

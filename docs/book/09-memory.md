@@ -50,8 +50,8 @@ The allocator's methods:
 | `a.realloc(slice, n)` | the same values in memory for `n` (maybe moved) |
 | `a.dupe(slice)` | a copy of a slice in new memory |
 
-Allocating can fail (`AllocError.out_of_memory`), so every one of them
-returns a `Result`, and code that allocates is fallible code: `try`
+Allocating can fail (`AllocError.out_of_memory`), so every method that gives
+memory returns a `Result`, and code that allocates is fallible code: `try`
 passes the failure on. That's not paranoia: on a small device, or with a
 fixed-size buffer as below, running out is an everyday event.
 
@@ -115,7 +115,7 @@ test_allocators := proc() -> Result(Error) {
   memory can be reused, and when one is finally released, anything but
   `0xAA` in it panics as a write after free. Set `quarantine_frees = 0`
   where memory is tight. For more, build with `--sanitize`
-  (AddressSanitizer catches every use after free).
+  (AddressSanitizer reports a use after free where it happens).
 - `std.testing.allocator`: a debug allocator for tests. A test that
   doesn't free everything it allocated **fails**, with the leaks listed.
 - `FailingAllocator`: succeeds `n` times, then fails: for testing that
@@ -260,18 +260,44 @@ one procedure. `free` and `destroy` do the same for the variable you pass
 them: they end with `items = undefined;`, which makes the argument
 undefined at each call, so freeing the same slice twice, or reading a
 node after `a.destroy(node)`, is an error too. A procedure of yours that
-frees its parameter can end with the same line. Assigning the variable again (`names = .{ };`) makes it
-usable again. In `debug` and `safe` builds, the bytes really are
-overwritten with `0xAA`, so the cases the compiler can't see (through a
-copy of the pointer, in another procedure) show up as obviously wrong
-values instead of plausible stale ones.
+frees its parameter can end with the same line. Assigning the variable
+again (`names = .{ };`) makes it usable again.
+
+The compiler follows a dropped value to every use it can see in the
+procedure: a field (`this*.names mut&.drop(a);`, then `this*.names`), the
+next turn of a loop, and a call that reads it, such as
+`names mut&.append(a, "ada"&)` or a second `drop`.
+
+A `defer` doesn't get around this. The value of a `return` is made before
+the `defer`s run, so a pointer into memory that one of them frees would
+reach the caller dangling, and that is an error too:
+
+<!-- fragment -->
+```nox
+all_names := proc(a: Allocator) -> Result(Error, *[]*str) {
+    names: List(*str) = .{ };
+    defer names mut&.drop(a);
+    try names mut&.append(a, "ada"&);
+    return names.elems;
+};
+```
+
+```text
+error: returns memory that is freed when 'all_names' returns
+```
+
+So is reading a copy of the pointer (`s := names.elems;`) after the
+`drop`. In `debug` and `safe` builds, freed memory is also overwritten
+with `0xAA`, so the cases the compiler can't see (a pointer kept in a
+struct, or used in another procedure) show up as obviously wrong values
+instead of plausible stale ones.
 
 ## Lifetimes: what the compiler checks
 
-A pointer is only valid while the memory it points to is. Nox doesn't
-have Rust's borrow checker, which proves that for every pointer at the
-price of annotations and some rejected correct programs. It checks the
-cases it can be *certain* about, and only those:
+A pointer is only valid while the memory it points to is. Nox doesn't have
+Rust's borrow checker, which proves that for every pointer at the price of
+annotations and some rejected correct programs. It checks these cases, which
+it can see in the code of one procedure:
 
 1. **Returning the address of a local** (or of a parameter, or a
    part of one), directly, through a variable holding it, or through a
@@ -300,7 +326,25 @@ error: 'p' may point to memory 'm' no longer has
 The third rule uses a simple signal: a call that takes an allocator may
 reallocate, so pointers taken before it are suspect. Get the pointer again
 after the call. It follows the paths: a call in one branch of an `if`
-makes the pointer suspect after the `if`, not in the other branch.
+makes the pointer suspect after the `if`, not in the other branch. How the
+pointer was taken makes no difference (`m&.get_ptr(1)? orelse return .ok`,
+`if m&.get_ptr(1)? => p:`, a copy of `p`), and a loop over a container is
+a pointer into it too, so growing it on the way is the same mistake:
+
+<!-- fragment -->
+```nox
+for x: in list.elems {
+    try list mut&.append(a, x* * 2);
+}
+```
+
+```text
+error: the loop goes over items that may have moved
+```
+
+Go over the places instead (`for i: usize in 0..list.elems.len`): the
+end of the range is read once, and `list.elems[i]` looks in the memory the
+list has now.
 
 Two more follow the same idea:
 

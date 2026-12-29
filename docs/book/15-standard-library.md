@@ -1,9 +1,10 @@
 # 15. The standard library
 
-`import("std.nox")` gives the standard library, written in Nox on top of
-the C library. This chapter is a guided tour of the parts most programs
-use; the [standard library reference](../reference/stdlib.md) lists everything. Three conventions hold
-throughout, and knowing them makes the rest predictable:
+`import("std.nox")` gives the standard library, which is written in Nox.
+This chapter is a guided tour of the parts most programs use; the [guide to
+the standard library](../reference/stdlib.md) covers the rest, and [the
+library, name by name](https://neperion.github.io/noxlang/std/index.html)
+every procedure and type. Three conventions hold throughout, and knowing them makes the rest predictable:
 
 - **Whatever allocates takes an `Allocator`** (chapter 9), at each call.
   Containers don't store one.
@@ -157,8 +158,9 @@ b.txt holds beta
 `fs.File` gives finer control: `File.open`, `File.create`, `read`,
 `write_all`, `seek_to`, `size`, and `writer(s, buffer)`/`reader(s, buffer)`
 for buffered access (the tour shows them). `fs.walk(s, a, root)` visits a
-whole tree. `std.path` handles paths as text: `join`, `basename`,
-`parent`, `extension`, `stem`, `is_absolute`.
+whole tree. `std.path` takes paths apart and puts them together, without
+touching the disk: `join`, `basename`, `parent`, `extension`, `stem`,
+`is_absolute`.
 
 ## Processes and the environment
 

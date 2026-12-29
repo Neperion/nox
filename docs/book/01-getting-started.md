@@ -6,9 +6,11 @@ exceptions), and a program compiles to a native executable. It borrows a
 lot from Zig, some from Rust, and keeps a few ideas of its own that this
 book will point out as they come.
 
-The compiler, `nox`, is written in Nox and translates Nox into C, which
-gcc then compiles. You'll rarely see the C, but it explains a few things:
-Nox runs wherever gcc does, and calling C is easy (chapter 17).
+The compiler, `nox`, is written in Nox. For the common systems (Linux,
+Windows, macOS on Apple silicon, WebAssembly) it makes the machine code
+itself; for every other it writes C, which gcc or clang then compiles. So
+a Nox program can run wherever C does. It also reads C's headers, so
+calling C is easy (chapter 17).
 
 ## Installing
 
@@ -31,8 +33,8 @@ The build compiles the compiler from C (a copy of it kept in
 `bootstrap/seed/`), then has it compile itself from its Nox sources,
 `compiler/`, into `bin/nox` (`bin\nox.exe` on Windows). The standard
 library, also written in Nox, is in `lib/`; `bin/nox` finds it there from
-any folder. The examples below write `bin/nox`; from elsewhere, give its
-path, or put `bin/` on your `PATH`.
+any folder. The examples below write `bin/nox`; `bin/nox install` puts
+`nox` on your `PATH`, and then `nox` is enough, in any folder.
 
 ## Hello, world
 
@@ -210,10 +212,11 @@ declared after its use, and that's fine
 ## Trying things out
 
 On the website, every complete program in this book has a ▶ button at
-its top right. It opens the program in the playground, where the
-compiler runs in your browser and checks your changes as you type.
-Changing a block and reading what the compiler says is the fastest way to
-learn what it accepts.
+its top right. It runs the program in the playground: the compiler works
+in your browser, checks your changes as you type, and runs them when you
+press `Ctrl`+`Enter`. Changing a block and seeing what happens is the
+fastest way to learn. (A program there has no threads, network or C
+libraries.)
 
 On your own machine, `playground/` is a scratch area: `nox run
 playground/play.nox` watches a file and reruns it every time you save, and

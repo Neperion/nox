@@ -75,7 +75,7 @@ where nox runs and that system's C headers are at hand.
 
 `noxc` was the first Nox compiler, in Python (stage 0, about 20,000
 lines). It wrote the C of the first compiler in Nox, and was frozen once
-the compiler built itself (roadmap phase 5). Every supported system has
+the compiler built itself ([phase 5](../docs/reference/history.md#phase-5-self-hosted)). Every supported system has
 a seed now, so nothing builds with it any more: it is archived in its own
 repository, [noxc](https://github.com/Neperion/noxc), as history. The
 headers of `compiler/*.nox` name the part of it each file follows by its

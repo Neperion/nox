@@ -7,8 +7,10 @@ after a program must match what it prints. The [language reference](../reference
 gives the precise rules, and [the book](../book/README.md) covers the same ground slowly,
 chapter by chapter, with the reasons behind each feature. To try things
 out as you read, use the ▶ button at the top right of a block (on the
-website): it opens the program in the playground, where the compiler
-checks your changes as you type.
+website): it runs the program in the playground, in your browser, where
+you can change it and run it again. For exercises, take the
+[guided tour](https://neperion.github.io/noxlang/tour/index.html): short
+lessons, each with a program to finish on the page.
 
 ## Hello world
 
@@ -629,6 +631,9 @@ test_for := proc() -> Result(Error) {
         n += 1;
     }
     try expect(down[0] == 9 and down[3] == 0);
+    last := 0;
+    for value: in items by -2 { last = last * 10 + value }     // 0, 3, 4
+    try expect(last == 34);
     return .ok;
 };
 
@@ -1355,7 +1360,9 @@ size).
 `true` brings them back.
 
 `--target ARCH-OS` builds for another machine (`x86_64-windows`,
-`aarch64-linux`, ...), with a C compiler for it. `builtin.mode` and
+`aarch64-linux`, `wasm32-wasi`, ...). For those three and `x86_64-linux` a
+program that uses no C needs nothing else, the others a C compiler for that
+machine. `builtin.mode` and
 `builtin.target` tell the code what it is built for, at compile time, so
 only the matching branch is compiled:
 

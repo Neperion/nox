@@ -53,8 +53,8 @@ file icon's SVG for Linux; `macos/Nox.app/Contents/Resources` has both as
   aarch64-macos`), since the standard library's C headers
   (`import("pthread.h")`, ...) can't be read for macOS on Linux; the
   others are written on Linux.
-- Linux is built on Ubuntu 22.04 (glibc 2.35), so older systems need the
-  source. Intel Macs and Windows on ARM can follow (the compiler
+- The compiler for Linux is a static program without the C library: it
+  runs on any distribution for its processor. Intel Macs and Windows on ARM can follow (the compiler
   cross-writes C for any target).
 - A Homebrew formula, a winget manifest and an AUR package would be
   usual next steps; none of them can show file icons.

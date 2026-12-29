@@ -90,6 +90,6 @@ or in a built-in sample:
 - output goes through a buffered `std.io.stdout.writer(s, buffer mut&)`, with
   an explicit `flush`. Forgetting the flush is a classic; try it.
 
-Try: print the words with more than one byte that aren't ASCII (the
-sample has none; add some). `std.unicode.code_points` walks a `*str` by
+Try: print only the words that aren't all ASCII (the sample has none; add
+some). `std.unicode.code_points` walks a `*str` by
 code point.
