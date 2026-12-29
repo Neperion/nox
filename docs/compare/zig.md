@@ -365,7 +365,7 @@ become type properties or library procedures.
 | export a C library | `nox build --lib` / `--shared` | = |
 | own code generators (x86-64, AArch64, WebAssembly) and LLVM for the rest | own code generator and optimizer for x86-64, AArch64 and WebAssembly; C for a C compiler for the rest, or with `--backend c` | ≈ |
 | linking Zig objects with C objects | the same | = |
-| `-target` cross-compilation, with a libc for every target | `--target ARCH-OS`; only x86-64 Linux and WebAssembly programs that use no C need no C compiler for that target | ≈ |
+| `-target` cross-compilation, with a libc for every target | `--target ARCH-OS`; only x86-64 Linux, x86-64 Windows and WebAssembly programs that use no C need no C compiler for that target | ≈ |
 | `-fqemu`, `-fwine`, `-fwasmtime` to run foreign binaries | `run` / `test` use the emulator for the target when one is installed | = |
 | linking C sources and libraries (`zig build-exe main.zig x.c -lc -lfoo`) | `nox build main.nox x.c -l foo` | = |
 

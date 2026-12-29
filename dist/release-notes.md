@@ -13,7 +13,7 @@ Nox is a low-level programming language for the places C goes: operating systems
 
 An installer puts `nox` on your `PATH`. With an archive, unpack it and put its `bin` folder on your `PATH`; its `README.txt` has the details.
 
-Nox also needs a C compiler:
+Programs that use no C are built without a C compiler on Windows and on x86-64 Linux. For the others (C headers, C files, most other targets), and on other systems, Nox needs one:
 
 - **Windows**: install [MSYS2](https://www.msys2.org/), then run `pacman -S mingw-w64-ucrt-x86_64-gcc` in its UCRT64 terminal. Nox finds it in `C:\msys64` by itself.
 - **Linux**: gcc or clang. The packages install one.

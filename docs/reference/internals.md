@@ -112,7 +112,8 @@ open document.
 | `modules.nox` | `Program`, `Module`, `Scope`, `Sym`: loading a file registers its top-level declarations without evaluating them and loads what it imports, depth first (a C header only once a name of it is looked up: `headers_named`); `X.name := ...` waits in `pending` until `X` can be evaluated; a `with` block's declarations become `Generic`s with their parameters and guards; where `lib/` is (`lib_dirs`) |
 | `decls.nox` | `Decls`: name lookup (scopes, `using`, exports) and the evaluation of declarations on first use; type expressions; `require(...)` guards and why they fail; `Value`, the one union for everything known at compile time |
 | `types.nox` | `Types`: interned types (a `Type` is a pointer, and equal pointers mean the same type; structs, unions and integers are nominal), layouts and niches |
-| `target.nox` | the machine built for (C type sizes, `char`, `long double`, alignment), read from the C compiler's predefined macros or the table of known targets; choosing the C compiler for `--target` |
+| `target.nox` | the machine built for (C type sizes, `char`, `long double`, alignment), read from the C compiler's predefined macros or the table of known targets; choosing the C compiler for `--target`, once something needs one (`Compiler`) |
+| `restart.nox` | the command run again in this process's place, when what the build went by turned out wrong (`again`): the library's files (`modules.nox`), or what the C compiler builds for (`target.nox`) |
 | `cheader.nox` | `import("x.h")`: a preprocessed C header translated into Nox source; `#pragma pack`, `packed` and `aligned` go to the type as `struct.ordered(pack, alignment)`, which only a header can write (types.nox `CLayout`) |
 | `ccrun.nox` | runs the C compiler for untranslated messages (`LC_ALL=C`), where the compiler reads what it says, and several side by side (`Jobs`) |
 | `c_files.nox` | the C and assembly files of the command line: their objects from the cache, or compiled while the program itself is (`begin`, `finish`); what makes one be made again (`nearby`: a header that would be found first) |
@@ -221,6 +222,7 @@ open document.
 | `in_place.nox` | the file of the program built before, taken for the one being linked, on Linux: the linker writes straight into it (`Place`) |
 | `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too, whose objects of the C library's are kept between builds (`gather_kept`) |
 | `link_pe.nox` | the linker of Windows programs on x86-64 (`program`): the COFF objects of the program, of MinGW's start-up code and of its libraries (import libraries among them) into one PE file, laid out as GNU ld lays it out, with its imports, base relocations, unwinding table, thread-local data, debug information and symbols |
+| `own_windows.nox` | what a Windows program that needs no C compiler is linked with instead of MinGW's start-up files and import libraries (`make`): one COFF object, with the table of which procedures the C runtime of Windows has (`KNOWN`) |
 | `link_macho.nox` | the linker of macOS programs on AArch64 (`program`): the Mach-O objects of the program's machine code, those of C files and the names other libraries have into one executable as Apple's linker lays it out, with its stubs, chained fixups, unwinding table, symbols and ad-hoc signature |
 | `macos_inputs.nox` | what a macOS program is linked with: the command of Apple's linker from `cc -###` (`plan`), and which of its libraries has each name, from the SDK's `.tbd` files or the library itself (`find`) |
 | `macos_object.nox` | a Mach-O object of the C compiler's (`read`) as the machine code's own are: its sections, symbols, relocations and unwinding entries |
@@ -1803,12 +1805,25 @@ its own linker.
   time linking takes. The file has another name (`NAME.PID`) until all of
   it is written.
 
-- **The C compiler asked once a day.** A build without `--target` is for
-  what the C compiler it finds builds for (`target.query`: `cc -dM -E`).
+- **The C compiler asked when something needs it, once a day.** A program
+  that uses no C is built without one, so a build starts with the target
+  asked for, or this machine, as the table has it, and looks for the C
+  compiler only once something asks for its command
+  (`target.Compiler.words`): a C header, a C file, the link of most
+  targets. (`driver.ask_first` asks before the check where the options
+  say so already.) A build is for what the C compiler builds for
+  (`target.query`: `cc -dM -E`). Where that isn't what the build began
+  with, such as with a 32-bit gcc alone on a 64-bit machine, or one whose
+  `char` is unsigned, the command starts again, with `NOX_ASK_CC=1`,
+  which has the compiler asked first (`restart.again`). `--cc` does so
+  from the start.
   The lines of its answer that matter are kept in the cache's
   `c-compilers/` by the compiler's path, size and time
   (`Cache.macros`), for a day: what it builds for may be set in a file
-  of its own. A script's answer isn't kept.
+  of its own. A script's answer isn't kept. An entry of `builds/` names
+  the C compiler (a hash of its command, its file, size and time) only if
+  that build asked for it. First build ever of hello world: 35 ms instead
+  of 44, for WASI 32 instead of 53.
 - **One object per module.** A program all in machine code, for each of
   its targets (`ir.Module.whole`), is linked from units
   (`units.nox`, Native.unit_for): each module's procedures, its
@@ -1991,7 +2006,7 @@ its own linker.
 - **Linking Windows programs itself.** An x86-64 Windows program in
   machine code (an executable or a test runner), built there or on
   another system with MinGW's gcc, is made of units and linked by nox
-  too (`driver.own_windows`, `link_pe.nox`). As with the C library on
+  too (`driver.with_mingw`, `link_pe.nox`). As with the C library on
   Linux, the C compiler compiles only what is left to C and says how it
   would link (`cc -###`; the options MinGW's gcc passes, `--subsystem`,
   `--stack`); the answer is kept in the cache's `c-links/` by the
@@ -2016,6 +2031,24 @@ its own linker.
   procedures (`int3`, not `nop`) and the time stamp and check sum of
   the header (0). Rebuilding the compiler for Windows after an edit,
   from Linux, takes about 0.19 s instead of 0.76 s.
+- **Windows programs without MinGW.** A program for x86-64 Windows all in
+  machine code, without C files, `-l` libraries, `--cflag`s (but
+  `-mwindows`) and global assembly, needs nothing of MinGW's: its C runtime
+  is `ucrtbase.dll`, which is part of Windows 10 and later.
+  `own_windows.make` makes one COFF object with what MinGW's start-up files
+  and import libraries would give, and `link_pe.program` links it with the
+  program's units: where the program starts (`mainCRTStartup`: the x87's
+  64-bit precision, the runtime's set-up of the arguments and the
+  environment, `main`, `exit`), the import tables, `_tls_used`,
+  the probe of large frames (`___chkstk_ms`) and the manifest. It must know
+  the DLL of each name
+  the program doesn't define: std's `extern` declarations name theirs or
+  are among the runtime's in `KNOWN`; others are looked up there, or, on
+  Windows, asked of the DLL (`GetProcAddress`). A name that isn't found
+  leaves the link to MinGW (`NOX_LINK_REPORT=1` says why), and without
+  MinGW an `extern "NAME"`'s library is believed. On GitHub's Windows machine
+  the first build ever of hello world takes 72 ms instead of 131, and the
+  program has 66 KB instead of 96.
 - **What a Windows program takes from the C library, kept.** That is
   some 190 objects out of 20 archives, the same after nearly every edit.
   `link_inputs.gather_kept` writes them to one file of the cache's
