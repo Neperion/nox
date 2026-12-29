@@ -11,7 +11,7 @@ def run(b,args,env={}):
     if r.returncode: print(args,r.returncode,(r.stdout+r.stderr)[-500:],flush=True)
     return t
 med=lambda v: '%d/%d'%(min(v),sorted(v)[len(v)//2])
-for name,A,n in (('check compiler',['check','compiler/nox.nox'],N),('check compiler alone',['check','compiler/nox.nox'],N//2),('build compiler',['build','compiler/nox.nox','-o','c.exe'],N//2),('check hello',['check','hello.nox'],2*N),('build hello',['build','hello.nox','-o','h.exe'],2*N)):
+for name,A,n in (('check compiler',['check','compiler/nox.nox'],3*N),('build compiler',['build','compiler/nox.nox','-o','c.exe'],N),) or (('check compiler',['check','compiler/nox.nox'],N),('check compiler alone',['check','compiler/nox.nox'],N//2),('build compiler',['build','compiler/nox.nox','-o','c.exe'],N//2),('check hello',['check','hello.nox'],2*N),('build hello',['build','hello.nox','-o','h.exe'],2*N)):
     T={b:[] for b in BS}
     for i in range(n):
         for b in (BS if i%2 else BS[::-1]): T[b].append(run(b,A,{'NOX_APART':'0'} if 'alone' in name else {}))
