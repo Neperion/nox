@@ -1912,13 +1912,11 @@ NOX_WEAK NOX_NORETURN void Reset_Handler(void) {
 #define NOX_NO_COVERAGE __attribute__((no_sanitize_coverage, unused))
 #endif
 #define NOX_FUZZ_MAP 65536
-#define NOX_FUZZ_CMPS 256
+#define NOX_FUZZ_CMPS 4096             /* of each size: 1, 2, 4 and 8 bytes */
 static uint8_t nox_fuzz_map[NOX_FUZZ_MAP];
 static _Thread_local uintptr_t nox_fuzz_prev;
 static volatile int nox_fuzz_on;
-static uint64_t nox_fuzz_cmp[NOX_FUZZ_CMPS * 2];
-static uint8_t nox_fuzz_cmp_size[NOX_FUZZ_CMPS];
-static size_t nox_fuzz_cmp_n;
+static uint64_t nox_fuzz_cmp[4 * NOX_FUZZ_CMPS][2];
 static const uint8_t *nox_fuzz_input;
 static size_t nox_fuzz_input_len;
 static int nox_fuzz_armed;
@@ -1935,27 +1933,28 @@ NOX_NO_COVERAGE void __sanitizer_cov_trace_pc(void) {
     nox_fuzz_prev = cur >> 1;
 }
 
-static NOX_NO_COVERAGE void nox_fuzz_note(uint64_t a, uint64_t b, uint8_t size) {
-    if (!nox_fuzz_on || a == b) return;
-    size_t k = nox_fuzz_cmp_n++ % NOX_FUZZ_CMPS;
-    nox_fuzz_cmp[2 * k] = a;
-    nox_fuzz_cmp[2 * k + 1] = b;
-    nox_fuzz_cmp_size[k] = size;
+/* The last two values of each comparison (`at`: where it is). */
+static NOX_NO_COVERAGE void nox_fuzz_note(uint64_t at, uint64_t a, uint64_t b, int kind) {
+    if (!nox_fuzz_on) return;
+    uint64_t *cell = nox_fuzz_cmp[kind * NOX_FUZZ_CMPS + (at * 0x9E3779B97F4A7C15ull >> 52)];
+    cell[0] = a;
+    cell[1] = b;
 }
-NOX_NO_COVERAGE void __sanitizer_cov_trace_cmp1(uint8_t a, uint8_t b) { nox_fuzz_note(a, b, 1); }
-NOX_NO_COVERAGE void __sanitizer_cov_trace_cmp2(uint16_t a, uint16_t b) { nox_fuzz_note(a, b, 2); }
-NOX_NO_COVERAGE void __sanitizer_cov_trace_cmp4(uint32_t a, uint32_t b) { nox_fuzz_note(a, b, 4); }
-NOX_NO_COVERAGE void __sanitizer_cov_trace_cmp8(uint64_t a, uint64_t b) { nox_fuzz_note(a, b, 8); }
-NOX_NO_COVERAGE void __sanitizer_cov_trace_const_cmp1(uint8_t a, uint8_t b) { nox_fuzz_note(a, b, 1); }
-NOX_NO_COVERAGE void __sanitizer_cov_trace_const_cmp2(uint16_t a, uint16_t b) { nox_fuzz_note(a, b, 2); }
-NOX_NO_COVERAGE void __sanitizer_cov_trace_const_cmp4(uint32_t a, uint32_t b) { nox_fuzz_note(a, b, 4); }
-NOX_NO_COVERAGE void __sanitizer_cov_trace_const_cmp8(uint64_t a, uint64_t b) { nox_fuzz_note(a, b, 8); }
+#define NOX_FUZZ_AT ((uint64_t)(uintptr_t)__builtin_return_address(0))
+NOX_NO_COVERAGE void __sanitizer_cov_trace_cmp1(uint8_t a, uint8_t b) { nox_fuzz_note(NOX_FUZZ_AT, a, b, 0); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_cmp2(uint16_t a, uint16_t b) { nox_fuzz_note(NOX_FUZZ_AT, a, b, 1); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_cmp4(uint32_t a, uint32_t b) { nox_fuzz_note(NOX_FUZZ_AT, a, b, 2); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_cmp8(uint64_t a, uint64_t b) { nox_fuzz_note(NOX_FUZZ_AT, a, b, 3); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_const_cmp1(uint8_t a, uint8_t b) { nox_fuzz_note(NOX_FUZZ_AT, a, b, 0); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_const_cmp2(uint16_t a, uint16_t b) { nox_fuzz_note(NOX_FUZZ_AT, a, b, 1); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_const_cmp4(uint32_t a, uint32_t b) { nox_fuzz_note(NOX_FUZZ_AT, a, b, 2); }
+NOX_NO_COVERAGE void __sanitizer_cov_trace_const_cmp8(uint64_t a, uint64_t b) { nox_fuzz_note(NOX_FUZZ_AT, a, b, 3); }
 NOX_NO_COVERAGE void __sanitizer_cov_trace_cmpf(float a, float b) { (void)a; (void)b; }
 NOX_NO_COVERAGE void __sanitizer_cov_trace_cmpd(double a, double b) { (void)a; (void)b; }
 NOX_NO_COVERAGE void __sanitizer_cov_trace_switch(uint64_t value, uint64_t *cases) {
     /* cases[0]: how many, cases[1]: the width in bits, then the values */
-    uint8_t size = (uint8_t)(cases[1] / 8);
-    for (uint64_t i = 0; i < cases[0] && i < 8; i++) nox_fuzz_note(value, cases[2 + i], size);
+    int kind = cases[1] <= 8 ? 0 : cases[1] <= 16 ? 1 : cases[1] <= 32 ? 2 : 3;
+    for (uint64_t i = 0; i < cases[0] && i < 256; i++) nox_fuzz_note(NOX_FUZZ_AT ^ i << 48, value, cases[2 + i], kind);
 }
 NOX_NO_COVERAGE void __sanitizer_cov_trace_div4(uint32_t v) { (void)v; }
 NOX_NO_COVERAGE void __sanitizer_cov_trace_div8(uint64_t v) { (void)v; }
@@ -1995,7 +1994,6 @@ NOX_NO_COVERAGE void nox_fuzz_start(const uint8_t *dir, size_t len) {
 NOX_NO_COVERAGE void nox_fuzz_begin(const uint8_t *input, size_t len) {
     memset(nox_fuzz_map, 0, sizeof nox_fuzz_map);
     nox_fuzz_prev = 0;
-    nox_fuzz_cmp_n = 0;
     nox_fuzz_input = input;
     nox_fuzz_input_len = len;
     nox_fuzz_armed = 1;
@@ -2026,21 +2024,45 @@ NOX_NO_COVERAGE size_t nox_fuzz_merge(uint8_t *seen) {
     return fresh;
 }
 
-/* How many cells of the map the last run reached. */
-NOX_NO_COVERAGE size_t nox_fuzz_reached(void) {
-    size_t n = 0;
-    for (size_t i = 0; i < NOX_FUZZ_MAP; i++) n += nox_fuzz_map[i] != 0;
-    return n;
+/* The texts (or other bytes) that the program compared lately, or the
+   starts of them: `x == y` asked of two slices (std/mem.nox). */
+#define NOX_FUZZ_TEXT 32
+#define NOX_FUZZ_TEXTS 64
+static uint8_t nox_fuzz_text[NOX_FUZZ_TEXTS][2][NOX_FUZZ_TEXT];
+static size_t nox_fuzz_text_len[NOX_FUZZ_TEXTS][2];
+static size_t nox_fuzz_text_n;
+NOX_NO_COVERAGE void nox_fuzz_same(const uint8_t *x, size_t x_len, const uint8_t *y, size_t y_len) {
+    if (!nox_fuzz_on || !x_len || !y_len) return;
+    size_t k = nox_fuzz_text_n++ % NOX_FUZZ_TEXTS;
+    nox_fuzz_text_len[k][0] = x_len < NOX_FUZZ_TEXT ? x_len : NOX_FUZZ_TEXT;
+    nox_fuzz_text_len[k][1] = y_len < NOX_FUZZ_TEXT ? y_len : NOX_FUZZ_TEXT;
+    memcpy(nox_fuzz_text[k][0], x, nox_fuzz_text_len[k][0]);
+    memcpy(nox_fuzz_text[k][1], y, nox_fuzz_text_len[k][1]);
 }
 
-/* The values the last run compared (up to NOX_FUZZ_CMPS pairs): writes
-   pair k's two values to out[0], out[1] and returns its size in bytes, or
-   0 past the last. */
-NOX_NO_COVERAGE size_t nox_fuzz_compared(size_t k, uint64_t *out) {
-    size_t n = nox_fuzz_cmp_n < NOX_FUZZ_CMPS ? nox_fuzz_cmp_n : NOX_FUZZ_CMPS;
-    if (k >= n) return 0;
-    out[0] = nox_fuzz_cmp[2 * k];
-    out[1] = nox_fuzz_cmp[2 * k + 1];
-    return nox_fuzz_cmp_size[k];
+/* The two texts of comparison `k`, below NOX_FUZZ_TEXTS, and their lengths;
+   false if there are none. */
+NOX_NO_COVERAGE bool nox_fuzz_texts(size_t k, uint8_t *x, uint8_t *y, size_t *lengths) {
+    if (k >= nox_fuzz_text_n) return false;
+    memcpy(x, nox_fuzz_text[k][0], NOX_FUZZ_TEXT);
+    memcpy(y, nox_fuzz_text[k][1], NOX_FUZZ_TEXT);
+    lengths[0] = nox_fuzz_text_len[k][0];
+    lengths[1] = nox_fuzz_text_len[k][1];
+    return true;
+}
+
+/* Forgets what the program compared. */
+NOX_NO_COVERAGE void nox_fuzz_forget(void) {
+    memset(nox_fuzz_cmp, 0, sizeof nox_fuzz_cmp);
+    nox_fuzz_text_n = 0;
+}
+
+/* Two values that the program compared since then, in out[0] and out[1]:
+   the last ones of comparison `k`, below 4 * NOX_FUZZ_CMPS. Their size in
+   bytes, or 0 if there are none. */
+NOX_NO_COVERAGE size_t nox_fuzz_pair(size_t k, uint64_t *out) {
+    out[0] = nox_fuzz_cmp[k][0];
+    out[1] = nox_fuzz_cmp[k][1];
+    return out[0] != out[1] ? (size_t)1 << (k / NOX_FUZZ_CMPS) : 0;
 }
 #endif
