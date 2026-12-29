@@ -1015,7 +1015,8 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   parameters, and its name must be a C identifier not starting with `nox_`
   or `f_`. `nox build --lib` (a static library) or `--shared` (`.so`,
   `.dll`, `.dylib`) builds a file's exported procedures without a `main`;
-  its globals are set up when the library is loaded.
+  its globals are set up when the library is loaded. Other code can name
+  only those procedures, so one program can have several Nox libraries.
 - **WebAssembly without WASI** (`--target wasm32-freestanding`, a module
   for a page or any other host): `extern "env" f: proc(...) -> R;`
   imports `f` from the host's module `env` (the string names the import's
