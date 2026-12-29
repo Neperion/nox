@@ -69,7 +69,7 @@ to vanish entirely outside debug builds.
 `--target ARCH-OS` builds for another machine: `x86_64-linux`,
 `x86_64-windows`, `aarch64-linux`, `aarch64-macos`, `riscv64-linux`, ...
 (the list is in `grammar/backend.json`). For `x86_64-linux`,
-`x86_64-windows` and WebAssembly (`wasm32-wasi`, `wasm32-freestanding`), a
+`aarch64-linux`, `x86_64-windows` and WebAssembly (`wasm32-wasi`, `wasm32-freestanding`), a
 program that uses no C needs nothing else, whatever system you build on. A
 program that does, and the other targets, need a C compiler for that
 target (`--cc NAME`, or found by convention, like

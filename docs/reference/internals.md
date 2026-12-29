@@ -210,13 +210,14 @@ open document.
 | `elf32.nox` | the ELF relocatable object of such a program, for the linker of its linker script |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `copies.nox` | copies of the compiler (C's `fork`; Linux and macOS) for work that fills the same tables as it goes, which threads can't share: making and ending them, the pipes between them, and the numbers of the modules to do, which each takes from as it goes (`Work`) |
-| `windows.nox`, `twins_windows.nox`, `posix.nox` | what the compiler itself declares of Windows and of the C library (`extern`, C headers); only a compiler for such a system loads them, with `nowhere.nox` in their place on others, so that the one for Linux on x86-64 is a program without the C library |
+| `windows.nox`, `twins_windows.nox`, `posix.nox` | what the compiler itself declares of Windows and of the C library (`extern`, C headers); only a compiler for such a system loads them, with `nowhere.nox` in their place on others, so that the one for Linux is a program without the C library |
 | `checks_apart.nox` | the bodies of the program's own modules checked in such copies (`start`, `next`), when many need it, and what each found, told to the build as a record of an earlier check is (`tell`, `take`) |
 | `apart.nox` | a first native build's own modules lowered in such copies (`lower_apart`), in those that checked them if any did (`lower_mine`), each what no other has taken, for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
 | `parts.nox` | what those copies lower handed over module by module (`Teller`), and the build's process taking it as it comes: which procedures wait for a copy (`Coming`) |
 | `units.nox` | a program all in machine code as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
-| `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object` |
+| `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's and SSE2's, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object`; the same for AArch64's global assembly |
+| `asm_a64.nox` | the instructions of AArch64's global assembly for `asm.nox`: `a64_text.nox`'s, and those that name an address (branches, `adrp`, `:lo12:`, `:got:`, `:tprel_hi12:`...) with their relocations |
 | `link.nox` | the linker of Linux programs on x86-64 and AArch64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
 | `link_a64.nox` | AArch64 for `link.nox`: its relocations' values in its instructions, PLT entries, the instructions a Cortex-A53 may run wrongly |
 | `in_place.nox` | the file of the program built before, taken for the one being linked, on Linux: the linker writes straight into it (`Place`) |
@@ -1565,7 +1566,7 @@ its own linker.
   first of each signature to an object after the units'. An f-string's
   procedure has no line (`ir.Func.stops`): every f-string that writes
   the same shares it. The `.eh_frame` rules were there from stage 1.
-- **Without the C library (Linux on x86-64).** The check decides, once
+- **Without the C library (Linux on x86-64 and AArch64).** The check decides, once
   the files are loaded (`diagnose.uses_c`): a program whose own files
   import no C header and declare no C function or variable (`extern
   name: T`, no value), built without C files, `-l` libraries or the
@@ -1573,7 +1574,7 @@ its own linker.
   false (NOX_LIBC=1 keeps the C library, and `nox c` writes C for one).
   The compiler is such a program itself (what it needs of C elsewhere is
   in files it doesn't load there: `compiler/nowhere.nox`), so its release
-  runs on any x86-64 Linux. (The first compiler, built from a seed by the
+  runs on any Linux of its processor. (The first compiler, built from a seed by the
   C compiler, has the C library; `bin/nox`, which that one builds, hasn't.)
   Its C starts with `#define NOX_NO_LIBC 1` (`cgen_prog.nox`): the
   prelude then defines `memcpy` and its kin and `strlen` (weak symbols:
@@ -1593,7 +1594,8 @@ its own linker.
   `lib/std/os/linux_process.nox` keeps the process's state: the
   arguments, environment and auxiliary vector from the stack `_start`
   is given, the thread-local data (the program's `PT_TLS` segment copied
-  below the thread pointer, x86-64's variant II), `exit` and its
+  below the thread pointer, x86-64's variant II; on AArch64 above it,
+  after two words, variant I), `exit` and its
   handlers, and each thread's crash handler on its own signal stack
   (stack overflows and bad addresses become panics). Threads are
   `clone` with futexes: one mapping each (a guard page, the stack, the

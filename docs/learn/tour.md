@@ -1360,8 +1360,9 @@ size).
 `true` brings them back.
 
 `--target ARCH-OS` builds for another machine (`x86_64-windows`,
-`aarch64-linux`, ...), with a C compiler for it (WebAssembly,
-`wasm32-wasi`, needs none). `builtin.mode` and
+`aarch64-linux`, `wasm32-wasi`, ...). For those three and `x86_64-linux` a
+program that uses no C needs nothing else, the others a C compiler for that
+machine. `builtin.mode` and
 `builtin.target` tell the code what it is built for, at compile time, so
 only the matching branch is compiled:
 
