@@ -49,9 +49,14 @@ finds no error, the build goes on from what the check made
 (`driver.Checked`): the same program and checker, the bodies already
 checked kept (`Checker.reuse`), the top-level statements already run
 marked `done` (`modules.Run`), so nothing is loaded, checked or run
-twice. Builds that write what `nox stack` reads (`nox stack`, `nox size`,
-the second build of a program that asks `builtin.stack_need` and isn't all
-machine code) load the program again. A program
+twice. `nox stack` and `nox size` build the program the same way, and
+collect the names and places of its procedures meanwhile
+(`cgen.StackInfo.names_only`). When something of it is C, `nox stack`
+makes it again with notes of the pointers each procedure calls through
+(`StackInfo.reports`), and so does the second build of a program that asks
+`builtin.stack_need` and isn't all machine code. What `nox stack`, `nox
+size` and `nox audit` print is kept like a build (`uptodate.nox`): asked
+again when nothing changed, it is told again. A program
 that asks `builtin.stack_need(f&)` at compile time is made several times
 (`driver.compile_to_c`). One that is all machine code here is measured
 in what a build of it made (`driver.native_rounds`, `measured_here`,
@@ -243,9 +248,9 @@ open document.
 | `purple.nox` | the warnings for code taking a `Stream`: calls that block the thread (followed into the library, bodies checked quietly with `Checker.quiet_body`), locks held across a wait, `Stream.blocking()`; run by `diagnose.nox` on the bodies the checker kept |
 | `orders.nox` | the warning for Dekker's mistake: an atomic store, then a load of another variable without `.seq_cst` on both or a fence between, when the mirror pair is in the program too; uses `purple.calls_of` for the calls in run order |
 | `audit.nox` | `nox audit`: the sites of unchecked features ([safety catalogue](safety.md), section 3), found in the typed bodies |
-| `stack.nox` | `nox stack`: the worst-case stack from `main`: the calls read from the preprocessed C (`scan_c`), the frames from `-fstack-usage` (gcc, Clang), the calls through pointers the generator marked; with `--backend native`, the machine code's frames and calls first (`add_machine`, from `cgen.MachineProc`) |
+| `stack.nox` | `nox stack`: the worst-case stack from `main`: the calls read from the preprocessed C (`scan_c`), the frames from `-fstack-usage` (gcc, Clang), the calls through pointers the generator marked; of machine code made here, its own frames and calls (`add_machine`, from `cgen.MachineProc`), all there is when nothing of the program is C |
 | `stack_known.nox` | the answers of `builtin.stack_need(f&)` that are known while compiling, kept in the cache from one build to the next |
-| `stack_tells.nox` | the table of `builtin.stack_need` for a program all in machine code: what each procedure's code tells of the stack a call needs, kept with the code (`ir.Func.tells`, `link.Object.stacks`), and the table made of it (`table`) |
+| `stack_tells.nox` | `nox stack` (`whole`) and the table of `builtin.stack_need` (`table`) for a program all in machine code: what each procedure's code tells of the stack a call needs, kept with the code (`ir.Func.tells`, `link.Object.stacks`) |
 | `tdump.nox` | `nox typed`: the typed form of a file's procedures, one node per line (for debugging the back end) |
 | **Editors** | |
 | `names.nox` | name resolution from the syntax tree alone (`Analysis`): what each identifier refers to, its kind (a semantic token type) and members; works on code that doesn't check, and inside generics |
@@ -814,7 +819,7 @@ its own linker.
   procedure whose machine code might still fail (`x64.may_fail`: inline
   assembly, which also adds symbols, 128-bit integers, `f80`, a frame or
   a call's arguments near 2 GB) is made at once instead, so that it can
-  still go to C, and so is every procedure for `nox stack`.
+  still go to C.
 - **Memory.** What a procedure needs only while it is written (its
   lowering, its intermediate form, its machine code before it goes in
   the object) is in memory of its own (`Native.ir`, and the threads'),
@@ -1574,22 +1579,25 @@ its own linker.
   machine code. `NOX_TIME=1` prints how long each step of a build takes
   (loading and checking, the procedures, the object file, the C
   compiler, the link) and the memory in use after it (`phases.nox`).
-- **Stack sizes.** For `nox stack --backend native` each procedure in
-  machine code gives its frame (`x64.compile` returns the return address,
+- **Stack sizes.** What a call needs follows from the whole program, but
+  what each procedure adds to it is kept with its machine code
+  (`stack_tells.nox`): its frame (`x64.compile` returns the return address,
   the saved `rbp`, the frame and the most it passes on the stack to a
-  call) and its calls: the procedures its relocations call, and the
-  pointer type of each call through a pointer (`ir.Call.key`), kept by
-  `Native.keep_frame`. The C that stays is still measured from
-  `-fstack-usage`.
-- **The table of `builtin.stack_need`.** What a call needs follows from the
-  whole program, but what each procedure adds to it is kept with its
-  machine code, so a program that asks (any that uses std's evented
-  streams) is made once, and made again as fast as another
-  (`stack_tells.nox`): its frame, the kind of its own type (a hash of it),
-  and what it *tells* (`ir.Func.tells`): the kinds of pointers it calls
-  through, those it converts to others, and whether it asks or takes a
-  `Format`. A relocation that isn't a call's says whose address is taken
-  where. All of it is in the unit's object (`link.Object.stacks`). The table
+  call), the kind of its own type (a hash of it), and what it *tells*
+  (`ir.Func.tells`): the kinds of pointers it calls through that the
+  optimizer left (`ir.Call.kind`), those it converts to others or gives to
+  C, the C functions it takes the address of, and whether it asks or takes
+  a `Format`. The calls are its relocations; one that isn't a call's says
+  whose address is taken where. All of it is in the unit's object
+  (`link.Object.stacks`), so `nox stack` takes what didn't change from the
+  cache like a build (`driver.stacks_of`, `stack_tells.whole`). The start of
+  a program without an OS is still C, measured from `-fstack-usage`
+  (`driver.frames_in_c`, kept in the cache by the C's text). A program with
+  more in C is made with `Native.keep_frame` noting each procedure's
+  frame and calls, and its C measured beside it.
+- **The table of `builtin.stack_need`.** A program that asks (any that uses
+  std's evented streams) is made once, and made again as fast as another.
+  The table
   is an object of its own (`units.Stacks`), counted
   by `stack.needs` as `nox stack` counts, on a thread that starts once the
   others are laid out: only the linker waits for it. A procedure whose address global
@@ -1660,7 +1668,7 @@ its own linker.
   `std.libc`'s names are compile errors that say so (`missing`).
 - **Linking it itself.** A `build`, `run` or `test` of such a program
   (an executable or a test runner, no `--lib`, no C or assembly files,
-  not `nox stack`) leaves nothing in C: the machine code has `main`
+  `nox stack` too) leaves nothing in C: the machine code has `main`
   (`Lower.main_body`, calling `runtime.nox`'s `start_args`, the test
   runner's `test_start`...), its data and the stack table
   `builtin.stack_need` reads (`stack_tells.table`). The
