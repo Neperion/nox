@@ -1537,8 +1537,6 @@ void nox_rt_fiber_guard(void *at, size_t size) {
 void nox_rt_fiber_guard(void *at, size_t size);
 #endif
 
-/* called first by every thread std.thread starts (an `extern` there):
-   the crash handler's stack for that thread */
 /* std.panic while it prints a panic (the printing failed): stops at once,
    without flushing or atexit procedures, which may be what failed */
 #if defined(NOX_OWN_START)
@@ -1562,12 +1560,19 @@ NOX_NORETURN void nox_rt_panic_again(void);
 #if defined(NOX_OWN_START)
 /* lib/std/start/with_c.nox's */
 #elif NOX_ONCE
+/* called first by every thread std.thread starts (an `extern` there), and
+   by each fiber's: the crash handler's stack for that thread */
 #if defined(__GNUC__) && !defined(_WIN32)
 __attribute__((weak))
 #endif
 void nox_rt_thread_start(void) {
     char here;
     nox_crash_thread_init(&here);
+#if defined(_WIN32) && defined(__x86_64__)
+    /* Windows starts a thread with the x87's results rounded to a double's
+       53 bits; an f80 has 64 (MinGW's start-up code sees to the first) */
+    __asm__ __volatile__("fninit");
+#endif
 }
 #else
 void nox_rt_thread_start(void);
