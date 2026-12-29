@@ -177,7 +177,7 @@ open document.
 | `a64_asm.nox` | an AArch64 assembler: the instructions `a64.nox` uses, in the same buffer, labels and relocations as `x64_asm.nox`'s |
 | `a64_text.nox` | the assembler of inline assembly in AArch64 machine code: GNU as's syntax to its words |
 | `opt.nox` | the optimizer of optimized builds, on the intermediate form (see "Optimized builds"): which passes run, in what order; each of the files named `opt_*` is one, or what they share |
-| `opt_graph.nox` | a procedure's blocks as a graph: what comes before each, dominators, loops, how often each runs (`Graph.guess`) |
+| `opt_graph.nox` | a procedure's blocks as a graph: what comes before each, dominators, loops (`Graph.arrange`, in memory used again: a large procedure is arranged a hundred times), how often each runs (`Graph.guess`) |
 | `opt_slots.nox`, `opt_vars.nox` | locals and temporaries split into parts, and the parts that nothing takes the address of made values, with phis where paths meet |
 | `opt_values.nox` | constants folded, repeated work and checks that can't fail removed, loads of what was just stored, divisions by constants |
 | `opt_early.nox`, `opt_same.nox` | loads that a loop repeats made once before it; which procedures only give a value, and calls of them that ask the same as one before |
@@ -968,7 +968,10 @@ its own linker.
   (`check.Span`; of an instance of a generic procedure, to the bodies
   that use it), and only those are checked again. So is a body that
   imports a file nothing else does (`Span.loads`): skipped, it would
-  leave that file out of the program. The next check starts
+  leave that file out of the program. The text of such a file, and of what
+  it imports, must be as it was, but not of the program's others, unless
+  it gives something to files that don't import it (a method of another
+  file's type: `gives_others`). The next check starts
   from the one of the two whose files differ less from what they are now
   (`Plan.nearer`): the second while mistakes are mended one by one, the
   first once what brought them is taken back. (A file with a mistake in
@@ -1166,7 +1169,8 @@ its own linker.
   others itself: an error or a warning is found and shown where a check
   without copies would. A copy whose answer can't be used (it said
   something of an instance, or of more than one body can account for)
-  says nothing, and its modules are checked in the build's process. After
+  says nothing, and its modules are checked in the build's process; so are
+  those of one that met a file only a body imports, and that file. After
   a check whose lints warned there are no copies, as the lints then read
   every body. `nox check` of the compiler with an empty cache takes
   0.49 s instead of 0.78 s.
