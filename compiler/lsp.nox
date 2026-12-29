@@ -5,7 +5,8 @@
 // with an LSP client can use it (VS Code through editors/vscode, Kate,
 // Neovim, Helix, Zed, ...). One process lives as long as the editor: it
 // keeps the open documents and, per version of a document, one analysis
-// that answers every query about it (compiler/ide.nox).
+// that answers every query about it (compiler/ide.nox). An editor sends
+// what was typed, and gets the colors that changed.
 //
 // What it offers: errors as you type (after a pause), semantic tokens, go
 // to definition, references, highlights, hover, outline, completion,
@@ -16,7 +17,7 @@
 // Requests are answered one at a time, in order, on one thread: while a
 // document's check is due (SHORTEST_DELAY to LONGEST_DELAY after its last
 // edit), the server waits for input at most until then. A check takes on
-// what the one before found of the files that didn't change
+// what the one before found of all that didn't change
 // (compiler/unchanged.nox), and uses the other cores.
 std := import("std.nox");
 as_text := import("text.nox").as_text;
@@ -30,6 +31,8 @@ win := import("windows.nox" if builtin.target.os == .windows else "nowhere.nox")
 parser := import("parser.nox");
 fmt := import("fmt.nox");
 names := import("names.nox");
+memory := import("memory.nox");
+texts := import("texts.nox");
 ide_mod := import("ide.nox");
 target := import("target.nox");
 json := std.json;
@@ -44,11 +47,17 @@ Loc := ide_mod.Loc;
 Value := json.Value;
 utf16_len := names.utf16_len;
 
-// Nanoseconds of quiet typing before a document is checked: twice what
-// the last check took, since no request is answered during one, but
+// Nanoseconds of quiet typing before a document is checked: what the last
+// check after an edit took, since no request is answered during one, but
 // between these.
-SHORTEST_DELAY: i64 = 200_000_000;
+SHORTEST_DELAY: i64 = 50_000_000;
 LONGEST_DELAY: i64 = 400_000_000;
+
+// And after such a check, before the other open documents that use what was
+// typed are: they aren't what one looks at. Longer while it doesn't parse,
+// which may change much for a moment.
+OTHERS_DELAY: i64 = 500_000_000;
+OTHERS_LATER: i64 = 2_000_000_000;
 
 TOKEN_TYPES: [13]*str = [
     "namespace"&,
@@ -191,7 +200,18 @@ Json.str := proc(this: *mut Self, s: *str) -> Result(AllocError) {
 
 Json.int := proc(this: *mut Self, n: i64) -> Result(AllocError) {
     try this.before();
-    try this.raw(try f"{n}".allocate(this*.a));
+    digits: [20]u8 = undefined;
+    from := digits.len;
+    left := u64.wrapping.sub(0, u64.bitcast(n)) if n < 0 else u64.bitcast(n);
+    while left > 0 or from == digits.len {
+        from -= 1;
+        digits[from] = '0' + u8.truncate(left % 10);
+        left /= 10;
+    }
+    if n < 0 {
+        try this*.out mut&.append(this*.a, '-');
+    }
+    try this*.out mut&.extend(this*.a, digits&[from..]);
     this*.comma = true;
     return .ok;
 };
@@ -243,6 +263,17 @@ Json.field_str := proc(this: *mut Self, k: *str, v: *str) -> Result(AllocError) 
 Json.field_int := proc(this: *mut Self, k: *str, v: i64) -> Result(AllocError) {
     try this.key(k);
     try this.int(v);
+    return .ok;
+};
+
+Json.field_numbers := proc(this: *mut Self, k: *str, list: *[]u32) -> Result(AllocError) {
+    try this.key(k);
+    try this.open('[');
+    try this*.out mut&.reserve(this*.a, list.len * 3);
+    for n: in list {
+        try this.int(i64.from(n*));
+    }
+    try this.close(']');
     return .ok;
 };
 
@@ -944,14 +975,14 @@ Diag := struct { line: u32, col: u32, message: *str, notes: *[]*str, warning: bo
 // is shown on the first line, with its place; a warning there belongs to
 // that file.
 Document.diagnostics := proc(this: *mut Self, a: Allocator) -> Result(AllocError, *[]Diag) {
-    ide := try this.ide();
+    ide := try this.unread();
     found := try ide.compiled();
-    lines := try names.split_lines(a, this*.text);
+    lines := ide*.lines;
     out: List(Diag) = .{ };
     for pass: in 0..2 {
         warning := pass == 0;
         for d: in (found*.warnings if warning else found*.errors) {
-            if same_file(d*.file, ide*.an*.path) {
+            if same_file(d*.file, ide*.path) {
                 try out mut&.append(a, .{ .line = d*.pos.line - 1 if d*.pos.line > 0 else 0, .col = column(lines, d*.pos.line, d*.pos.col), .message = d*.text, .notes = d*.notes, .warning = warning });
             } else if !warning {
                 try out mut&.append(a, .{ .line = 0, .col = 0, .message = try f"{d*.file}:{d*.pos.line}:{d*.pos.col}: {d*.text}".allocate(a), .notes = d*.notes, .warning = false });
@@ -981,9 +1012,35 @@ Document := struct {
     queries: ?*mut Ide = null,
     due: ?i64 = null,                       // when to check it (monotonic nanoseconds)
     checked: bool = false,                  // its diagnostics are published
+    edited: bool = false,                   // it isn't the text it was opened with
+    again: bool = false,                    // only a file it uses is another (Server.look_again)
+    used: i64 = 0,                          // when it was checked or asked about last
+    lean: bool = false,                     // its memory was given back once (Server.make_room)
 };
 
+// How much memory it has, in bytes.
+Document.size := proc(this: *Self) -> usize {
+    q := this*.queries? orelse return 0;
+    return this*.arena*&.capacity() + q.size();
+};
+
+// Above this, what the check of a document holds is given back at once if
+// it left a record: with that, the same takes a tenth of the time, and of
+// the memory.
+LARGE: usize = 128 << 20;
+
+// And what all the open documents may hold together, in bytes.
+HELD: usize = 1 << 30;
+
+// The queries on the document.
 Document.ide := proc(this: *mut Self) -> Result(AllocError, *mut Ide) {
+    q := try this.unread();
+    try q.analyse();
+    return q;
+};
+
+// The same for what only the check says (Ide.compiled).
+Document.unread := proc(this: *mut Self) -> Result(AllocError, *mut Ide) {
     if this*.queries? => q: {
         return q;
     }
@@ -1008,7 +1065,19 @@ Server := struct {
     ended: bool = false,                    // stdin is closed
     running: bool = true,
     check_time: i64 = 0,                    // what the last check took, in nanoseconds
+    colors: List(Colors) = .{ },            // of the open documents
+    last_colors: u32 = 0,                   // the last name given to some
+    spare: ?*mut std.heap.ArenaAllocator = null,    // a document's memory, for the next version
+    saved: bool = false,                    // a file on disk may have changed (look_again)
+    header: bool = false,                   // a C header has
+    others: ?i64 = null,                    // when to look at the documents that use one that was edited
+    watches: bool = false,                  // the editor tells of files that change, once asked to
+    recolors: bool = false,                 // it asks for the colors again when told to
 };
+
+// The colors an editor was given last of an open document, and the name
+// it knows them by (on_semantic_tokens).
+Colors := struct { uri: *str, name: u32, data: *mut []u32 };
 
 // A request's answer: a result (JSON text), an error, or nothing (a notification).
 Reply := union { result: *str, error: (i64, *str), none: };
@@ -1030,16 +1099,23 @@ serve := proc() -> Result(AllocError, u8) {
             server.visited mut&.truncate(0);
             arena mut&.drop();
             server.c.free(body);
+            try server mut&.make_room();
             try server mut&.sweep();
             continue;
         }
         if server.ended {
             break;
         }
+        if server.saved or server.others != null and server.others? <= now() {
+            try server mut&.look_again();
+        }
         if server&.next_due()? => wait: {
             if wait <= 0 or !input_ready(wait) {
-                try server mut&.check_due();
-                continue;
+                try server mut&.check_next();
+                try server mut&.make_room();
+                if !input_ready(0) {
+                    continue;
+                }
             }
         }
         try server mut&.fill();
@@ -1115,6 +1191,16 @@ Server.notify := proc(this: *mut Self, a: Allocator, method: *str, params: *str)
     return this.send(a, as_text(j.out.elems));
 };
 
+// Asks something of the editor whose answer says nothing.
+Server.ask := proc(this: *mut Self, a: Allocator, method: *str, params: *str) -> Result(AllocError) {
+    j := Json{ .a = a };
+    try j mut&.field_str("id"&, method);
+    try j mut&.field_str("method"&, method);
+    try j mut&.key("params"&);
+    try j mut&.raw(params);
+    return this.send(a, as_text(j.out.elems));
+};
+
 // Whether stdin has something to read within `ns` nanoseconds.
 input_ready := proc(ns: i64) -> bool {
     ms := c.int.truncate(std.math.min(ns / 1_000_000 + 1, 60_000));
@@ -1149,7 +1235,7 @@ now := proc() -> i64 {
 
 // Nanoseconds until the next document check is due.
 Server.next_due := proc(this: *Self) -> ?i64 {
-    first: ?i64 = null;
+    first := this*.others;
     for d: in this*.docs.elems {
         if d**.due? => when: and (first == null or when < first?) {
             first = when;
@@ -1196,9 +1282,9 @@ Server.handle := proc(this: *mut Self, a: Allocator, body: *[]u8) -> Result(Allo
 
 Server.dispatch := proc(this: *mut Self, a: Allocator, method: *str, params: ?Value) -> Result(AllocError, Reply) {
     if method.eq("initialize"&) { return try this.on_initialize(a, params) }
-    if method.eq("initialized"&) or method.eq("workspace/didChangeConfiguration"&) or method.eq("workspace/didChangeWatchedFiles"&) {
-        return .none;
-    }
+    if method.eq("initialized"&) { return try this.on_initialized(a) }
+    if method.eq("workspace/didChangeConfiguration"&) { return .none }
+    if method.eq("workspace/didChangeWatchedFiles"&) { return try this.on_files_changed(params) }
     if method.eq("shutdown"&) { return .{ .result = "null"& } }
     if method.eq("exit"&) {
         this*.running = false;
@@ -1208,7 +1294,7 @@ Server.dispatch := proc(this: *mut Self, a: Allocator, method: *str, params: ?Va
     if method.eq("textDocument/didChange"&) { return try this.on_did_change(a, params) }
     if method.eq("textDocument/didSave"&) { return try this.on_did_save(params) }
     if method.eq("textDocument/didClose"&) { return try this.on_did_close(a, params) }
-    if method.eq("textDocument/semanticTokens/full"&) { return try this.on_semantic_tokens(a, params) }
+    if method.eq("textDocument/semanticTokens/full"&) or method.eq("textDocument/semanticTokens/full/delta"&) { return try this.on_semantic_tokens(a, params) }
     if method.eq("textDocument/definition"&) { return try this.on_definition(a, params) }
     if method.eq("textDocument/references"&) { return try this.on_references(a, params, false) }
     if method.eq("textDocument/documentHighlight"&) { return try this.on_references(a, params, true) }
@@ -1243,12 +1329,15 @@ Server.on_initialize := proc(this: *mut Self, a: Allocator, params: ?Value) -> R
             try this*.roots mut&.append(this*.c, try uri_to_path(this*.c, uri));
         }
     }
+    editor := member(member(params, "capabilities"&), "workspace"&);
+    this*.watches = says_yes(member(member(editor, "didChangeWatchedFiles"&), "dynamicRegistration"&));
+    this*.recolors = says_yes(member(member(editor, "semanticTokens"&), "refreshSupport"&));
     j := Json{ .a = a };
     try j mut&.open('{');
     try j mut&.key("capabilities"&);
     try j mut&.open('{');
     try j mut&.key("textDocumentSync"&);
-    try j mut&.raw("{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":false}}"&);
+    try j mut&.raw("{\"openClose\":true,\"change\":2,\"save\":{\"includeText\":false}}"&);
     j.comma = true;
     try j mut&.key("semanticTokensProvider"&);
     try j mut&.open('{');
@@ -1268,7 +1357,8 @@ Server.on_initialize := proc(this: *mut Self, a: Allocator, params: ?Value) -> R
     try j mut&.close(']');
     try j mut&.close('}');
     try j mut&.key("full"&);
-    try j mut&.boolean(true);
+    try j mut&.raw("{\"delta\":true}"&);
+    j.comma = true;
     try j mut&.close('}');
     for p: in ["definitionProvider"&, "referencesProvider"&, "documentHighlightProvider"&, "hoverProvider"&, "documentSymbolProvider"&, "documentFormattingProvider"&, "workspaceSymbolProvider"&, "callHierarchyProvider"&] {
         try j mut&.key(p);
@@ -1297,6 +1387,34 @@ Server.on_initialize := proc(this: *mut Self, a: Allocator, params: ?Value) -> R
     return Reply{ .result = as_text(j.out.elems) };
 };
 
+says_yes := proc(v: ?Value) -> bool {
+    given := v? orelse return false;
+    return given == .bool and given.bool;
+};
+
+// Asks an editor that can to tell of files that change on disk.
+Server.on_initialized := proc(this: *mut Self, a: Allocator) -> Result(AllocError, Reply) {
+    if this*.watches {
+        try this.ask(a, "client/registerCapability"&, "{\"registrations\":[{\"id\":\"files\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/*.nox\"},{\"globPattern\":\"**/*.h\"}]}}]}"&);
+    }
+    return .none;
+};
+
+// Files changed on disk, by any program.
+Server.on_files_changed := proc(this: *mut Self, params: ?Value) -> Result(AllocError, Reply) {
+    this*.saved = true;
+    for d: in this*.docs.elems {
+        try tell(d*);
+    }
+    if member(params, "changes"&)? => changes: and changes.array => list: {
+        for one: in list {
+            uri := text_of(one*.get("uri"&))? orelse continue;
+            this*.header = this*.header or !uri.ends_with(".nox"&);
+        }
+    }
+    return .none;
+};
+
 // ---- documents
 
 Server.find := proc(this: *Self, uri: *str) -> ?usize {
@@ -1310,24 +1428,46 @@ Server.find := proc(this: *Self, uri: *str) -> ?usize {
 
 // A new version of a document (its memory: an arena of its own).
 Server.document := proc(this: *mut Self, uri: *str, text: *str, version: i64) -> Result(AllocError, *mut Document) {
-    c := this*.c;
-    arena := try c.create(std.heap.ArenaAllocator);
-    arena* = std.heap.ArenaAllocator.new(c);
+    arena: *mut std.heap.ArenaAllocator = undefined;
+    if this*.spare? => kept: {
+        arena = kept;
+        this*.spare = null;
+    } else {
+        arena = try this*.c.create(std.heap.ArenaAllocator);
+        arena* = std.heap.ArenaAllocator.new(memory.allocator);
+    }
     a := arena.allocator();
     d := try a.create(Document);
     d* = .{ .uri = try a.dupe_str(uri), .path = try uri_to_path(a, uri), .text = try a.dupe_str(text), .version = version, .arena = arena };
     return d;
 };
 
+// Its memory is kept for the next one: the system takes a quarter of the
+// time of a keystroke to give and take it page by page.
 Server.drop_document := proc(this: *mut Self, d: *mut Document) {
     d.forget();
     arena := d*.arena;
+    if this*.spare == null {
+        arena.reset(.{ .retain_with_limit = 64 << 20 });
+        this*.spare = arena;
+        return;
+    }
     arena.drop();
     this*.c.destroy(arena);
 };
 
+// Lets the files that import the document see its text, if it isn't the one
+// on the disk.
+tell := proc(d: *Document) -> Result(AllocError) {
+    arena := std.heap.ArenaAllocator.new(memory.allocator);
+    defer arena mut&.drop();
+    saved := std.fs.read_file(std.Stream.blocking(), arena mut&.allocator(), d*.path).ok orelse return texts.shows(d*.path, d*.text);
+    return texts.shows(d*.path, d*.text if !saved.eq(d*.text) else null);
+};
+
 // Puts a document in place of the one with its URI.
 Server.replace := proc(this: *mut Self, d: *mut Document) -> Result(AllocError) {
+    try tell(d);
     if this.find(d*.uri)? => k: {
         old := this*.docs.elems[k]*;
         this*.docs.elems[k]* = d;
@@ -1344,6 +1484,9 @@ Server.on_did_open := proc(this: *mut Self, a: Allocator, params: ?Value) -> Res
     d := try this.document(uri, text_of(member(td, "text"&))? orelse ""&, int_of(member(td, "version"&))? orelse 0);
     d*.due = now();
     try this.replace(d);
+    if texts.shown(d*.path) {
+        this*.others = now();               // (opened with a text that isn't saved)
+    }
     return .none;
 };
 
@@ -1368,7 +1511,9 @@ Server.on_did_change := proc(this: *mut Self, a: Allocator, params: ?Value) -> R
         }
     }
     d := try this.document(uri, text, int_of(member(td, "version"&))? orelse old*.version + 1);
-    d*.due = now() + std.math.clamp(2 * this*.check_time, SHORTEST_DELAY, LONGEST_DELAY);
+    d*.edited = true;
+    d*.due = now() + std.math.clamp(this*.check_time, SHORTEST_DELAY, LONGEST_DELAY);
+    this*.others = null;
     try this.replace(d);
     return .none;
 };
@@ -1380,7 +1525,9 @@ Server.on_did_save := proc(this: *mut Self, params: ?Value) -> Result(AllocError
         if !d*.checked {
             d*.due = now();
         }
+        try tell(d);
     }
+    this*.saved = true;
     return .none;
 };
 
@@ -1389,7 +1536,16 @@ Server.on_did_close := proc(this: *mut Self, a: Allocator, params: ?Value) -> Re
     if this.find(uri)? => k: {
         d := this*.docs.elems[k]*;
         _ = this*.docs mut&.remove(k);
+        this*.saved = this*.saved or d*.edited or texts.shown(d*.path);      // (what wasn't saved is gone)
+        try texts.shows(d*.path, null);
         this.drop_document(d);
+        for c: in this*.colors.elems {
+            if c*.uri.eq(uri) and c*.data.len > 0 {
+                this*.c.free(c*.data);
+                c*.data = []mut&;
+                c*.name = 0;
+            }
+        }
     }
     j := Json{ .a = a };
     try j mut&.open('{');
@@ -1408,7 +1564,7 @@ Server.sweep := proc(this: *Self) -> Result(AllocError) {
     held: List(*names.Analysis) = .{ };
     defer held mut&.drop(this*.c);
     for d: in this*.docs.elems {
-        if d**.queries? => q: {
+        if d**.queries? => q: and q*.analysed {
             try held mut&.append(this*.c, q*.an);
         }
     }
@@ -1416,21 +1572,119 @@ Server.sweep := proc(this: *Self) -> Result(AllocError) {
     return .ok;
 };
 
-// Checks the documents whose check is due, publishing their diagnostics.
-Server.check_due := proc(this: *mut Self) -> Result(AllocError) {
-    t := now();
+// A file changed on disk, or an open document: what is known of the open
+// documents that use it is thrown away, and they are checked again.
+Server.look_again := proc(this: *mut Self) -> Result(AllocError) {
+    arena := std.heap.ArenaAllocator.new(this*.c);
+    defer arena mut&.drop();
+    a := arena mut&.allocator();
+    seen: std.HashMap(*[]u8, ?u64) = .{ };
+    for k: in 0..this*.docs.elems.len {
+        old := this*.docs.elems[k]*;
+        q := old*.queries? orelse continue;
+        other := false;
+        for d: in this*.docs.elems {
+            other = other or q.read_otherwise(d**.path, d**.text);
+        }
+        if other or this*.saved and try q.outdated(a, seen mut&, this*.header) {
+            d := try this.anew(old);
+            d*.again = old*.again or old*.due == null;
+            d*.due = old*.due? orelse now();
+            d*.checked = false;
+            try this.replace(d);
+        }
+    }
+    this*.saved = false;
+    this*.header = false;
+    this*.others = null;
+    return .ok;
+};
+
+// The document as it is, with nothing known of its text.
+Server.anew := proc(this: *mut Self, old: *mut Document) -> Result(AllocError, *mut Document) {
+    d := try this.document(old*.uri, old*.text, old*.version);
+    d*.due = old*.due;
+    d*.checked = old*.checked;
+    d*.edited = old*.edited;
+    d*.again = old*.again;
+    d*.used = old*.used;
+    return d;
+};
+
+// Gives back what is known of open documents if that is too much memory:
+// it is found again when the editor asks for it. (The first check of a
+// program as large as this compiler holds some 600 MB, and each file that
+// is open is a program of its own.)
+Server.make_room := proc(this: *mut Self) -> Result(AllocError) {
+    held: usize = 0;
+    last: i64 = 0;
     for d: in this*.docs.elems {
-        if d**.due? => when: and when <= t {
-            d**.due = null;
-            if !d**.checked {
-                started := now();
-                arena := std.heap.ArenaAllocator.new(this*.c);
-                try this.publish(arena mut&.allocator(), d*);
-                arena mut&.drop();
-                this*.check_time = now() - started;
-                d**.checked = true;
+        held += d**&.size();
+        last = std.math.max(last, d**.used);
+    }
+    for k: in 0..this*.docs.elems.len {
+        old := this*.docs.elems[k]*;
+        if old*.queries? => q: and old*.checked and !old*.lean and old.size() > LARGE and q.has_record() {
+            held -= old.size();
+            try this.make_lean(old);
+        }
+    }
+    while held > HELD {
+        oldest: ?*mut Document = null;
+        for d: in this*.docs.elems {
+            if d**.queries != null and d**.checked and !(d**.lean and d**.used == last) and (oldest == null or d**.used < oldest?*.used) {
+                oldest = d*;
             }
         }
+        old := oldest? orelse break;
+        held -= old.size();
+        try this.make_lean(old);
+    }
+    return .ok;
+};
+
+Server.make_lean := proc(this: *mut Self, old: *mut Document) -> Result(AllocError) {
+    d := try this.anew(old);
+    d*.lean = true;
+    return this.replace(d);
+};
+
+// Checks a document whose check is due, publishing its diagnostics: one, as
+// the editor may have asked something meanwhile. One that was edited goes
+// before those that only use a file that changed.
+Server.check_next := proc(this: *mut Self) -> Result(AllocError) {
+    t := now();
+    next: ?*mut Document = null;
+    left: usize = 0;                        // (how many others only use a file that changed)
+    for d: in this*.docs.elems {
+        when := d**.due? orelse continue;
+        left += usize.from(d**.again);
+        if when <= t and (next == null or next?*.again and !d**.again) {
+            next = d*;
+        }
+    }
+    d := next? orelse return .ok;
+    d*.due = null;
+    d*.used = now();
+    arena := std.heap.ArenaAllocator.new(this*.c);
+    defer arena mut&.drop();
+    a := arena mut&.allocator();
+    if !d*.checked {
+        started := now();
+        try this.publish(a, d);
+        if d*.edited and !d*.again {
+            this*.check_time = now() - started;     // (that of a file just opened takes longer than those after it)
+        }
+        d*.checked = true;
+        q := try d.unread();
+        if d*.edited and !d*.again and this*.docs.elems.len > 1 {
+            this*.others = now() + (OTHERS_DELAY if (try q.compiled())*.parses else OTHERS_LATER);
+        }
+        try q.keep();
+    }
+    // the names a file has from others may be of other kinds now
+    if d*.again and left == 1 and this*.recolors {
+        try this.ask(a, "workspace/semanticTokens/refresh"&, "null"&);
     }
     return .ok;
 };
@@ -1466,11 +1720,13 @@ Server.publish := proc(this: *mut Self, a: Allocator, doc: *mut Document) -> Res
         }
         if k > idx {
             end = col + utf16_len(text.part(idx, k));
-        } else if idx < text.len {
+        } else if idx < text.len and text[idx]* != ' ' {
             end = col + 1;
         } else {
-            col = 0;                        // at the end of a line: the whole line
-            end = utf16_len(text);
+            // at the end of a line: its last word, or character
+            before := trim_end(text.part(0, idx));
+            col = utf16_len(text.part(0, word_before(before)? orelse before.len - usize.from(before.len > 0)));
+            end = utf16_len(before);
         }
         message: List(u8) = .{ };
         try message mut&.extend(a, e*.message);
@@ -1496,6 +1752,7 @@ Server.publish := proc(this: *mut Self, a: Allocator, doc: *mut Document) -> Res
 Server.doc := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, ?*mut Document) {
     uri := text_of(member(member(params, "textDocument"&), "uri"&))? orelse return null;
     if this.find(uri)? => k: {
+        this*.docs.elems[k]**.used = now();
         return this*.docs.elems[k]*;
     }
     path := try uri_to_path(a, uri);
@@ -1547,38 +1804,93 @@ pos_of := proc(params: ?Value) -> (u32, u32) {
 
 // ---- the queries of compiler/ide.nox
 
+// The colors of a document, as the LSP numbers them: five numbers for each
+// name, its line and column counted from the one before. The editor that
+// says which it has (`full/delta`) gets what is different, in one piece:
+// after a keystroke a few of the hundred thousands of numbers.
 Server.on_semantic_tokens := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
     doc := (try this.doc(a, params))? orelse return .{ .result = "null"& };
     q := try doc.ide();
-    j := Json{ .a = a };
-    try j mut&.open('{');
-    try j mut&.key("data"&);
-    try j mut&.open('[');
+    data: List(u32) = .{ };
     pl: u32 = 0;
     pc: u32 = 0;
-    for t: in try q*.an.semantic_tokens() {
-        kind: ?usize = null;
-        for name: in TOKEN_TYPES&, k: usize in 0.. {
-            if name*.eq(t*.kind) {
-                kind = k;
-            }
-        }
-        index := kind? orelse continue;
-        bits: i64 = 0;
+    tokens := try q*.an.semantic_tokens();
+    try data mut&.reserve(a, tokens.len * 5);
+    for t: in tokens {
+        index := token_type(t*.kind)? orelse continue;
+        bits: u32 = 0;
         if t*.declaration { bits |= 1 }
         if t*.library { bits |= 2 }
         if t*.readonly { bits |= 4 }
-        try j mut&.int(i64.from(t*.line - pl));
-        try j mut&.int(i64.from(t*.col - pc if t*.line == pl else t*.col));
-        try j mut&.int(i64.from(t*.len));
-        try j mut&.int(i64.from(index));
-        try j mut&.int(bits);
+        try data mut&.extend(a, [t*.line - pl, t*.col - pc if t*.line == pl else t*.col, t*.len, index, bits]&[..]);
         pl = t*.line;
         pc = t*.col;
     }
-    try j mut&.close(']');
+    new := data.elems;
+    j := Json{ .a = a };
+    try j mut&.open('{');
+    known: ?*mut Colors = null;
+    for c: in this*.colors.elems {
+        if c*.uri.eq(doc*.uri) {
+            known = c;
+        }
+    }
+    if this.find(doc*.uri) != null {
+        this*.last_colors += 1;
+        name := try f"{this*.last_colors}".allocate(a);
+        try j mut&.field_str("resultId"&, name);
+        if known == null {
+            try this*.colors mut&.append(this*.c, .{ .uri = try this*.c.dupe_str(doc*.uri), .name = 0, .data = []mut& });
+            known = this*.colors.elems[this*.colors.elems.len - 1];
+        }
+    }
+    old: *mut []u32 = []mut&;
+    has := false;                           // the editor has `old`
+    if known? => c: {
+        if text_of(member(params, "previousResultId"&))? => previous: {
+            has = c*.name > 0 and previous.eq(try f"{c*.name}".allocate(a));
+        }
+        old = c*.data;
+        c*.name = this*.last_colors;
+        c*.data = try this*.c.dupe(new);
+    }
+    if has {
+        from: usize = 0;
+        while from < old.len and from < new.len and old[from]* == new[from]* {
+            from += 1;
+        }
+        same: usize = 0;                    // numbers at the end
+        while same < old.len - from and same < new.len - from and old[old.len - 1 - same]* == new[new.len - 1 - same]* {
+            same += 1;
+        }
+        try j mut&.key("edits"&);
+        try j mut&.open('[');
+        if from + same < old.len or from + same < new.len {
+            try j mut&.open('{');
+            try j mut&.field_int("start"&, i64.from(from));
+            try j mut&.field_int("deleteCount"&, i64.from(old.len - same - from));
+            try j mut&.field_numbers("data"&, new[from..new.len - same]);
+            try j mut&.close('}');
+        }
+        try j mut&.close(']');
+    } else {
+        try j mut&.field_numbers("data"&, new);
+    }
+    if old.len > 0 {
+        this*.c.free(old);
+    }
     try j mut&.close('}');
     return Reply{ .result = as_text(j.out.elems) };
+};
+
+// Where a kind is in the legend (`TOKEN_TYPES`).
+token_type := proc(kind: *str) -> ?u32 {
+    for name: in TOKEN_TYPES&, k: u32 in 0.. {
+        if name*.len == kind.len and name*.eq(kind) {
+            return k;
+        }
+    }
+    return null;
 };
 
 Server.on_definition := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
