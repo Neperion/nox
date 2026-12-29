@@ -501,7 +501,10 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   function, C or assembly file or `-l` library) is then assembled and
   linked by nox too, into one static executable, so no C compiler is
   needed at all (hello world: 56 KB; `NOX_LINK=cc` links it with the C
-  compiler instead: 93 KB); one that uses C, nox links with the C
+  compiler instead: 93 KB). So is one for x86-64 Windows, with the C
+  runtime that is part of Windows 10 and later (`ucrtbase.dll`), also if
+  it declares `extern` procedures of Windows' DLLs or of that runtime. One
+  that uses more of C, nox links with the C
   library itself, and the C compiler compiles only what is C in it (C
   files, a header's inline functions). It builds the programs for x86-64
   Linux, x86-64 Windows, AArch64 Linux and macOS on Apple silicon by

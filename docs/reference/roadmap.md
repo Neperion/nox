@@ -27,10 +27,10 @@ to the next, and nothing here has a date.
 tested by a workflow ([dist/README.md](../../dist/README.md)). The release
 waits for the work on the compiler to settle.
 
-**Less left to C.** Programs that use no C are built with no C compiler on
-x86-64 Linux and for WebAssembly. What is left:
+**Less left to C.** Programs that use no C are built with no C compiler for
+Linux and Windows on x86-64 and for WebAssembly. What is left:
 
-- the same for AArch64 Linux, Windows and macOS;
+- the same for AArch64 Linux and macOS;
 - Windows programs that call the system directly instead of the C library,
   as Linux programs do (macOS and OpenBSD keep theirs, which is their
   system's interface);
