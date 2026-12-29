@@ -234,6 +234,7 @@ open document.
 | **Tools** | |
 | `repair.nox` | a file with syntax errors: what doesn't parse set aside, the rest checked as usual |
 | `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
+| `is_used.nox` | whether the program uses a procedure with a mistake, told by the words of its texts and the names an earlier check found in pruned branches (`all_used`), when most bodies weren't checked (`diagnose.sure_of_errors`) |
 | `purple.nox` | the warnings for code taking a `Stream`: calls that block the thread (followed into the library, bodies checked quietly with `Checker.quiet_body`), locks held across a wait, `Stream.blocking()`; run by `diagnose.nox` on the bodies the checker kept |
 | `orders.nox` | the warning for Dekker's mistake: an atomic store, then a load of another variable without `.seq_cst` on both or a fence between, when the mirror pair is in the program too; uses `purple.calls_of` for the calls in run order |
 | `audit.nox` | `nox audit`: the sites of unchecked features ([safety catalogue](safety.md), section 3), found in the typed bodies |
@@ -906,11 +907,13 @@ its own linker.
   an error must still say what a whole check says, which leaves out the
   errors of procedures only pruned code names (`diagnose.held_errors`).
   So whatever it has something to say about must be used by a body it
-  did check, or be named in one place of the program at most
-  (`diagnose.sure_of_errors`); otherwise it looks at what the modules it
-  skipped declare, which may name it, and at last checks the bodies too.
-  (An error in an instance of a generic procedure always takes that: any
-  body may have the use its note names, `used_at.nox`.)
+  did check (`diagnose.sure_of_errors`), or by one that the texts of the
+  program show is used: the record also has the names in pruned branches,
+  by module, and any other name stands in code that is compiled, so that
+  the words of the texts lead from a procedure to those that name it, up
+  to a method, a test, `main` or one known to be used (`is_used.nox`).
+  Otherwise it looks at what the modules it skipped declare, which may
+  name it, and at last checks the bodies too.
   The declarations of a module whose key is the same (types,
   globals, statements run while compiling) aren't looked at either, if
   the check said nothing of them: they are when something needs one, as
@@ -920,8 +923,18 @@ its own linker.
   body whose key is there, on whatever lines, says nothing again. (Not
   when a value that says where it is written, `builtin.caller_location()`
   but for a parameter's default, is on other lines now.) A check whose files
-  start or stop using C skips nothing, and one with an error keeps
-  nothing: the next compares with the last that had none. A program that
+  start or stop using C skips nothing. One that found a mistake (or a
+  build that stopped at it) leaves a record too, beside the last one
+  without a mistake, if it had to look at much of the program
+  (`Plan.worth_it`: at an eighth), so that a program that never was
+  without one, or was edited in many places since, isn't checked whole
+  each time: what was said is put down to the body it was said of
+  (`check.Span`; of an instance of a generic procedure, to the bodies
+  that use it), and only those are checked again. The next check starts
+  from the one of the two whose files differ less from what they are now
+  (`Plan.nearer`): the second while mistakes are mended one by one, the
+  first once what brought them is taken back. (A file with a mistake in
+  its syntax leaves nothing.) A program that
   uses C only in a file that a computed import names (`import("snd.nox"
   if desktop else "web.nox")`) has to be loaded and checked twice, as
   `builtin.target.libc` may already have been read when that file is met;
