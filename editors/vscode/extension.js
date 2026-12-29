@@ -79,7 +79,8 @@ class Server {
         this.nextId = 1;
         this.waiting = new Map();          // id -> {resolve, reject}
         this.buffer = Buffer.alloc(0);
-        this.open = new Set();             // uris of the documents it was told about
+        this.open = new Map();             // uri of each document it was told about -> the version it has
+        this.can = {};                     // the server's capabilities
         this.restarts = 0;
         this.ready = this.start();
     }
@@ -112,7 +113,8 @@ class Server {
         return this.request('initialize', {
             processId: process.pid, rootUri: vscode.Uri.file(this.root).toString(),
             workspaceFolders: folders.length ? folders : null, capabilities: {},
-        }).then(() => {
+        }).then(r => {
+            this.can = (r && r.capabilities) || {};
             this.notify('initialized', {});
             this.open.clear();
             vscode.workspace.textDocuments.forEach(doc => this.didOpen(doc));
@@ -191,18 +193,32 @@ class Server {
         if (!isNox(doc) || noxRoot(doc.uri) !== this.root) return;
         const uri = doc.uri.toString();
         if (this.open.has(uri)) return;
-        this.open.add(uri);
+        this.open.set(uri, doc.version);
         this.notify('textDocument/didOpen', {
             textDocument: { uri, languageId: 'nox', version: doc.version, text: doc.getText() },
         });
     }
 
-    didChange(doc) {
+    // `changes` made version `version` of the document: only they are sent,
+    // where the server can take that and has the version before.
+    didChange(doc, version, changes) {
         const uri = doc.uri.toString();
-        if (!this.open.has(uri)) return this.didOpen(doc);
-        this.notify('textDocument/didChange', {
-            textDocument: { uri, version: doc.version }, contentChanges: [{ text: doc.getText() }],
-        });
+        const has = this.open.get(uri);
+        if (has === undefined) return this.didOpen(doc);
+        if (version <= has) return;        // opened, or sent whole, after them
+        const sync = this.can.textDocumentSync;
+        if (sync && sync.change === 2 && version === has + 1) {
+            this.open.set(uri, version);
+            this.notify('textDocument/didChange', {
+                textDocument: { uri, version },
+                contentChanges: changes.map(c => ({ range: fromRange(c.range), text: c.text })),
+            });
+        } else {
+            this.open.set(uri, doc.version);
+            this.notify('textDocument/didChange', {
+                textDocument: { uri, version: doc.version }, contentChanges: [{ text: doc.getText() }],
+            });
+        }
     }
 
     didSave(doc) {
@@ -287,7 +303,15 @@ const providers = {
     semanticTokens: {
         async provideDocumentSemanticTokens(doc, cancel) {
             const r = await ask(doc, 'textDocument/semanticTokens/full', {}, cancel);
-            return new vscode.SemanticTokens(new Uint32Array((r && r.data) || []));
+            return new vscode.SemanticTokens(new Uint32Array((r && r.data) || []), r ? r.resultId : undefined);
+        },
+        // What changed since the colors called `had` (VS Code asks for it
+        // when those had a `resultId`).
+        async provideDocumentSemanticTokensEdits(doc, had, cancel) {
+            const r = await ask(doc, 'textDocument/semanticTokens/full/delta', { previousResultId: had }, cancel);
+            if (!r || !r.edits) return new vscode.SemanticTokens(new Uint32Array((r && r.data) || []), r ? r.resultId : undefined);
+            return new vscode.SemanticTokensEdits(
+                r.edits.map(e => new vscode.SemanticTokensEdit(e.start, e.deleteCount, new Uint32Array(e.data || []))), r.resultId);
         },
     },
     definition: {
@@ -681,7 +705,8 @@ function activate(context) {
         vscode.workspace.onDidChangeTextDocument(e => {
             if (!isNox(e.document) || !e.contentChanges.length) return;
             const s = serverFor(e.document.uri);
-            if (s) s.ready.then(() => s.didChange(e.document));
+            const version = e.document.version;
+            if (s) s.ready.then(() => s.didChange(e.document, version, e.contentChanges));
         }),
         vscode.workspace.onDidSaveTextDocument(doc => {
             if (!isNox(doc)) return;
