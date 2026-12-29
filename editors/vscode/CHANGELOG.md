@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Once a file is saved, or changed by another program, the errors and
+- When a file is edited, or changed by another program, the errors and
   colors of the other open files that use it are brought up to date.
 - Only what was typed is sent to the language server, and only the colors
   that changed come back.

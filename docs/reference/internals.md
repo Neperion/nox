@@ -250,6 +250,7 @@ open document.
 | **Editors** | |
 | `names.nox` | name resolution from the syntax tree alone (`Analysis`): what each identifier refers to, its kind (a semantic token type) and members; works on code that doesn't check, and inside generics |
 | `ide.nox` | the editor queries on one version of a file: definition, references, hover, outline, completion, rename |
+| `texts.nox` | the text of a source file: the disk's, or what an editor shows of one that isn't saved |
 | `lsp.nox` | `nox lsp`: the language server (JSON-RPC on standard input and output, one thread, diagnostics after a pause) |
 
 `lib/builtin.nox` is the Nox part of `import("builtin")`, loaded into
@@ -418,12 +419,18 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   are sent as what is different from those the editor has
   (`on_semantic_tokens`), and the memory of a document's version is used
   again for the next one (`Server.spare`).
-- **Files that change on disk.** When a file is saved, or the editor says
-  that one changed (`workspace/didChangeWatchedFiles`, which the server asks
-  for), what is known of an open document goes if its check or its analysis
-  read that file, or looked for it (`Ide.outdated`), and it is checked again:
-  one document at a time, those being edited first, answering in between
-  (`Server.look_again`, `check_next`). Each open document is a program of
+- **What isn't saved.** An open document whose text isn't the one on the
+  disk has that text for every check and analysis in the server
+  (`texts.nox`: `lsp.tell` says so, all that reads a source file asks
+  there).
+- **Files that change.** When a file is saved, or the editor says that one
+  changed (`workspace/didChangeWatchedFiles`, which the server asks for),
+  what is known of an open document goes if its check or its analysis read
+  that file, or looked for it (`Ide.outdated`), and it is checked again: one
+  document at a time, those being edited first, answering in between
+  (`Server.look_again`, `check_next`). So it does half a second after an open
+  document that it uses was checked with a new text (`Ide.read_otherwise`),
+  or two seconds if that doesn't parse. Each open document is a program of
   its own. Of one whose check found much (128 MB: a first check) and left a
   record, all is given back at once and found again with the record when it
   is asked for; and so is that of the documents not used for longest, while
