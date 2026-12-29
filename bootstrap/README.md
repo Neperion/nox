@@ -64,10 +64,9 @@ seeds again (`bin/nox run bootstrap/seeds.nox`, or `-- TARGET...` for
 some) when the compiler starts using something the
 seeded compiler doesn't know (a new feature of the language or the
 library), after `bin/nox` built from the new sources passes the tests.
-All four add about 6 MB to the repository's history. The Linux seeds come
-out the same on any Linux machine (`seeds.nox` writes the AArch64 one on
-x86-64 too). The macOS seed has to be written
-on a Mac, since its C uses the system's headers. A system without a seed
+All four add about 6 MB to the repository's history. They come out the same
+on any machine, since the compiler and the library read no C header for
+these systems. A system without a seed
 gets one the same way: `bin/nox run bootstrap/seeds.nox -- ARCH-OS`
 where nox runs and that system's C headers are at hand.
 
