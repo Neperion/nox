@@ -412,12 +412,15 @@ that long; `--filter` picks the test. A run fails when the procedure
 returns an error, leaves an allocation of `std.testing.allocator` unfreed,
 panics or crashes, and the input that failed is written to that folder,
 named by its hash, so every `nox test` after runs it. The search is
-guided as AFL's and libFuzzer's are: the C compiler instruments the
-program (`-fsanitize-coverage=trace-pc,trace-cmp`; gcc 12 or later, or
-Clang), an input that reaches pairs of blocks no other input reached is
-kept and mutated in turn, and values the program compares are written
-into inputs. `--fuzz` builds with the C backend, the C library, and
-`-O safe` unless `-O` says otherwise; `builtin.is_fuzz()` is true.
+guided as AFL's and libFuzzer's are: the program tells which ways its code
+goes and what it compares. An input that reaches code no other input
+reached is kept and mutated in turn, and where an input has one of two
+numbers or texts that were compared, the other one is tried in its place.
+`--fuzz` builds `-O safe` unless `-O` says otherwise, and needs no C
+compiler; `builtin.is_fuzz()` is true. With C files on the command line,
+`--backend c` or `--target x86_64-macos` the program is built through C, so
+that the search is guided in C files too, and the C compiler has to be
+gcc 12 or later, or Clang (`-fsanitize-coverage=trace-pc,trace-cmp`).
 
 ```nox
 test_parse_json := proc() -> Result(Error) {

@@ -190,6 +190,7 @@ open document.
 | `opt_keep.nox` | what the optimizer made of each procedure, and its machine code, kept by unit in the cache's `optimized/` and found there by what they were made of (`Keep.find`); what a caller can tell of an optimized procedure, as a number (`Keep.tell`) |
 | `opt_units.nox` | whether a unit an earlier build kept is right in this optimized program, whose other procedures decide what became of its own (`round`) |
 | `coverage.nox` | the report of `--coverage`: what the program counted, and the procedures nothing calls |
+| `fuzzed.nox` | `nox test --fuzz` in machine code: a procedure made to tell which ways its code goes and what it compares |
 | `places.nox` | the places in the source that machine code names (`FILE.nox:LINE:COL`), told by the declaration they are in, and written again in a unit an earlier build kept when they are on other lines |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory, numbers changed in memory), the registers, the instructions |
 | `opt_late.nox` | where the frame of a procedure is made, if only some of its ways need one |
@@ -1905,6 +1906,19 @@ its own linker.
   check knows (`Plan.pruned_in`, `check.ran_key`) and the program carries
   as rows without runs (`coverage.rows`). A program that has something
   left to C, or for WebAssembly, counts in C (`Gen.coverage_tables`).
+- **`nox test --fuzz`.** A procedure is changed as soon as it is lowered,
+  before the optimizer (`fuzzed.Trace`): each of the ways its code goes
+  counts itself in a byte of one table, and before integers are compared
+  both go to another. Which bytes are a procedure's is a number made of
+  what it is, so a procedure kept from an earlier build is right in any
+  other; two ways may share a byte, as in AFL. `main` tells
+  std/start/fuzz.nox where the tables are, which does for
+  `std.testing.fuzz` what prelude.c does in C (`NOX_FUZZ`): empties them
+  before a run, says after it whether something new was reached, and keeps
+  the input of a run that panics or crashes. The text comparisons of
+  `(*[]T).eq` are noted by the library itself (`nox_fuzz_same`). The
+  library's own files that the fuzzer runs on tell nothing
+  (`fuzzed.is_traced`).
 - **Units kept whole.** A build with a cache keeps each unit it laid
   out whose procedures are all kept (`reuse.Store.keep_unit`): its
   object, a graph of its procedures (`whole.written`), and for each name
@@ -1989,7 +2003,7 @@ its own linker.
   the copies. `NOX_APART=n` makes n copies whatever the size (0: none).
 - **Linking with the C library itself.** A native build of a Linux
   program with the C library (an executable, a test runner or a shared
-  library, no sanitizers, fuzzer or linker script) links
+  library, no sanitizers or linker script) links
   it with `link.nox` too (`driver.own_dynamic`). The C compiler
   compiles what the program leaves to C, if anything (kept by its hash
   as before), and says how it would link: `cc FLAGS -### c.o -o nox-program LIBS` prints
