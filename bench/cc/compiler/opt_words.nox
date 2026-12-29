@@ -1,0 +1,1500 @@
+// Procedures for a processor of 32-bit words (thumb.nox): numbers of 64
+// bits as two of 32, floats it has no registers for as the integers of
+// their bits, and calls as Arm's procedure call standard makes them, word
+// by word.
+//
+// `settle` gives each argument its words (ir.Arg.word: 0 to 3 in r0 to r3,
+// the rest on the stack in order), a struct as the words it is made of; a
+// number of 8 bytes, or a struct aligned so, starts at an even one. What is
+// over a word comes back through memory whose address is argument 0, but a
+// number of 64 bits, in r0 and r1. Floats are passed as integers
+// (`softfp`), so the same code calls and is called with or without the
+// processor's float registers. `split` does the rest, as opt_wide.nox does
+// it for 128 bits. What the processor has no instruction for is a call of
+// the C compiler's helpers for it (the run-time ABI, `__aeabi_*`).
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+x64 := import("x64.nox");
+opt_graph := import("opt_graph.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+
+export { Fail, Rt, for_words, settle, split, FLAG_OVER, FLAG_LESS, FLAG_HIGHER, FLAG_AT_LEAST }
+
+Val := ir.Val;
+NONE := ir.NONE;
+Fail := x64.Fail;
+
+// Helpers of the run-time ABI (Module.helpers).
+Rt := union {
+    __aeabi_ldivmod:,
+    __aeabi_uldivmod:,       // (the quotient in r0 and r1, what is left in r2 and r3)
+    __aeabi_lmul:,
+    __aeabi_idivmod:,
+    __aeabi_uidivmod:,       // (r0 and r1)
+    __aeabi_fadd:,
+    __aeabi_fsub:,
+    __aeabi_fmul:,
+    __aeabi_fdiv:,
+    __aeabi_dadd:,
+    __aeabi_dsub:,
+    __aeabi_dmul:,
+    __aeabi_ddiv:,
+    __aeabi_fcmpeq:,
+    __aeabi_fcmplt:,
+    __aeabi_fcmple:,
+    __aeabi_fcmpgt:,
+    __aeabi_fcmpge:,
+    __aeabi_dcmpeq:,
+    __aeabi_dcmplt:,
+    __aeabi_dcmple:,
+    __aeabi_dcmpgt:,
+    __aeabi_dcmpge:,
+    __aeabi_i2f:,
+    __aeabi_ui2f:,
+    __aeabi_l2f:,
+    __aeabi_ul2f:,
+    __aeabi_i2d:,
+    __aeabi_ui2d:,
+    __aeabi_l2d:,
+    __aeabi_ul2d:,
+    __aeabi_f2iz:,
+    __aeabi_f2uiz:,
+    __aeabi_f2lz:,
+    __aeabi_f2ulz:,
+    __aeabi_d2iz:,
+    __aeabi_d2uiz:,
+    __aeabi_d2lz:,
+    __aeabi_d2ulz:,
+    __aeabi_f2d:,
+    __aeabi_d2f:,
+    sqrtf:,
+    sqrt:,
+    memcpy:,
+    memmove:,
+    memset:,
+    __aeabi_idiv:,
+    __aeabi_uidiv:,
+};
+
+// What `dst2` of an `adc` or `sbb` says, in its `imm`: 0, whether the
+// result without signs doesn't fit, or
+FLAG_OVER: i64 = 1;          // whether the one with signs doesn't
+FLAG_LESS: i64 = 2;          // (sbb) whether the first number with signs was less
+FLAG_HIGHER: i64 = 3;        // (sbb) whether that without signs was the same or higher
+FLAG_AT_LEAST: i64 = 4;      // (sbb) the same with signs
+
+// Makes `m` a module for a processor of 32-bit words: the helpers its code
+// may call (procedures are made on several threads, which add none).
+for_words := proc(m: *mut ir.Module, chip: ir.Chip) -> Result(AllocError) {
+    m*.thumb = true;
+    m*.chip = chip;
+    m*.ptr_size = 4;
+    list := try m*.a.alloc(u32, Rt.variants.len);
+    n: usize = 0;
+    for var: in Rt.variants {
+        list[n]* = try m.sym(var.name&, .func);
+        n += 1;
+    }
+    m*.helpers = list;
+    return .ok;
+};
+
+// ------------------------------------------------------------ calls
+
+// Which words arguments take, one after the other.
+Row := struct { next: u32 = 0 };
+
+// The first word of the next argument, of `size` bytes.
+Row.take := proc(this: *mut Self, size: u64, alignment: u32) -> u32 {
+    if alignment >= 8 {
+        this*.next = (this*.next + 1) / 2 * 2;
+    }
+    at := this*.next;
+    this*.next += u32.truncate((size + 3) / 4);
+    return at;
+};
+
+// The words of the arguments that are passed in registers.
+REGS: u32 = 4;
+
+// Words of a struct on the stack up to so many are copied one by one.
+FEW: u32 = 4;
+
+// The type a value is passed as.
+passed := proc(t: ir.Ty) -> ir.Ty {
+    switch t {
+        .i64, .f64 do { return .i64 }
+        .ptr do { return .ptr }
+        else { return .i32 }
+    }
+};
+
+Settling := struct {
+    f: *mut ir.Func,
+    m: *ir.Module,
+    out: List(ir.Inst) = .{ },
+};
+
+Settling.emit := proc(this: *mut Self, i: ir.Inst) -> Result(AllocError) {
+    return this*.out mut&.append(this*.f*.a, i);
+};
+
+Settling.op := proc(this: *mut Self, op: ir.Op, ty: ir.Ty, a: Val, b: Val = NONE, imm: i64 = 0) -> Result(AllocError, Val) {
+    v := try this*.f.val(ty);
+    try this.emit(.{ .op = op, .dst = v, .a = a, .b = b, .imm = imm });
+    return v;
+};
+
+Settling.number := proc(this: *mut Self, n: i64) -> Result(AllocError, Val) {
+    return this.op(.iconst, .i32, NONE, NONE, n);
+};
+
+// `n` bytes (1 to 4) at `at + off` as the low ones of a word: read by what
+// the processor loads at once from there.
+Settling.word := proc(this: *mut Self, at: Val, off: i64, n: u64, alignment: u32) -> Result(AllocError, Val) {
+    step: u64 = 4 if this*.m*.chip.v7 else std.math.max(std.math.min(u64.from(alignment), 4), 1);
+    done: u64 = 0;
+    word := NONE;
+    while done < n {
+        size := std.math.min(step, n - done);
+        size = 2 if size == 3 else size;
+        part := try this.op(.load, .i32 if size == 4 else .i16 if size == 2 else .i8, at, NONE, off + i64.bitcast(done));
+        if size < 4 {
+            part = try this.op(.zext, .i32, part);
+        }
+        if done > 0 {
+            part = try this.op(.shl, .i32, part, try this.number(i64.bitcast(done * 8)));
+            word = try this.op(.bor, .i32, word, part);
+        } else {
+            word = part;
+        }
+        done += size;
+    }
+    return word;
+};
+
+// The low `n` bytes of `word` stored at `at + off`.
+Settling.put_word := proc(this: *mut Self, at: Val, off: i64, n: u64, alignment: u32, word: Val) -> Result(AllocError) {
+    step: u64 = 4 if this*.m*.chip.v7 else std.math.max(std.math.min(u64.from(alignment), 4), 1);
+    done: u64 = 0;
+    while done < n {
+        size := std.math.min(step, n - done);
+        size = 2 if size == 3 else size;
+        part := word;
+        if done > 0 {
+            part = try this.op(.shr, .i32, part, try this.number(i64.bitcast(done * 8)));
+        }
+        if size < 4 {
+            part = try this.op(.trunc, .i16 if size == 2 else .i8, part);
+        }
+        try this.emit(.{ .op = .store, .a = at, .b = part, .imm = off + i64.bitcast(done) });
+        done += size;
+    }
+    return .ok;
+};
+
+// Value `v` as what it is passed as.
+Settling.pass := proc(this: *mut Self, v: Val) -> Result(AllocError, Val) {
+    switch this*.f.ty(v) {
+        .f64 do { return this.op(.bits, .i64, v) }
+        .f32 do { return this.op(.bits, .i32, v) }
+        .f16 do { return this.op(.zext, .i32, try this.op(.bits, .i16, v)) }
+        .i8, .i16 do { return this.op(.zext, .i32, v) }
+        else { return v }
+    }
+};
+
+// Value `v` = what was passed as `from`.
+Settling.passed := proc(this: *mut Self, v: Val, from: Val) -> Result(AllocError) {
+    switch this*.f.ty(v) {
+        .f64, .f32 do { return this.emit(.{ .op = .bits, .dst = v, .a = from }) }
+        .f16 do { return this.emit(.{ .op = .bits, .dst = v, .a = try this.op(.trunc, .i16, from) }) }
+        else { return this.emit(.{ .op = .trunc, .dst = v, .a = from }) }
+    }
+};
+
+// `v` = the words `lo` and `hi` (NONE: 0), and the words of `v`: `split`
+// makes nothing of either.
+Settling.pair := proc(this: *mut Self, v: Val, lo: Val, hi: Val) -> Result(AllocError) {
+    t := this*.f.ty(v);
+    if t == .i64 and hi != NONE {
+        return this.emit(.{ .op = .bits, .dst = v, .a = lo, .b = hi });
+    }
+    return this.emit(.{ .op = .zext if t == .i64 else .mov if t == .i32 else .trunc, .dst = v, .a = lo });
+};
+
+Settling.apart := proc(this: *mut Self, v: Val) -> Result(AllocError, Half) {
+    h := Half{ .lo = try this*.f.val(.i32), .hi = try this*.f.val(.i32) };
+    try this.emit(.{ .op = .bits, .dst = h.lo, .dst2 = h.hi, .a = v });
+    return h;
+};
+
+// The low word of `v`, a number of any size.
+Settling.low := proc(this: *mut Self, v: Val) -> Result(AllocError, Val) {
+    t := this*.f.ty(v);
+    if t == .i32 or t == .ptr {
+        return v;
+    }
+    return this.op(.trunc if t == .i64 else .bits if t == .f32 else .zext, .i32, v);
+};
+
+// The most words of an argument whose parts are values that are passed one
+// by one, not from memory.
+MOST_WORDS: usize = 64;
+
+// The words of `arg`, whose parts are values (NONE: nothing says what is in
+// one). No parts that lie across two words are taken (null).
+Settling.words_of := proc(this: *mut Self, arg: *ir.Arg) -> Result(AllocError, ?*mut []Val) {
+    f := this*.f;
+    n := usize.truncate((arg*.agg?*.size + 3) / 4);
+    for p: in arg*.parts {
+        size := f.bytes(f.ty(p*.val));
+        if n > MOST_WORDS or size > 8 or size == 8 and p*.off % 4 != 0 or size < 8 and p*.off % 4 + u64.from(size) > 4 {
+            return null;
+        }
+    }
+    words := try opt_graph.filled(Val, f*.a, n, NONE);
+    for p: in arg*.parts {
+        at := usize.truncate(p*.off / 4);
+        v := try this.pass(p*.val);
+        if f.ty(v) == .i64 {
+            both := try this.apart(v);
+            words[at]* = both.lo;
+            words[at + 1]* = both.hi;
+            continue;
+        }
+        if p*.off % 4 != 0 {
+            v = try this.op(.shl, .i32, v, try this.number(i64.bitcast(p*.off % 4 * 8)));
+        }
+        words[at]* = v if words[at]* == NONE else try this.op(.bor, .i32, words[at]*, v);
+    }
+    return words;
+};
+
+// The parts of `arg` in memory: its address.
+Settling.in_memory := proc(this: *mut Self, arg: *ir.Arg) -> Result(AllocError, Val) {
+    agg := arg*.agg?;
+    at := try this.op(.slot, .ptr, NONE, NONE, i64.from(try this*.f.slot(agg*.size, std.math.max(agg*.alignment, 4))));
+    for p: in arg*.parts {
+        size := u64.from(this*.f.bytes(this*.f.ty(p*.val)));
+        if this*.m.strict() and size <= 4 and p*.off % size != 0 {
+            try this.put_word(at, i64.bitcast(p*.off), size, u32.truncate(p*.off | 4) & 1 + 1, try this.pass(p*.val));
+            continue;
+        }
+        try this.emit(.{ .op = .store, .a = at, .b = p*.val, .imm = i64.bitcast(p*.off) });
+    }
+    return at;
+};
+
+direct := proc(t: ir.Ty) -> bool {
+    return t == .i32 or t == .i64 or t == .ptr;
+};
+
+over_a_word := proc(agg: ?*ir.Agg) -> bool {
+    g := agg? orelse return false;
+    return g*.size > 4;
+};
+
+settle := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError) {
+    f := g*.f;
+    s := Settling{ .f = f, .m = m };
+    this := s mut&;
+    row: Row = .{ };
+    params: List(ir.Param) = .{ };
+    result := NONE;
+    gives := f*.ret_agg;
+    if over_a_word(gives) {
+        result = try f.val(.ptr);
+        try params mut&.append(a, .{ .val = result, .word = row mut&.take(4, 4) });
+    }
+    for p: in f*.params.elems {
+        if p*.agg? => agg: {
+            word := row mut&.take(agg*.size, agg*.alignment);
+            if p*.vals[0] != NONE {
+                // (8 bytes together: opt_slots.nox)
+                left := (agg*.size + 3) / 4;
+                for v: in p*.vals& {
+                    if v* == NONE {
+                        break;
+                    }
+                    both := [NONE, NONE];
+                    for w: in both mut& {
+                        if left == 0 {
+                            break;
+                        }
+                        if word < REGS {
+                            w* = try f.val(.i32);
+                            try params mut&.append(a, .{ .val = w*, .word = word });
+                        } else {
+                            w* = try this.op(.load, .i32, try this.caller(4, 4, word));
+                        }
+                        word += 1;
+                        left -= 1;
+                    }
+                    try this.pair(v*, both[0], both[1]);
+                }
+                continue;
+            }
+            if p*.slot == NONE {
+                continue;                           // (nothing reads it)
+            }
+            if word >= REGS and agg*.alignment <= 8 {
+                f*.slots.elems[ix(p*.slot)]*.caller = (word - REGS) * 4;
+                continue;
+            }
+            to := try f.val(.ptr);
+            try this.emit(.{ .op = .slot, .dst = to, .imm = i64.from(p*.slot) });
+            at: u64 = 0;
+            while at < agg*.size and word < REGS {
+                v := try f.val(.i32);
+                try params mut&.append(a, .{ .val = v, .word = word });
+                try this.put_word(to, i64.bitcast(at), std.math.min(agg*.size - at, 4), agg*.alignment, v);
+                word += 1;
+                at += 4;
+            }
+            if at < agg*.size {
+                from := try this.caller(agg*.size - at, 4, word);
+                try this.emit(.{ .op = .copy, .a = try this.op(.add, .ptr, to, try this.number(i64.bitcast(at))), .b = from, .imm = i64.bitcast(agg*.size - at) });
+            }
+            continue;
+        }
+        if p*.val == NONE {
+            continue;
+        }
+        t := passed(f.ty(p*.val));
+        size := ir.ty_size(t, 4);
+        word := row mut&.take(size, size);
+        if word >= REGS {
+            from := try this.caller(size, size, word);
+            if direct(f.ty(p*.val)) {
+                try this.emit(.{ .op = .load, .dst = p*.val, .a = from });
+            } else {
+                try this.passed(p*.val, try this.op(.load, t, from));
+            }
+            continue;
+        }
+        v := p*.val;
+        if !direct(f.ty(v)) {
+            v = try f.val(t);
+            try this.passed(p*.val, v);
+        }
+        try params mut&.append(a, .{ .val = v, .word = word });
+    }
+    f*.params = params;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems {
+            if i*.op == .call {
+                try this.call(i);
+            } else {
+                try this.emit(i*);
+            }
+        }
+        if blk*.rets[0] != NONE {
+            // (a struct of a word at most: opt_slots.nox)
+            blk*.term = .{ .ret = try this.low(blk*.rets[0]) };
+            blk*.rets = ir.NO_REGS;
+        } else if blk*.term.ret => v: and v != NONE {
+            if gives? => agg: {
+                if result != NONE {
+                    try this.emit(.{ .op = .copy, .a = result, .b = v, .imm = i64.bitcast(agg*.size), .imm2 = m.aligned(u64.from(agg*.alignment)) });
+                    blk*.term = .{ .ret = NONE };
+                } else {
+                    blk*.term = .{ .ret = try this.word(v, 0, agg*.size, agg*.alignment) };
+                }
+            } else {
+                blk*.term = .{ .ret = try this.pass(v) };
+            }
+        }
+        blk*.insts = this*.out;
+        this*.out = .{ };
+    }
+    if gives? => agg: {
+        f*.ret_agg = null;
+        f*.ret = .none if agg*.size > 4 else .i32;
+    } else if f*.ret != .none {
+        f*.ret = passed(f*.ret);
+    }
+    return .ok;
+};
+
+// The address of what the caller passed on the stack from word `word` on.
+Settling.caller := proc(this: *mut Self, size: u64, alignment: u32, word: u32) -> Result(AllocError, Val) {
+    slot := try this*.f.slot(size, alignment);
+    this*.f*.slots.elems[ix(slot)]*.caller = (word - REGS) * 4;
+    return this.op(.slot, .ptr, NONE, NONE, i64.from(slot));
+};
+
+Settling.call := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    f := this*.f;
+    a := f*.a;
+    c := try a.create(ir.Call);
+    c* = i*.call?*;
+    j := i*;
+    j.call = c;
+    row: Row = .{ };
+    args: List(ir.Arg) = .{ };
+    if over_a_word(c*.ret_agg) {
+        try args mut&.append(a, .{ .val = c*.ret_to, .word = row mut&.take(4, 4) });
+    }
+    for arg: in c*.args {
+        if arg*.agg? => agg: {
+            word := row mut&.take(agg*.size, agg*.alignment);
+            at: u64 = 0;
+            left := (agg*.size + 3) / 4;
+            if arg*.vals[0] != NONE {
+                for v: in arg*.vals& {
+                    if v* == NONE {
+                        break;
+                    }
+                    both := Half{ .lo = NONE };
+                    if left > 1 {
+                        both = try this.apart(v*);
+                    } else {
+                        both.lo = try this.low(v*);
+                    }
+                    for w: in [both.lo, both.hi] {
+                        if w != NONE {
+                            try args mut&.append(a, .{ .val = w, .word = word });
+                            word += 1;
+                            left -= 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            from := arg*.val;
+            if from == NONE {
+                if (try this.words_of(arg))? => words: {
+                    for w: in words {
+                        if w* != NONE {
+                            try args mut&.append(a, .{ .val = w*, .word = word });
+                        }
+                        word += 1;
+                    }
+                    continue;
+                }
+                from = try this.in_memory(arg);
+            }
+            while at < agg*.size and (word < REGS or left <= FEW) {
+                v := try this.word(from, i64.bitcast(at), std.math.min(agg*.size - at, 4), agg*.alignment);
+                try args mut&.append(a, .{ .val = v, .word = word });
+                word += 1;
+                at += 4;
+                left -= 1;
+            }
+            if at < agg*.size {
+                if at > 0 {
+                    from = try this.op(.add, .ptr, from, try this.number(i64.bitcast(at)));
+                }
+                rest := try a.create(ir.Agg);
+                rest* = .{ .size = agg*.size - at, .alignment = agg*.alignment, .parts = []& };
+                try args mut&.append(a, .{ .val = from, .agg = rest, .word = word });
+            }
+            continue;
+        }
+        v := try this.pass(arg*.val);
+        size := ir.ty_size(f.ty(v), 4);
+        try args mut&.append(a, .{ .val = v, .word = row mut&.take(size, size) });
+    }
+    c*.args = args.elems;
+    if c*.rets[0] != NONE {
+        v := c*.rets[0];
+        c*.ret_agg = null;
+        c*.rets = ir.NO_REGS;
+        j.dst = try f.val(.i32);
+        try this.emit(j);
+        return this.pair(v, j.dst, NONE);
+    }
+    if c*.ret_agg? => agg: {
+        to := c*.ret_to;
+        c*.ret_agg = null;
+        c*.ret_to = NONE;
+        if agg*.size > 4 or to == NONE {
+            return this.emit(j);
+        }
+        j.dst = try f.val(.i32);
+        try this.emit(j);
+        return this.put_word(to, 0, agg*.size, agg*.alignment, j.dst);
+    }
+    if j.dst == NONE or direct(f.ty(j.dst)) {
+        return this.emit(j);
+    }
+    v := j.dst;
+    j.dst = try f.val(passed(f.ty(v)));
+    try this.emit(j);
+    return this.passed(v, j.dst);
+};
+
+// ------------------------------------------------------------ 64 bits, floats
+
+Half := struct { lo: Val = NONE, hi: Val = NONE };
+
+Words := struct {
+    a: Allocator,
+    m: *ir.Module,
+    f: *mut ir.Func,
+    was: *[]ir.Ty,                   // the types of the values before
+    half: *mut []Half,               // by value: its halves, when it is one of 64 bits
+    out: List(ir.Inst) = .{ },       // the block being written again
+};
+
+split := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(Fail) {
+    f := g*.f;
+    any := m.strict();                       // (products and divisions too: `shorter`)
+    for t: in f*.vals.elems {
+        if t* == .f80 or t* == .f128 or t* == .v128 {
+            return Fail{ .unsupported = "a number of 16 bytes on Arm"& };
+        }
+        if t* == .i128 {
+            t* = .i32;                       // (nothing has it any more: opt_wide.nox)
+        }
+        any = any or t* == .i64 or t* == .f16 or t* == .f64 and !m*.chip.double or t* == .f32 and !m*.chip.single;
+    }
+    if !any {
+        return .ok;
+    }
+    n := f*.vals.elems.len;
+    s := Words{ .a = a, .m = m, .f = f, .was = try a.dupe(f*.vals.elems), .half = try opt_graph.filled(Half, a, n, .{ }) };
+    this := s mut&;
+    for k: usize in 0..n {
+        t := this*.was[k]*;
+        if t == .i64 or t == .f64 and !m*.chip.double {
+            this*.half[k]* = .{ .lo = try f.val(.i32), .hi = try f.val(.i32) };
+        } else if t == .f32 and !m*.chip.single {
+            f*.vals.elems[k]* = .i32;
+        } else if t == .f16 {
+            f*.vals.elems[k]* = .i16;
+        }
+    }
+    params: List(ir.Param) = .{ };
+    for p: in f*.params.elems {
+        if p*.val != NONE and this.is(p*.val) {
+            h := this*.half[ix(p*.val)]*;
+            try params mut&.append(a, .{ .val = h.lo, .word = p*.word });
+            try params mut&.append(a, .{ .val = h.hi, .word = p*.word + 1 });
+        } else {
+            try params mut&.append(a, p*);
+        }
+    }
+    f*.params = params;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        this*.out = .{ };
+        for i: in blk*.insts.elems {
+            try this.inst(i);
+        }
+        switch blk*.term {
+            .ret => v: do {
+                if this.is(v) {
+                    h := this*.half[ix(v)]*;
+                    blk*.rets = [h.lo, h.hi, NONE, NONE];
+                    blk*.term = .{ .ret = NONE };
+                }
+            }
+            .table => tb: do {
+                if this.is(tb.index) {
+                    // (over 32 bits: the last way)
+                    h := this*.half[ix(tb.index)]*;
+                    index := h.lo;
+                    if !this.is_zero(h.hi) {
+                        none := try this.op(.eq, .i8, h.hi, try this.number(0));
+                        index = try f.val(.i32);
+                        try this.emit(.{ .op = .select, .dst = index, .a = none, .b = h.lo, .c = try this.number(-1) });
+                    }
+                    blk*.term = .{ .table = .{ .index = index, .to = tb.to } };
+                }
+            }
+            else { }
+        }
+        blk*.insts = this*.out;
+        if blk*.phis.elems.len > 0 {
+            try this.phis(blk);
+        }
+    }
+    if f*.ret == .i64 {
+        f*.ret = .none;
+    }
+    if m.strict() {
+        try sure_of_slots(a, f, g);
+    }
+    return .ok;
+};
+
+// Notes which copies and fills are of whole words of slots (ir.sure): those
+// of a word or more are at a multiple of 4 (thumb.nox).
+sure_of_slots := proc(a: Allocator, f: *mut ir.Func, g: *mut Graph) -> Result(AllocError) {
+    offs := try opt_graph.filled(?i64, a, f*.vals.elems.len, null);          // (of an address in one)
+    consts := try opt_graph.filled(?i64, a, f*.vals.elems.len, null);
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            switch i*.op {
+                .iconst do { consts[ix(i*.dst)]* = i*.imm }
+                .slot do {
+                    s := f*.slots.elems[usize.from(u64.bitcast(i*.imm))];
+                    if s*.size >= 4 or s*.alignment >= 4 or s*.caller != NONE {
+                        offs[ix(i*.dst)]* = 0;
+                    }
+                }
+                .mov do { offs[ix(i*.dst)]* = offs[ix(i*.a)]* }
+                .add do {
+                    if offs[ix(i*.a)]*? => off: and consts[ix(i*.b)]*? => n: {
+                        offs[ix(i*.dst)]* = off + n;
+                    }
+                }
+                .copy, .fill do {
+                    n := even(offs[ix(i*.a)]*);
+                    if i*.op == .copy {
+                        n = std.math.min(n, even(offs[ix(i*.b)]*));
+                    }
+                    if n > ir.sure(i) {
+                        how := i64.from(n);
+                        i*.imm2 = how if i*.op == .copy else i*.imm2 & 0xFF | how << 8;
+                    }
+                }
+                else { }
+            }
+        }
+    }
+    return .ok;
+};
+
+// What `off` is a multiple of, up to 4 (null: not known).
+even := proc(off: ?i64) -> u32 {
+    n := off? orelse return 1;
+    return 4 if n % 4 == 0 else 2 if n % 2 == 0 else 1;
+};
+
+Words.phis := proc(this: *mut Self, blk: *mut ir.Block) -> Result(AllocError) {
+    out: List(ir.Phi) = .{ };
+    for phi: in blk*.phis.elems {
+        if !this.is(phi*.dst) {
+            try out mut&.append(this*.a, phi*);
+            continue;
+        }
+        lo := try this*.a.dupe(phi*.ins);
+        hi := try this*.a.dupe(phi*.ins);
+        for v: in phi*.ins, l: in lo, h: in hi {
+            both := this*.half[ix(v*)]*;
+            l* = both.lo;
+            h* = both.hi;
+        }
+        d := this*.half[ix(phi*.dst)]*;
+        try out mut&.append(this*.a, .{ .dst = d.lo, .ins = lo });
+        try out mut&.append(this*.a, .{ .dst = d.hi, .ins = hi });
+    }
+    blk*.phis = out;
+    return .ok;
+};
+
+Words.is := proc(this: *Self, v: Val) -> bool {
+    return v != NONE and ix(v) < this*.half.len and this*.half[ix(v)]*.lo != NONE;
+};
+
+Words.halves := proc(this: *Self, v: Val) -> Half {
+    return this*.half[ix(v)]* if this.is(v) else Half{ };
+};
+
+// The type value `v` had.
+Words.ty := proc(this: *Self, v: Val) -> ir.Ty {
+    return .none if v == NONE else this*.was[ix(v)]*;
+};
+
+Words.emit := proc(this: *mut Self, i: ir.Inst) -> Result(AllocError) {
+    if this*.m.strict() and try this.shorter(i) {
+        return .ok;
+    }
+    return this*.out mut&.append(this*.a, i);
+};
+
+// `i` on ARMv6-M, which divides nothing, and multiplies only what stays in
+// 32 bits, as calls. Whether it was such a one.
+Words.shorter := proc(this: *mut Self, i: ir.Inst) -> Result(AllocError, bool) {
+    f := this*.f;
+    switch i.op {
+        .sdiv, .udiv, .srem, .urem do {
+            signed := i.op == .sdiv or i.op == .srem;
+            if this.konst(i.b)? => n: and i.dst2 == NONE and (n == 1 or !signed and n > 0 and n & (n - 1) == 0) {
+                // (by a power of two: what is left of the bits. The helpers
+                // themselves divide by 1, the step of a loop)
+                if i.op == .srem or i.op == .urem {
+                    try this.emit(.{ .op = .band, .dst = i.dst, .a = i.a, .b = try this.const_like(i.b, n - 1) });
+                } else if n == 1 {
+                    try this.emit(.{ .op = .mov, .dst = i.dst, .a = i.a });
+                } else {
+                    try this.emit(.{ .op = .shr, .dst = i.dst, .a = i.a, .b = try this.number(i64.from(std.math.ctz(u64.bitcast(n)))) });
+                }
+                return true;
+            }
+            args := [try this.widened(i.a, signed), try this.widened(i.b, signed)]&[..];
+            whole := NONE;
+            left := NONE;
+            if i.op == .sdiv or i.op == .udiv {
+                whole = try this.word_for(i.dst);
+                left = i.dst2 if i.dst2 == NONE else try this.word_for(i.dst2);
+            } else {
+                left = try this.word_for(i.dst);
+            }
+            if left == NONE {
+                try this.helper(either(signed, .__aeabi_idiv, .__aeabi_uidiv), args, [whole, NONE, NONE, NONE]);
+            } else {
+                try this.helper(either(signed, .__aeabi_idivmod, .__aeabi_uidivmod), args, [whole, left, NONE, NONE]);
+            }
+            for v: in [whole, left]&, to: in [i.dst if whole != NONE else NONE, i.dst2 if whole != NONE else i.dst]& {
+                if v* != NONE and v* != to* {
+                    try this.emit(.{ .op = .trunc, .dst = to*, .a = v* });
+                }
+            }
+            return true;
+        }
+        .mul_wide_u, .mul_wide_s do {
+            lo := i.dst if i.dst != NONE else try f.val(.i32);
+            hi := i.dst2 if i.dst2 != NONE else try f.val(.i32);
+            try this.long_product(i.op == .mul_wide_s, lo, hi, i.a, i.b);
+            return true;
+        }
+        .mul_ovf_u, .mul_ovf_s do {
+            if f.ty(i.dst) != .i32 or i.dst2 == NONE {
+                return false;
+            }
+            signed := i.op == .mul_ovf_s;
+            hi := try f.val(.i32);
+            try this.long_product(signed, i.dst, hi, i.a, i.b);
+            rest := try this.op(.sar, .i32, i.dst, try this.number(31)) if signed else try this.number(0);
+            try this.emit(.{ .op = .ne, .dst = i.dst2, .a = hi, .b = rest });
+            return true;
+        }
+        else { return false }
+    }
+};
+
+// The number `n` of the type of `v`.
+Words.const_like := proc(this: *mut Self, v: Val, n: i64) -> Result(AllocError, Val) {
+    dst := try this*.f.val(this*.f.ty(v));
+    try this.emit(.{ .op = .iconst, .dst = dst, .imm = n });
+    return dst;
+};
+
+// `v`, or a word its value comes from if it is a smaller number.
+Words.word_for := proc(this: *mut Self, v: Val) -> Result(AllocError, Val) {
+    if this*.f.ty(v) == .i32 {
+        return v;
+    }
+    return this*.f.val(.i32);
+};
+
+// `lo` and `hi` = the 64 bits of `x * y`, by a call.
+Words.long_product := proc(this: *mut Self, signed: bool, lo: Val, hi: Val, x: Val, y: Val) -> Result(AllocError) {
+    zero := NONE if signed else try this.number(0);
+    over_x := try this.op(.sar, .i32, x, try this.number(31)) if signed else zero;
+    over_y := try this.op(.sar, .i32, y, try this.number(31)) if signed else zero;
+    return this.helper(.__aeabi_lmul, [x, over_x, y, over_y]&, [lo, hi, NONE, NONE]);
+};
+
+Words.op := proc(this: *mut Self, op: ir.Op, ty: ir.Ty, a: Val, b: Val = NONE) -> Result(AllocError, Val) {
+    v := try this*.f.val(ty);
+    try this.emit(.{ .op = op, .dst = v, .a = a, .b = b });
+    return v;
+};
+
+Words.number := proc(this: *mut Self, n: i64) -> Result(AllocError, Val) {
+    v := try this*.f.val(.i32);
+    try this.emit(.{ .op = .iconst, .dst = v, .imm = n });
+    return v;
+};
+
+// The number `v` is, if it was made shortly before.
+Words.konst := proc(this: *Self, v: Val) -> ?i64 {
+    n := this*.out.elems.len;
+    for _ in 0..12 {
+        if n == 0 {
+            return null;
+        }
+        n -= 1;
+        i := this*.out.elems[n];
+        if i*.dst == v {
+            return i*.imm if i*.op == .iconst else null;
+        }
+    }
+    return null;
+};
+
+Words.is_zero := proc(this: *Self, v: Val) -> bool {
+    return this.konst(v) == 0;
+};
+
+// `v` as a number of 32 bits.
+Words.widened := proc(this: *mut Self, v: Val, signed: bool) -> Result(AllocError, Val) {
+    if this*.f.ty(v) == .i32 or this*.f.ty(v) == .ptr {
+        return v;
+    }
+    return this.op(.sext if signed else .zext, .i32, v);
+};
+
+// A call of helper `which`: its results are `rets`.
+Words.helper := proc(this: *mut Self, which: Rt, args: *[]Val, rets: ir.Regs) -> Result(AllocError) {
+    list: List(ir.Arg) = .{ };
+    for v: in args {
+        try list mut&.append(this*.a, .{ .val = v*, .word = u32.truncate(list.elems.len) });
+    }
+    c := try this*.a.create(ir.Call);
+    c* = .{ .sym = this*.m*.helpers[usize.from(Rt.tag_of(which))]*, .args = list.elems };
+    dst := NONE;
+    if rets[1] == NONE and rets[2] == NONE and rets[3] == NONE {
+        dst = rets[0];
+    } else {
+        c*.rets = rets;
+    }
+    return this.emit(.{ .op = .call, .dst = dst, .call = c });
+};
+
+// The words of `v`, one or two, after those in `list`.
+Words.words := proc(this: *mut Self, list: *mut List(Val), v: Val) -> Result(AllocError) {
+    if this.is(v) {
+        try list.append(this*.a, this*.half[ix(v)]*.lo);
+        return list.append(this*.a, this*.half[ix(v)]*.hi);
+    }
+    return list.append(this*.a, v);
+};
+
+// `dst` = helper `which` of `x` and `y` (numbers of one or two words).
+Words.ask := proc(this: *mut Self, which: Rt, dst: Val, x: Val, y: Val = NONE) -> Result(Fail) {
+    list: List(Val) = .{ };
+    try this.words(list mut&, x);
+    if y != NONE {
+        try this.words(list mut&, y);
+    }
+    d := this.halves(dst);
+    try this.helper(which, list.elems, [d.lo, d.hi, NONE, NONE] if this.is(dst) else [dst, NONE, NONE, NONE]);
+    return .ok;
+};
+
+// Whether `t` is a float the processor doesn't calculate with.
+Words.soft := proc(this: *Self, t: ir.Ty) -> bool {
+    return t == .f64 and !this*.m*.chip.double or t == .f32 and !this*.m*.chip.single;
+};
+
+either := proc(cond: bool, a: Rt, b: Rt) -> Rt {
+    return a if cond else b;
+};
+
+Words.inst := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
+    if i*.op == .call {
+        try this.call(i);
+        return .ok;
+    }
+    at := this.ty(i*.a);
+    dt := this.ty(i*.dst);
+    big := at == .f64 or dt == .f64;
+    switch i*.op {
+        .fadd do {
+            if this.soft(dt) { return this.ask(either(big, .__aeabi_dadd, .__aeabi_fadd), i*.dst, i*.a, i*.b) }
+        }
+        .fsub do {
+            if this.soft(dt) { return this.ask(either(big, .__aeabi_dsub, .__aeabi_fsub), i*.dst, i*.a, i*.b) }
+        }
+        .fmul do {
+            if this.soft(dt) { return this.ask(either(big, .__aeabi_dmul, .__aeabi_fmul), i*.dst, i*.a, i*.b) }
+        }
+        .fdiv do {
+            if this.soft(dt) { return this.ask(either(big, .__aeabi_ddiv, .__aeabi_fdiv), i*.dst, i*.a, i*.b) }
+        }
+        .fsqrt do {
+            if this.soft(dt) { return this.ask(either(big, .sqrt, .sqrtf), i*.dst, i*.a) }
+        }
+        .fneg do {
+            if this.soft(dt) {
+                sign := try this.number(-0x8000_0000);
+                if !this.is(i*.dst) {
+                    try this.emit(.{ .op = .bxor, .dst = i*.dst, .a = i*.a, .b = sign });
+                    return .ok;
+                }
+                d := this.halves(i*.dst);
+                x := this.halves(i*.a);
+                try this.emit(.{ .op = .mov, .dst = d.lo, .a = x.lo });
+                try this.emit(.{ .op = .bxor, .dst = d.hi, .a = x.hi, .b = sign });
+                return .ok;
+            }
+        }
+        .feq, .fne, .flt, .fle, .fgt, .fge do {
+            if this.soft(at) { return this.compare_floats(i, big) }
+        }
+        .fext do {
+            if this.soft(.f64) { return this.ask(.__aeabi_f2d, i*.dst, try this.as_word(i*.a)) }
+        }
+        .ftrunc do {
+            if this.soft(.f64) {
+                w := try this.from_word(i*.dst);
+                try this.ask(.__aeabi_d2f, w, i*.a);
+                try this.to_float(i*.dst, w);
+                return .ok;
+            }
+        }
+        .s2f, .u2f do {
+            if this.is(i*.a) or this.soft(dt) { return this.to_real(i, big) }
+        }
+        .f2s, .f2u do {
+            if this.is(i*.dst) or this.soft(at) { return this.from_real(i, big) }
+        }
+        else { }
+    }
+    if !this.is(i*.dst) and !this.is(i*.a) and !this.is(i*.b) and !this.is(i*.c) {
+        try this.plain(i);
+        return .ok;
+    }
+    return this.wide(i);
+};
+
+// What stays an operation on what it was on, if perhaps on the bits of
+// floats now.
+Words.plain := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    j := i*;
+    if i*.op == .fconst and !ir.is_float(this*.f.ty(i*.dst)) {
+        j.op = .iconst;
+    } else if i*.op == .bits and !ir.is_float(this*.f.ty(i*.dst)) and !ir.is_float(this*.f.ty(i*.a)) {
+        j.op = .mov;
+    }
+    return this.emit(j);
+};
+
+// The bits of an f32, in a register of integers.
+Words.as_word := proc(this: *mut Self, v: Val) -> Result(AllocError, Val) {
+    return this.op(.bits, .i32, v) if this*.f.ty(v) == .f32 else v;
+};
+
+// Where the bits of the f32 `v` go first, and it from there.
+Words.from_word := proc(this: *mut Self, v: Val) -> Result(AllocError, Val) {
+    return this*.f.val(.i32) if this*.f.ty(v) == .f32 else v;
+};
+
+Words.to_float := proc(this: *mut Self, v: Val, word: Val) -> Result(AllocError) {
+    return this.emit(.{ .op = .bits, .dst = v, .a = word }) if v != word else .ok;
+};
+
+Words.compare_floats := proc(this: *mut Self, i: *ir.Inst, big: bool) -> Result(Fail) {
+    which: Rt = .__aeabi_fcmpeq;
+    switch i*.op {
+        .flt do { which = either(big, .__aeabi_dcmplt, .__aeabi_fcmplt) }
+        .fle do { which = either(big, .__aeabi_dcmple, .__aeabi_fcmple) }
+        .fgt do { which = either(big, .__aeabi_dcmpgt, .__aeabi_fcmpgt) }
+        .fge do { which = either(big, .__aeabi_dcmpge, .__aeabi_fcmpge) }
+        else { which = either(big, .__aeabi_dcmpeq, .__aeabi_fcmpeq) }
+    }
+    says := try this*.f.val(.i32);
+    try this.ask(which, says, i*.a, i*.b);
+    try this.emit(.{ .op = .eq if i*.op == .fne else .ne, .dst = i*.dst, .a = says, .b = try this.number(0) });
+    return .ok;
+};
+
+// An integer as a float, by a helper.
+Words.to_real := proc(this: *mut Self, i: *ir.Inst, big: bool) -> Result(Fail) {
+    signed := i*.op == .s2f;
+    which := either(big, .__aeabi_i2d, .__aeabi_i2f) if signed else either(big, .__aeabi_ui2d, .__aeabi_ui2f);
+    x := i*.a;
+    if this.is(x) {
+        which = either(big, .__aeabi_l2d, .__aeabi_l2f) if signed else either(big, .__aeabi_ul2d, .__aeabi_ul2f);
+    } else {
+        x = try this.widened(x, signed);
+    }
+    if !big {
+        w := try this.from_word(i*.dst);
+        try this.ask(which, w, x);
+        try this.to_float(i*.dst, w);
+        return .ok;
+    }
+    if this.is(i*.dst) {
+        return this.ask(which, i*.dst, x);
+    }
+    list: List(Val) = .{ };
+    try this.words(list mut&, x);
+    lo := try this*.f.val(.i32);
+    hi := try this*.f.val(.i32);
+    try this.helper(which, list.elems, [lo, hi, NONE, NONE]);
+    try this.emit(.{ .op = .bits, .dst = i*.dst, .a = lo, .b = hi });
+    return .ok;
+};
+
+// A float as an integer, by a helper.
+Words.from_real := proc(this: *mut Self, i: *ir.Inst, big: bool) -> Result(Fail) {
+    signed := i*.op == .f2s;
+    list: List(Val) = .{ };
+    if big and !this.is(i*.a) {
+        lo := try this*.f.val(.i32);
+        hi := try this*.f.val(.i32);
+        try this.emit(.{ .op = .bits, .dst = lo, .dst2 = hi, .a = i*.a });
+        try list mut&.append(this*.a, lo);
+        try list mut&.append(this*.a, hi);
+    } else {
+        try this.words(list mut&, i*.a if big else try this.as_word(i*.a));
+    }
+    if this.is(i*.dst) {
+        d := this.halves(i*.dst);
+        which := either(big, .__aeabi_d2lz, .__aeabi_f2lz) if signed else either(big, .__aeabi_d2ulz, .__aeabi_f2ulz);
+        try this.helper(which, list.elems, [d.lo, d.hi, NONE, NONE]);
+        return .ok;
+    }
+    which := either(big, .__aeabi_d2iz, .__aeabi_f2iz) if signed else either(big, .__aeabi_d2uiz, .__aeabi_f2uiz);
+    if this*.f.ty(i*.dst) == .i32 {
+        try this.helper(which, list.elems, [i*.dst, NONE, NONE, NONE]);
+        return .ok;
+    }
+    w := try this*.f.val(.i32);
+    try this.helper(which, list.elems, [w, NONE, NONE, NONE]);
+    try this.emit(.{ .op = .trunc, .dst = i*.dst, .a = w });
+    return .ok;
+};
+
+Words.call := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    c := i*.call?;
+    j := i*;
+    any := this.is(i*.dst);
+    for arg: in c*.args {
+        any = any or this.is(arg*.val);
+    }
+    if !any {
+        return this.emit(j);
+    }
+    now := try this*.a.create(ir.Call);
+    now* = c*;
+    args: List(ir.Arg) = .{ };
+    for arg: in c*.args {
+        if this.is(arg*.val) {
+            h := this*.half[ix(arg*.val)]*;
+            try args mut&.append(this*.a, .{ .val = h.lo, .word = arg*.word });
+            try args mut&.append(this*.a, .{ .val = h.hi, .word = arg*.word + 1 });
+        } else {
+            try args mut&.append(this*.a, arg*);
+        }
+    }
+    now*.args = args.elems;
+    if this.is(i*.dst) {
+        h := this*.half[ix(i*.dst)]*;
+        now*.rets = [h.lo, h.hi, NONE, NONE];
+        j.dst = NONE;
+    }
+    j.call = now;
+    return this.emit(j);
+};
+
+// An instruction on numbers of 64 bits.
+Words.wide := proc(this: *mut Self, i: *ir.Inst) -> Result(Fail) {
+    d := this.halves(i*.dst);
+    x := this.halves(i*.a);
+    y := this.halves(i*.b);
+    f := this*.f;
+    op := i*.op;
+    if (op == .zext or op == .sext) and this.is(i*.a) {
+        op = .mov;                           // (the low half of 128 bits: opt_wide.nox)
+    }
+    switch op {
+        .iconst, .fconst do {
+            bits := u64.bitcast(i*.imm);
+            try this.emit(.{ .op = .iconst, .dst = d.lo, .imm = i64.from(i32.truncate(i64.bitcast(bits))), .flags = i*.flags });
+            try this.emit(.{ .op = .iconst, .dst = d.hi, .imm = i*.imm >> 32, .flags = i*.flags });
+            return .ok;
+        }
+        .mov, .bits do {
+            if this.is(i*.dst) and this.is(i*.a) {
+                try this.emit(.{ .op = .mov, .dst = d.lo, .a = x.lo });
+                try this.emit(.{ .op = .mov, .dst = d.hi, .a = x.hi });
+                return .ok;
+            }
+            // (its words, and back: Settling.pair)
+            if i*.dst2 != NONE and !this.is(i*.a) or i*.b != NONE and !this.is(i*.dst) {
+                try this.emit(i*);           // (an f64 in a register of its own)
+                return .ok;
+            }
+            if i*.dst2 != NONE {
+                try this.emit(.{ .op = .mov, .dst = i*.dst, .a = x.lo });
+                try this.emit(.{ .op = .mov, .dst = i*.dst2, .a = x.hi });
+                return .ok;
+            }
+            if i*.b != NONE {
+                try this.emit(.{ .op = .mov, .dst = d.lo, .a = i*.a });
+                try this.emit(.{ .op = .mov, .dst = d.hi, .a = i*.b });
+                return .ok;
+            }
+            // (an f64 in a register of its own)
+            if this.is(i*.dst) {
+                try this.emit(.{ .op = .bits, .dst = d.lo, .dst2 = d.hi, .a = i*.a });
+                return .ok;
+            }
+            try this.emit(.{ .op = .bits, .dst = i*.dst, .a = x.lo, .b = x.hi });
+            return .ok;
+        }
+        .load do {
+            if i*.flags & ir.ATOMIC != 0 {
+                return Fail{ .unsupported = "an atomic of 64 bits on Arm"& };
+            }
+            try this.emit(.{ .op = .load, .dst = d.lo, .a = i*.a, .imm = i*.imm, .flags = i*.flags });
+            try this.emit(.{ .op = .load, .dst = d.hi, .a = i*.a, .imm = i*.imm + 4, .flags = i*.flags });
+            return .ok;
+        }
+        .store do {
+            if i*.flags & ir.ATOMIC != 0 {
+                return Fail{ .unsupported = "an atomic of 64 bits on Arm"& };
+            }
+            try this.emit(.{ .op = .store, .a = i*.a, .b = y.lo, .imm = i*.imm, .flags = i*.flags });
+            try this.emit(.{ .op = .store, .a = i*.a, .b = y.hi, .imm = i*.imm + 4, .flags = i*.flags });
+            return .ok;
+        }
+        .trunc do {
+            t := f.ty(i*.dst);
+            try this.emit(.{ .op = .mov if t == .i32 or t == .ptr else .trunc, .dst = i*.dst, .a = x.lo });
+            return .ok;
+        }
+        .zext do {
+            t := f.ty(i*.a);
+            try this.emit(.{ .op = .mov if t == .i32 or t == .ptr else .zext, .dst = d.lo, .a = i*.a });
+            try this.emit(.{ .op = .iconst, .dst = d.hi });
+            return .ok;
+        }
+        .sext do {
+            t := f.ty(i*.a);
+            try this.emit(.{ .op = .mov if t == .i32 or t == .ptr else .sext, .dst = d.lo, .a = i*.a });
+            try this.emit(.{ .op = .sar, .dst = d.hi, .a = d.lo, .b = try this.number(31) });
+            return .ok;
+        }
+        .band, .bor, .bxor do {
+            try this.emit(.{ .op = i*.op, .dst = d.lo, .a = x.lo, .b = y.lo });
+            try this.emit(.{ .op = i*.op, .dst = d.hi, .a = x.hi, .b = y.hi });
+            return .ok;
+        }
+        .bnot do {
+            try this.emit(.{ .op = .bnot, .dst = d.lo, .a = x.lo });
+            try this.emit(.{ .op = .bnot, .dst = d.hi, .a = x.hi });
+            return .ok;
+        }
+        .bswap do {
+            try this.emit(.{ .op = .bswap, .dst = d.lo, .a = x.hi });
+            try this.emit(.{ .op = .bswap, .dst = d.hi, .a = x.lo });
+            return .ok;
+        }
+        .neg do {
+            zero := try this.number(0);
+            try this.sum(.sub, d, .{ .lo = zero, .hi = zero }, x, NONE, 0);
+            return .ok;
+        }
+        .add, .sub do { try this.sum(i*.op, d, x, y, NONE, 0) }
+        .add_ovf_u do { try this.sum(.add, d, x, y, i*.dst2, 0) }
+        .sub_ovf_u do { try this.sum(.sub, d, x, y, i*.dst2, 0) }
+        .add_ovf_s do { try this.sum(.add, d, x, y, i*.dst2, FLAG_OVER) }
+        .sub_ovf_s do { try this.sum(.sub, d, x, y, i*.dst2, FLAG_OVER) }
+        .mul do { try this.product(d, x, y) }
+        .mul_ovf_u do { try this.checked_product(d, i*.dst2, x, y) }
+        .mul_ovf_s do { try this.signed_product(d, i*.dst2, x, y) }
+        .sdiv, .udiv do {
+            which: Rt = either(i*.op == .sdiv, .__aeabi_ldivmod, .__aeabi_uldivmod);
+            left := this.halves(i*.dst2);
+            try this.helper(which, [x.lo, x.hi, y.lo, y.hi]&, [d.lo, d.hi, left.lo, left.hi]);
+            return .ok;
+        }
+        .srem, .urem do {
+            which: Rt = either(i*.op == .srem, .__aeabi_ldivmod, .__aeabi_uldivmod);
+            try this.helper(which, [x.lo, x.hi, y.lo, y.hi]&, [NONE, NONE, d.lo, d.hi]);
+            return .ok;
+        }
+        .shl, .shr, .sar do {
+            if !this.is(i*.dst) {
+                // (only the amount is one)
+                j := i*;
+                j.b = y.lo;
+                try this.emit(j);
+                return .ok;
+            }
+            try this.shift(i*.op, d, x, y.lo if this.is(i*.b) else i*.b);
+            return .ok;
+        }
+        .fshl, .fshr do {
+            try this.turn(i, d, x, y);
+            return .ok;
+        }
+        .adc, .sbb do {
+            carry := try f.val(.i8);
+            try this.emit(.{ .op = i*.op, .dst = d.lo, .dst2 = carry, .a = x.lo, .b = y.lo, .c = i*.c });
+            try this.emit(.{ .op = i*.op, .dst = d.hi, .dst2 = i*.dst2, .a = x.hi, .b = y.hi, .c = carry, .imm = i*.imm });
+            return .ok;
+        }
+        .mul_wide_u, .mul_wide_s do {
+            try this.whole_product(i, d, this.halves(i*.dst2), x, y);
+            return .ok;
+        }
+        .select do {
+            z := this.halves(i*.c);
+            if i*.imm != 0 {
+                return Fail{ .unsupported = "a choice of a changed number on Arm"& };
+            }
+            try this.emit(.{ .op = .select, .dst = d.lo, .a = i*.a, .b = y.lo, .c = z.lo });
+            try this.emit(.{ .op = .select, .dst = d.hi, .a = i*.a, .b = y.hi, .c = z.hi });
+            return .ok;
+        }
+        .clz, .ctz do {
+            first := x.hi if i*.op == .clz else x.lo;
+            then := x.lo if i*.op == .clz else x.hi;
+            other := try f.val(.i32);
+            try this.emit(.{ .op = i*.op, .dst = other, .a = then, .imm = i*.imm });
+            other = try this.op(.add, .i32, other, try this.number(32));
+            most := try this.op(i*.op, .i32, first);
+            none := try this.op(.eq, .i8, first, try this.number(0));
+            try this.emit(.{ .op = .select, .dst = d.lo, .a = none, .b = other, .c = most });
+            try this.emit(.{ .op = .iconst, .dst = d.hi });
+            return .ok;
+        }
+        .eq, .ne do {
+            p := x.lo if this.is_zero(y.lo) else try this.op(.bxor, .i32, x.lo, y.lo);
+            q := x.hi if this.is_zero(y.hi) else try this.op(.bxor, .i32, x.hi, y.hi);
+            try this.emit(.{ .op = i*.op, .dst = i*.dst, .a = try this.op(.bor, .i32, p, q), .b = try this.number(0) });
+            return .ok;
+        }
+        .slt do { try this.less(i*.dst, x, y, FLAG_LESS) }
+        .sgt do { try this.less(i*.dst, y, x, FLAG_LESS) }
+        .sge do { try this.less(i*.dst, x, y, FLAG_AT_LEAST) }
+        .sle do { try this.less(i*.dst, y, x, FLAG_AT_LEAST) }
+        .ult do { try this.less(i*.dst, x, y, 0) }
+        .ugt do { try this.less(i*.dst, y, x, 0) }
+        .uge do { try this.less(i*.dst, x, y, FLAG_HIGHER) }
+        .ule do { try this.less(i*.dst, y, x, FLAG_HIGHER) }
+        .xchg, .fetch_add, .cmpxchg do { return Fail{ .unsupported = "an atomic of 64 bits on Arm"& } }
+        else { return Fail{ .unsupported = "an operation on 64 bits on Arm"& } }
+    }
+    return .ok;
+};
+
+// `d` = `x` and `y` added (or subtracted), `flag` (if it is asked) what
+// `says` says of that.
+Words.sum := proc(this: *mut Self, op: ir.Op, d: Half, x: Half, y: Half, flag: Val, says: i64) -> Result(AllocError) {
+    adds := op == .add;
+    carry := try this*.f.val(.i8);
+    try this.emit(.{ .op = .add_ovf_u if adds else .sub_ovf_u, .dst = d.lo, .dst2 = carry, .a = x.lo, .b = y.lo });
+    return this.emit(.{ .op = .adc if adds else .sbb, .dst = d.hi, .dst2 = flag, .a = x.hi, .b = y.hi, .c = carry, .imm = says });
+};
+
+Words.less := proc(this: *mut Self, dst: Val, x: Half, y: Half, says: i64) -> Result(AllocError) {
+    d := Half{ .lo = try this*.f.val(.i32), .hi = try this*.f.val(.i32) };
+    return this.sum(.sub, d, x, y, dst, says);
+};
+
+// `d` = the low 64 bits of `x * y`.
+Words.product := proc(this: *mut Self, d: Half, x: Half, y: Half) -> Result(AllocError) {
+    if this*.m.strict() {
+        return this.helper(.__aeabi_lmul, [x.lo, x.hi, y.lo, y.hi]&, [d.lo, d.hi, NONE, NONE]);
+    }
+    high := try this*.f.val(.i32);
+    try this.emit(.{ .op = .mul_wide_u, .dst = d.lo, .dst2 = high, .a = x.lo, .b = y.lo });
+    if !this.is_zero(y.hi) {
+        high = try this.op(.add, .i32, high, try this.op(.mul, .i32, x.lo, y.hi));
+    }
+    if !this.is_zero(x.hi) {
+        high = try this.op(.add, .i32, high, try this.op(.mul, .i32, x.hi, y.lo));
+    }
+    return this.emit(.{ .op = .mov, .dst = d.hi, .a = high });
+};
+
+// The same, and whether that isn't all of it: a product over 2^32 of the
+// crossed halves, or two high halves.
+Words.checked_product := proc(this: *mut Self, d: Half, flag: Val, x: Half, y: Half) -> Result(AllocError) {
+    f := this*.f;
+    high := try f.val(.i32);
+    try this.emit(.{ .op = .mul_wide_u, .dst = d.lo, .dst2 = high, .a = x.lo, .b = y.lo });
+    // (at most one of the high halves isn't 0 if it fits: one product then)
+    zero := try this.number(0);
+    left := try this.op(.eq, .i8, x.hi, zero);
+    top := try f.val(.i32);
+    scale := try f.val(.i32);
+    try this.emit(.{ .op = .select, .dst = top, .a = left, .b = y.hi, .c = x.hi });
+    try this.emit(.{ .op = .select, .dst = scale, .a = left, .b = x.lo, .c = y.lo });
+    part := try f.val(.i32);
+    over := try f.val(.i32);
+    try this.emit(.{ .op = .mul_wide_u, .dst = part, .dst2 = over, .a = top, .b = scale });
+    carry := try f.val(.i8);
+    try this.emit(.{ .op = .add_ovf_u, .dst = d.hi, .dst2 = carry, .a = high, .b = part });
+    // (what isn't 0 of these: the carry, `over`, and `y.hi` beside `x.hi`)
+    both := try f.val(.i32);
+    try this.emit(.{ .op = .select, .dst = both, .a = left, .b = zero, .c = y.hi });
+    rest := try this.op(.bor, .i32, over, both);
+    rest = try this.op(.bor, .i32, rest, try this.op(.zext, .i32, carry));
+    return this.emit(.{ .op = .ne, .dst = flag, .a = rest, .b = zero });
+};
+
+// The same of numbers with signs: that of their sizes, turned negative if
+// one of them was, which has to have the sign it should then.
+Words.signed_product := proc(this: *mut Self, d: Half, flag: Val, x: Half, y: Half) -> Result(AllocError) {
+    f := this*.f;
+    sign := try this.op(.sar, .i32, try this.op(.bxor, .i32, x.hi, y.hi), try this.number(31));
+    p := try this.size_of(x);
+    q := try this.size_of(y);
+    r := Half{ .lo = try f.val(.i32), .hi = try f.val(.i32) };
+    over := try f.val(.i8);
+    try this.checked_product(r, over, p, q);
+    t := Half{ .lo = try this.op(.bxor, .i32, r.lo, sign), .hi = try this.op(.bxor, .i32, r.hi, sign) };
+    try this.sum(.sub, d, t, .{ .lo = sign, .hi = sign }, NONE, 0);
+    // (0 has no sign)
+    zero := try this.number(0);
+    wrong := try this.op(.slt, .i8, try this.op(.bxor, .i32, d.hi, sign), zero);
+    some := try this.op(.ne, .i8, try this.op(.bor, .i32, d.lo, d.hi), zero);
+    return this.emit(.{ .op = .bor, .dst = flag, .a = over, .b = try this.op(.band, .i8, wrong, some) });
+};
+
+Words.size_of := proc(this: *mut Self, x: Half) -> Result(AllocError, Half) {
+    sign := try this.op(.sar, .i32, x.hi, try this.number(31));
+    t := Half{ .lo = try this.op(.bxor, .i32, x.lo, sign), .hi = try this.op(.bxor, .i32, x.hi, sign) };
+    d := Half{ .lo = try this*.f.val(.i32), .hi = try this*.f.val(.i32) };
+    try this.sum(.sub, d, t, .{ .lo = sign, .hi = sign }, NONE, 0);
+    return d;
+};
+
+// `d` = `x` shifted by `amount`, which is below 64.
+Words.shift := proc(this: *mut Self, op: ir.Op, d: Half, x: Half, amount: Val) -> Result(AllocError) {
+    if this.konst(amount)? => n: {
+        return this.shift_by(op, d, x, n & 63);
+    }
+    // (a shift by 32 or more gives nothing, or the sign: the processor
+    // looks at the amount's low byte, ir.FAR)
+    n := try this.widened(amount, false);
+    left := op == .shl;
+    near := x.hi if left else x.lo;          // (the half that gets bits of the other)
+    other := x.lo if left else x.hi;
+    back := try this.op(.sub, .i32, try this.number(32), n);
+    on := try this.op(.sub, .i32, n, try this.number(32));
+    from: ir.Op = .shl if left else .shr;
+    kept := try this.far(from, near, n);
+    came := try this.far(.shr if left else .shl, other, back);
+    between := try this.op(.bor, .i32, kept, came);
+    if op == .sar {
+        big := try this.op(.sge, .i8, on, try this.number(0));
+        try this.emit(.{ .op = .select, .dst = d.lo, .a = big, .b = try this.far(.sar, other, on), .c = between });
+        return this.emit(.{ .op = .sar, .dst = d.hi, .a = other, .b = n, .imm = ir.FAR });
+    }
+    try this.emit(.{ .op = .bor, .dst = d.hi if left else d.lo, .a = between, .b = try this.far(from, other, on) });
+    return this.emit(.{ .op = from, .dst = d.lo if left else d.hi, .a = other, .b = n, .imm = ir.FAR });
+};
+
+Words.far := proc(this: *mut Self, op: ir.Op, a: Val, b: Val) -> Result(AllocError, Val) {
+    v := try this*.f.val(.i32);
+    try this.emit(.{ .op = op, .dst = v, .a = a, .b = b, .imm = ir.FAR });
+    return v;
+};
+
+Words.shift_by := proc(this: *mut Self, op: ir.Op, d: Half, x: Half, n: i64) -> Result(AllocError) {
+    left := op == .shl;
+    near := d.hi if left else d.lo;
+    away := d.lo if left else d.hi;
+    from := x.lo if left else x.hi;          // (the half whose bits go to the other)
+    if n == 0 {
+        try this.emit(.{ .op = .mov, .dst = d.lo, .a = x.lo });
+        return this.emit(.{ .op = .mov, .dst = d.hi, .a = x.hi });
+    }
+    if n >= 32 {
+        if n == 32 {
+            try this.emit(.{ .op = .mov, .dst = near, .a = from });
+        } else {
+            try this.emit(.{ .op = op, .dst = near, .a = from, .b = try this.number(n - 32) });
+        }
+        if op == .sar {
+            return this.emit(.{ .op = .sar, .dst = away, .a = from, .b = try this.number(31) });
+        }
+        return this.emit(.{ .op = .iconst, .dst = away });
+    }
+    kept := try this.op(.shl if left else .shr, .i32, x.hi if left else x.lo, try this.number(n));
+    came := try this.op(.shr if left else .shl, .i32, from, try this.number(32 - n));
+    try this.emit(.{ .op = .bor, .dst = near, .a = kept, .b = came });
+    return this.emit(.{ .op = op, .dst = away, .a = from, .b = try this.number(n) });
+};
+
+// `d` = the bits of `x` then `y` shifted by the amount of `i`: the high
+// half of them (`fshl`), or the low one.
+Words.turn := proc(this: *mut Self, i: *ir.Inst, d: Half, x: Half, y: Half) -> Result(AllocError) {
+    f := this*.f;
+    left := i*.op == .fshl;
+    amount: ?i64 = i*.imm if i*.c == NONE else null;
+    if i*.c != NONE and !this.is(i*.c) {
+        amount = this.konst(i*.c);
+    }
+    if amount? => n: {
+        // (both are the high half of a shift to the left)
+        by_left := n & 63 if left else 64 - (n & 63);
+        words := [y.lo, y.hi, x.lo, x.hi];
+        q := usize.truncate(u64.bitcast(by_left / 32));
+        r := by_left % 32;
+        try this.joined(d.hi, words[3 - q], words[2 - q], r);
+        return this.joined(d.lo, words[2 - q], words[1 - q] if q < 2 else NONE, r);
+    }
+    // (the other number is shifted by one first: what is left to shift it
+    // by is below 64 whatever the amount is)
+    p := Half{ .lo = try f.val(.i32), .hi = try f.val(.i32) };
+    q := Half{ .lo = try f.val(.i32), .hi = try f.val(.i32) };
+    one := Half{ .lo = try f.val(.i32), .hi = try f.val(.i32) };
+    n := this*.half[ix(i*.c)]*.lo if this.is(i*.c) else try this.widened(i*.c, false);
+    n = try this.op(.band, .i32, n, try this.number(63));
+    rest := try this.op(.bxor, .i32, n, try this.number(63));
+    try this.shift(.shl if left else .shr, p, x if left else y, n);
+    try this.shift_by(.shr if left else .shl, one, y if left else x, 1);
+    try this.shift(.shr if left else .shl, q, one, rest);
+    try this.emit(.{ .op = .bor, .dst = d.lo, .a = p.lo, .b = q.lo });
+    return this.emit(.{ .op = .bor, .dst = d.hi, .a = p.hi, .b = q.hi });
+};
+
+// `d` = the high word of `x` then `y` shifted to the left by `n` < 32.
+Words.joined := proc(this: *mut Self, d: Val, x: Val, y: Val, n: i64) -> Result(AllocError) {
+    if n == 0 {
+        return this.emit(.{ .op = .mov, .dst = d, .a = x });
+    }
+    if x == y {
+        return this.emit(.{ .op = .fshl, .dst = d, .a = x, .b = x, .imm = n });
+    }
+    p := try this.op(.shl, .i32, x, try this.number(n));
+    return this.emit(.{ .op = .bor, .dst = d, .a = p, .b = try this.op(.shr, .i32, y, try this.number(32 - n)) });
+};
+
+// `low` and `high` = the 128 bits of `x * y`.
+Words.whole_product := proc(this: *mut Self, i: *ir.Inst, low: Half, high: Half, x: Half, y: Half) -> Result(AllocError) {
+    f := this*.f;
+    parts: [8]Val = undefined;
+    for p: in parts mut& {
+        p* = try f.val(.i32);
+    }
+    try this.emit(.{ .op = .mul_wide_u, .dst = parts[0], .dst2 = parts[1], .a = x.lo, .b = y.lo });
+    try this.emit(.{ .op = .mul_wide_u, .dst = parts[2], .dst2 = parts[3], .a = x.lo, .b = y.hi });
+    try this.emit(.{ .op = .mul_wide_u, .dst = parts[4], .dst2 = parts[5], .a = x.hi, .b = y.lo });
+    try this.emit(.{ .op = .mul_wide_u, .dst = parts[6], .dst2 = parts[7], .a = x.hi, .b = y.hi });
+    // the second word, then the third and the fourth, with its two carries
+    (second:, one:) = try this.with_carry(parts[1], parts[2], NONE);
+    (second2:, two:) = try this.with_carry(second, parts[4], NONE);
+    (third:, three:) = try this.with_carry(parts[3], parts[5], one);
+    (third2:, four:) = try this.with_carry(third, parts[6], two);
+    zero := try this.number(0);
+    (fourth:, _) = try this.with_carry(parts[7], zero, three);
+    (fourth2:, _) = try this.with_carry(fourth, zero, four);
+    if low.lo != NONE {
+        try this.emit(.{ .op = .mov, .dst = low.lo, .a = parts[0] });
+        try this.emit(.{ .op = .mov, .dst = low.hi, .a = second2 });
+    }
+    if high.lo == NONE {
+        return .ok;
+    }
+    if i*.op == .mul_wide_u {
+        try this.emit(.{ .op = .mov, .dst = high.lo, .a = third2 });
+        return this.emit(.{ .op = .mov, .dst = high.hi, .a = fourth2 });
+    }
+    // (with signs: less each number whose other one is below 0)
+    h := Half{ .lo = third2, .hi = fourth2 };
+    for k: u8 in 0..2 {
+        sign := try this.op(.sar, .i32, x.hi if k == 0 else y.hi, try this.number(31));
+        other := y if k == 0 else x;
+        less := Half{ .lo = try this.op(.band, .i32, other.lo, sign), .hi = try this.op(.band, .i32, other.hi, sign) };
+        t := high if k == 1 else Half{ .lo = try f.val(.i32), .hi = try f.val(.i32) };
+        try this.sum(.sub, t, h, less, NONE, 0);
+        h = t;
+    }
+    return .ok;
+};
+
+// `x + y + carry`, and whether that doesn't fit.
+Words.with_carry := proc(this: *mut Self, x: Val, y: Val, carry: Val) -> Result(AllocError, (Val, Val)) {
+    d := try this*.f.val(.i32);
+    over := try this*.f.val(.i8);
+    try this.emit(.{ .op = .add_ovf_u if carry == NONE else .adc, .dst = d, .dst2 = over, .a = x, .b = y, .c = carry });
+    return (d, over);
+};

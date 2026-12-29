@@ -1,0 +1,862 @@
+// Units of machine code taken whole from an earlier build (units.nox,
+// reuse.nox "units"): a graph instead of a walk over procedures.
+//
+// What a build writes is what the program reaches from `main`. An edit
+// changes a few procedures, but the build still has to find out that the
+// others are reached, and what of the build outside the units they need
+// (a global's data). Asking that of each
+// procedure again, by what it is (reuse.replay), was most of an edit
+// rebuild's work on one thread.
+//
+// So a unit kept in the cache has with it, for each of its procedures
+// (Node), what its lowering asked that reaches beyond the procedure: the
+// procedures it names, each one of this unit by its number or one of
+// another unit by what it is (Ref), and the rest as requests to ask again
+// (reuse.scan_step: the globals, C functions...). An f-string's procedure
+// is a node like the others, in a unit of such procedures. In a later
+// build, a unit whose modules show the same as then (open: its
+// procedures would be found under the same keys in `lowered/`) is walked
+// by these numbers (Native.visit), across the units too: a procedure
+// becomes a ProcDef, with a name in the build, only when a procedure
+// lowered again names it, or one of a unit that isn't taken whole.
+//
+// Once everything is written, a unit is taken as it is if each of its
+// procedures was reached and the names of its symbols fall the same way
+// (lower.nox Native.late_units); if not, its procedures are written after
+// all.
+std := import("std.nox");
+using std.prelude;
+decls := import("decls.nox");
+cgen := import("cgen.nox");
+lower := import("lower.nox");
+looks := import("looks.nox");
+reuse := import("reuse.nox");
+identity := import("identity.nox");
+units := import("units.nox");
+ir := import("ir.nox");
+forms := import("forms.nox");
+opt_inline := import("opt_inline.nox");
+opt_units := import("opt_units.nox");
+
+export { Whole, Node, Opt, Constant, ONCE, GONE, COULD, SAME, TOLD, UNSEEN, inline_flags, inline_of, Reached, Written, FormatWritten, open, read_ahead, find, written, written_formats }
+
+ProcDef := decls.ProcDef;
+In := reuse.In;
+Out := reuse.Out;
+
+// A procedure of a unit.
+Node := struct {
+    who: *[]u8,              // what it is (reuse.who_of)
+    base: *str,              // its name before a number is added to it (Gen.unique)
+    name: *str,              // and in the unit's object
+    label: *str,             // in the table of procedures (Whole.labelled)
+    path: *str,              // where it is declared: the module,
+    line: u32,
+    col: u32,
+    alone: bool,             // it must be found and replayed by itself (reuse.replay_light): something it asked is named by its body
+    edges: *[]u32,           // the procedures it names: 2 * a node's number, or 2 * a ref's + 1
+    asks: *[]u32,            // what else it asks
+    def: ?*mut ProcDef = null,   // once the build has named it
+    sym: u32 = ir.NONE,          // and its symbol then
+};
+
+// What the optimizer made of a node, in an optimized program
+// (opt_units.nox).
+Opt := struct {
+    flags: u64,              // ONCE and the others below
+    key: [2]u64,             // what it made it of: where that is kept (opt_keep.nox)
+    seen: u64,               // what those that call it can tell of it (Keep.tell)
+    calls: *[]u32,           // the procedures it named as it was lowered, each followed by how: whether they call each other in a circle, and above it how many times (forms.Refs.uses)
+    names: *[]u32,           // what its optimized form names: a procedure, 2 * its number as in Node.edges, or 2 * a thing's (Whole.things) + 1
+    stub: ?*mut opt_inline.Body = null,  // it, for those lowered in this build that call it
+};
+
+// Opt.flags: one call names it, and nothing else does (its body can take
+// the place of that call, however long),
+ONCE: u64 = 1;
+// nothing needs it any more: the unit's object hasn't got it,
+GONE: u64 = 2;
+// it may take the place of a call (opt_inline.could),
+COULD: u64 = 4;
+// two calls of it may be one (opt_same.nox),
+SAME: u64 = 8;
+// and `names` says all of what its form names.
+TOLD: u64 = 16;
+// (then ir.Inline)
+INLINE: u6 = 8;
+
+inline_flags := proc(inline: ir.Inline) -> u64 {
+    return u64.from(ir.Inline.tag_of(inline)) << INLINE;
+};
+
+inline_of := proc(flags: u64) -> ir.Inline {
+    for v: in [ir.Inline{ .auto }, ir.Inline{ .always }, ir.Inline{ .never }] {
+        if inline_flags(v) == flags >> INLINE << INLINE {
+            return v;
+        }
+    }
+    return .never;
+};
+
+// A global a unit's procedures name, and what its bytes were
+// (opt_units.known_hash).
+Constant := struct { name: *str, hash: u64 };
+
+// A procedure of another unit: its unit's key, and what it is.
+// (`at`: where it is, once looked for and found in a unit an earlier build
+// kept)
+Ref := struct { unit: *str, who: *[]u8, hash: u64, seen: bool = false, at: ?Reached = null };
+
+// A request (reuse.scan_step).
+Ask := struct { bytes: *[]u8, asked: bool = false };
+
+// A unit an earlier build kept, as this one walks it.
+Whole := struct {
+    unit: u32 = 0,           // its number in this build (Native.unit_keys)
+    kept: *mut reuse.KeptUnit,
+    path: *str = ""&,        // the module in its key
+    formats: bool = false,   // it holds f-strings' procedures (lower.nox Native.format_unit)
+    labelled: bool,          // the build that kept it had a table of procedures (Node.label)
+    hashes: *[]u64,          // its nodes', in order: how one is found (find)
+    nodes: *mut []Node,
+    reached: *mut []bool,    // which of them the build reaches (apart from them: asked at every edge)
+    refs: *mut []Ref,
+    asks: *mut []Ask,
+    seen: usize = 0,         // the nodes reached so far
+    entered: List(u32) = .{ },   // of those, the ones another unit names
+    given_up: bool = false,  // its procedures are written after all
+    named: bool = false,     // its procedures are in Native.unit_names
+    place: usize = 0,        // which of the units looked at it is (opt_units.nox Round.look)
+    // in an optimized program (else none of it: opt_units.nox)
+    opts: *mut []Opt = std.mem.empty(Opt),       // of each node
+    homes: *[]*str = []&,                        // each ref's unit (empty: a helper of the build, named by its symbol; UNSEEN: no procedure's code names it)
+    sees: *[]u64 = []&,                          // and what the nodes that call it saw of it (Opt.seen; 0: none does)
+    things: *[]*[]u8 = []&,                      // what else they name (opt_units.thing)
+    constants: *[]Constant = []&,
+};
+
+// A node to look at.
+Reached := struct { w: *mut Whole, k: u32 };
+
+// `unit` as kept in `kept`, if what its procedures see shows the same
+// in this build; else null.
+open := proc(a: Allocator, store: *mut reuse.Store, unit: u32, key: *str, kept: *mut reuse.KeptUnit) -> Result(AllocError, ?*mut Whole) {
+    r := In{ .bytes = kept*.graph };
+    asked := r mut&.bytes_of();
+    for _ in 0..r mut&.u() {
+        path := r mut&.str();
+        file := r mut&.bytes_of();
+        now := store*.keys&.get(path)? orelse return null;
+        if r.bad or !now.eq(file) {
+            return null;
+        }
+    }
+    for _ in 0..r mut&.u() {
+        path := r mut&.str();
+        shows := [r mut&.u(), r mut&.u()];
+        said := [r mut&.word(), r mut&.word()];
+        if r.bad {
+            return null;
+        }
+        now := (try store.shows_now(path))? orelse return null;
+        if now[0] != shows[0] or now[1] != shows[1] {
+            return null;
+        }
+        told := try read_roots(a, r mut&, path);
+        all := store*.alls&.get(path)? orelse 0;
+        if all != said[0] and (try roots_say(store, told)) != said[1] {
+            return null;                          // (if all its declarations say the same, so do those)
+        }
+    }
+    if store*.answers? => answers: and !(try answers.hold(asked)) {
+        return null;
+    }
+    if kept*.whole == null {
+        kept*.whole = try read(a, kept, r mut&);
+    }
+    w := kept*.whole? orelse return null;
+    w*.unit = unit;
+    w*.path = key.part(2, key.len);
+    w*.formats = units.is_formats(key);
+    return w;
+};
+
+// The declarations of module `path` that a unit's procedures have without
+// naming them (identity.Root), as Making.done wrote them.
+read_roots := proc(a: Allocator, r: *mut In, path: *str) -> Result(AllocError, *[]identity.Root) {
+    out: List(identity.Root) = .{ };
+    for _ in 0..r.u() {
+        if r*.bad {
+            break;
+        }
+        name := r.str();
+        try out mut&.append(a, .{ .path = path, .name = name, .line = r.u32() });
+    }
+    return out.elems;
+};
+
+// What they say in this build (Store.told).
+roots_say := proc(store: *mut reuse.Store, list: *[]identity.Root) -> Result(AllocError, u64) {
+    sum: u64 = 0;
+    for root: in list {
+        sum = std.hash.mix(sum ^ try store.told(root*, true));
+    }
+    return sum;
+};
+
+// (on another thread: units_ahead.nox) Reads the nodes of `kept` before
+// `open` asks for them, whatever this build's modules show.
+read_ahead := proc(a: Allocator, kept: *mut reuse.KeptUnit) -> Result(AllocError) {
+    r := In{ .bytes = kept*.graph };
+    _ = r mut&.bytes_of();
+    for _ in 0..r mut&.u() {
+        _ = r mut&.str();
+        _ = r mut&.bytes_of();
+        if r.bad {
+            return .ok;
+        }
+    }
+    for _ in 0..r mut&.u() {
+        _ = r mut&.str();
+        _ = [r mut&.u(), r mut&.u(), r mut&.word(), r mut&.word()];
+        _ = try read_roots(a, r mut&, ""&);
+        if r.bad {
+            return .ok;
+        }
+    }
+    kept*.whole = try read(a, kept, r mut&);
+    return .ok;
+};
+
+// The nodes of `kept`, `r` past what its procedures see; null if its bytes
+// are wrong.
+read := proc(a: Allocator, kept: *mut reuse.KeptUnit, r: *mut In) -> Result(AllocError, ?*mut Whole) {
+    w := try a.create(Whole);
+    optimized := r.flag();
+    w* = .{ .kept = kept, .labelled = r.flag(), .hashes = []&, .nodes = std.mem.empty(Node), .reached = std.mem.empty(bool), .refs = std.mem.empty(Ref), .asks = std.mem.empty(Ask) };
+    count := r.u();
+    refs := r.u();
+    asks := r.u();
+    links := r.u();
+    limit := u64.from(r*.bytes.len);
+    if r*.bad or count > limit or refs > limit or asks > limit or links > limit {
+        return null;
+    }
+    paths: List(*str) = .{ };
+    for _ in 0..r.u() {
+        if r*.bad {
+            return null;
+        }
+        try paths mut&.append(a, r.str());
+    }
+    hashes := try a.alloc(u64, usize.from(count));
+    w*.nodes = try a.alloc(Node, usize.from(count));
+    w*.reached = try a.alloc(bool, usize.from(count));
+    std.mem.set(w*.reached, false);
+    w*.refs = try a.alloc(Ref, usize.from(refs));
+    w*.asks = try a.alloc(Ask, usize.from(asks));
+    list := try a.alloc(u32, usize.from(links));       // every node's edges and asks
+    at: usize = 0;
+    for n: in w*.nodes, h: in hashes {
+        h* = r.u();
+        who := r.bytes_of();
+        flags := r.u();
+        base := r.str();
+        name := base;
+        if flags & NAMED != 0 {
+            name = r.str();
+        }
+        label := ""&;
+        if w*.labelled {
+            label = r.str();
+        }
+        home := usize.from(r.u32());
+        line := r.u32();
+        col := r.u32();
+        if home >= paths.elems.len {
+            return null;
+        }
+        parts: [2]*[]u32 = [[]&, []&];
+        for part: in parts mut& {
+            len := r.u();
+            if r*.bad or len > links - u64.from(at) {
+                return null;
+            }
+            to := list[at..at + usize.from(len)];
+            for x: in to {
+                x* = r.u32();
+            }
+            part* = to;
+            at += to.len;
+        }
+        for e: in parts[0] {
+            if u64.from(e* >> 1) >= (count if e* & 1 == 0 else refs) {
+                return null;
+            }
+        }
+        for k: in parts[1] {
+            if u64.from(k*) >= asks {
+                return null;
+            }
+        }
+        n* = .{ .who = who, .base = base, .name = name, .label = label, .path = paths.elems[home]*, .line = line, .col = col, .alone = flags & ALONE != 0, .edges = parts[0], .asks = parts[1] };
+    }
+    w*.hashes = hashes;
+    for ref: in w*.refs {
+        unit_key := r.str();
+        ref* = .{ .unit = unit_key, .who = r.bytes_of(), .hash = r.u() };
+    }
+    for ask: in w*.asks {
+        ask* = .{ .bytes = r.bytes_of() };
+    }
+    if optimized and !(try read_opts(a, w, r)) {
+        return null;
+    }
+    if r*.bad or r*.at != r*.bytes.len {
+        return null;
+    }
+    return w;
+};
+
+// What there is more of `w` in an optimized program (Making.done): false
+// if the bytes are wrong.
+read_opts := proc(a: Allocator, w: *mut Whole, r: *mut In) -> Result(AllocError, bool) {
+    limit := u64.from(r*.bytes.len);
+    links := r.u();
+    things := r.u();
+    constants := r.u();
+    if r*.bad or links > limit or things > limit or constants > limit {
+        return false;
+    }
+    list := try a.alloc(u32, usize.from(links));
+    at: usize = 0;
+    w*.opts = try a.alloc(Opt, w*.nodes.len);
+    for opt: in w*.opts {
+        opt* = .{ .flags = r.u(), .key = [r.word(), r.word()], .seen = r.word(), .calls = []&, .names = []& };
+        parts: [2]*[]u32 = [[]&, []&];
+        for part: in parts mut& {
+            len := r.u();
+            if r*.bad or len > links - u64.from(at) {
+                return false;
+            }
+            to := list[at..at + usize.from(len)];
+            for x: in to {
+                x* = r.u32();
+            }
+            part* = to;
+            at += to.len;
+        }
+        if parts[0].len % 2 != 0 {
+            return false;
+        }
+        edge_fits := proc(w: *Whole, e: u32) -> bool { return usize.from(e >> 1) < (w*.nodes.len if e & 1 == 0 else w*.refs.len) };
+        for k: usize in 0..parts[0].len by 2 {
+            if !edge_fits(w, parts[0][k]*) {
+                return false;
+            }
+        }
+        for code: in parts[1] {
+            if code* & 1 != 0 and u64.from(code* >> 1) >= things or code* & 1 == 0 and !edge_fits(w, code* >> 1) {
+                return false;
+            }
+        }
+        opt*.calls = parts[0];
+        opt*.names = parts[1];
+    }
+    homes := try a.alloc(*str, w*.refs.len);
+    sees := try a.alloc(u64, w*.refs.len);
+    for home: in homes, saw: in sees {
+        home* = r.str();
+        saw* = r.word();
+    }
+    list_of := try a.alloc(*[]u8, usize.from(things));
+    for thing: in list_of {
+        thing* = r.bytes_of();
+    }
+    named := try a.alloc(Constant, usize.from(constants));
+    for c: in named {
+        c* = .{ .name = r.str(), .hash = r.word() };
+    }
+    w*.homes = homes;
+    w*.sees = sees;
+    w*.things = list_of;
+    w*.constants = named;
+    return true;
+};
+
+// Node.flags in the cache.
+ALONE: u64 = 1;
+NAMED: u64 = 2;              // `name` isn't `base`
+
+// The number of the procedure `who` (its hash `hash`) in `w`. The hash
+// tells, as a text's does (reuse.text_hash), unless two in the unit have
+// it: a build asks this for each call from one unit to another, and
+// looking at the bytes of both was most of what following them cost.
+find := proc(w: *Whole, who: *[]u8, hash: u64) -> ?u32 {
+    lo: usize = 0;
+    hi := w*.hashes.len;
+    while lo < hi {
+        mid := lo + (hi - lo) / 2;
+        if w*.hashes[mid]* < hash {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < w*.hashes.len and w*.hashes[lo]* == hash and (lo + 1 == w*.hashes.len or w*.hashes[lo + 1]* != hash) {
+        return u32.truncate(lo);
+    }
+    while lo < w*.hashes.len and w*.hashes[lo]* == hash {
+        if w*.nodes[lo]*.who.eq(who) {
+            return u32.truncate(lo);
+        }
+        lo += 1;
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ keeping
+
+// A procedure of a unit to keep, as this build made it: where it is kept
+// (Native.reusable), its name before a number was added to it, in the
+// unit's object and in the table of procedures, and its symbol.
+Written := struct { def: *mut ProcDef, spot: reuse.Spot, base: *str, name: *str, label: *str, sym: u32 };
+
+// An f-string's procedure to keep: what it is (reuse.format_who), its
+// name, its symbol, and the procedures it calls.
+FormatWritten := struct { who: *[]u8, name: *str, sym: u32, calls: *[]*mut ProcDef };
+
+// Byte strings numbered in the order they were first seen.
+Numbering := struct {
+    a: Allocator,
+    known: std.HashMap(*[]u8, u32) = .{ },   // by its bytes
+    all: List(*[]u8) = .{ },
+    last: List(u32) = .{ },                  // the last node each was noted for (first_for)
+};
+
+Numbering.of := proc(this: *mut Self, bytes: *[]u8) -> Result(AllocError, u32) {
+    slot := try this*.known mut&.get_or_put(this*.a, bytes);
+    if !slot.found_existing {
+        slot.value* = u32.truncate(this*.all.elems.len);
+        try this*.all mut&.append(this*.a, bytes);
+        try this*.last mut&.append(this*.a, NEVER);
+    }
+    return slot.value*;
+};
+
+// Whether string `at` wasn't noted for node `k` yet (now it is).
+Numbering.first_for := proc(this: *mut Self, at: u32, k: u32) -> bool {
+    last := this*.last.elems[usize.from(at)];
+    first := last* != k;
+    last* = k;
+    return first;
+};
+
+NEVER: u32 = 0xffff_ffff;
+
+// The graph of a unit being made, for `open` to read: what it needs
+// meanwhile is taken from `a`.
+Making := struct {
+    a: Allocator,
+    n: *mut lower.Native,
+    g: *mut cgen.Gen,
+    store: *mut reuse.Store,
+    count: usize = 0,                        // its nodes
+    procs: Numbering,                        // the procedures named: the unit's, by their nodes' numbers, then the refs
+    asks: Numbering,
+    units: List(?*str) = .{ },               // each ref's unit (null: not found again by what it is)
+    files: std.HashMap(*str, *[]u8) = .{ },  // the modules whose keys must be these
+    shown: std.HashMap(*str, Shown) = .{ },  // and those that must show and say this (depends)
+    nodes: Out,
+    paths: Numbering,                        // the modules they are declared in
+    links: usize = 0,
+    k: u32 = 0,                              // the node being made, what it names and asks, and whether it must be found by itself
+    edges: List(u32) = .{ },
+    asked: List(u32) = .{ },
+    alone: bool = false,
+    // of an optimized program (Making.optimized):
+    opts: Out,
+    opt_links: usize = 0,
+    homes: List(*str) = .{ },                // each ref's unit, as this build has it, and what is seen of it
+    sees: List(u64) = .{ },
+    targets: std.HashMap(u32, ?u32) = .{ },  // the procedures named, by symbol: as in Node.edges (null: it isn't one)
+    untold: bool = false,                    // one can't be told to another build
+    things: Numbering,
+    looked: looks.Asked,                     // what they asked of how types are laid out
+    constants: std.HashMap(*str, u64) = .{ },
+};
+
+// The graph of the procedures `whos`, in order; null if two are the same.
+Making.new := proc(a: Allocator, n: *mut lower.Native, g: *mut cgen.Gen, store: *mut reuse.Store, whos: *[]Sorted) -> Result(AllocError, ?Self) {
+    m := Self{ .a = a, .n = n, .g = g, .store = store, .count = whos.len, .procs = .{ .a = a }, .asks = .{ .a = a }, .paths = .{ .a = a }, .nodes = .{ .a = a }, .opts = .{ .a = a }, .things = .{ .a = a }, .looked = .{ .a = a } };
+    try m.procs.known mut&.reserve(a, whos.len);
+    for s: in whos {
+        _ = try m.procs mut&.of(s*.who);
+    }
+    if m.procs.all.elems.len != whos.len {
+        return null;
+    }
+    return m;
+};
+
+// What a module shows, and what the unit has of it (roots_say; `ids`:
+// which those are).
+Shown := struct { shows: [2]u64, roots: List(identity.Root) = .{ }, ids: std.HashSet(u64) = .{ } };
+
+// Notes that the unit's code depends on what `root` says, and its module
+// shows (Store.said): false if that can't be told.
+Making.depends := proc(this: *mut Self, root: *identity.Root) -> Result(AllocError, bool) {
+    a := this*.a;
+    known := try this*.shown mut&.get_or_put(a, root*.path);
+    if !known.found_existing {
+        known.value* = .{ .shows = [0, 0] };
+        known.value*.shows = (try this*.store.shows_of(root*.path))? orelse return false;
+    }
+    if this*.store.tells(root*) {
+        // (on whatever line it is: only whether its body counts)
+        kind: u32 = 0 if root*.line == 0 else 1;
+        id := std.hash.mix(std.hash.bytes(root*.name) ^ u64.from(kind));
+        if try known.value*.ids mut&.insert(a, id) {
+            try known.value*.roots mut&.append(a, .{ .path = root*.path, .name = root*.name, .line = kind });
+        }
+    }
+    return true;
+};
+
+// The node being made names procedure `who`.
+Making.names := proc(this: *mut Self, who: *[]u8) -> Result(AllocError) {
+    a := this*.a;
+    at := try this*.procs mut&.of(who);
+    if !this*.procs mut&.first_for(at, this*.k) or at == this*.k {
+        return .ok;
+    }
+    if usize.from(at) < this*.count {
+        return this*.edges mut&.append(a, 2 * at);
+    }
+    ref := at - u32.truncate(this*.count);
+    try this.ref_added(who);
+    if this*.units.elems[usize.from(ref)]* == null {
+        this*.alone = true;
+    }
+    return this*.edges mut&.append(a, 2 * ref + 1);
+};
+
+// Notes the unit of `who`, if it is a ref met just now.
+Making.ref_added := proc(this: *mut Self, who: *[]u8) -> Result(AllocError) {
+    if this*.count + this*.units.elems.len == this*.procs.all.elems.len {
+        return .ok;
+    }
+    n := this*.n;
+    unit: ?*str = null;
+    if reuse.is_format(who) {
+        u := try n.format_unit(who);
+        unit = n*.unit_keys.elems[usize.from(u)]*;
+    } else if (try reuse.who_is(n, this*.g, this*.store, who))? => def: {
+        unit = try n.unit_key(this*.g, def);
+    }
+    try this*.homes mut&.append(this*.a, UNSEEN);
+    try this*.sees mut&.append(this*.a, 0);
+    return this*.units mut&.append(this*.a, unit);
+};
+
+// It asks `request` (reuse.scan_step; its bytes copied if they are kept).
+Making.asks_for := proc(this: *mut Self, request: *[]u8) -> Result(AllocError) {
+    at := this*.asks.known&.get(request)? orelse try this*.asks mut&.of(try this*.a.dupe(request));
+    if this*.asks mut&.first_for(at, this*.k) {
+        try this*.asked mut&.append(this*.a, at);
+    }
+    return .ok;
+};
+
+// (in Whole.homes, for a ref that a node only asked for as it was lowered)
+UNSEEN := "-"&;
+
+// What the optimizer made of the node being made, that of symbol `sym`:
+// false if it can't be told to another build.
+Making.optimized := proc(this: *mut Self, sym: u32) -> Result(AllocError, bool) {
+    a := this*.a;
+    n := this*.n;
+    notes := n*.notes? orelse return true;
+    note := notes*.of[usize.from(sym)]*? orelse return false;
+    calls: List(u32) = .{ };
+    names: List(u32) = .{ };
+    for own: in note*.own {
+        k := forms.symbol(own*.ref)? orelse continue;
+        if (try this.target(k))? => edge: {
+            try calls mut&.append(a, edge);
+            try calls mut&.append(a, own*.how);
+            if edge & 1 != 0 and own*.sees != 0 {
+                this*.sees.elems[usize.from(edge >> 1)]* = own*.sees;
+            }
+        } else {
+            s := n*.m.syms.elems[usize.from(k)];
+            if s*.kind != .func and !s*.local and !s*.single and !s*.outside {
+                try this*.constants mut&.put(a, n*.final[usize.from(k)]*, own*.sees);
+            }
+        }
+    }
+    told := true;
+    for ref: in note*.names {
+        if forms.symbol(ref*)? => k: and (try this.target(k))? => edge: {
+            try names mut&.append(a, edge << 1);
+        } else if note*.flags & COULD == 0 {
+            continue;                        // (only which procedures: whether they are needed)
+        } else if (try opt_units.told(a, n, ref*))? => bytes: {
+            try names mut&.append(a, (try this*.things mut&.of(bytes)) << 1 | 1);
+        } else {
+            told = false;
+        }
+    }
+    if this*.untold {
+        return false;
+    }
+    o := this*.opts mut&;
+    try o.u(note*.flags | (TOLD if told else 0));
+    for v: in [note*.key[0], note*.key[1], note*.seen] {
+        try o.word(v);
+    }
+    for part: in [calls.elems, names.elems] {
+        try o.u(u64.from(part.len));
+        for x: in part {
+            try o.u(u64.from(x*));
+        }
+        this*.opt_links += part.len;
+    }
+    return true;
+};
+
+// The procedure of symbol `k`, as in Node.edges, a ref added if it is one
+// of another unit; null if it is no procedure of the program.
+Making.target := proc(this: *mut Self, k: u32) -> Result(AllocError, ?u32) {
+    if this*.targets&.get(k)? => known: {
+        return known;
+    }
+    n := this*.n;
+    names := n*.told?;
+    out: ?u32 = null;
+    who: *[]u8 = []&;
+    home := ""&;
+    if names*.defs&.get(k)? => def: {
+        who = (try reuse.who_of(this*.a, n, this*.g, this*.store, def))? orelse []&;
+        home = try n.unit_key(this*.g, def);
+        this*.untold = this*.untold or who.len == 0;
+    } else if names*.formats&.get(n*.m.syms.elems[usize.from(k)]*.name)? => what: {
+        who = what;
+        u := try n.format_unit(what);
+        home = n*.unit_keys.elems[usize.from(u)]*;
+    } else if n*.notes?*.of[usize.from(k)]* != null {
+        who = n*.m.syms.elems[usize.from(k)]*.name;      // (a helper)
+        home = ""&;
+    }
+    if who.len > 0 {
+        at := try this*.procs mut&.of(who);
+        if usize.from(at) < this*.count {
+            out = 2 * at;
+        } else {
+            try this.ref_added(who);
+            ref := at - u32.truncate(this*.count);
+            this*.homes.elems[usize.from(ref)]* = home;
+            out = 2 * ref + 1;
+        }
+    }
+    try this*.targets mut&.put(this*.a, k, out);
+    return out;
+};
+
+// Writes the node: procedure `s`, its names (Written) and place.
+Making.node := proc(this: *mut Self, s: *Sorted, base: *str, name: *str, label: ?*str, path: *str, line: u32, col: u32) -> Result(AllocError) {
+    if this*.alone {
+        this*.edges mut&.truncate(0);
+        this*.asked mut&.truncate(0);
+    }
+    o := this*.nodes mut&;
+    try o.u(s*.hash);
+    try o.bytes_of(s*.who);
+    try o.u((ALONE if this*.alone else 0) | (NAMED if !name.eq(base) else 0));
+    try o.bytes_of(base);
+    if !name.eq(base) {
+        try o.bytes_of(name);
+    }
+    if label? => text: {
+        try o.bytes_of(text);
+    }
+    try o.u(u64.from(try this*.paths mut&.of(path)));
+    try o.u(u64.from(line));
+    try o.u(u64.from(col));
+    for part: in [this*.edges.elems, this*.asked.elems] {
+        try o.u(u64.from(part.len));
+        for x: in part {
+            try o.u(u64.from(x*));
+        }
+        this*.links += part.len;
+    }
+    this*.edges mut&.truncate(0);
+    this*.asked mut&.truncate(0);
+    this*.alone = false;
+    this*.k += 1;
+    return .ok;
+};
+
+// The whole graph, once each node is written.
+Making.done := proc(this: *mut Self, labelled: bool) -> Result(AllocError, *[]u8) {
+    o := Out{ .a = this*.a };
+    try o mut&.bytes_of(try this*.looked mut&.write(this*.store*.answers?) if this*.store*.answers != null else []&);
+    try o mut&.u(u64.from(this*.files.count));
+    with it := this*.files&.iterator() while it mut&.next()? => e: {
+        try o mut&.bytes_of(e.key*);
+        try o mut&.bytes_of(e.value*);
+    }
+    try o mut&.u(u64.from(this*.shown.count));
+    with it := this*.shown&.iterator() while it mut&.next()? => e: {
+        roots := e.value*.roots.elems;
+        try o mut&.bytes_of(e.key*);
+        try o mut&.u(e.value*.shows[0]);
+        try o mut&.u(e.value*.shows[1]);
+        try o mut&.word(this*.store*.alls&.get(e.key*)? orelse 0);
+        try o mut&.word(try roots_say(this*.store, roots));
+        try o mut&.u(u64.from(roots.len));
+        for root: in roots {
+            try o mut&.bytes_of(root*.name);
+            try o mut&.u(u64.from(root*.line));
+        }
+    }
+    refs := this*.procs.all.elems[this*.count..];
+    optimized := this*.n*.notes != null;
+    try o mut&.flag(optimized);
+    try o mut&.flag(labelled);
+    try o mut&.u(u64.from(this*.count));
+    try o mut&.u(u64.from(refs.len));
+    try o mut&.u(u64.from(this*.asks.all.elems.len));
+    try o mut&.u(u64.from(this*.links));
+    try o mut&.u(u64.from(this*.paths.all.elems.len));
+    for path: in this*.paths.all.elems {
+        try o mut&.bytes_of(path*);
+    }
+    try o.bytes mut&.extend(this*.a, this*.nodes.bytes.elems);
+    for who: in refs, unit: in this*.units.elems {
+        try o mut&.bytes_of(unit*? orelse ""&);
+        try o mut&.bytes_of(who*);
+        try o mut&.u(std.hash.bytes(who*));
+    }
+    for ask: in this*.asks.all.elems {
+        try o mut&.bytes_of(ask*);
+    }
+    if optimized {
+        try o mut&.u(u64.from(this*.opt_links));
+        try o mut&.u(u64.from(this*.things.all.elems.len));
+        try o mut&.u(u64.from(this*.constants.count));
+        try o.bytes mut&.extend(this*.a, this*.opts.bytes.elems);
+        for home: in this*.homes.elems, saw: in this*.sees.elems {
+            try o mut&.bytes_of(home*);
+            try o mut&.word(saw*);
+        }
+        for thing: in this*.things.all.elems {
+            try o mut&.bytes_of(thing*);
+        }
+        with it := this*.constants&.iterator() while it mut&.next()? => e: {
+            try o mut&.bytes_of(e.key*);
+            try o mut&.word(e.value*);
+        }
+    }
+    return try this*.store*.a.dupe(o.bytes.elems);
+};
+
+// A procedure to keep (its place in the list given), sorted by its hash:
+// how it is found (find).
+Sorted := struct { hash: u64, who: *[]u8, from: usize };
+
+sort := proc(list: *mut []Sorted) {
+    std.sort.sort_by(list, proc(x: Sorted, y: Sorted) -> bool {
+        if x.hash != y.hash {
+            return x.hash < y.hash;
+        }
+        return x.who.order(y.who) == .less;
+    });
+};
+
+// The graph of a unit, for `open`: its procedures `list`. Null if one of
+// them can't be told by what it is. What it needs meanwhile is taken from
+// `scratch`.
+written := proc(n: *mut lower.Native, g: *mut cgen.Gen, store: *mut reuse.Store, list: *[]Written, labelled: bool, scratch: Allocator) -> Result(AllocError, ?*[]u8) {
+    a := scratch;
+    sorted := try a.alloc(Sorted, list.len);
+    for p: in list, s: in sorted, k: usize in 0.. {
+        who := (try reuse.who_of(a, n, g, store, p*.def))? orelse return null;
+        s* = .{ .hash = std.hash.bytes(who), .who = who, .from = k };
+    }
+    sort(sorted);
+    making := (try Making.new(a, n, g, store, sorted))? orelse return null;
+    m := making mut&;
+    canon := Out{ .a = a };
+    for s: in sorted {
+        p := list[s*.from];
+        try m*.files mut&.put(a, p*.spot.module, store*.keys&.get(p*.spot.module)? orelse return null);
+        for root: in p*.spot.named {
+            if !(try m.depends(root)) {
+                return null;
+            }
+        }
+        m*.alone = g.exported(p*.def) != null;    // (its name is its own)
+        r := In{ .bytes = (try store.find(p*.spot))? orelse return null };
+        try m*.looked mut&.join(reuse.skip_line(r mut&));
+        steps := r mut&.u();
+        for _ in 0..steps {
+            canon.bytes mut&.truncate(0);
+            step := try reuse.scan_step(r mut&, canon mut&);
+            if r.bad {
+                return null;
+            }
+            switch step {
+                .other do { }
+                .itself do { }
+                .by_body do { m*.alone = true }
+                .@"proc" => who: do { try m.names(who) }
+                .format do { try m.names(try a.dupe(canon.bytes.elems)) }
+                .ask do { try m.asks_for(canon.bytes.elems) }
+            }
+        }
+        if !(try m.optimized(p*.sym)) {
+            return null;
+        }
+        try m.node(s, p*.base, p*.name, p*.label if labelled else null, p*.spot.module, p*.def*.pos.line, p*.def*.pos.col);
+    }
+    return try m.done(labelled);
+};
+
+// The graph of a unit of f-strings' procedures, `list`, likewise.
+written_formats := proc(n: *mut lower.Native, g: *mut cgen.Gen, store: *mut reuse.Store, list: *[]FormatWritten, scratch: Allocator) -> Result(AllocError, ?*[]u8) {
+    a := scratch;
+    sorted := try a.alloc(Sorted, list.len);
+    for p: in list, s: in sorted, k: usize in 0.. {
+        s* = .{ .hash = std.hash.bytes(p*.who), .who = p*.who, .from = k };
+    }
+    sort(sorted);
+    making := (try Making.new(a, n, g, store, sorted))? orelse return null;
+    m := making mut&;
+    whos := try a.alloc(*[]u8, list.len);
+    for s: in sorted, who: in whos {
+        who* = s*.who;
+    }
+    if (try store.is_late()) or store*.answers != null and !(try reuse.format_looks(a, store, whos, m*.looked mut&)) {
+        return null;
+    }
+    for root: in (try reuse.format_homes(a, g, store, whos))? orelse return null {
+        if !(try m.depends(root)) {
+            return null;
+        }
+    }
+    for s: in sorted {
+        p := list[s*.from];
+        for def: in p*.calls {
+            try m.names((try reuse.who_of(a, n, g, store, def*))? orelse return null);
+        }
+        if m*.alone {
+            return null;                     // (there is no finding one by itself)
+        }
+        if !(try m.optimized(p*.sym)) {
+            return null;
+        }
+        try m.node(s, p*.name, p*.name, null, ""&, 0, 0);
+    }
+    return try m.done(false);
+};

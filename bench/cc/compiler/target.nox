@@ -1,0 +1,558 @@
+// The machine a program is built for, as the compiler written in Nox sees
+// it: the sizes of C's types, `char`'s signedness, `long double`'s format
+// and the alignment of 8-byte scalars (stage 0's noxc/target.py). Layouts
+// (compiler/types.nox) and `import("c")` are decided from it.
+//
+// The C compiler is the authority: its predefined macros (`cc -dM -E`)
+// give the OS, the CPU and the sizes of C's types. As most programs need
+// none, it is asked only once something does; until then, and when there is
+// none for the target (`nox check --target x86_64-windows` on Linux), the
+// facts come from the table of known targets (grammar.TARGETS).
+//
+//   tgt := target.known("x86_64-linux"&)?;
+//   r := try target.resolve(a, "x86_64-windows"&, null);
+//   words := try r.compiler.words();                       // a C compiler for it, now looked for
+std := import("std.nox");
+as_text := import("text.nox").as_text;
+using std.prelude;
+builtin := import("builtin");
+cache := import("cache.nox");
+g := import("grammar.nox");
+restart := import("restart.nox");
+process := std.process;
+
+export { Target, Sizes, known, host, find, Found, resolve, Resolved, Compiler, runner, from_macros }
+
+// The sizes in bytes of C's `short`, `int`, `long`, `long long` and
+// pointers: a data model (LP64, LLP64, ILP32).
+Sizes := struct { short: u8, int: u8, long: u8, long_long: u8, pointer: u8 };
+
+Target := struct {
+    name: *str,                      // ARCH-OS, Zig's spelling
+    sizes: Sizes,
+    char_signed: bool = true,
+    long_double: u16 = 64,           // the format of C's long double: 64, 80 or 128 bits
+    cpu: *str = ""&,                 // `--cpu cortex-m4` (`builtin.target.cpu`), "" if none
+    libc: bool = true,               // linked with the C library (`builtin.target.libc`)
+    soft_floats: bool = false,       // f80 and f128 as bits even where C has them (NOX_SOFT_FLOATS=1: for tests)
+};
+
+// The alignment of 8-byte integers and doubles: 4 in the 32-bit x86
+// System V ABI, else 8.
+Target.align8 := proc(this: *Self) -> u8 {
+    if this*.name.starts_with("x86-"&) and !this*.name.ends_with("-windows"&) {
+        return 4;
+    }
+    return 8;
+};
+
+// Whether the C compiler has the x87's `f80` (C's long double on x86);
+// elsewhere the generated C keeps it as bits (cgen.nox, soft_bits).
+Target.c_has_f80 := proc(this: *Self) -> bool {
+    return this*.long_double == 80 and !this*.soft_floats;
+};
+
+// Whether the C compiler has a 128-bit float: `__float128` on x86 (but
+// macOS, whose Clang has none), or a quad long double (AArch64 and RISC-V
+// Linux, WebAssembly). Not on macOS or Windows on Arm, nor 32-bit Arm or
+// RISC-V. prelude.c decides by the same facts (NOX_SOFT_F128).
+Target.c_has_f128 := proc(this: *Self) -> bool {
+    if this*.soft_floats {
+        return false;
+    }
+    if this*.long_double == 128 {
+        return true;
+    }
+    x86 := this*.name.starts_with("x86_64-"&) or this*.name.starts_with("x86-"&);
+    return x86 and !this*.name.ends_with("-macos"&);
+};
+
+Target.pointer_bits := proc(this: *Self) -> u16 {
+    return u16.from(this*.sizes.pointer) * 8;
+};
+
+model := proc(name: *str) -> ?Sizes {
+    if name.eq("LP64"&) {
+        return Sizes{ .short = 2, .int = 4, .long = 8, .long_long = 8, .pointer = 8 };
+    } else if name.eq("LLP64"&) {
+        return Sizes{ .short = 2, .int = 4, .long = 4, .long_long = 8, .pointer = 8 };
+    } else if name.eq("ILP32"&) {
+        return Sizes{ .short = 2, .int = 4, .long = 4, .long_long = 8, .pointer = 4 };
+    }
+    return null;
+};
+
+// A target of the table (`x86_64-linux`, `x86-windows`, ...), or null.
+known := proc(name: *str) -> ?Target {
+    for t: in g.TARGETS& {
+        if t*.name.eq(name) {
+            sizes := model(t*.model)? orelse std.unreachable();      // (the table names known models)
+            return Target{
+                .name = t*.name,
+                .sizes = sizes,
+                .char_signed = t*.char_signed,
+                .long_double = t*.long_double,
+                .libc = !t*.name.ends_with("-freestanding"&),
+            };
+        }
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ the C compiler
+
+// A target read from the output of `cc -dM -E` (GCC and Clang agree on these).
+from_macros := proc(a: Allocator, text: *[]u8) -> Result(AllocError, Target) {
+    macros: std.HashMap(*[]u8, *[]u8) = .{ };
+    with lines := text.split("\n"&) while lines mut&.next()? => line: {
+        if !line.starts_with("#define "&) {
+            continue;
+        }
+        rest := line["#define ".len..];
+        space := rest.index_of_scalar(' ')? orelse rest.len;
+        value := rest[std.math.min(space + 1, rest.len)..].trim(" \t\r"&);
+        try macros mut&.put(a, rest[..space], value);
+    }
+    os := "other"&;
+    if macros&.contains("_WIN32"&) {
+        os = "windows"&;
+    } else if macros&.contains("__APPLE__"&) {
+        os = "macos"&;
+    } else if macros&.contains("__linux__"&) {
+        os = "linux"&;
+    } else if macros&.contains("__FreeBSD__"&) {
+        os = "freebsd"&;
+    } else if macros&.contains("__wasi__"&) {
+        os = "wasi"&;
+    } else if (macros&.get("__STDC_HOSTED__"&)? orelse "0"&).eq("0"&) {
+        os = "freestanding"&;
+    }
+    arch := "other"&;
+    if macros&.contains("__x86_64__"&) {
+        arch = "x86_64"&;
+    } else if macros&.contains("__i386__"&) {
+        arch = "x86"&;
+    } else if macros&.contains("__aarch64__"&) {
+        arch = "aarch64"&;
+    } else if macros&.contains("__arm__"&) {
+        arch = "arm"&;
+    } else if macros&.contains("__riscv"&) {
+        arch = "riscv64"& if (macros&.get("__riscv_xlen"&)? orelse ""&).eq("64"&) else "riscv32"&;
+    } else if macros&.contains("__wasm32__"&) {
+        arch = "wasm32"&;
+    }
+    size := proc(m: *std.HashMap(*[]u8, *[]u8), name: *[]u8, default: u8) -> u8 {
+        text := m*&.get(name)? orelse return default;
+        return u8.parse(text).ok orelse default;
+    };
+    sizes := Sizes{
+        .short = size(macros&, "__SIZEOF_SHORT__"&, 2),
+        .int = size(macros&, "__SIZEOF_INT__"&, 4),
+        .long = size(macros&, "__SIZEOF_LONG__"&, 8),
+        .long_long = size(macros&, "__SIZEOF_LONG_LONG__"&, 8),
+        .pointer = size(macros&, "__SIZEOF_POINTER__"&, 8),
+    };
+    mant := macros&.get("__LDBL_MANT_DIG__"&)? orelse "53"&;
+    long_double: u16 = 64;
+    if mant.eq("64"&) {
+        long_double = 80;
+    } else if mant.eq("113"&) {
+        long_double = 128;
+    }
+    return Target{
+        .name = try f"{arch}-{os}".allocate(a),
+        .sizes = sizes,
+        .char_signed = !macros&.contains("__CHAR_UNSIGNED__"&),
+        .long_double = long_double,
+        .libc = !os.eq("freestanding"&),
+    };
+};
+
+// The macros `from_macros` reads.
+READ := ["_WIN32"&, "__APPLE__"&, "__linux__"&, "__FreeBSD__"&, "__wasi__"&, "__STDC_HOSTED__"&, "__x86_64__"&, "__i386__"&, "__aarch64__"&, "__arm__"&, "__riscv"&, "__riscv_xlen"&, "__wasm32__"&, "__SIZEOF_SHORT__"&, "__SIZEOF_INT__"&, "__SIZEOF_LONG__"&, "__SIZEOF_LONG_LONG__"&, "__SIZEOF_POINTER__"&, "__LDBL_MANT_DIG__"&, "__CHAR_UNSIGNED__"&];
+
+// The lines of `text` (what `cc -dM -E` wrote) that define those.
+read_lines := proc(a: Allocator, text: *[]u8) -> Result(AllocError, *[]u8) {
+    out: List(u8) = .{ };
+    with lines := text.split("\n"&) while lines mut&.next()? => line: {
+        for name: in READ {
+            start := "#define ".len;
+            if line.len > start + name.len and line[start..].starts_with(name) and line[start + name.len]* == ' ' {
+                try out mut&.extend(a, line);
+                try out mut&.append(a, '\n');
+            }
+        }
+    }
+    return out.elems;
+};
+
+// What a C compiler (a command: `clang --target=...`) builds for, or null
+// when it can't be run. The cache keeps what it said (Cache.macros): it
+// is asked at every build, also one where nothing changed.
+query := proc(a: Allocator, cc: *[]*str) -> Result(AllocError, ?Target) {
+    s := std.Stream.blocking();
+    path := (try process.find_program(s, a, cc[0]*))? orelse return null;
+    words: List(*[]u8) = .{ };
+    for w: in cc {
+        try words mut&.append(a, w*);
+    }
+    kept := try cache.open(a);
+    if kept? => c: {
+        if (try c.macros(words.elems, path))? => text: {
+            return try from_macros(a, text);
+        }
+    }
+    argv: List(*str) = .{ };
+    try argv mut&.extend(a, cc);
+    try argv mut&.extend(a, ["-dM"&, "-E"&, "-x"&, "c"&, "-"&]&[..]);
+    ran := process.run(s, a, argv.elems, .{ .stdin = ""& }).ok orelse return null;
+    if ran.term != .{ .exited = 0 } {
+        return null;
+    }
+    text := try read_lines(a, ran.stdout);
+    if kept? => c: {
+        try c.keep_macros(words.elems, path, text);
+    }
+    return try from_macros(a, text);
+};
+
+// The machine running the compiler: its own target.
+host := proc() -> *str {
+    return HOST&;
+};
+
+HOST := f"{builtin.target_arch().tag_name()}-{builtin.target_os().tag_name()}";
+
+// A target and the C compiler for it (null: none, the facts come from the
+// table), or what is wrong (`problem`).
+Found := struct { target: Target, cc: ?*[]*str = null, problem: ?*str = null };
+
+// The target `name` (`--target`), or the C compiler's own, and the C
+// compiler to use for it (`cc`, `--cc`, else one found on the PATH), with
+// the flags the table gives the target (32-bit x86: SSE2's floats).
+find := proc(a: Allocator, name: ?*str, cc: ?*str) -> Result(AllocError, Found) {
+    r := try find_compiler(a, name, cc);
+    r.target.soft_floats = soft_floats();
+    words := r.cc? orelse return r;
+    for t: in g.TARGETS& {
+        if t*.name.eq(r.target.name) and t*.cflags.len > 0 {
+            all: List(*str) = .{ };
+            try all mut&.extend(a, words);
+            try all mut&.extend(a, t*.cflags);
+            r.cc = all.elems;
+        }
+    }
+    return r;
+};
+
+soft_floats := proc() -> bool {
+    return (std.os.getenv("NOX_SOFT_FLOATS"&)? orelse return false).eq("1"&);
+};
+
+// The target of a build, and its C compiler: looked for only once something
+// needs it. Or what is wrong (`problem`).
+Resolved := struct { target: Target, compiler: *mut Compiler, problem: ?*str = null };
+
+// The C compiler of a build. Most programs don't need one: they import no
+// C header, and Nox links them itself. So the build is for the target asked
+// for, or this machine, as the table has them, until something asks for the
+// compiler (`words`): then it is looked for on the PATH, and asked what it
+// builds for. If that isn't what was assumed (a 32-bit gcc alone on a
+// 64-bit machine), the command is run again, and finds the compiler first.
+Compiler := struct {
+    a: Allocator,
+    target: Target,
+    name: ?*str = null,              // `--target`
+    given: ?*str = null,             // `--cc`
+    asked: bool = false,             // whether it was looked for
+    found: ?*[]*str = null,          // its command then (null: there is none)
+    other: ?*str = null,             // the target it builds for, if that isn't `target`
+    flags: *[]*str = []&,            // `--cpu` and the `--cflag`s: what it's given after
+    instead: *[]*str = CC&,          // the command for C headers when there is none
+};
+
+CC := ["cc"&];
+
+// One already found: `cc` (null: none).
+Compiler.of := proc(a: Allocator, target: Target, cc: ?*[]*str) -> Result(AllocError, *mut Self) {
+    c := try a.create(Self);
+    c* = .{ .a = a, .target = target, .asked = true, .found = cc };
+    return c;
+};
+
+// Looks for it, if it wasn't yet: false if what it finds builds for
+// something else.
+Compiler.ask := proc(this: *mut Self) -> Result(AllocError, bool) {
+    if !this*.asked {
+        this*.asked = true;
+        r := try find(this*.a, this*.name, this*.given);
+        t := r.target;
+        wanted := this*.target;
+        if r.cc != null and !(t.name.eq(wanted.name) and t.sizes == wanted.sizes and t.char_signed == wanted.char_signed and t.long_double == wanted.long_double) {
+            this*.other = t.name;
+        }
+        this*.found = r.cc;
+    }
+    return this*.other == null;
+};
+
+// Its command, or null if there is none.
+Compiler.words := proc(this: *mut Self) -> Result(AllocError, ?*[]*str) {
+    if !try this.ask() {
+        first := std.os.EnvVar{ .name = FIRST, .value = "1"& };
+        restart.again(this*.a, [first]&[..]);
+        std.eprintln(f"error: the C compiler '{this*.found?[0]*}' builds for {this*.other?}, not {this*.target.name}: name the target with --target, or another compiler with --cc");
+        std.os.exit(1);
+    }
+    return this*.found;
+};
+
+// The same with what it's given.
+Compiler.command := proc(this: *mut Self) -> Result(AllocError, ?*[]*str) {
+    return try this.with_flags((try this.words())? orelse return null);
+};
+
+// The command that preprocesses imported C headers: that one, else `cc`
+// (whose absence is then the error at the import).
+Compiler.reader := proc(this: *mut Self) -> Result(AllocError, *[]*str) {
+    return this.with_flags((try this.words())? orelse this*.instead);
+};
+
+Compiler.with_flags := proc(this: *Self, words: *[]*str) -> Result(AllocError, *[]*str) {
+    if this*.flags.len == 0 {
+        return words;
+    }
+    out: List(*str) = .{ };
+    try out mut&.extend(this*.a, words);
+    try out mut&.extend(this*.a, this*.flags);
+    return out.elems;
+};
+
+// The variable that has the C compiler found first, and its target taken.
+FIRST := "NOX_ASK_CC"&;
+
+// The target of a build (`--target`, else this machine's), whose C compiler
+// (`cc`: `--cc`) is found later. One named, or on a machine the table
+// doesn't have, is asked now: it says what the build is for.
+resolve := proc(a: Allocator, name: ?*str, cc: ?*str) -> Result(AllocError, Resolved) {
+    wanted := name? orelse "native"&;
+    if wanted.eq("native"&) {
+        wanted = host();
+    }
+    if cc == null and std.os.getenv(FIRST) == null and known(wanted)? => t: {
+        t.soft_floats = soft_floats();
+        c := try a.create(Compiler);
+        c* = .{ .a = a, .target = t, .name = name };
+        return Resolved{ .target = t, .compiler = c };
+    }
+    r := try find(a, name, cc);
+    return Resolved{ .target = r.target, .compiler = try Compiler.of(a, r.target, r.cc), .problem = r.problem };
+};
+
+find_compiler := proc(a: Allocator, name: ?*str, cc: ?*str) -> Result(AllocError, Found) {
+    if name == null or name?.eq("native"&) {
+        candidates: List(*str) = .{ };
+        if cc? => given: {
+            try candidates mut&.append(a, given);
+        } else {
+            for c: in g.CC_CANDIDATES {
+                try candidates mut&.append(a, c);
+            }
+        }
+        for c: in candidates.elems {
+            words := try a.alloc(*str, 1);
+            words[0]* = c*;
+            if (try query(a, words))? => t: {
+                return Found{ .target = t, .cc = words };
+            }
+        }
+        if cc == null {
+            // MSYS2 installed, but its `bin` folder not on the PATH
+            for exe: in try msys2_compilers(a) {
+                try use_compiler_dir(a, exe*);
+                words := try a.alloc(*str, 1);
+                words[0]* = exe*;
+                if (try query(a, words))? => t: {
+                    return Found{ .target = t, .cc = words };
+                }
+            }
+        }
+        if cc? => given: {
+            return Found{ .target = known(host())?, .problem = try f"cannot run the C compiler '{given}'".allocate(a) };
+        }
+        if known(host())? => t: {
+            return Found{ .target = t };
+        }
+        return Found{ .target = known("x86_64-linux"&)? };
+    }
+    wanted := name?;
+    entry: ?g.Target = null;
+    for t: in g.TARGETS& {
+        if t*.name.eq(wanted) {
+            entry = t*;      // (a copy: stage 0 makes `g.TARGETS&` a temporary of the loop)
+        }
+    }
+    if entry == null {
+        names: List(*str) = .{ };
+        for t: in g.TARGETS& {
+            try names mut&.append(a, t*.name);
+        }
+        try std.sort.stable_sort_by(a, names.elems, proc(x:, y:) -> { return x.order(y) == .less });
+        joined: List(u8) = .{ };
+        for n: in names.elems, k: usize in 0.. {
+            if k > 0 {
+                try joined mut&.extend(a, ", "&);
+            }
+            try joined mut&.extend(a, n*);
+        }
+        return Found{ .target = known("x86_64-linux"&)?, .problem = try f"unknown target '{wanted}' (known: {joined.elems#s})".allocate(a) };
+    }
+    found := entry?;
+    d := found&;
+    commands: List(*[]*str) = .{ };
+    if cc? => given: {
+        words := try a.alloc(*str, 1);
+        words[0]* = given;
+        try commands mut&.append(a, words);
+    } else {
+        for c: in d*.cc {
+            words := try a.alloc(*str, 1);
+            words[0]* = c*;
+            try commands mut&.append(a, words);
+        }
+        if d*.clang.len > 0 and (try process.find_program(std.Stream.blocking(), a, "clang"&)) != null {
+            words := try a.alloc(*str, 2);
+            words[0]* = "clang"&;
+            words[1]* = try f"--target={d*.clang}".allocate(a);
+            try commands mut&.append(a, words);
+        }
+    }
+    if wanted.ends_with("-freestanding"&) {
+        // no OS and no C library: the C compiler says so (`__STDC_HOSTED__` 0)
+        hosted := commands;
+        commands = .{ };
+        for cmd: in hosted.elems {
+            words: List(*str) = .{ };
+            try words mut&.extend(a, cmd*);
+            try words mut&.append(a, "-ffreestanding"&);
+            try commands mut&.append(a, words.elems);
+        }
+    }
+    for cmd: in commands.elems {
+        t := (try query(a, cmd*))? orelse continue;
+        if !t.name.eq(wanted) {
+            if cc? => given: {
+                return Found{ .target = known(wanted)?, .problem = try f"the C compiler '{given}' builds for {t.name}, not {wanted}".allocate(a) };
+            }
+            continue;
+        }
+        return Found{ .target = t, .cc = cmd* };
+    }
+    return Found{ .target = known(wanted)? };    // building needs a C compiler for it
+};
+
+// The command prefix that runs a program built for `t` here: empty when
+// the machine runs it directly, an emulator of the table (`wine`,
+// `qemu-aarch64`, ...) found on the PATH, or null.
+runner := proc(a: Allocator, t: Target, cc: *mut Compiler) -> Result(AllocError, ?*[]*str) {
+    here := host();
+    direct := t.name.eq(here) or here.eq("x86_64-linux"&) and t.name.eq("x86-linux"&) or here.eq("x86_64-windows"&) and t.name.eq("x86-windows"&) or here.eq("aarch64-macos"&) and t.name.eq("x86_64-macos"&) or here.eq("aarch64-windows"&) and (t.name.eq("x86_64-windows"&) or t.name.eq("x86-windows"&));
+    if direct {
+        return std.mem.empty(*str);
+    }
+    s := std.Stream.blocking();
+    for entry: in g.TARGETS& {
+        if !entry*.name.eq(t.name) {
+            continue;
+        }
+        for prog: in entry*.run {
+            exe := (try process.find_program(s, a, prog*))? orelse continue;
+            out: List(*str) = .{ };
+            try out mut&.append(a, as_text(exe));
+            if prog*.eq("wasmtime"&) {
+                // WASI sees only the directories it is given: the current
+                // one, and the temporary one as `/tmp` (std.fs.temp_dir)
+                tmp := try f"--dir={std.fs.temp_dir()#s}::/tmp".allocate(a);
+                try out mut&.extend(a, ["--dir=."&, tmp]&[..]);
+            }
+            if prog*.starts_with("qemu-"&) {
+                // a dynamically linked program needs the target's C library:
+                // the cross toolchain's sysroot (QEMU_LD_PREFIX overrides it)
+                compiler := ""&;
+                if (try cc.words())? => words: {
+                    compiler = words[0]*;
+                } else if entry*.cc.len > 0 {
+                    compiler = entry*.cc[0]*;
+                }
+                compiler = as_text(std.path.basename(compiler));
+                if compiler.ends_with("-gcc"&) and std.os.getenv("QEMU_LD_PREFIX"&) == null {
+                    sysroot := try f"/usr/{compiler[..compiler.len - 4]#s}".allocate(a);
+                    if fs_is_dir(sysroot) {
+                        try out mut&.extend(a, ["-L"&, sysroot]&[..]);
+                    }
+                }
+            }
+            return out.elems;
+        }
+    }
+    return null;
+};
+
+// MSYS2's environments, most preferred first.
+MSYS2_ENVS := ["ucrt64"&, "clang64"&, "mingw64"&, "clangarm64"&, "mingw32"&, "clang32"&];
+
+// On Windows, the C compilers of the MSYS2 environments installed in the
+// usual places (`MSYS2_ROOT`, `C:\msys64`, ...), as absolute paths: found
+// even when their `bin` folder isn't on the PATH.
+msys2_compilers := proc(a: Allocator) -> Result(AllocError, *[]*str) {
+    found: List(*str) = .{ };
+    if builtin.target.os != .windows {
+        return found.elems;
+    }
+    roots: List(*[]u8) = .{ };
+    if std.os.getenv("MSYS2_ROOT"&)? => root: {
+        try roots mut&.append(a, root);
+    }
+    for root: in ["C:\\msys64"&, "C:\\msys2"&, "C:\\tools\\msys64"&] {
+        try roots mut&.append(a, root);
+    }
+    if std.os.getenv("LOCALAPPDATA"&)? => local: {
+        try roots mut&.append(a, try f"{local#s}\\msys64".allocate(a));
+    }
+    s := std.Stream.blocking();
+    for root: in roots.elems {
+        if root*.len == 0 or !fs_is_dir(root*) {
+            continue;
+        }
+        for env: in MSYS2_ENVS {
+            for exe: in ["gcc.exe"&, "clang.exe"&] {
+                path := try f"{root*#s}\\{env}\\bin\\{exe}".allocate(a);
+                if std.fs.exists(s, path) {
+                    try found mut&.append(a, path);
+                }
+            }
+        }
+    }
+    return found.elems;
+};
+
+// Puts the folder of a compiler found outside the PATH on the PATH of
+// this process: the compiler needs its DLLs, and so do the programs it
+// builds (libwinpthread, libgcc) when `nox run` and `nox test` start them.
+use_compiler_dir := proc(a: Allocator, exe: *str) -> Result(AllocError) {
+    dir := std.path.parent(exe)? orelse return .ok;
+    path := std.os.getenv("PATH"&)? orelse ""&;
+    parts := path.split(";"&);
+    while parts mut&.next()? => part: {
+        if part.eq(dir) {
+            return .ok;
+        }
+    }
+    _ = std.os.setenv("PATH"&, try f"{dir#s};{path#s}".allocate(a));
+    return .ok;
+};
+
+fs_is_dir := proc(path: *[]u8) -> bool {
+    st := std.fs.stat(std.Stream.blocking(), path).ok orelse return false;
+    return st.kind == .directory;
+};

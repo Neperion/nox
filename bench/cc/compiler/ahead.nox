@@ -1,0 +1,150 @@
+// The memory of the compiler's main thread, with its pages there before
+// they are needed: a rebuild after an edit is mostly the work of one
+// thread, which spent a sixth of it waiting for the kernel to clear the
+// pages it came to. On Linux the memory is one large part of the address
+// space, given out from its start on, and another thread asks the kernel
+// for the pages a few megabytes ahead (`MADV_POPULATE_WRITE`; before
+// Linux 5.14 they come when touched, as ever). Nothing is given back
+// before the process ends.
+//
+// Elsewhere, or where so much address space isn't to be had (`ulimit -v`),
+// it is an arena of memory.nox's blocks.
+
+export { main_thread }
+
+std := import("std.nox");
+builtin := import("builtin");
+memory := import("memory.nox");
+linux := std.os.linux;
+
+here := builtin.target.os == .linux and usize.bits == 64 and std.thread.has_threads;
+
+MOST: u64 = 64 << 30;            // the address space asked for
+LEAST: u64 = 1 << 30;
+huge: usize = 2 << 20;
+// Nothing is made ready before this much is used: a program that hasn't
+// changed is done with less.
+SMALL: usize = 4 << 20;
+AHEAD: usize = 8 << 20;          // how far ahead of what is used the pages are
+PROT_READ_WRITE: usize = 3;
+MADV_HUGEPAGE: usize = 14;
+MADV_POPULATE_WRITE: usize = 23;
+
+// The part of the address space, from `start` to `end`; `used` is where
+// the rest starts, `ask` where it asks for more pages when it gets there.
+Room := struct {
+    start: usize = 0,
+    end: usize = 0,
+    used: usize = 0,
+    ask: usize = 0,
+    helped: bool = false,        // the other thread runs
+};
+
+static room: Room = .{ };
+static plain: std.heap.ArenaAllocator = .{ .child = memory.allocator };
+
+// How many huge pages from the start on are asked for: a futex the other
+// thread sleeps on. (No lock: a copy of the process, copies.nox, has the
+// main thread alone, and the other might hold it at that moment.)
+static goal: std.atomic.Value(u32) = .{ .raw = 0 };
+FUTEX_WAIT: usize = 128;                 // (of this process alone)
+FUTEX_WAKE: usize = 129;
+
+futex := proc(op: usize, value: u32) {
+    if here {
+        _ = linux.syscall(linux.SYS.futex, (usize.from(goal mut&), op, usize.from(value), usize.from(0), usize.from(0), usize.from(0)));
+    }
+};
+
+vtable := std.mem.AllocatorVTable{ .alloc = alloc&, .resize = resize&, .free = free& };
+
+// The allocator of the main thread, which alone may use it.
+main_thread := proc() -> std.mem.Allocator {
+    if here {
+        most := MOST;
+        while room.start == 0 and most >= LEAST {
+            len := usize.truncate(most);
+            at := linux.mmap(0, len, PROT_READ_WRITE, linux.MAP.PRIVATE | linux.MAP.ANONYMOUS | linux.MAP.NORESERVE, -1, 0);
+            if linux.error_of(at) == null {
+                room = .{ .start = at, .end = at + len, .used = at, .ask = at + SMALL };
+                // (the first pages small: a program that hasn't changed needs few)
+                large := std.mem.align_forward(at + huge, huge);
+                _ = linux.madvise(large, room.end - large, MADV_HUGEPAGE);
+            }
+            most /= 4;
+        }
+    }
+    if room.start == 0 {
+        return plain mut&.allocator();
+    }
+    return .{ .ctx = 0, .vtable = vtable& };
+};
+
+alloc := proc(ctx: usize, len: usize, alignment: usize) -> ?[*mut]u8 {
+    start := std.mem.align_forward(room.used, alignment);
+    if start > room.end or len > room.end - start {
+        return memory.allocator.vtable*.alloc*(memory.allocator.ctx, len, alignment);
+    }
+    use(start + len);
+    return ([*mut]u8).from(start);
+};
+
+resize := proc(ctx: usize, bytes: *mut []u8, alignment: usize, new_len: usize) -> ?[*mut]u8 {
+    if new_len <= bytes.len {
+        return bytes.ptr;
+    }
+    start := usize.from(bytes.ptr);
+    if start + bytes.len == room.used and new_len <= room.end - start {
+        use(start + new_len);        // the last one grows where it is
+        return bytes.ptr;
+    }
+    moved := alloc(ctx, new_len, alignment)? orelse return null;
+    std.mem.copy(moved[0..bytes.len], bytes);
+    return moved;
+};
+
+free := proc(ctx: usize, bytes: *mut []u8, alignment: usize) { };
+
+// Notes that everything up to `to` is used.
+use := proc(to: usize) {
+    room.used = to;
+    if to < room.ask {
+        return;
+    }
+    room.ask = to + AHEAD / 2;
+    n := u32.truncate((std.math.min(to + AHEAD, room.end) - room.start) / huge);
+    if !room.helped {
+        room.helped = true;
+        if here {
+            if std.thread.cpu_count() < 2 {
+                return;
+            }
+            if std.thread.Thread.spawn(memory.allocator, make_ready, (room.start,)).ok => t: {
+                t.detach();
+            }
+        }
+    }
+    goal mut&.store(n, .release);
+    futex(FUTEX_WAKE, 1);
+};
+
+// The other thread: asks for the pages up to the goal, again and again.
+make_ready := proc(start: usize) {
+    done: u32 = 0;
+    while here {
+        n := goal&.load(.acquire);
+        if n <= done {
+            futex(FUTEX_WAIT, n);
+            continue;
+        }
+        // (up to where the main thread is by now it needs no help)
+        done = std.math.max(done, n - std.math.min(n, u32.truncate(AHEAD / huge)));
+        while done < n {
+            at := std.mem.align_forward(start, huge) + usize.from(done) * huge;
+            if linux.error_of(linux.madvise(at, huge, MADV_POPULATE_WRITE)) != null {
+                return;
+            }
+            done += 1;
+        }
+    }
+};

@@ -1,0 +1,777 @@
+// Where each value of a procedure (ir.nox) is kept, for a machine target
+// (x64.nox): a register it has all its life, its place in the frame, or
+// nowhere, when it is a constant, the address of a slot or the address of
+// a symbol: those are made again where they are used (rematerialized).
+//
+// Registers come from linear scan over live intervals (Poletto and
+// Sarkar, 1999). The code of the blocks is laid out in their order, each
+// instruction at a position; a value's interval runs from its definition
+// to its last use, widened to whole blocks where it is live across them.
+// Those are found for each value used outside the block that makes it
+// (most values are used once, right after they are made): back from the
+// blocks that use it, through the blocks before them, up to the block
+// that makes it (each value is made once). That costs the blocks a value
+// lives in, where sets of every such value for every block would cost
+// blocks × values. Intervals are taken by their start; when every
+// register is busy, the value whose interval ends last goes to the frame.
+//
+// Only registers that calls keep (callee-saved) are handed out, so a
+// value never has to be saved around a call; the target saves the ones
+// given out at the procedure's start and restores them when it returns.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+
+export { Cell, Loc, Shared, SlotAt, SymAt, Plan, plan, share }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// Where a value is: its place in the frame, a register, or made where it
+// is used: a constant (the low bits of `konst`, for the value's type), the
+// address of a slot plus an offset, the address of a symbol plus one, or
+// another value (an address) plus one: a field reached through a pointer
+// (`p*.x`) is then read straight from `[p + offset]`.
+// (`xmm`: a vector register, for a float of an optimized procedure.)
+Loc := union { frame:, reg: u8, xmm: u8, konst: i64, slot: SlotAt, sym: SymAt, disp: DispAt };
+
+SlotAt := struct { slot: u32, offset: i64 };
+SymAt := struct { sym: u32, offset: i64 };
+DispAt := struct { val: Val, offset: i64 };
+
+// Each value's place, the registers of the pool given out (in the pool's
+// order), and how many times each value is read.
+Plan := struct { locs: *mut []Loc, used: *[]u8, reads: *[]u32 };
+
+// An interval of positions: a use at `2p`, a definition at `2p + 1`, so a
+// value used last by an instruction can give its register to the value
+// that instruction makes.
+Interval := struct { start: u32, end: u32, v: Val };
+
+Active := struct { end: u32, v: Val, reg: u8 };
+
+plan := proc(a: Allocator, f: *ir.Func, m: *ir.Module, pool: *[]u8) -> Result(AllocError, Plan) {
+    n := f*.vals.elems.len;
+    locs := try a.alloc(Loc, n);
+    for l: in locs {
+        l* = .frame;
+    }
+    try remat(a, f, m, locs);
+    settle(locs);
+    nb := f*.blocks.elems.len;
+    block_start := try a.alloc(u32, nb);
+    block_end := try a.alloc(u32, nb);
+    def_pos := try a.alloc(u32, n);
+    def_block := try a.alloc(u32, n);
+    last_use := try a.alloc(u32, n);
+    global := try a.alloc(u32, n);           // its index among the values used outside their block, or NONE
+    reads := try a.alloc(u32, n);
+    for k: usize in 0..n {
+        def_pos[k]* = NONE;
+        def_block[k]* = NONE;
+        last_use[k]* = NONE;
+        global[k]* = NONE;
+        reads[k]* = 0;
+    }
+    // the parameters are made before the first block
+    for p: in f*.params.elems {
+        for v: in [p*.val, p*.vals[0], p*.vals[1]] {
+            if v != NONE {
+                def_pos[usize.from(v)]* = 1;
+                def_block[usize.from(v)]* = 0;
+            }
+        }
+    }
+    // the definitions, and where each block starts and ends
+    at: u32 = 1;
+    for b: in f*.blocks.elems, k: usize in 0.. {
+        block_start[k]* = 2 * at;
+        for i: in b*.insts.elems {
+            for d: in [i*.dst, i*.dst2] {
+                if d != NONE {
+                    def_pos[usize.from(d)]* = 2 * at + 1;
+                    def_block[usize.from(d)]* = u32.truncate(k);
+                }
+            }
+            if i*.call? => c: {
+                for d: in c*.rets {
+                    if d != NONE {
+                        def_pos[usize.from(d)]* = 2 * at + 1;
+                        def_block[usize.from(d)]* = u32.truncate(k);
+                    }
+                }
+            }
+            at += 1;
+        }
+        block_end[k]* = 2 * at + 1;              // (the terminator)
+        at += 1;
+    }
+    // the uses: the last one, and the values used outside their block
+    globals: List(Val) = .{ };
+    outside: List(Outside) = .{ };
+    uses := Uses{ .a = a, .locs = locs, .last_use = last_use, .def_block = def_block, .global = global, .globals = globals mut&, .outside = outside mut&, .reads = reads };
+    at = 1;
+    for b: in f*.blocks.elems, k: usize in 0.. {
+        for i: in b*.insts.elems {
+            // its operands, then a call's callee, arguments and where its result goes
+            for v: in [i*.a, i*.b, i*.c] {
+                if v != NONE {
+                    try uses mut&.read(v, 2 * at, u32.truncate(k));
+                }
+            }
+            if i*.call? => c: {
+                if c*.callee != NONE {
+                    try uses mut&.read(c*.callee, 2 * at, u32.truncate(k));
+                }
+                for arg: in c*.args {
+                    for v: in [arg*.val, arg*.vals[0], arg*.vals[1]] {
+                        if v != NONE {
+                            try uses mut&.read(v, 2 * at, u32.truncate(k));
+                        }
+                    }
+                }
+                if c*.ret_to != NONE {
+                    try uses mut&.read(c*.ret_to, 2 * at, u32.truncate(k));
+                }
+            }
+            at += 1;
+        }
+        switch b*.term {
+            .branch => br: do {
+                try use(a, br.cond, 2 * at, u32.truncate(k), last_use, def_block, global, globals mut&, outside mut&);
+                reads[usize.from(br.cond)]* += 1;
+            }
+            .table => tb: do {
+                try use(a, tb.index, 2 * at, u32.truncate(k), last_use, def_block, global, globals mut&, outside mut&);
+                reads[usize.from(tb.index)]* += 1;
+            }
+            .ret => v: do {
+                if v != NONE {
+                    try use(a, v, 2 * at, u32.truncate(k), last_use, def_block, global, globals mut&, outside mut&);
+                    reads[usize.from(v)]* += 1;
+                    if locs[usize.from(v)]*.disp => d: {
+                        try use(a, d.val, 2 * at, u32.truncate(k), last_use, def_block, global, globals mut&, outside mut&);
+                    }
+                }
+                for w: in b*.rets {
+                    if w != NONE {
+                        try uses mut&.read(w, 2 * at, u32.truncate(k));
+                    }
+                }
+            }
+            else { }
+        }
+        at += 1;
+    }
+    // where the values used outside their block are live (see the top)
+    if globals.elems.len > 0 {
+        preds := try predecessors(a, f);
+        uses := try by_value(a, outside.elems, globals.elems.len);
+        seen := try a.alloc(u32, nb);            // the value (its number among them, plus 1) whose walk reached the block
+        for m: in seen {
+            m* = 0;
+        }
+        todo: List(u32) = .{ };
+        for g: in globals.elems, j: usize in 0.. {
+            v := usize.from(g*);
+            walk := u32.truncate(j + 1);
+            for u: in uses.items[usize.from(uses.at[j]*)..usize.from(uses.at[j + 1]*)] {
+                if seen[usize.from(u*)]* != walk {
+                    seen[usize.from(u*)]* = walk;
+                    try todo mut&.append(a, u*);
+                }
+            }
+            while todo mut&.pop()? => b32: {
+                // live into block b, so out of each block before it
+                b := usize.from(b32);
+                if block_start[b]* < def_pos[v]* {
+                    def_pos[v]* = block_start[b]*;
+                }
+                for q32: in preds.items[usize.from(preds.at[b]*)..usize.from(preds.at[b + 1]*)] {
+                    q := usize.from(q32*);
+                    if last_use[v]* == NONE or block_end[q]* > last_use[v]* {
+                        last_use[v]* = block_end[q]*;
+                    }
+                    if q32* != def_block[v]* and seen[q]* != walk {
+                        seen[q]* = walk;
+                        try todo mut&.append(a, q32*);
+                    }
+                }
+            }
+        }
+    }
+    // the values that may have a register: in the frame now, a scalar a
+    // register holds, used
+    intervals: List(Interval) = .{ };
+    for t: in f*.vals.elems, k: usize in 0.. {
+        if locs[k]* != .frame or last_use[k]* == NONE or def_pos[k]* == NONE {
+            continue;
+        }
+        switch t* {
+            .i8, .i16, .i32, .i64, .ptr do {
+                try intervals mut&.append(a, .{ .start = def_pos[k]*, .end = last_use[k]*, .v = Val.truncate(k) });
+            }
+            else { }
+        }
+    }
+    std.sort.sort_by(intervals.elems, proc(x: Interval, y: Interval) -> bool {
+        return x.start < y.start or (x.start == y.start and x.v < y.v);
+    });
+    free := try a.alloc(bool, pool.len);
+    given := try a.alloc(bool, pool.len);
+    for k: usize in 0..pool.len {
+        free[k]* = true;
+        given[k]* = false;
+    }
+    active: List(Active) = .{ };
+    for iv: in intervals.elems {
+        // the intervals that ended free their registers
+        j: usize = 0;
+        while j < active.elems.len {
+            if active.elems[j]*.end < iv*.start {
+                free[usize.from(active.elems[j]*.reg)]* = true;
+                _ = active mut&.swap_remove(j);
+            } else {
+                j += 1;
+            }
+        }
+        chosen: ?usize = null;
+        for ok: in free, r: usize in 0.. {
+            if ok* {
+                chosen = r;
+                break;
+            }
+        }
+        if chosen? => r: {
+            free[r]* = false;
+            given[r]* = true;
+            locs[usize.from(iv*.v)]* = .{ .reg = pool[r]* };
+            try active mut&.append(a, .{ .end = iv*.end, .v = iv*.v, .reg = u8.truncate(r) });
+            continue;
+        }
+        // every register is busy: the interval that ends last goes to the frame
+        last: usize = 0;
+        for act: in active.elems, j2: usize in 0.. {
+            if act*.end > active.elems[last]*.end {
+                last = j2;
+            }
+        }
+        if active.elems.len > 0 and active.elems[last]*.end > iv*.end {
+            act := active.elems[last];
+            locs[usize.from(act*.v)]* = .frame;
+            locs[usize.from(iv*.v)]* = .{ .reg = pool[usize.from(act*.reg)]* };
+            act*.end = iv*.end;
+            act*.v = iv*.v;
+        }
+    }
+    used: List(u8) = .{ };
+    for g: in given, r: usize in 0.. {
+        if g* {
+            try used mut&.append(a, pool[r]*);
+        }
+    }
+    return .{ .locs = locs, .used = used.elems, .reads = reads };
+};
+
+// What the uses of a procedure's values are noted in (plan).
+Uses := struct {
+    a: Allocator,
+    locs: *[]Loc,
+    last_use: *mut []u32,
+    def_block: *[]u32,
+    global: *mut []u32,
+    globals: *mut List(Val),
+    outside: *mut List(Outside),
+    reads: *mut []u32,
+};
+
+// Value `v` read by the instruction at position `at` of block `block`;
+// and the value it is an offset from, when it is one (Loc.disp), which
+// is read in its place.
+Uses.read := proc(this: *mut Self, v: Val, at: u32, block: u32) -> Result(AllocError) {
+    try use(this*.a, v, at, block, this*.last_use, this*.def_block, this*.global, this*.globals, this*.outside);
+    this*.reads[usize.from(v)]* += 1;
+    if this*.locs[usize.from(v)]*.disp => d: {
+        try use(this*.a, d.val, at, block, this*.last_use, this*.def_block, this*.global, this*.globals, this*.outside);
+        this*.reads[usize.from(d.val)]* += 1;
+    }
+    return .ok;
+};
+
+// A use of value `v` at position `at` of block `block`: its last use so
+// far, and, outside the block that makes it, the block noted (Outside).
+use := proc(a: Allocator, v: Val, at: u32, block: u32, last_use: *mut []u32, def_block: *[]u32, global: *mut []u32, globals: *mut List(Val), outside: *mut List(Outside)) -> Result(AllocError) {
+    k := usize.from(v);
+    if last_use[k]* == NONE or at > last_use[k]* {
+        last_use[k]* = at;
+    }
+    if def_block[k]* != block {
+        if global[k]* == NONE {
+            global[k]* = u32.truncate(globals*.elems.len);
+            try globals.append(a, v);
+        }
+        try outside.append(a, .{ .value = global[k]*, .block = block });
+    }
+    return .ok;
+};
+
+// A block using a value made in another: the value's number among those
+// (`globals`), the block.
+Outside := struct { value: u32, block: u32 };
+
+// Numbers grouped by an index: those of index k are items[at[k]..at[k + 1]].
+Groups := struct { at: *[]u32, items: *[]u32 };
+
+// The blocks before each block (those whose terminator goes to it).
+predecessors := proc(a: Allocator, f: *ir.Func) -> Result(AllocError, Groups) {
+    nb := f*.blocks.elems.len;
+    at := try a.alloc(u32, nb + 1);
+    for c: in at {
+        c* = 0;
+    }
+    pair: [2]u32 = undefined;
+    for b: in f*.blocks.elems {
+        for s: in successors(b*.term, pair mut&) {
+            at[usize.from(s*) + 1]* += 1;
+        }
+    }
+    for k: usize in 0..nb {
+        at[k + 1]* += at[k]*;
+    }
+    items := try a.alloc(u32, usize.from(at[nb]*));
+    next := try a.dupe(at[..nb]);
+    for b: in f*.blocks.elems, k: usize in 0.. {
+        for s: in successors(b*.term, pair mut&) {
+            slot := next[usize.from(s*)];
+            items[usize.from(slot*)]* = u32.truncate(k);
+            slot* += 1;
+        }
+    }
+    return .{ .at = at, .items = items };
+};
+
+// The blocks using each of `count` values outside the block that makes it.
+by_value := proc(a: Allocator, outside: *[]Outside, count: usize) -> Result(AllocError, Groups) {
+    at := try a.alloc(u32, count + 1);
+    for c: in at {
+        c* = 0;
+    }
+    for o: in outside {
+        at[usize.from(o*.value) + 1]* += 1;
+    }
+    for k: usize in 0..count {
+        at[k + 1]* += at[k]*;
+    }
+    items := try a.alloc(u32, outside.len);
+    next := try a.dupe(at[..count]);
+    for o: in outside {
+        slot := next[usize.from(o*.value)];
+        items[usize.from(slot*)]* = o*.block;
+        slot* += 1;
+    }
+    return .{ .at = at, .items = items };
+};
+
+// The blocks a block's end may go to (`pair` holds them for a jump or a
+// branch).
+successors := proc(t: ir.Term, pair: *mut [2]u32) -> *[]u32 {
+    switch t {
+        .jump => to: do {
+            pair[0]* = to;
+            return pair[0..1];
+        }
+        .branch => br: do {
+            pair[0]* = br.yes;
+            pair[1]* = br.no;
+            return pair[0..2];
+        }
+        .table => tb: do { return tb.to }
+        else { return pair[0..0] }
+    }
+};
+
+// The values made again where they are used: constants, addresses of
+// slots and of symbols (not thread-local ones, which take a computation),
+// and those plus a constant offset. Once through the instructions, and
+// again only while a value an instruction found in the frame (`looked`)
+// was given a place after it: its definition comes later in the blocks.
+remat := proc(a: Allocator, f: *ir.Func, m: *ir.Module, locs: *mut []Loc) -> Result(AllocError) {
+    looked := try a.alloc(bool, locs.len);
+    for l: in looked {
+        l* = false;
+    }
+    again := true;
+    while again {
+        again = false;
+        for b: in f*.blocks.elems {
+            for i: in b*.insts.elems {
+                if i*.dst == NONE or locs[usize.from(i*.dst)]* != .frame {
+                    continue;
+                }
+                found: Loc = .frame;
+                switch i*.op {
+                    .iconst do {
+                        if small(f.ty(i*.dst)) {
+                            found = .{ .konst = i*.imm };
+                        }
+                    }
+                    .slot do { found = .{ .slot = .{ .slot = u32.truncate(i*.imm), .offset = 0 } } }
+                    .mov, .zext, .sext, .trunc, .bits do {
+                        // a constant converted: a constant
+                        if small(f.ty(i*.dst)) and small(f.ty(i*.a)) {
+                            if locs[usize.from(i*.a)]*.konst => c: {
+                                found = .{ .konst = extend(c, ir.ty_size(f.ty(i*.a), 8), i*.op == .sext) };
+                            } else if locs[usize.from(i*.a)]* == .frame {
+                                looked[usize.from(i*.a)]* = true;
+                            }
+                        }
+                    }
+                    .sym do {
+                        if m*.syms.elems[usize.truncate(i*.imm)]*.kind != .tls {
+                            found = .{ .sym = .{ .sym = u32.truncate(i*.imm), .offset = i*.imm2 } };
+                        }
+                    }
+                    .add do {
+                        bt := f.ty(i*.b);
+                        if f.ty(i*.dst) == .ptr and (bt == .i64 or bt == .ptr) {
+                            if locs[usize.from(i*.b)]* == .frame {
+                                looked[usize.from(i*.b)]* = true;
+                            }
+                            if locs[usize.from(i*.b)]*.konst => c: {
+                                if locs[usize.from(i*.a)]* == .frame {
+                                    looked[usize.from(i*.a)]* = true;
+                                }
+                                switch locs[usize.from(i*.a)]* {
+                                    .slot => s: do { found = .{ .slot = .{ .slot = s.slot, .offset = i64.wrapping.add(s.offset, c) } } }
+                                    .sym => s: do { found = .{ .sym = .{ .sym = s.sym, .offset = i64.wrapping.add(s.offset, c) } } }
+                                    .disp => d: do { found = .{ .disp = .{ .val = d.val, .offset = i64.wrapping.add(d.offset, c) } } }
+                                    .frame do {
+                                        if f.ty(i*.a) == .ptr {
+                                            found = .{ .disp = .{ .val = i*.a, .offset = c } };
+                                        }
+                                    }
+                                    else { }
+                                }
+                            }
+                        }
+                    }
+                    else { }
+                }
+                switch found {
+                    .slot => at: do {
+                        if !fits32(at.offset) {
+                            continue;
+                        }
+                    }
+                    .sym => at: do {
+                        if !fits32(at.offset) {
+                            continue;
+                        }
+                    }
+                    .disp => at: do {
+                        if !fits32(at.offset) {
+                            continue;
+                        }
+                    }
+                    .frame do { continue }
+                    else { }
+                }
+                locs[usize.from(i*.dst)]* = found;
+                if looked[usize.from(i*.dst)]* {
+                    again = true;
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// The low `size` bytes of `c`, zero-extended (`signed`: sign-extended).
+extend := proc(c: i64, size: u32, signed: bool) -> i64 {
+    if size >= 8 {
+        return c;
+    }
+    bits := size * 8;
+    low := u64.bitcast(c) & ((u64.from(1) << bits) - 1);
+    if signed and low & (u64.from(1) << (bits - 1)) != 0 {
+        return i64.bitcast(low | ~((u64.from(1) << bits) - 1));
+    }
+    return i64.bitcast(low);
+};
+
+fits32 := proc(n: i64) -> bool {
+    return n >= -0x8000_0000 and n < 0x8000_0000;
+};
+
+// A value made from another one that was itself found to be made where
+// it is used (in a later round of `remat`): from that one's base.
+settle := proc(locs: *mut []Loc) {
+    for l: in locs {
+        while l*.disp => d: {
+            switch locs[usize.from(d.val)]* {
+                .disp => inner: do {
+                    sum := i64.wrapping.add(inner.offset, d.offset);
+                    if !fits32(sum) {
+                        break;
+                    }
+                    l* = .{ .disp = .{ .val = inner.val, .offset = sum } };
+                }
+                .slot => s: do {
+                    sum := i64.wrapping.add(s.offset, d.offset);
+                    if !fits32(sum) {
+                        break;
+                    }
+                    l* = .{ .slot = .{ .slot = s.slot, .offset = sum } };
+                }
+                .sym => s: do {
+                    sum := i64.wrapping.add(s.offset, d.offset);
+                    if !fits32(sum) {
+                        break;
+                    }
+                    l* = .{ .sym = .{ .sym = s.sym, .offset = sum } };
+                }
+                else { break }
+            }
+        }
+    }
+};
+
+small := proc(t: ir.Ty) -> bool {
+    return t == .i8 or t == .i16 or t == .i32 or t == .i64 or t == .ptr;
+};
+
+// ------------------------------------------------------------ slots that share a place
+
+// A place in the frame: one slot's, or that of several which are never
+// needed at the same time. `uses`: how often it is reached, `at`: for the
+// target, where it puts it.
+Cell := struct { size: u64, alignment: u32, uses: u32, at: i32 = 0, end: u32 = 0, next: u32 = NONE };
+
+// The places of the slots, and which each slot has (NONE: nothing
+// reaches it).
+Shared := struct { cells: *mut []Cell, of: *[]u32 };
+
+// Where a slot is reached: from the first position to the last one.
+// `own`: a variable (Slot.own), or its address goes somewhere: it shares
+// its place with no other. `read`: not written first.
+Reach := struct { start: u32 = NONE, end: u32 = 0, own: bool = false, read: bool = false };
+
+Reaches := struct { locs: *[]Loc, of: *mut []Reach, met: *mut []u32, count: usize = 0 };
+
+// Slot address `v` is written to or read from at position `at`.
+Reaches.use := proc(this: *mut Self, v: Val, at: u32, read: bool) {
+    if v != NONE and this*.locs[usize.from(v)]*.slot => s: {
+        this.slot(s.slot, at, read);
+    }
+};
+
+Reaches.slot := proc(this: *mut Self, s: u32, at: u32, read: bool) {
+    r := this*.of[usize.from(s)];
+    if r*.start == NONE {
+        r*.start = at;
+        r*.read = read;
+        this*.met[this*.count]* = s;
+        this*.count += 1;
+    }
+    r*.end = at;
+};
+
+// Slot address `v` goes somewhere: what it is used for isn't seen here.
+Reaches.goes := proc(this: *mut Self, v: Val, at: u32) {
+    if v != NONE and this*.locs[usize.from(v)]*.slot => s: {
+        this.slot(s.slot, at, true);
+        this*.of[usize.from(s.slot)]*.own = true;
+    }
+};
+
+// The positions a jump back goes over. `around`: of the loops in order,
+// the last one before this that ends later (NONE: none).
+Loop := struct { from: u32, to: u32, around: u32 = NONE };
+
+// Puts loops in the order of where they start.
+nest := proc(loops: *mut []Loop) {
+    std.sort.sort_by(loops, proc(x: Loop, y: Loop) -> bool {
+        return x.from < y.from or x.from == y.from and x.to > y.to;
+    });
+    for l: in loops, k: usize in 0.. {
+        n := u32.truncate(k) - 1 if k > 0 else NONE;
+        while n != NONE and loops[usize.from(n)]*.to <= l*.to {
+            n = loops[usize.from(n)]*.around;
+        }
+        l*.around = n;
+    }
+};
+
+// Whether a loop that goes over position `at` makes the reach a wider one:
+// that is so if neither is wholly in the other, or the slot is read in the
+// loop before it is written.
+Reach.widen := proc(this: *mut Self, loops: *[]Loop, at: u32) -> bool {
+    from: usize = 0;                         // how many loops start at `at` or before it
+    to := loops.len;
+    while from < to {
+        k := (from + to) / 2;
+        if loops[k]*.from <= at {
+            from = k + 1;
+        } else {
+            to = k;
+        }
+    }
+    wider := false;
+    n := u32.truncate(from) - 1 if from > 0 else NONE;
+    while n != NONE {
+        l := loops[usize.from(n)];
+        if l*.to < at {
+            n = l*.around;                   // (those between the two end before `at` too)
+            continue;
+        }
+        around := this*.start <= l*.from and this*.end >= l*.to;
+        within := this*.start >= l*.from and this*.end <= l*.to and !this*.read;
+        if !around and !within {
+            this*.start = std.math.min(this*.start, l*.from);
+            this*.end = std.math.max(this*.end, l*.to);
+            wider = true;
+        }
+        n = n - 1 if n > 0 else NONE;
+    }
+    return wider;
+};
+
+// Gives the slots of `f`, laid out in the order of its blocks, places of
+// the frame: temporaries whose addresses go nowhere share one when the
+// one is done with before the other is first written. A loop that a
+// slot's reach isn't wholly in, or in which it is read before it is
+// written, needs it all the time (one made in the loop's body is written
+// in each turn before it is read). Most of a big procedure's frame is
+// such temporaries: a frame of half the size is reached with shorter
+// instructions, and stays in the cache.
+share := proc(a: Allocator, f: *ir.Func, kept: *Plan) -> Result(AllocError, Shared) {
+    ns := f*.slots.elems.len;
+    of := try a.alloc(u32, ns);
+    r := Reaches{ .locs = kept*.locs, .of = try a.alloc(Reach, ns), .met = try a.alloc(u32, ns) };
+    for x: in r.of, cell: in of {
+        x* = .{ };
+        cell* = NONE;
+    }
+    for p: in f*.params.elems {
+        if p*.slot != NONE {
+            r mut&.slot(p*.slot, 0, false);
+        }
+    }
+    for s: in f*.assemblies.elems {
+        r mut&.slot(s*.save, 0, true);
+        r.of[usize.from(s*.save)]*.own = true;
+    }
+    for s: in f*.slots.elems, k: usize in 0.. {
+        if s*.own {
+            r mut&.slot(u32.truncate(k), 0, true);
+            r.of[k]*.own = true;
+        }
+    }
+    starts := try a.alloc(u32, f*.blocks.elems.len);
+    loops: List(Loop) = .{ };
+    pair: [2]u32 = undefined;
+    at: u32 = 1;
+    for b: in f*.blocks.elems, k: usize in 0.. {
+        starts[k]* = at;
+        for i: in b*.insts.elems {
+            switch i*.op {
+                .iconst, .fconst, .slot, .sym, .line, .trap, .fence, .pause, .frame do { }
+                .load do { r mut&.use(i*.a, at, true) }
+                .store do {
+                    r mut&.goes(i*.b, at);
+                    r mut&.use(i*.a, at, false);
+                }
+                .copy do {
+                    r mut&.use(i*.b, at, true);
+                    r mut&.use(i*.a, at, false);
+                }
+                .fill do { r mut&.use(i*.a, at, false) }
+                else {
+                    again := false;          // (an address made again where it is used)
+                    if i*.dst != NONE and r.locs[usize.from(i*.dst)]*.slot => _ {
+                        again = true;
+                    }
+                    if !again {
+                        r mut&.goes(i*.a, at);
+                        r mut&.goes(i*.b, at);
+                        r mut&.goes(i*.c, at);
+                    }
+                }
+            }
+            if i*.call? => c: {
+                r mut&.goes(c*.callee, at);
+                for arg: in c*.args {
+                    if arg*.agg == null {
+                        r mut&.goes(arg*.val, at);
+                    } else {
+                        r mut&.use(arg*.val, at, true);
+                    }
+                }
+                r mut&.use(c*.ret_to, at, false);
+            }
+            at += 1;
+        }
+        switch b*.term {
+            .ret => v: do { r mut&.use(v, at, true) }
+            .branch => br: do { r mut&.goes(br.cond, at) }
+            .table => tb: do { r mut&.goes(tb.index, at) }
+            else { }
+        }
+        for to: in successors(b*.term, pair mut&) {
+            if usize.from(to*) <= k {
+                try loops mut&.append(a, .{ .from = starts[usize.from(to*)]*, .to = at });
+            }
+        }
+        at += 1;
+    }
+    nest(loops.elems);
+    cells: List(Cell) = .{ };
+    kinds: List(u32) = .{ };                 // the last cell of each size and alignment (Cell.next: the one before)
+    for s: in r.met[..r.count] {
+        k := usize.from(s*);
+        x := r.of[k];
+        slot := f*.slots.elems[k];
+        cell := Cell{ .size = slot*.size, .alignment = slot*.alignment, .uses = 0 };
+        if x*.own {
+            of[k]* = u32.truncate(cells.elems.len);
+            try cells mut&.append(a, cell);
+            continue;
+        }
+        // (a loop that has neither end of its reach in it is apart from it,
+        // or wholly in it)
+        while x.widen(loops.elems, x*.start) or x.widen(loops.elems, x*.end) { }
+        cell.size = (slot*.size + 7) / 8 * 8;
+        cell.alignment = std.math.max(slot*.alignment, 8);
+        cell.end = x*.end;
+        last: ?*mut u32 = null;
+        for kind: in kinds.elems {
+            if cells.elems[usize.from(kind*)]*.size == cell.size and cells.elems[usize.from(kind*)]*.alignment == cell.alignment {
+                last = kind;
+                break;
+            }
+        }
+        if last? => head: {
+            n := head*;
+            while n != NONE and cells.elems[usize.from(n)]*.end >= x*.start {
+                n = cells.elems[usize.from(n)]*.next;
+            }
+            if n != NONE {
+                cells.elems[usize.from(n)]*.end = std.math.max(cells.elems[usize.from(n)]*.end, x*.end);
+                of[k]* = n;
+                continue;
+            }
+            cell.next = head*;
+            head* = u32.truncate(cells.elems.len);
+        } else {
+            try kinds mut&.append(a, u32.truncate(cells.elems.len));
+        }
+        of[k]* = u32.truncate(cells.elems.len);
+        try cells mut&.append(a, cell);
+    }
+    for l: in kept*.locs, reads: in kept*.reads {
+        if l*.slot => s: and of[usize.from(s.slot)]* != NONE {
+            cells.elems[usize.from(of[usize.from(s.slot)]*)]*.uses += reads*;
+        }
+    }
+    return Shared{ .cells = cells.elems, .of = of };
+};

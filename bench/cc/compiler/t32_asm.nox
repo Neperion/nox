@@ -1,0 +1,1509 @@
+// A Thumb assembler for the native code generator (thumb.nox): the
+// instructions it uses of the ARMv7-M and ARMv8-M processors (Cortex-M3
+// and up), encoded in 16 bits where those will do and else in 32, into the
+// buffer the x86-64 assembler writes too (x64_asm.nox Asm: the code, its
+// relocations, labels and line table).
+//
+// Registers: r0 to r15, of which r12 (`IP`) is the assembler's own (an
+// address or a number too big for an instruction is made there), r13 is
+// `SP`, r14 `LR` and r15 `PC`; the floating-point unit's by the double
+// register they are in: number k is d(k), or (an f32) s(2k). Sizes are in
+// bytes.
+//
+// Most 16-bit instructions change the flags. Where those have to stay as
+// they are (`Enc.live`), the 32-bit ones are taken.
+//
+// ARMv6-M (Cortex-M0) has the 16-bit ones only, and not all of those:
+// with `Enc.short` t16_asm.nox makes the same of them.
+//
+// Branches to labels, tables of them, and loads of numbers behind the code
+// are written once every label is placed (Enc.finish), each as short as
+// its distance lets it be.
+std := import("std.nox");
+using std.prelude;
+x := import("x64_asm.nox");
+t16 := import("t16_asm.nox");
+t16_seen := import("t16_seen.nox");
+sharing := import("share.nox");
+
+export {
+    Enc,
+    Alu,
+    Shift,
+    Access,
+    Fop,
+    IP,
+    SP,
+    LR,
+    PC,
+    EQ,
+    NE,
+    HS,
+    LO,
+    MI,
+    PL,
+    VS,
+    VC,
+    HI,
+    LS,
+    GE,
+    LT,
+    GT,
+    LE,
+    mod_imm,
+    is_add_imm,
+    is_cmp_imm,
+    is_logic_imm,
+    low,
+    imm_cost,
+    float_imm,
+    holds,
+}
+
+IP: u8 = 12;
+SP: u8 = 13;
+LR: u8 = 14;
+PC: u8 = 15;
+
+// condition codes; one's opposite is it ^ 1
+EQ: u8 = 0;
+NE: u8 = 1;
+HS: u8 = 2;      // unsigned >=, carry set
+LO: u8 = 3;      // unsigned <, carry clear
+MI: u8 = 4;
+PL: u8 = 5;
+VS: u8 = 6;      // signed overflow
+VC: u8 = 7;
+HI: u8 = 8;
+LS: u8 = 9;
+GE: u8 = 10;
+LT: u8 = 11;
+GT: u8 = 12;
+LE: u8 = 13;
+
+// Operations on two registers, or one and a number. (`orn`, `bic`: with
+// the second one's bits turned; `rsb`: b - a.)
+Alu := union { @"and":, bic:, orr:, orn:, eor:, add:, adc:, sbc:, sub:, rsb: };
+Shift := union { lsl:, lsr:, asr:, ror: };
+Fop := union { add:, sub:, mul:, div: };
+
+// What a load or store does: store, load (zero-extended), load
+// sign-extended.
+Access := union { store:, load:, load_signed: };
+
+// What is written only when the labels are placed: a branch (`cond`: when
+// it holds; ALWAYS), one when register `reg` is 0 or isn't (`zero`,
+// `nonzero`: compared first), a load of register `reg` from a label, its
+// address, or a table of the distances to `many` (which the `tbh` before it
+// jumps by; `more`: added to each). `leave`: a branch to an instruction as
+// short as it is, written in its place.
+FixKind := union { branch:, zero:, nonzero:, load:, address:, table:, leave: };
+Fix := struct { at: u64, was: u64, now: u64 = 0, label: u32 = 0, kind: FixKind, cond: u8 = ALWAYS, reg: u8 = 0, many: *[]u32 = []&, more: i64 = 0 };
+ALWAYS: u8 = 14;
+
+// A number that code loads from behind the procedure's code (or, `sym`,
+// the address of a symbol plus it).
+Literal := struct { bits: u32, label: u32, sym: u32 = NO_SYM };
+NO_SYM: u32 = 0xFFFF_FFFF;
+
+Enc := struct {
+    as: *mut x.Asm,
+    live: bool = false,              // the flags have to stay as they are
+    pool: bool = false,              // addresses and large numbers stand behind the code: smaller, not faster
+    fixes: List(Fix) = .{ },         // in the order of the code
+    literals: List(Literal) = .{ },
+    placed: u64 = x.NO_LABEL,        // where the last label is
+    leave: ?u32 = null,              // the label before what leaves the procedure (`-O small`),
+    leaves: u32 = 0,                 // and that instruction, if it is one of 16 bits
+    short: bool = false,             // ARMv6-M (t16_asm.nox); then:
+    carry: bool = false,             // `live`, but only the carry flag has to
+    free: u32 = 0,                   // the registers that hold nothing now
+    held: u32 = 0,                   // those the instruction being written has something in
+    lent: List(t16.Lent) = .{ },     // those it works in (t16_asm.temp)
+    words_at: u32 = 0,               // where in the frame others' values may be meanwhile,
+    words: u32 = 0,                  // and how many words that took
+    oldest: u64 = x.NO_LABEL,        // where the first load of the numbers that wait for their place is
+    moved: u32 = 0,                  // how often a value had to make room for them,
+    ip_taken: bool = false,          // where r12 holds something else, only to the frame
+    far: bool = false,               // a branch is a `bl`, so lr has to be saved
+    away: List(t16.Lent) = .{ },     // registers whose values stay elsewhere from one instruction to the next
+    soon: [8]u8 = [0].repeat(8),     // how far on each register is asked for again
+    seen: t16_seen.Seen = undefined, // what is in the registers
+};
+
+Enc.pos := proc(this: *Self) -> u64 {
+    return this*.as.pos();
+};
+
+// An instruction of 16 bits, and one of 32 (its first half is the high
+// one).
+Enc.half := proc(this: *mut Self, w: u32) -> Result(AllocError) {
+    if this*.short {
+        this*.seen mut&.half(w);
+    }
+    try this*.as.byte(u8.truncate(w));
+    return this*.as.byte(u8.truncate(w >> 8));
+};
+
+Enc.wide := proc(this: *mut Self, w: u32) -> Result(AllocError) {
+    if this*.short and !t16.has(w) {
+        std.panic(f"an instruction of 32 bits on ARMv6-M: {w#x}");
+    }
+    if this*.short {
+        this*.seen mut&.wide(w);
+    }
+    return this*.as.u32le(w >> 16 | w << 16);
+};
+
+Enc.label := proc(this: *mut Self) -> Result(AllocError, u32) {
+    return this*.as.label();
+};
+
+Enc.place := proc(this: *mut Self, label: u32) {
+    this*.as.place(label);
+    this*.placed = this.pos();
+    if this*.short {
+        this*.seen mut&.forget();
+    }
+};
+
+low := proc(r: u8) -> bool {
+    return r < 8;
+};
+
+u := proc(r: u8) -> u32 {
+    return u32.from(r);
+};
+
+// One of two instructions.
+either := proc(first: bool, one: u32, other: u32) -> u32 {
+    return one if first else other;
+};
+
+// ------------------------------------------------------------ numbers
+
+// How an instruction holds the number `n` (its fields i, imm3 and imm8, in
+// place), if it can: a byte, one repeated, or one with its highest bit set
+// anywhere.
+mod_imm := proc(n: u32) -> ?u32 {
+    if n < 256 {
+        return n;
+    }
+    byte := n & 0xFF;
+    if n == byte << 16 | byte {
+        return 0x1000 | byte;
+    }
+    if n == byte << 24 | byte << 16 | byte << 8 | byte {
+        return 0x3000 | byte;
+    }
+    second := n >> 8 & 0xFF;
+    if n == second << 24 | second << 8 {
+        return 0x2000 | second;
+    }
+    turn: u32 = 8;
+    while n >> (31 - (turn - 8)) & 1 == 0 {
+        turn += 1;
+    }
+    // (its highest bit is bit 7 before it is turned right by `turn`)
+    if turn > 31 {
+        return null;
+    }
+    bits := n << turn | n >> (32 - turn);
+    if bits > 255 {
+        return null;
+    }
+    code := turn << 7 | bits & 0x7F;
+    return (code >> 11) << 26 | (code >> 8 & 7) << 12 | code & 0xFF;
+};
+
+// Whether `add` and `sub` (of any two registers) hold `n`, or its opposite.
+is_add_imm := proc(n: u32) -> bool {
+    m := u32.wrapping.neg(n);
+    return n < 4096 or m < 4096 or mod_imm(n) != null or mod_imm(m) != null;
+};
+
+// Whether `cmp` or `cmn` does (and `adds`, `subs`).
+is_cmp_imm := proc(n: u32) -> bool {
+    return mod_imm(n) != null or mod_imm(u32.wrapping.neg(n)) != null;
+};
+
+// Whether `op` with `n` is one instruction: with it, or its opposite.
+is_logic_imm := proc(op: Alu, n: u32) -> bool {
+    if mod_imm(n) != null {
+        return true;
+    }
+    switch op {
+        .@"and" do { return mod_imm(~n) != null or ones(n) != 0 }
+        .orr do { return mod_imm(~n) != null }
+        .eor do { return n == u32.max }
+        else { return false }
+    }
+};
+
+// How many bits `n` is the low ones of (0: it isn't).
+ones := proc(n: u32) -> u32 {
+    if n & u32.wrapping.add(n, 1) != 0 {
+        return 0;
+    }
+    count: u32 = 0;
+    while count < 32 and n >> count & 1 != 0 {
+        count += 1;
+    }
+    return count;
+};
+
+// How many bytes of code `Enc.mov_imm` takes for `n`.
+imm_cost := proc(n: u32) -> u32 {
+    if n < 256 {
+        return 2;
+    }
+    return 4 if mod_imm(n) != null or mod_imm(~n) != null or n < 0x1_0000 else 8;
+};
+
+// The fields of a 16-bit immediate (`movw`, `movt`).
+imm16 := proc(n: u32) -> u32 {
+    return (n >> 12 & 15) << 16 | (n >> 11 & 1) << 26 | (n >> 8 & 7) << 12 | n & 0xFF;
+};
+
+// The fields of a 12-bit one (`addw`, `subw`).
+imm12 := proc(n: u32) -> u32 {
+    return (n >> 11 & 1) << 26 | (n >> 8 & 7) << 12 | n & 0xFF;
+};
+
+// `rd` = `n`.
+Enc.mov_imm := proc(this: *mut Self, rd: u8, n: u32) -> Result(AllocError) {
+    if this*.short {
+        return t16.mov_imm(this, rd, n);
+    }
+    if low(rd) and n < 256 and !this*.live {
+        return this.half(0x2000 | u(rd) << 8 | n);
+    }
+    if mod_imm(n)? => fields: {
+        return this.wide(0xF04F_0000 | fields | u(rd) << 8);
+    }
+    if mod_imm(~n)? => fields: {
+        return this.wide(0xF06F_0000 | fields | u(rd) << 8);                       // mvn
+    }
+    if n >> 16 != 0 and this.pooled(rd, n, NO_SYM) {
+        return this.load_label(rd, try this.literal(n));
+    }
+    try this.wide(0xF240_0000 | imm16(n & 0xFFFF) | u(rd) << 8);                   // movw
+    if n >> 16 != 0 {
+        try this.wide(0xF2C0_0000 | imm16(n >> 16) | u(rd) << 8);                  // movt
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ integers
+
+Enc.mov := proc(this: *mut Self, rd: u8, rm: u8) -> Result(AllocError) {
+    if rd == rm or this*.short and this*.seen.regs[usize.from(rd)] == this*.seen.regs[usize.from(rm)] {
+        return .ok;
+    }
+    return this.half(0x4600 | u(rd & 8) << 4 | u(rm) << 3 | u(rd & 7));
+};
+
+// The number of `op` in the 32-bit instructions.
+alu_code := proc(op: Alu) -> u32 {
+    switch op {
+        .@"and" do { return 0 }
+        .bic do { return 1 }
+        .orr do { return 2 }
+        .orn do { return 3 }
+        .eor do { return 4 }
+        .add do { return 8 }
+        .adc do { return 10 }
+        .sbc do { return 11 }
+        .sub do { return 13 }
+        .rsb do { return 14 }
+    }
+};
+
+shift_code := proc(kind: Shift) -> u32 {
+    switch kind {
+        .lsl do { return 0 }
+        .lsr do { return 1 }
+        .asr do { return 2 }
+        .ror do { return 3 }
+    }
+};
+
+// `rd = rn op (rm shifted by `amount`)`; `flags`: they are asked for.
+Enc.alu := proc(this: *mut Self, op: Alu, rd: u8, rn: u8, rm: u8, flags: bool = false, shift: Shift = .lsl, amount: u32 = 0) -> Result(AllocError) {
+    if this*.short {
+        return t16.alu(this, op, rd, rn, rm, flags);
+    }
+    if amount == 0 {
+        if low(rd) and low(rn) and low(rm) and (flags or !this*.live) {
+            if op == .add or op == .sub {
+                base: u32 = 0x1800 if op == .add else 0x1A00;
+                return this.half(base | u(rm) << 6 | u(rn) << 3 | u(rd));
+            }
+            turned := rd == rm and rd != rn;             // (the second one is where it goes)
+            code: u32 = 16;
+            switch op {
+                .@"and" do { code = 0 }
+                .eor do { code = 1 }
+                .adc do { code = 5 }
+                .orr do { code = 12 }
+                .sbc do { code = 6 if !turned else 16 }
+                .bic do { code = 14 if !turned else 16 }
+                else { }
+            }
+            if code < 16 and (rd == rn or turned) {
+                return this.half(0x4000 | code << 6 | u(rn if turned else rm) << 3 | u(rd));
+            }
+        }
+        if op == .add and !flags and (rd == rn or rd == rm) and rd != PC {
+            other := rm if rd == rn else rn;
+            if other != SP or rd != SP {
+                return this.half(0x4400 | u(rd & 8) << 4 | u(other) << 3 | u(rd & 7));
+            }
+        }
+    }
+    return this.alu_wide(alu_code(op), flags, rd, rn, rm, shift, amount);
+};
+
+Enc.alu_wide := proc(this: *mut Self, code: u32, flags: bool, rd: u8, rn: u8, rm: u8, shift: Shift, amount: u32) -> Result(AllocError) {
+    n := amount & 31;
+    how := shift_code(shift) if n != 0 else 0;
+    return this.wide(0xEA00_0000 | code << 21 | u32.from(flags) << 20 | u(rn) << 16 | (n >> 2) << 12 | u(rd) << 8 | (n & 3) << 6 | how << 4 | u(rm));
+};
+
+// `rd = ~rm`.
+Enc.mvn := proc(this: *mut Self, rd: u8, rm: u8) -> Result(AllocError) {
+    if low(rd) and low(rm) and !this*.live {
+        return this.half(0x43C0 | u(rm) << 3 | u(rd));
+    }
+    return this.alu_wide(3, false, rd, 15, rm, .lsl, 0);
+};
+
+// `rd = 0 - rn`.
+Enc.neg := proc(this: *mut Self, rd: u8, rn: u8, flags: bool = false) -> Result(AllocError) {
+    if low(rd) and low(rn) and (flags or !this*.live) {
+        return this.half(0x4240 | u(rn) << 3 | u(rd));
+    }
+    return this.alu_imm(14, flags, rd, rn, 0);
+};
+
+// An instruction with a number, `fields` from mod_imm.
+Enc.alu_imm := proc(this: *mut Self, code: u32, flags: bool, rd: u8, rn: u8, fields: u32) -> Result(AllocError) {
+    return this.wide(0xF000_0000 | code << 21 | u32.from(flags) << 20 | u(rn) << 16 | u(rd) << 8 | fields);
+};
+
+// `rd = rn + n` (either may be sp), through r12 where `n` is too big for
+// an instruction. (`flags`: those of `rn + n`; is_cmp_imm.)
+Enc.add_imm := proc(this: *mut Self, rd: u8, rn: u8, n: u32, flags: bool = false) -> Result(AllocError) {
+    return this.sum_imm(false, rd, rn, n, flags);
+};
+
+// `rd = rn - n`, the same.
+Enc.sub_imm := proc(this: *mut Self, rd: u8, rn: u8, n: u32, flags: bool = false) -> Result(AllocError) {
+    return this.sum_imm(true, rd, rn, n, flags);
+};
+
+Enc.sum_imm := proc(this: *mut Self, sub: bool, rd: u8, rn: u8, n: u32, flags: bool) -> Result(AllocError) {
+    if this*.short {
+        return t16.sum_imm(this, sub, rd, rn, n, flags);
+    }
+    if n == 0 and !flags {
+        return this.mov(rd, rn);
+    }
+    m := u32.wrapping.neg(n);
+    // (the carry of adding 0, or of taking away 0, is that of nothing else)
+    swapped := n != 0 and (m < 8 or m < n and m < 0x8000_0000);
+    minus := sub != swapped;
+    k := m if swapped else n;
+    if low(rd) and low(rn) and (flags or !this*.live) {
+        if k < 8 {
+            return this.half(either(minus, 0x1E00, 0x1C00) | k << 6 | u(rn) << 3 | u(rd));
+        }
+        if rd == rn and k < 256 {
+            return this.half(either(minus, 0x3800, 0x3000) | u(rd) << 8 | k);
+        }
+    }
+    if rn == SP and !flags and k % 4 == 0 {
+        if rd == SP and k <= 508 {
+            return this.half(either(minus, 0xB080, 0xB000) | k >> 2);
+        }
+        if low(rd) and !minus and k <= 1020 {
+            return this.half(0xA800 | u(rd) << 8 | k >> 2);
+        }
+    }
+    if mod_imm(k)? => fields: {
+        return this.alu_imm(13 if minus else 8, flags, rd, rn, fields);
+    }
+    if !flags {
+        if k < 4096 {
+            return this.wide(either(minus, 0xF2A0_0000, 0xF200_0000) | u(rn) << 16 | u(rd) << 8 | imm12(k));
+        }
+        if mod_imm(k & ~u32.from(0xFFF))? => fields: {
+            try this.alu_imm(13 if minus else 8, false, rd, rn, fields);
+            return this.sum_imm(minus, rd, rd, k & 0xFFF, false);
+        }
+    }
+    if rd == IP and rn == IP {
+        // (a byte of it at a time)
+        for shift: u5 in [0, 8, 16, 24] {
+            part := k & u32.from(0xFF) << shift;
+            if part != 0 {
+                try this.alu_imm(13 if minus else 8, false, rd, rn, mod_imm(part)?);
+            }
+        }
+        return .ok;
+    }
+    through := IP if rd == rn or rd == SP or rd == PC else rd;
+    try this.mov_imm(through, k);
+    if rn == SP or rd == SP {
+        // (sp is the first operand of the instructions that take it)
+        return this.alu_wide(13 if minus else 8, flags, rd, rn, through, .lsl, 0);
+    }
+    return this.alu(.sub if minus else .add, rd, rn, through, flags);
+};
+
+// `rd = n - rn` (`n`: mod_imm holds it).
+Enc.from_imm := proc(this: *mut Self, rd: u8, rn: u8, n: u32, flags: bool = false) -> Result(AllocError) {
+    if n == 0 {
+        return this.neg(rd, rn, flags);
+    }
+    if this*.short {
+        t := rd if rd != rn else try t16.temp(this, u32.from(1) << u5.truncate(rd));
+        try this.mov_imm(t, n);
+        try this.alu(.sub, rd, t, rn);
+        return .ok if t == rd else t16.back(this, t);
+    }
+    return this.alu_imm(14, flags, rd, rn, mod_imm(n)?);
+};
+
+// `rd = rn op n`, for `and`, `orr`, `eor` and a number is_logic_imm says
+// yes to. (`flags`: whether it is 0, or negative.)
+Enc.logic_imm := proc(this: *mut Self, op: Alu, rd: u8, rn: u8, n: u32, flags: bool = false) -> Result(AllocError) {
+    if this*.short {
+        return t16.logic_imm(this, op, rd, rn, n);
+    }
+    if op == .@"and" and !flags {
+        if n == 0xFF or n == 0xFFFF {
+            return this.extend(false, 1 if n == 0xFF else 2, rd, rn);
+        }
+    }
+    if mod_imm(n)? => fields: {
+        return this.alu_imm(alu_code(op), flags, rd, rn, fields);
+    }
+    if op == .eor {
+        return this.mvn(rd, rn);
+    }
+    if mod_imm(~n)? => fields: {
+        return this.alu_imm(1 if op == .@"and" else 3, flags, rd, rn, fields);     // bic, orn
+    }
+    return this.bits(false, rd, rn, 0, ones(n));
+};
+
+// The flags of `rn - n`; of `rn & n`.
+Enc.cmp_imm := proc(this: *mut Self, rn: u8, n: u32) -> Result(AllocError) {
+    if this*.short {
+        return t16.cmp_imm(this, rn, n);
+    }
+    if low(rn) and n < 256 {
+        return this.half(0x2800 | u(rn) << 8 | n);
+    }
+    if mod_imm(n)? => fields: {
+        return this.alu_imm(13, true, 15, rn, fields);
+    }
+    if mod_imm(u32.wrapping.neg(n))? => fields: {
+        return this.alu_imm(8, true, 15, rn, fields);                              // cmn
+    }
+    try this.mov_imm(IP, n);
+    return this.cmp(rn, IP);
+};
+
+Enc.tst_imm := proc(this: *mut Self, rn: u8, n: u32) -> Result(AllocError) {
+    if this*.short {
+        return t16.tst_imm(this, rn, n);
+    }
+    if mod_imm(n)? => fields: {
+        return this.alu_imm(0, true, 15, rn, fields);
+    }
+    try this.mov_imm(IP, n);
+    return this.tst(rn, IP);
+};
+
+Enc.cmp := proc(this: *mut Self, rn: u8, rm: u8, shift: Shift = .lsl, amount: u32 = 0) -> Result(AllocError) {
+    if amount != 0 {
+        return this.alu_wide(13, true, 15, rn, rm, shift, amount);
+    }
+    if low(rn) and low(rm) {
+        return this.half(0x4280 | u(rm) << 3 | u(rn));
+    }
+    return this.half(0x4500 | u(rn & 8) << 4 | u(rm) << 3 | u(rn & 7));
+};
+
+Enc.tst := proc(this: *mut Self, rn: u8, rm: u8) -> Result(AllocError) {
+    if low(rn) and low(rm) {
+        return this.half(0x4200 | u(rm) << 3 | u(rn));
+    }
+    return this.alu_wide(0, true, 15, rn, rm, .lsl, 0);
+};
+
+// A shift by `n` (below 32), and by the low byte of `rm`.
+Enc.shift_imm := proc(this: *mut Self, op: Shift, rd: u8, rm: u8, n: u32, flags: bool = false) -> Result(AllocError) {
+    if this*.short {
+        return t16.shift_imm(this, op, rd, rm, n);
+    }
+    if n == 0 {
+        return this.mov(rd, rm) if !flags else this.alu_wide(2, true, rd, 15, rm, .lsl, 0);
+    }
+    if low(rd) and low(rm) and op != .ror and (flags or !this*.live) {
+        return this.half(shift_code(op) << 11 | n << 6 | u(rm) << 3 | u(rd));
+    }
+    return this.alu_wide(2, flags, rd, 15, rm, op, n);                             // mov rd, rm, shift #n
+};
+
+Enc.shift := proc(this: *mut Self, op: Shift, rd: u8, rn: u8, rm: u8) -> Result(AllocError) {
+    if this*.short {
+        return t16.shift(this, op, rd, rn, rm);
+    }
+    if rd == rn and low(rd) and low(rm) and !this*.live {
+        code: u32 = 7 if op == .ror else 2 + shift_code(op);
+        return this.half(0x4000 | code << 6 | u(rm) << 3 | u(rd));
+    }
+    return this.wide(0xFA00_F000 | shift_code(op) << 21 | u(rn) << 16 | u(rd) << 8 | u(rm));
+};
+
+// `rd` = the low `w` bytes of `rm`, zero-extended (`signed`: sign-extended).
+Enc.extend := proc(this: *mut Self, signed: bool, w: u8, rd: u8, rm: u8) -> Result(AllocError) {
+    if w >= 4 {
+        return this.mov(rd, rm);
+    }
+    if low(rd) and low(rm) {
+        base: u32 = 0xB200 if w == 2 else 0xB240;
+        return this.half(base | u32.from(!signed) << 7 | u(rm) << 3 | u(rd));
+    }
+    base: u32 = 0xFA0F_F080 if w == 2 else 0xFA4F_F080;
+    return this.wide(base | u32.from(!signed) << 20 | u(rd) << 8 | u(rm));
+};
+
+// `count` bits of `rn` from bit `lsb` on (`signed`: the last of them copied
+// above).
+Enc.bits := proc(this: *mut Self, signed: bool, rd: u8, rn: u8, lsb: u32, count: u32) -> Result(AllocError) {
+    base: u32 = 0xF340_0000 if signed else 0xF3C0_0000;
+    return this.wide(base | u(rn) << 16 | (lsb >> 2) << 12 | u(rd) << 8 | (lsb & 3) << 6 | (count - 1));
+};
+
+Enc.mul := proc(this: *mut Self, rd: u8, rn: u8, rm: u8) -> Result(AllocError) {
+    if this*.short {
+        return t16.mul(this, rd, rn, rm);
+    }
+    if low(rd) and low(rn) and low(rm) and (rd == rn or rd == rm) and !this*.live {
+        return this.half(0x4340 | u(rm if rd == rn else rn) << 3 | u(rd));
+    }
+    return this.wide(0xFB00_F000 | u(rn) << 16 | u(rd) << 8 | u(rm));
+};
+
+// `rd = ra + rn * rm` (`sub`: ra - rn * rm).
+Enc.mla := proc(this: *mut Self, sub: bool, rd: u8, rn: u8, rm: u8, ra: u8) -> Result(AllocError) {
+    return this.wide(0xFB00_0000 | u(rn) << 16 | u(ra) << 12 | u(rd) << 8 | u32.from(sub) << 4 | u(rm));
+};
+
+// The 64 bits of the product (`lo` and `hi` two registers).
+Enc.mul_long := proc(this: *mut Self, signed: bool, lo: u8, hi: u8, rn: u8, rm: u8) -> Result(AllocError) {
+    base: u32 = 0xFB80_0000 if signed else 0xFBA0_0000;
+    return this.wide(base | u(rn) << 16 | u(lo) << 12 | u(hi) << 8 | u(rm));
+};
+
+Enc.div := proc(this: *mut Self, signed: bool, rd: u8, rn: u8, rm: u8) -> Result(AllocError) {
+    base: u32 = 0xFB90_F0F0 if signed else 0xFBB0_F0F0;
+    return this.wide(base | u(rn) << 16 | u(rd) << 8 | u(rm));
+};
+
+// The bytes of `rm` the other way around (`w` 2: of its low half).
+Enc.rev := proc(this: *mut Self, w: u8, rd: u8, rm: u8) -> Result(AllocError) {
+    if low(rd) and low(rm) {
+        return this.half(either(w == 4, 0xBA00, 0xBA40) | u(rm) << 3 | u(rd));
+    }
+    return this.wide(either(w == 4, 0xFA90_F080, 0xFA90_F090) | u(rm) << 16 | u(rd) << 8 | u(rm));
+};
+
+// The bits of `rm` the other way around, and how many zero ones come before
+// the first set one.
+Enc.rbit := proc(this: *mut Self, rd: u8, rm: u8) -> Result(AllocError) {
+    return this.wide(0xFA90_F0A0 | u(rm) << 16 | u(rd) << 8 | u(rm));
+};
+
+Enc.clz := proc(this: *mut Self, rd: u8, rm: u8) -> Result(AllocError) {
+    return this.wide(0xFAB0_F080 | u(rm) << 16 | u(rd) << 8 | u(rm));
+};
+
+// ------------------------------------------------------------ what happens only if
+
+// The next instruction only if `cond` holds (`other`: and the one after it
+// only if it doesn't). Those of 16 bits leave the flags alone there.
+Enc.it := proc(this: *mut Self, cond: u8, other: bool = false) -> Result(AllocError) {
+    mask: u32 = 8;
+    if other {
+        // (the opposite's lowest bit, then a 1)
+        mask = u((cond & 1) ^ 1) << 3 | 4;
+    }
+    return this.half(0xBF00 | u(cond) << 4 | mask);
+};
+
+// `rd` = `n` (below 256, or one mod_imm holds) in an instruction after
+// `it`.
+Enc.mov_if := proc(this: *mut Self, rd: u8, n: u32) -> Result(AllocError) {
+    if low(rd) and n < 256 {
+        return this.half(0x2000 | u(rd) << 8 | n);
+    }
+    return this.wide(0xF04F_0000 | mod_imm(n)? | u(rd) << 8);
+};
+
+// `rd` = 1 when `cond` holds, else 0.
+Enc.cset := proc(this: *mut Self, rd: u8, cond: u8) -> Result(AllocError) {
+    if this*.short {
+        return t16.cset(this, rd, cond);
+    }
+    try this.it(cond, true);
+    try this.mov_if(rd, 1);
+    return this.mov_if(rd, 0);
+};
+
+// ------------------------------------------------------------ branches
+
+Enc.fix := proc(this: *mut Self, f: Fix) -> Result(AllocError) {
+    g := f;
+    g.at = this.pos();
+    try this*.fixes mut&.append(this*.as*.a, g);
+    k: u64 = 0;
+    while k < f.was {
+        try this.half(0);
+        k += 2;
+    }
+    return .ok;
+};
+
+Enc.b := proc(this: *mut Self, label: u32) -> Result(AllocError) {
+    return this.fix(.{ .at = 0, .was = 4, .label = label, .kind = .branch });
+};
+
+Enc.bcond := proc(this: *mut Self, cond: u8, label: u32) -> Result(AllocError) {
+    return this.fix(.{ .at = 0, .was = 6 if this*.short else 4, .label = label, .kind = .branch, .cond = cond });
+};
+
+// To `label` when `rn` is 0 (`nonzero`: isn't). (The flags may change.)
+Enc.cbz := proc(this: *mut Self, nonzero: bool, rn: u8, label: u32) -> Result(AllocError) {
+    cond := NE if nonzero else EQ;
+    if !low(rn) or this*.short {
+        try this.cmp_imm(rn, 0);
+        return this.bcond(cond, label);
+    }
+    kind: FixKind = .zero;
+    if nonzero {
+        kind = .nonzero;
+    }
+    return this.fix(.{ .at = 0, .was = 6, .label = label, .kind = kind, .cond = cond, .reg = rn });
+};
+
+Enc.bx := proc(this: *mut Self, rm: u8) -> Result(AllocError) {
+    return this.half(0x4700 | u(rm) << 3);
+};
+
+Enc.blx := proc(this: *mut Self, rm: u8) -> Result(AllocError) {
+    return this.half(0x4780 | u(rm) << 3);
+};
+
+Enc.relocate := proc(this: *mut Self, sym: u32, kind: x.RelocKind, addend: i64 = 0) -> Result(AllocError) {
+    return this*.as*.relocs mut&.append(this*.as*.a, .{ .offset = this.pos(), .sym = sym, .kind = kind, .addend = addend });
+};
+
+// A call of symbol `sym`. (The addend a branch's instruction holds: from
+// 4 bytes after it.)
+Enc.bl_sym := proc(this: *mut Self, sym: u32) -> Result(AllocError) {
+    try this.relocate(sym, .thumb_call);
+    return this.wide(0xF7FF_FFFE);
+};
+
+// `rd` = the address of symbol `sym` plus `addend`. (The instructions hold
+// the addend in 16 bits.)
+Enc.sym_addr := proc(this: *mut Self, rd: u8, sym: u32, addend: i64) -> Result(AllocError) {
+    whole := u32.truncate(u64.bitcast(addend));
+    if this*.short and !low(rd) {
+        t := try t16.temp(this, 0);
+        try this.sym_addr(t, sym, addend);
+        try this.mov(rd, t);
+        return t16.back(this, t);
+    }
+    if this.pooled(rd, whole, sym) {
+        return this.load_label(rd, try this.literal(whole, sym));
+    }
+    here := addend if addend >= -0x8000 and addend < 0x8000 else 0;
+    n := u32.truncate(u64.bitcast(here)) & 0xFFFF;
+    try this.relocate(sym, .thumb_movw, here);
+    try this.wide(0xF240_0000 | imm16(n) | u(rd) << 8);
+    try this.relocate(sym, .thumb_movt, here);
+    try this.wide(0xF2C0_0000 | imm16(n) | u(rd) << 8);
+    return this.add_imm(rd, rd, u32.wrapping.sub(whole, u32.truncate(u64.bitcast(here))));
+};
+
+// A jump to `targets[index]`, the index in register `index` (below
+// targets.len: the caller made sure). The table of distances follows the
+// jump; those to labels that are placed already (behind it) go through a
+// branch after it. (ARMv6-M: `through` is a register to work in, `stacked`:
+// it is r0, and r0 and r1 were pushed before.)
+Enc.jump_table := proc(this: *mut Self, index: u8, targets: *[]u32, through: u8 = 0, stacked: bool = false) -> Result(AllocError) {
+    a := this*.as*.a;
+    more: i64 = 0;
+    if this*.short {
+        more = try t16.jump_table(this, index, through, stacked);
+    } else {
+        try this.wide(0xE8DF_F010 | u(index));                                     // tbh [pc, index, lsl #1]
+    }
+    ways := try a.alloc(u32, targets.len);
+    back: List(Back) = .{ };
+    for t: in targets, w: in ways {
+        w* = t*;
+        if this*.as*.labels.elems[usize.from(t*)]* == x.NO_LABEL {
+            continue;
+        }
+        known := false;
+        for b: in back.elems {
+            if b*.to == t* {
+                w* = b*.way;
+                known = true;
+            }
+        }
+        if !known {
+            w* = try this.label();
+            try back mut&.append(a, .{ .to = t*, .way = w* });
+        }
+    }
+    try this.fix(.{ .at = 0, .was = 2 * u64.from(targets.len), .kind = .table, .many = ways, .more = more });
+    for b: in back.elems {
+        this.place(b*.way);
+        try this.b(b*.to);
+    }
+    return .ok;
+};
+
+// A label behind a table, and that of the branch to it.
+Back := struct { to: u32, way: u32 };
+
+// ------------------------------------------------------------ numbers behind the code
+
+// The label of the number `bits` (`sym`: of the address of that symbol
+// plus it) behind the code.
+Enc.literal := proc(this: *mut Self, bits: u32, sym: u32 = NO_SYM) -> Result(AllocError, u32) {
+    for l: in this*.literals.elems {
+        if l*.bits == bits and l*.sym == sym {
+            return l*.label;
+        }
+    }
+    label := try this.label();
+    try this*.literals mut&.append(this*.as*.a, .{ .bits = bits, .label = label, .sym = sym });
+    return label;
+};
+
+// Whether `rd` is to be loaded from there with it: in the short form, or
+// because it is there already.
+Enc.pooled := proc(this: *Self, rd: u8, bits: u32, sym: u32) -> bool {
+    if !this*.pool or rd == PC {
+        return false;
+    }
+    return this.is_there(bits, sym) or low(rd);
+};
+
+// Whether that number has its place there already.
+Enc.is_there := proc(this: *Self, bits: u32, sym: u32 = NO_SYM) -> bool {
+    for l: in this*.literals.elems {
+        if l*.bits == bits and l*.sym == sym {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Register `rd` = the number at `label`.
+Enc.load_label := proc(this: *mut Self, rd: u8, label: u32) -> Result(AllocError) {
+    if this*.short {
+        if this*.oldest == x.NO_LABEL {
+            this*.oldest = this.pos();
+        }
+        this*.seen.regs[usize.from(rd)] = this*.seen mut&.fresh();
+        return this.fix(.{ .at = 0, .was = 2, .label = label, .kind = .load, .reg = rd });
+    }
+    return this.fix(.{ .at = 0, .was = 4, .label = label, .kind = .load, .reg = rd });
+};
+
+// The numbers, after the code (`finish` moves them to a multiple of 4).
+Enc.place_literals := proc(this: *mut Self) -> Result(AllocError) {
+    if this*.literals.elems.len == 0 {
+        return .ok;
+    }
+    try this.fix(.{ .at = 0, .was = 0, .kind = .address });
+    for l: in this*.literals.elems {
+        this.place(l*.label);
+        if l*.sym != NO_SYM {
+            try this.relocate(l*.sym, .abs32, i32.bitcast(l*.bits));
+        }
+        try this*.as.u32le(l*.bits);
+    }
+    this*.literals = .{ };
+    this*.oldest = x.NO_LABEL;
+    return .ok;
+};
+
+// The same between two instructions, if the code has gone `far` bytes on
+// from the first load of them, with their own (ARMv6-M: one reaches 1020
+// bytes). `ended`: the code doesn't go on here by itself.
+Enc.numbers_here := proc(this: *mut Self, far: u64, ended: bool) -> Result(AllocError) {
+    if !this*.short or this*.oldest == x.NO_LABEL or this.pos() - this*.oldest + 4 * u64.from(this*.literals.elems.len) < far {
+        return .ok;
+    }
+    if ended {
+        return this.place_literals();
+    }
+    over := try this.label();
+    try this.b(over);
+    try this.place_literals();
+    this.place(over);
+    return .ok;
+};
+
+// ------------------------------------------------------------ ends that are alike
+
+// Makes code that ends alike share its end (share.nox, `-O small`), before
+// the numbers behind it are placed.
+Enc.share := proc(this: *mut Self) -> Result(AllocError) {
+    as := this*.as;
+    a := as*.a;
+    // where each instruction starts; and what waits for its label as
+    // x64_asm.nox has that (`at` is a byte after its start, `op` tells the
+    // rest; a table's: one for each distance)
+    as*.marks mut&.truncate(0);
+    all: List(x.Fixup) = .{ };
+    at: u64 = 0;
+    for f: in this*.fixes.elems {
+        if f*.was == 0 {
+            return .ok;                                                            // (numbers between the code)
+        }
+        try mark(as, at, f*.at);
+        try as*.marks mut&.append(a, f*.at);
+        at = f*.at + f*.was;
+        if f*.kind == .table {
+            for l: in f*.many, k: usize in 0.. {
+                try all mut&.append(a, .{ .at = f*.at + 2 * u64.from(k), .label = l*, .base = f*.at });
+            }
+        } else {
+            try all mut&.append(a, .{ .at = f*.at + 1, .label = f*.label, .op = number(f) });
+        }
+    }
+    try mark(as, at, this.pos());
+    as*.fixups = all;
+    try sharing.share(a, as, sharing.THUMB);
+    // (the tables stay, in their order)
+    fixes: List(Fix) = .{ };
+    n: usize = 0;
+    table := x.NO_LABEL;
+    for f: in as*.fixups.elems {
+        if f*.op != 0 {
+            try fixes mut&.append(a, numbered(f, this*.short));
+        } else if f*.base != table {
+            table = f*.base;
+            while this*.fixes.elems[n]*.kind != .table {
+                n += 1;
+            }
+            t := this*.fixes.elems[n]*;
+            t.at = table;
+            try fixes mut&.append(a, t);
+            n += 1;
+        }
+    }
+    this*.fixes = fixes;
+    as*.fixups = .{ };
+    this*.placed = x.NO_LABEL;
+    return .ok;
+};
+
+// Marks where each instruction from `at` to `end` starts; those that an
+// `it` puts under a condition are one with it.
+mark := proc(as: *mut x.Asm, from: u64, end: u64) -> Result(AllocError) {
+    at := from;
+    left: u32 = 0;                       // (of an `it`)
+    while at < end {
+        w := u32.from(u16.read(as*.code.elems[usize.from(at)..], .little));
+        if left == 0 {
+            try as*.marks mut&.append(as*.a, at);
+        } else {
+            left -= 1;
+        }
+        if w >> 8 == 0xBF and w & 15 != 0 {
+            left = 4 - std.math.ctz(w & 15);
+        }
+        at += 4 if w >> 11 >= 0x1D else 2;
+    }
+    return .ok;
+};
+
+// What `f` (no table) does as one number, 1: a branch that is always
+// taken; and what has that number.
+number := proc(f: *Fix) -> u8 {
+    switch f*.kind {
+        .branch do { return 1 if f*.cond == ALWAYS else 2 + f*.cond }
+        .zero do { return 0x20 + f*.reg }
+        .nonzero do { return 0x30 + f*.reg }
+        .load do { return 0x40 + f*.reg }
+        .address, .table, .leave do { return 0 }
+    }
+};
+
+numbered := proc(f: *x.Fixup, short: bool) -> Fix {
+    g := Fix{ .at = f*.at - 1, .was = 4, .label = f*.label, .kind = .branch };
+    if f*.op >= 0x40 {
+        g.kind = .load;
+        g.reg = f*.op & 15;
+        g.was = 2 if short else 4;
+    } else if f*.op >= 0x20 {
+        g.kind = .zero;
+        g.cond = EQ;
+        if f*.op >= 0x30 {
+            g.kind = .nonzero;
+            g.cond = NE;
+        }
+        g.reg = f*.op & 15;
+        g.was = 6;
+    } else if f*.op > 1 {
+        g.cond = f*.op - 2;
+        g.was = 6 if short else 4;
+    }
+    return g;
+};
+
+// ------------------------------------------------------------ the last bytes
+
+// Where what was at each offset of the code is now.
+Moves := struct { fixes: *[]Fix, starts: *[]u64 };
+
+// (Of a label: before what is written there, but behind the bytes that
+// bring the numbers to a multiple of 4.)
+Moves.of := proc(this: *Self, at: u64) -> u64 {
+    lo: usize = 0;
+    hi := this*.fixes.len;
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        f := this*.fixes[mid];
+        if f*.at < at or f*.at == at and f*.was == 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return at;
+    }
+    f := this*.fixes[lo - 1];
+    return this*.starts[lo - 1]* + f*.now + (at - f*.at - f*.was);
+};
+
+// Writes what waited for the labels (all placed by now), each as short as
+// it can be, and moves what follows. False when a label is too far away.
+Enc.finish := proc(this: *mut Self) -> Result(AllocError, bool) {
+    fixes := this*.fixes.elems;
+    if fixes.len == 0 {
+        return true;
+    }
+    as := this*.as;
+    a := as*.a;
+    starts := try a.alloc(u64, fixes.len);
+    moves := Moves{ .fixes = fixes, .starts = starts };
+    leave := this*.leave? orelse 0;
+    for f: in fixes {
+        if this*.leaves != 0 and f*.kind == .branch and f*.cond == ALWAYS and f*.label == leave {
+            f*.kind = .leave;
+        }
+        f*.now = shortest(f, this*.short);
+    }
+    labels := as*.labels.elems;
+    // (one that is too far for its size gets the next one, until none is)
+    changed := true;
+    while changed {
+        changed = false;
+        at: u64 = 0;
+        from: u64 = 0;
+        for f: in fixes, start: in starts {
+            at += f*.at - from;
+            from = f*.at + f*.was;
+            start* = at;
+            if f*.was == 0 {
+                f*.now = at % 4;                                                   // (2 or none)
+            }
+            at += f*.now;
+        }
+        for f: in fixes, start: in starts {
+            if f*.was == 0 or f*.now == most(f) or f*.kind == .leave {
+                continue;
+            }
+            fits := true;
+            if f*.kind == .table {
+                for l: in f*.many {
+                    fits = fits and moves&.of(labels[usize.from(l*)]*) - start* <= 510;
+                }
+            } else {
+                to := moves&.of(labels[usize.from(f*.label)]*);
+                fits = reaches_short(f, start*, to) if this*.short and f*.kind == .branch else reaches(f, start*, to);
+            }
+            if !fits {
+                f*.now = longer(f);
+                changed = true;
+            }
+        }
+    }
+    code: List(u8) = .{ };
+    old := as*.code.elems;
+    try code mut&.reserve(a, old.len);
+    from: usize = 0;
+    for f: in fixes {
+        at := usize.from(f*.at);
+        try code mut&.extend(a, old[from..at]);
+        from = at + usize.from(f*.was);
+        k: u64 = 0;
+        while k < f*.now {
+            try code mut&.append(a, 0);
+            k += 1;
+        }
+    }
+    try code mut&.extend(a, old[from..]);
+    as*.code = code;
+    all := true;
+    for f: in fixes, start: in starts {
+        if f*.was == 0 {
+            if f*.now == 2 {
+                u16.from(0xBF00).write(code.elems[usize.from(start*)..], .little);           // nop
+            }
+            continue;
+        }
+        if f*.kind == .leave {
+            write_half(code.elems, start*, this*.leaves);
+            continue;
+        }
+        all = write_fix(f, code.elems, start*, labels, moves&, this*.short) and all;
+        this*.far = this*.far or this*.short and f*.kind == .branch and f*.now == most(f);
+    }
+    for l: in labels {
+        if l* != x.NO_LABEL {
+            l* = moves&.of(l*);
+        }
+    }
+    for r: in as*.relocs.elems {
+        r*.offset = moves&.of(r*.offset);
+    }
+    for l: in as*.lines.elems {
+        l*.offset = moves&.of(l*.offset);
+    }
+    this*.fixes = .{ };
+    return all;
+};
+
+// The bytes `f` takes at least, the next size it has, and the last.
+shortest := proc(f: *Fix, short: bool) -> u64 {
+    switch f*.kind {
+        .table do { return f*.was if short else (f*.was / 2 + 1) / 2 * 2 }
+        .load do { return 2 if low(f*.reg) else 4 }
+        .address do { return 0 }
+        else { return 2 }
+    }
+};
+
+longer := proc(f: *Fix) -> u64 {
+    return f*.was if f*.kind == .table else f*.now + 2;
+};
+
+most := proc(f: *Fix) -> u64 {
+    return f*.was;
+};
+
+// Whether `f`, at `at` with its size now, reaches `to`.
+reaches := proc(f: *Fix, at: u64, to: u64) -> bool {
+    if f*.kind == .load {
+        return to >= (at + 4) / 4 * 4 and to - (at + 4) / 4 * 4 <= 1020;
+    }
+    far := i64.bitcast(to) - i64.bitcast(at + 4);
+    if f*.kind != .branch {
+        if f*.now == 2 {
+            return far >= 0 and far <= 126;
+        }
+        return far - 2 >= -256 and far - 2 <= 254;                                 // (the branch after the `cmp`)
+    }
+    return far >= -2048 and far <= 2046 if f*.cond == ALWAYS else far >= -256 and far <= 254;
+};
+
+// The same of a branch on ARMv6-M, where one that is too far away is a `b`,
+// then a `bl`, that the opposite condition goes around.
+reaches_short := proc(f: *Fix, at: u64, to: u64) -> bool {
+    far := i64.bitcast(to) - i64.bitcast(at + 4);
+    if f*.cond == ALWAYS {
+        return f*.now == 4 or far >= -2048 and far <= 2046;
+    }
+    if f*.now == 2 {
+        return far >= -256 and far <= 254;
+    }
+    return f*.now == 6 or far - 2 >= -2048 and far - 2 <= 2046;
+};
+
+write_wide := proc(code: *mut []u8, at: u64, w: u32) {
+    (w >> 16 | w << 16).write(code[usize.from(at)..], .little);
+};
+
+write_half := proc(code: *mut []u8, at: u64, w: u32) {
+    u16.truncate(w).write(code[usize.from(at)..], .little);
+};
+
+// Writes `f` at `at`; whether it reaches its label.
+write_fix := proc(f: *Fix, code: *mut []u8, at: u64, labels: *[]u64, moves: *Moves, short: bool) -> bool {
+    if f*.kind == .table and short {
+        for l: in f*.many, k: usize in 0.. {
+            far := (i64.bitcast(moves.of(labels[usize.from(l*)]*)) - i64.bitcast(at)) / 2 + f*.more;
+            if far > 0xFFFF {
+                return false;
+            }
+            write_half(code, at + 2 * u64.from(k), u32.truncate(u64.bitcast(far)));
+        }
+        return true;
+    }
+    if f*.kind == .table {
+        bytes := f*.now < f*.was or f*.was == 0;
+        if bytes {
+            // (tbb instead)
+            code[usize.from(at) - 2]* &= 0xEF;
+        }
+        for l: in f*.many, k: usize in 0.. {
+            far := (moves.of(labels[usize.from(l*)]*) - at) / 2;
+            if bytes {
+                code[usize.from(at) + k]* = u8.truncate(far);
+            } else {
+                if far > 0xFFFF {
+                    return false;
+                }
+                write_half(code, at + 2 * u64.from(k), u32.truncate(far));
+            }
+        }
+        return true;
+    }
+    to := moves.of(labels[usize.from(f*.label)]*);
+    if f*.kind == .load {
+        far := u32.truncate(to - (at + 4) / 4 * 4);
+        if f*.now == 2 {
+            write_half(code, at, 0x4800 | u(f*.reg) << 8 | far >> 2);
+        } else {
+            write_wide(code, at, 0xF8DF_0000 | u(f*.reg) << 12 | far);
+        }
+        return far < (1021 if short else 4096);
+    }
+    from := at;
+    if short and f*.cond != ALWAYS and f*.now > 2 {
+        write_half(code, at, 0xD000 | u(f*.cond ^ 1) << 8 | u32.truncate((f*.now - 4) / 2));
+        from += 2;
+    }
+    if f*.kind != .branch {
+        if f*.now == 2 {
+            far := u32.truncate(to - (at + 4)) >> 1;
+            base: u32 = 0xB900 if f*.kind == .nonzero else 0xB100;
+            write_half(code, at, base | (far >> 5) << 9 | (far & 31) << 3 | u(f*.reg));
+            return true;
+        }
+        write_half(code, at, 0x2800 | u(f*.reg) << 8);                             // cmp reg, #0
+        from += 2;
+    }
+    size := f*.now - (from - at);
+    far := i64.bitcast(to) - i64.bitcast(from + 4);
+    n := u32.truncate(u64.bitcast(far)) >> 1;                                      // (31 bits of it, the sign's copies among them)
+    if size == 2 {
+        if f*.cond == ALWAYS or f*.now > 2 and short {
+            write_half(code, from, 0xE000 | n & 0x7FF);
+        } else {
+            write_half(code, from, 0xD000 | u(f*.cond) << 8 | n & 0xFF);
+        }
+        return true;
+    }
+    if f*.cond == ALWAYS or short {
+        write_wide(code, from, either(short, 0xF000_D000, 0xF000_9000) | far_fields(n));
+        return far >= -(1 << 24) and far < (1 << 24);
+    }
+    sign := n >> 19 & 1;
+    write_wide(code, from, 0xF000_8000 | sign << 26 | u(f*.cond) << 22 | (n >> 11 & 0x3F) << 16 | (n >> 17 & 1) << 13 | (n >> 18 & 1) << 11 | n & 0x7FF);
+    return far >= -(1 << 20) and far < (1 << 20);
+};
+
+// The fields of `b.w` and `bl` for a distance of `n` halfwords.
+far_fields := proc(n: u32) -> u32 {
+    sign := n >> 23 & 1;
+    j1 := (n >> 22 & 1) ^ sign ^ 1;
+    j2 := (n >> 21 & 1) ^ sign ^ 1;
+    return sign << 26 | (n >> 11 & 0x3FF) << 16 | j1 << 13 | j2 << 11 | n & 0x7FF;
+};
+
+// ------------------------------------------------------------ memory
+
+// The 32-bit form with a 12-bit offset.
+access_base := proc(size: u8, how: Access) -> u32 {
+    base: u32 = 0xF880_0000 if size == 1 else 0xF8A0_0000 if size == 2 else 0xF8C0_0000;
+    switch how {
+        .store do { return base }
+        .load do { return base | 0x0010_0000 }
+        .load_signed do { return base | (0x0110_0000 if size < 4 else 0x0010_0000) }
+    }
+};
+
+// Whether a load or store holds `disp` itself.
+holds := proc(disp: i64) -> bool {
+    return disp >= -255 and disp < 4096;
+};
+
+// A load or store of `size` bytes between register `rt` and [base + disp]:
+// when the offset is too big for an instruction, a load through `rt`, a
+// store through r12.
+Enc.access := proc(this: *mut Self, how: Access, size: u8, rt: u8, base: u8, disp: i64) -> Result(AllocError) {
+    if this*.short {
+        return t16.access(this, how, size, rt, base, disp);
+    }
+    n := u32.truncate(u64.bitcast(disp));
+    if disp >= 0 and low(rt) and how != .load_signed {
+        if base == SP and size == 4 and n % 4 == 0 and n <= 1020 {
+            return this.half(either(how == .store, 0x9000, 0x9800) | u(rt) << 8 | n >> 2);
+        }
+        if low(base) and n % u32.from(size) == 0 and n / u32.from(size) < 32 {
+            op: u32 = 0x6000 if size == 4 else 0x7000 if size == 1 else 0x8000;
+            return this.half(op | (0 if how == .store else 0x0800) | (n / u32.from(size)) << 6 | u(base) << 3 | u(rt));
+        }
+    }
+    w := access_base(size, how) | u(rt) << 12;
+    if disp >= 0 and disp < 4096 {
+        return this.wide(w | u(base) << 16 | n);
+    }
+    if disp < 0 and disp >= -255 {
+        return this.wide(w & ~u32.from(0x0080_0000) | u(base) << 16 | 0xC00 | u32.wrapping.neg(n));
+    }
+    near := n & 0xFFF;
+    through := IP if how == .store else rt;
+    try this.add_imm(through, base, n - near);
+    return this.wide(w | u(through) << 16 | near);
+};
+
+// The same at [base + (index << shift)], the shift 0 to 3.
+Enc.access_index := proc(this: *mut Self, how: Access, size: u8, rt: u8, base: u8, index: u8, shift: u32) -> Result(AllocError) {
+    if shift == 0 and low(rt) and low(base) and low(index) {
+        op: u32 = 0;
+        switch how {
+            .store do { op = 0 if size == 4 else 1 if size == 2 else 2 }
+            .load do { op = 4 if size == 4 else 5 if size == 2 else 6 }
+            .load_signed do { op = 4 if size == 4 else 7 if size == 2 else 3 }
+        }
+        return this.half(0x5000 | op << 9 | u(index) << 6 | u(base) << 3 | u(rt));
+    }
+    return this.wide(access_base(size, how) & ~u32.from(0x0080_0000) | u(base) << 16 | u(rt) << 12 | shift << 4 | u(index));
+};
+
+// The same at [base], then base += `step` (-255 to 255); `before`: base +=
+// `step` first.
+Enc.access_step := proc(this: *mut Self, how: Access, size: u8, rt: u8, base: u8, step: i32, before: bool = false) -> Result(AllocError) {
+    up := step >= 0;
+    n := u32.bitcast(step if up else -step);
+    return this.wide(access_base(size, how) & ~u32.from(0x0080_0000) | u(base) << 16 | u(rt) << 12 | 0x900 | (0x400 if before else 0) | u32.from(up) << 9 | n);
+};
+
+// The registers in the mask `list` stored below sp, which moves there, and
+// back. (Bit 14: lr, bit 15: pc, only back.)
+Enc.push := proc(this: *mut Self, list: u32) -> Result(AllocError) {
+    if list == 0 {
+        return .ok;
+    }
+    if list & ~u32.from(0x40FF) == 0 {
+        return this.half(0xB400 | list & 0xFF | list >> 14 << 8);
+    }
+    if list & (list - 1) == 0 {
+        return this.access_step(.store, 4, one_of(list), SP, -4, true);
+    }
+    return this.wide(0xE92D_0000 | list);
+};
+
+Enc.pop := proc(this: *mut Self, list: u32) -> Result(AllocError) {
+    if list == 0 {
+        return .ok;
+    }
+    if list & ~u32.from(0x80FF) == 0 {
+        return this.half(0xBC00 | list & 0xFF | list >> 15 << 8);
+    }
+    if list & (list - 1) == 0 {
+        return this.access_step(.load, 4, one_of(list), SP, 4);
+    }
+    return this.wide(0xE8BD_0000 | list);
+};
+
+one_of := proc(list: u32) -> u8 {
+    r: u8 = 0;
+    while list >> r & 1 == 0 {
+        r += 1;
+    }
+    return r;
+};
+
+// ------------------------------------------------------------ floats
+
+// Register `r` as the fields of an instruction: the one it makes, its
+// first operand and its second.
+fd := proc(r: u8) -> u32 {
+    return u(r & 15) << 12;
+};
+
+fn := proc(r: u8) -> u32 {
+    return u(r & 15) << 16;
+};
+
+fm := proc(r: u8) -> u32 {
+    return u(r & 15);
+};
+
+Enc.farith := proc(this: *mut Self, op: Fop, double: bool, vd: u8, vn: u8, vm: u8) -> Result(AllocError) {
+    base: u32 = 0xEE30_0A00;
+    switch op {
+        .sub do { base = 0xEE30_0A40 }
+        .mul do { base = 0xEE20_0A00 }
+        .div do { base = 0xEE80_0A00 }
+        else { }
+    }
+    return this.wide(base | u32.from(double) << 8 | fd(vd) | fn(vn) | fm(vm));
+};
+
+// `vd` = `vm`; less than 0 where it was more; its square root.
+Enc.fmov := proc(this: *mut Self, double: bool, vd: u8, vm: u8) -> Result(AllocError) {
+    return .ok if vd == vm else this.wide(0xEEB0_0A40 | u32.from(double) << 8 | fd(vd) | fm(vm));
+};
+
+// The same, whatever they are (after `it`).
+Enc.fmov_always := proc(this: *mut Self, double: bool, vd: u8, vm: u8) -> Result(AllocError) {
+    return this.wide(0xEEB0_0A40 | u32.from(double) << 8 | fd(vd) | fm(vm));
+};
+
+Enc.fneg := proc(this: *mut Self, double: bool, vd: u8, vm: u8) -> Result(AllocError) {
+    return this.wide(0xEEB1_0A40 | u32.from(double) << 8 | fd(vd) | fm(vm));
+};
+
+Enc.fsqrt := proc(this: *mut Self, double: bool, vd: u8, vm: u8) -> Result(AllocError) {
+    return this.wide(0xEEB1_0AC0 | u32.from(double) << 8 | fd(vd) | fm(vm));
+};
+
+// The flags of comparing `vn` with `vm` (NO_FLOAT: with 0): unordered sets
+// C and V.
+Enc.fcmp := proc(this: *mut Self, double: bool, vn: u8, vm: u8) -> Result(AllocError) {
+    w: u32 = 0xEEB5_0A40 if vm == NO_FLOAT else 0xEEB4_0A40 | fm(vm);
+    try this.wide(w | u32.from(double) << 8 | fd(vn));
+    return this.wide(0xEEF1_FA10);                                                 // vmrs APSR_nzcv, fpscr
+};
+
+NO_FLOAT: u8 = 0xFF;
+
+// An f32 as an f64 (`widen`), or back.
+Enc.fcvt := proc(this: *mut Self, widen: bool, vd: u8, vm: u8) -> Result(AllocError) {
+    return this.wide(either(widen, 0xEEB7_0AC0, 0xEEB7_0BC0) | fd(vd) | fm(vm));
+};
+
+// `vd` = the 32-bit integer whose bits are in `vm`, as a float; `vd` = the
+// bits of the float `vm` as one, toward zero.
+Enc.int_to_float := proc(this: *mut Self, signed: bool, double: bool, vd: u8, vm: u8) -> Result(AllocError) {
+    return this.wide(either(signed, 0xEEB8_0AC0, 0xEEB8_0A40) | u32.from(double) << 8 | fd(vd) | fm(vm));
+};
+
+Enc.float_to_int := proc(this: *mut Self, signed: bool, double: bool, vd: u8, vm: u8) -> Result(AllocError) {
+    return this.wide(either(signed, 0xEEBD_0AC0, 0xEEBC_0AC0) | u32.from(double) << 8 | fd(vd) | fm(vm));
+};
+
+// The bits of `rt` in `vn`, and back.
+Enc.fmov_to := proc(this: *mut Self, vn: u8, rt: u8) -> Result(AllocError) {
+    return this.wide(0xEE00_0A10 | fn(vn) | u(rt) << 12);
+};
+
+Enc.fmov_from := proc(this: *mut Self, rt: u8, vn: u8) -> Result(AllocError) {
+    return this.wide(0xEE10_0A10 | fn(vn) | u(rt) << 12);
+};
+
+// Those of `lo` and `hi` in the f64 `vm`, and back.
+Enc.fmov_pair_to := proc(this: *mut Self, vm: u8, lo: u8, hi: u8) -> Result(AllocError) {
+    return this.wide(0xEC40_0B10 | u(hi) << 16 | u(lo) << 12 | fm(vm));
+};
+
+Enc.fmov_pair_from := proc(this: *mut Self, lo: u8, hi: u8, vm: u8) -> Result(AllocError) {
+    return this.wide(0xEC50_0B10 | u(hi) << 16 | u(lo) << 12 | fm(vm));
+};
+
+// The 8 bits an instruction holds the f64 (`double`) or f32 of `bits` in,
+// if it can: a sign, 3 bits of exponent, 4 of fraction.
+float_imm := proc(bits: u64, double: bool) -> ?u32 {
+    if double {
+        top := bits >> 54 & 0x1FF;
+        if bits & 0x0000_FFFF_FFFF_FFFF != 0 or top != 0x100 and top != 0x0FF {
+            return null;
+        }
+        return u32.truncate((bits >> 56 & 0x80) | (bits >> 48 & 0x7F));
+    }
+    top := bits >> 25 & 0x3F;
+    if bits & 0x7FFFF != 0 or top != 0x20 and top != 0x1F {
+        return null;
+    }
+    return u32.truncate((bits >> 24 & 0x80) | (bits >> 19 & 0x7F));
+};
+
+Enc.fmov_imm := proc(this: *mut Self, double: bool, vd: u8, imm: u32) -> Result(AllocError) {
+    return this.wide(0xEEB0_0A00 | u32.from(double) << 8 | fd(vd) | (imm >> 4) << 16 | imm & 15);
+};
+
+// A load or store of 4 or 8 bytes (a multiple of 4 from -1020 to 1020 from
+// `base`, else through r12).
+Enc.faccess := proc(this: *mut Self, load: bool, size: u8, vd: u8, base: u8, disp: i64) -> Result(AllocError) {
+    w: u32 = 0xED00_0A00 | u32.from(load) << 20 | u32.from(size == 8) << 8 | fd(vd);
+    if disp % 4 == 0 and disp >= -1020 and disp <= 1020 {
+        up := disp >= 0;
+        n := u32.truncate(u64.bitcast(disp if up else -disp));
+        return this.wide(w | u32.from(up) << 23 | u(base) << 16 | n >> 2);
+    }
+    try this.add_imm(IP, base, u32.truncate(u64.bitcast(disp)));
+    return this.wide(w | 1 << 23 | u(IP) << 16);
+};
+
+// The double registers from `first` on, `count` of them, stored below sp,
+// which moves there; and back.
+Enc.fpush := proc(this: *mut Self, first: u8, count: u32) -> Result(AllocError) {
+    return .ok if count == 0 else this.wide(0xED2D_0B00 | fd(first) | count << 1);
+};
+
+Enc.fpop := proc(this: *mut Self, first: u8, count: u32) -> Result(AllocError) {
+    return .ok if count == 0 else this.wide(0xECBD_0B00 | fd(first) | count << 1);
+};
+
+// ------------------------------------------------------------ atomics and the rest
+
+// The exclusive load, and store (`rd`: 0 when it was stored).
+Enc.ldrex := proc(this: *mut Self, size: u8, rt: u8, rn: u8) -> Result(AllocError) {
+    base: u32 = 0xE850_0F00 if size == 4 else 0xE8D0_0F5F if size == 2 else 0xE8D0_0F4F;
+    return this.wide(base | u(rn) << 16 | u(rt) << 12);
+};
+
+Enc.strex := proc(this: *mut Self, size: u8, rd: u8, rt: u8, rn: u8) -> Result(AllocError) {
+    if size == 4 {
+        return this.wide(0xE840_0000 | u(rn) << 16 | u(rt) << 12 | u(rd) << 8);
+    }
+    return this.wide(either(size == 2, 0xE8C0_0F50, 0xE8C0_0F40) | u(rn) << 16 | u(rt) << 12 | u(rd));
+};
+
+Enc.clrex := proc(this: *mut Self) -> Result(AllocError) {
+    return this.wide(0xF3BF_8F2F);
+};
+
+Enc.dmb := proc(this: *mut Self) -> Result(AllocError) {
+    return this.wide(0xF3BF_8F5F);                                                 // dmb sy
+};
+
+Enc.yield := proc(this: *mut Self) -> Result(AllocError) {
+    return this.half(0xBF10);
+};
+
+// An instruction that is none: the processor faults there (as Clang's
+// `__builtin_trap`).
+Enc.trap := proc(this: *mut Self) -> Result(AllocError) {
+    return this.half(0xDEFE);                                                      // udf #254
+};

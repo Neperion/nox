@@ -1,0 +1,430 @@
+// The blocks of a procedure made fewer: part of the optimizer (opt.nox).
+//
+// A block that only its one predecessor goes to is joined to it, and one
+// that only goes on is skipped. And where a block branches on something
+// that is known coming from one of the blocks before it, that one goes
+// straight to where the branch leads (jump threading): the caller of a
+// procedure that was inlined asks whether it failed right after the
+// procedure said so, and a name that is as long as one word but isn't it
+// can't be a longer one. What is known is found by the pass over the
+// values (Values.follow in opt_values.nox).
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+opt_vars := import("opt_vars.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { join, thread, may_copy, clear, more, retarget }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// Joins and skips blocks; whether there were any. (The graph's order and
+// dominators are out of date then: Graph.arrange.)
+join := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    changed := false;
+    pair: [2]u32 = undefined;
+    for at: in g*.order.elems {
+        b := at*;
+        blk := f*.blocks.elems[ix(b)];
+        if b != 0 and g*.preds.elems[ix(b)]*.elems.len == 0 {
+            continue;
+        }
+        // the block after it, if nothing else goes there
+        while blk*.term.jump => s: {
+            next := f*.blocks.elems[ix(s)];
+            if s == b or s == 0 or g*.preds.elems[ix(s)]*.elems.len != 1 or next*.phis.elems.len > 0 {
+                break;
+            }
+            try blk*.insts mut&.extend(f*.a, next*.insts.elems);
+            blk*.term = next*.term;
+            blk*.rets = next*.rets;
+            for t: in opt_graph.targets(blk*.term, pair mut&) {
+                for p: in g*.preds.elems[ix(t*)]*.elems {
+                    if p* == s {
+                        p* = b;
+                    }
+                }
+            }
+            clear(next);
+            g*.preds.elems[ix(s)].truncate(0);
+            for w: in g*.ways.elems {
+                if w*.from == s {
+                    w*.from = b;
+                }
+            }
+            changed = true;
+        }
+        if b != 0 and blk*.insts.elems.len == 0 and blk*.phis.elems.len == 0 and blk*.term.jump => t: and t != b {
+            if try skip(a, g, b, t) {
+                changed = true;
+            }
+        }
+    }
+    return changed;
+};
+
+clear := proc(b: *mut ir.Block) {
+    b*.insts mut&.truncate(0);
+    b*.phis mut&.truncate(0);
+    b*.rets = ir.NO_REGS;
+    b*.term = .unreachable;
+};
+
+// The blocks that go to `b`, which is empty, go on to `t` themselves;
+// whether that can be.
+skip := proc(a: Allocator, g: *mut Graph, b: u32, t: u32) -> Result(AllocError, bool) {
+    f := g*.f;
+    phis := f*.blocks.elems[ix(t)]*.phis.elems;
+    from := g.pred(b, t);
+    if phis.len > 0 {
+        // (a block that goes to `t` already would need two values for it)
+        for p: in g*.preds.elems[ix(b)]*.elems {
+            for q: in g*.preds.elems[ix(t)]*.elems {
+                if p* == q* {
+                    return false;
+                }
+            }
+        }
+    }
+    for p: in g*.preds.elems[ix(b)]*.elems {
+        if retarget(f*.blocks.elems[ix(p*)], b, t) {
+            g*.unasked = true;
+        }
+        known := g*.preds.elems[ix(t)]*.elems.len;
+        try g.add_edge(p*, t);
+        if g*.preds.elems[ix(t)]*.elems.len == known {
+            // (it goes there in more than one case now: what was known in one isn't)
+            for w: in g*.ways.elems {
+                if w*.from == p* and w*.through.elems[0]* == t {
+                    w*.from = NONE;
+                }
+            }
+        } else {
+            for phi: in phis {
+                try more(f*.a, phi, phi*.ins[from]*);
+            }
+        }
+    }
+    g*.preds.elems[ix(b)].truncate(0);
+    g.drop_edge(b, t);
+    clear(f*.blocks.elems[ix(b)]);
+    return true;
+};
+
+// One more value for a phi.
+more := proc(a: Allocator, phi: *mut ir.Phi, v: Val) -> Result(AllocError) {
+    n := phi*.ins.len;
+    ins := try a.alloc(Val, n + 1);
+    std.mem.copy(ins[0..n], phi*.ins);
+    ins[n]* = v;
+    phi*.ins = ins;
+    return .ok;
+};
+
+// Block `p` goes to `t` where it went to `b`; whether its branch became a
+// jump.
+retarget := proc(p: *mut ir.Block, b: u32, t: u32) -> bool {
+    switch p*.term {
+        .jump do { p*.term = .{ .jump = t } }
+        .branch => br: do {
+            yes := t if br.yes == b else br.yes;
+            no := t if br.no == b else br.no;
+            p*.term = .{ .jump = t } if yes == no else .{ .branch = .{ .cond = br.cond, .yes = yes, .no = no } };
+            return yes == no;
+        }
+        .table => tb: do {
+            for to: in (*mut []u32).unconst(tb.to) {
+                if to* == b {
+                    to* = t;
+                }
+            }
+        }
+        else { }
+    }
+    return false;
+};
+
+// ------------------------------------------------------------ jumps past a branch
+
+// The most instructions of a block copied for a way through it.
+MOST_COPIED: usize = 6;
+
+Threads := struct {
+    a: Allocator,
+    g: *mut Graph,
+    f: *mut ir.Func,
+    block_of: *mut []u32,            // the block that makes each value
+    now: *mut []Val,                 // what the values of the block looked at are, coming from one before it
+    one: *mut []Val,                 // what the phis of a block with one before it now are
+    var_of: *mut []u32,              // the variable a value is kept in
+    vars: List(ir.Ty) = .{ },
+};
+
+// Sends each block that comes to a branch whose outcome is known there
+// past it (Graph.ways); whether there were any. (The graph is in order
+// after it. Graph.moved: a branch became one way only.)
+thread := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    some := false;
+    for w: in g*.ways.elems {
+        some = some or goes(g, w, 0);
+    }
+    if !some {
+        return false;                            // (blocks were joined since)
+    }
+    n := f*.vals.elems.len;
+    t := Threads{
+        .a = a,
+        .g = g,
+        .f = f,
+        .block_of = try filled(u32, a, n, NONE),
+        .now = try filled(Val, a, n, NONE),
+        .one = try filled(Val, a, n, NONE),
+        .var_of = try filled(u32, a, n, NONE),
+    };
+    this := t mut&;
+    known := try filled(Known, a, n, .no);
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        noting := Noting{ .to = this*.block_of, .block = b* };
+        for phi: in blk*.phis.elems {
+            this*.block_of[ix(phi*.dst)]* = b*;
+        }
+        for i: in blk*.insts.elems {
+            opt_graph.each_def(i, note_block, noting&);
+            if i*.op == .iconst {
+                known[ix(i*.dst)]* = .zero if i*.imm == 0 else .other;
+            }
+        }
+    }
+    for w: in g*.ways.elems {
+        from := w*.from;
+        k: usize = 0;
+        while goes(g, w, k) {
+            b := w*.through.elems[k]*;
+            from = try this.send(from, b, g.pred(from, b), w*.through.elems[k + 1]*);
+            w*.from = from;
+            k += 1;
+        }
+    }
+    g*.ways mut&.truncate(0);
+    try g.arrange();
+    for b: in g*.order.elems {
+        if g*.preds.elems[ix(b*)]*.elems.len == 1 {
+            for phi: in f*.blocks.elems[ix(b*)]*.phis.elems {
+                this*.one[ix(phi*.dst)]* = phi*.ins[0]*;
+            }
+        }
+    }
+    try this.load_outside();
+    try opt_vars.promote(a, g, this*.vars.elems);
+    // (one that only the ways sent elsewhere made depend on anything)
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        if blk*.term.branch => br: and ix(br.cond) < n and known[ix(br.cond)]* != .no and br.yes != br.no {
+            no := known[ix(br.cond)]* == .zero;
+            blk*.term = .{ .jump = br.no if no else br.yes };
+            g.drop_edge(b*, br.yes if no else br.no);
+            g*.moved = true;
+        }
+    }
+    if g*.moved {
+        try g.arrange();
+    }
+    return true;
+};
+
+// Whether a value is a number.
+Known := union { no:, zero:, other: };
+
+// Whether `w`, which is at the `k`th block it goes through, still goes
+// to the next past a branch.
+goes := proc(g: *Graph, w: *opt_graph.Way, k: usize) -> bool {
+    if k + 1 >= w*.through.elems.len {
+        return false;
+    }
+    b := w*.through.elems[k]*;
+    to := w*.through.elems[k + 1]*;
+    f := g*.f;
+    pair: [2]u32 = undefined;
+    return may_copy(f*.blocks.elems[ix(b)]) and opt_graph.has(g*.preds.elems[ix(b)]*.elems, w*.from) and opt_graph.has(opt_graph.targets(f*.blocks.elems[ix(b)]*.term, pair mut&), to);
+};
+
+// Whether a way through block `b` may have a copy of what is in it, up to
+// its branch.
+may_copy := proc(b: *ir.Block) -> bool {
+    if b*.loop_head or b*.insts.elems.len > MOST_COPIED {
+        return false;
+    }
+    if !(b*.term.branch => _ or b*.term.table => _) {
+        return false;
+    }
+    for i: in b*.insts.elems {
+        if !(opt_graph.pure(i) or i*.op == .store) or i*.dst2 != NONE {
+            return false;
+        }
+    }
+    return true;
+};
+
+Noting := struct { to: *mut []u32, block: u32 };
+
+note_block := proc(n: *Noting, v: Val) {
+    n*.to[ix(v)]* = n*.block;
+};
+
+// Block `p`, the `k`th before `b`, goes to `to` by a block of its own,
+// which makes what `b` makes that is used elsewhere. Gives that block.
+Threads.send := proc(this: *mut Self, p: u32, b: u32, k: usize, to: u32) -> Result(AllocError, u32) {
+    g := this*.g;
+    f := this*.f;
+    own := try f.block();
+    try g.room();
+    blk := f*.blocks.elems[ix(b)];
+    insts: List(ir.Inst) = .{ };
+    for phi: in blk*.phis.elems {
+        this*.now[ix(phi*.dst)]* = phi*.ins[k]*;
+    }
+    for i: in blk*.insts.elems {
+        copy := i*;
+        opt_graph.each_use(copy mut&, renamed, Renaming{ .this = this, .block = b }&);
+        if i*.dst != NONE {
+            copy.dst = try f.val(f.ty(i*.dst));
+            this*.now[ix(i*.dst)]* = copy.dst;
+        }
+        try insts mut&.append(f*.a, copy);
+    }
+    // (what each is kept in for the blocks after)
+    for phi: in blk*.phis.elems {
+        try insts mut&.append(f*.a, .{ .op = .store, .b = this*.now[ix(phi*.dst)]*, .imm = i64.from(try this.variable(phi*.dst)) });
+    }
+    for i: in blk*.insts.elems {
+        if i*.dst != NONE {
+            try insts mut&.append(f*.a, .{ .op = .store, .b = this*.now[ix(i*.dst)]*, .imm = i64.from(try this.variable(i*.dst)) });
+        }
+    }
+    e := f*.blocks.elems[ix(own)];
+    e*.insts = insts;
+    e*.term = .{ .jump = to };
+    from := g.pred(b, to);
+    try g.add_edge(own, to);
+    for phi: in f*.blocks.elems[ix(to)]*.phis.elems {
+        v := phi*.ins[from]*;
+        try more(f*.a, phi, this*.now[ix(v)]* if ix(v) < this*.block_of.len and this*.block_of[ix(v)]* == b else v);
+    }
+    _ = retarget(f*.blocks.elems[ix(p)], b, own);
+    try g.add_edge(p, own);
+    g.drop_edge(p, b);
+    return own;
+};
+
+Renaming := struct { this: *Threads, block: u32 };
+
+renamed := proc(r: *Renaming, v: *mut Val) {
+    if ix(v*) < r*.this*.block_of.len and r*.this*.block_of[ix(v*)]* == r*.block {
+        v* = r*.this*.now[ix(v*)]*;
+    }
+};
+
+Threads.variable := proc(this: *mut Self, v: Val) -> Result(AllocError, u32) {
+    if this*.var_of[ix(v)]* == NONE {
+        this*.var_of[ix(v)]* = u32.truncate(this*.vars.elems.len);
+        try this*.vars mut&.append(this*.a, this*.f.ty(v));
+    }
+    return this*.var_of[ix(v)]*;
+};
+
+// Each value kept in a variable written where it is made, and read at the
+// start of the other blocks that use it. And no phis where only one block
+// is left before theirs.
+Threads.load_outside := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    f := this*.f;
+    for blk: in f*.blocks.elems, n: usize in 0.. {
+        b := u32.truncate(n);
+        l := Loading{ .this = this, .block = b };
+        for i: in blk*.insts.elems {
+            opt_graph.each_use(i, loaded, l mut&);
+        }
+        opt_graph.each_end_use(blk, loaded, l mut&);
+        // (what goes to a phi is used at the end of the block it comes from)
+        pair: [2]u32 = undefined;
+        to := opt_graph.targets(blk*.term, pair mut&);
+        for t: in to, k: usize in 0.. {
+            again := false;
+            for s: in to[0..k] {
+                again = again or s* == t*;
+            }
+            if !again and f*.blocks.elems[ix(t*)]*.phis.elems.len > 0 {
+                from := this*.g.pred(b, t*);
+                for phi: in f*.blocks.elems[ix(t*)]*.phis.elems {
+                    loaded(l mut&, phi*.ins[from]);
+                }
+            }
+        }
+        for phi: in blk*.phis.elems {
+            if ix(phi*.dst) < this*.one.len and this*.one[ix(phi*.dst)]* != NONE and this*.var_of[ix(phi*.dst)]* != NONE {
+                loaded(l mut&, phi*.ins[0]);
+            }
+        }
+        if l.failed {
+            return .out_of_memory;
+        }
+        first: List(ir.Inst) = .{ };
+        try first mut&.extend(f*.a, l.loads.elems);
+        for phi: in blk*.phis.elems {
+            if ix(phi*.dst) < this*.var_of.len and this*.var_of[ix(phi*.dst)]* != NONE {
+                v := phi*.dst if this*.one[ix(phi*.dst)]* == NONE else phi*.ins[0]*;
+                try first mut&.append(f*.a, .{ .op = .store, .b = v, .imm = i64.from(this*.var_of[ix(phi*.dst)]*) });
+            }
+        }
+        for i: in blk*.insts.elems {
+            try first mut&.append(f*.a, i*);
+            if i*.dst != NONE and ix(i*.dst) < this*.var_of.len and this*.var_of[ix(i*.dst)]* != NONE {
+                try first mut&.append(f*.a, .{ .op = .store, .b = i*.dst, .imm = i64.from(this*.var_of[ix(i*.dst)]*) });
+            }
+        }
+        if first.elems.len != blk*.insts.elems.len {
+            blk*.insts = first;
+        }
+        if blk*.phis.elems.len > 0 and ix(blk*.phis.elems[0]*.dst) < this*.one.len and this*.one[ix(blk*.phis.elems[0]*.dst)]* != NONE {
+            blk*.phis mut&.truncate(0);
+        }
+    }
+    _ = a;
+    return .ok;
+};
+
+// The variables read at the start of a block, for the values used in it.
+Loading := struct { this: *mut Threads, block: u32, loads: List(ir.Inst) = .{ }, failed: bool = false };
+
+loaded := proc(l: *mut Loading, v: *mut Val) {
+    t := l*.this;
+    while ix(v*) < t*.one.len and t*.one[ix(v*)]* != NONE and (t*.var_of[ix(v*)]* == NONE or t*.block_of[ix(v*)]* == l*.block) {
+        v* = t*.one[ix(v*)]*;
+    }
+    if ix(v*) >= t*.var_of.len or t*.var_of[ix(v*)]* == NONE or t*.block_of[ix(v*)]* == l*.block {
+        return;
+    }
+    k := i64.from(t*.var_of[ix(v*)]*);
+    for i: in l*.loads.elems {
+        if i*.imm == k {
+            v* = i*.dst;
+            return;
+        }
+    }
+    switch t*.f.val(t*.f.ty(v*)) {
+        .ok => new: do {
+            if l*.loads mut&.append(t*.a, .{ .op = .load, .dst = new, .imm = k }) != .ok {
+                l*.failed = true;
+            }
+            v* = new;
+        }
+        .err do { l*.failed = true }
+    }
+};

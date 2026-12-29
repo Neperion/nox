@@ -1,0 +1,814 @@
+// What the optimizer made of a program's procedures, kept in the cache
+// for the next build of the same program: most of them it finds as they
+// were (opt_program.nox asks), and only what an edit changed is optimized
+// again.
+//
+// What a procedure becomes depends on its own intermediate form and on
+// the procedures it calls that could take the place of a call: on what
+// is left of them once optimized. So its key is a hash of those (Keep.
+// find), and an edit reaches a caller only if it changed what the caller
+// could take in. A form's hash is of its bytes (forms.nox), in which
+// what it names is numbered in the order it is first named; in a key,
+// what the optimizer and the machine code go by (what kind of symbol each
+// is, whether it is reached directly) is beside it. Of a procedure the
+// last build lowered, that hash and those names are all that is read
+// (ir.Func.kept) unless it has to be optimized again.
+//
+// A file for each unit of machine code (units.nox) and kind of build,
+// `optimized/` in the cache, for every program that has the unit: a table
+// of keys, and for each what became of the procedure: its size, the
+// symbols it still names, its optimized form if a call may be replaced by
+// it, and its machine code if it has any (not when every call was).
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+cache_mod := import("cache.nox");
+opt_graph := import("opt_graph.nox");
+opt_inline := import("opt_inline.nox");
+forms := import("forms.nox");
+reuse := import("reuse.nox");
+lower := import("lower.nox");
+places := import("places.nox");
+x64 := import("x64.nox");
+x64_asm := import("x64_asm.nox");
+Body := opt_inline.Body;
+Graph := opt_graph.Graph;
+Refs := forms.Refs;
+PLACE := forms.PLACE;
+hash_of := forms.hash_of;
+In := reuse.In;
+Out := reuse.Out;
+ix := opt_graph.ix;
+
+export { Keep, Sight, open, names_in }
+
+NONE := ir.NONE;
+MAGIC := "nox-optimized-9\n"&;
+
+Keep := struct {
+    a: Allocator,                    // the build's
+    m: *ir.Module,
+    cache: *mut cache_mod.Cache,
+    base: *[]u8,                     // what every key starts with: the compiler, and what it makes
+    places: u32 = NONE,              // the symbol of the places
+    trace: u32 = NONE,               // of the procedure that notes where an error came from
+    files: List(?*File) = .{ },      // by unit (Keep.open_unit)
+    whole: usize = 0,                // the procedures of units taken whole (opt_units.nox): asked nothing here
+    sight: ?Sight = null,            // for Keep.tell, in a build that may take units whole or keep them for that
+};
+
+// What the names in a procedure's machine code stand for: each symbol's
+// name in the program (lower.nox Native.final_names) and its data
+// (ir.Module.datas; NONE: none), the text of the places, and which
+// declarations they are in.
+Sight := struct { names: *[]*str, datas: *[]u32, locs: *[]u8, places: *places.Places };
+
+// What earlier builds kept of a unit's procedures: the file's name, its
+// bytes, and how many rows its table has.
+File := struct { name: *[]u8, old: *[]u8 = []&, rows: usize = 0 };
+
+// A row of the file's table, which is sorted by them: the key, where the
+// entry is, its length and, above it, how many times the file was written
+// since the entry was last of use.
+ROW: usize = 32;
+HEAD: usize = MAGIC.len + 8;
+AGE: u6 = 40;
+// (a file keeps entries no longer of use for this many times, and as many
+// bytes of them as of the others and a few more: another program's, or
+// what an edit undone needs)
+OLDEST: u64 = 8;
+SPARE: usize = 32 * 1024;
+
+// What earlier builds kept; null if the compiler can't tell who it is.
+open := proc(a: Allocator, c: *mut cache_mod.Cache, m: *ir.Module) -> Result(AllocError, ?*mut Keep) {
+    forms.make_tables();
+    buffer: [std.os.path_max + 1]u8;
+    exe: *[]u8 = std.os.exe_path(buffer mut&).ok orelse return null;
+    st := std.fs.stat(std.Stream.blocking(), exe).ok orelse return null;
+    k := try a.create(Keep);
+    k* = Keep{ .a = a, .m = m, .cache = c, .base = try f"compiler {st.size} {st.modified} {exe#s}|{m*.windows}{m*.aarch64}{m*.macos}{m*.apple}{m*.wasm}{m*.thumb}{m*.chip.v7}{m*.chip.single}{m*.chip.double}{m*.one_thread}{m*.whole}{m*.libc}{m*.small}{m*.checked}|".allocate(a) };
+    return k;
+};
+
+// The file of unit `u`, named `key`, for `find` to look in: opened by one
+// thread before the others ask.
+Keep.open_unit := proc(this: *mut Self, u: u32, key: *str) -> Result(AllocError) {
+    a := this*.a;
+    k := usize.from(u);
+    while this*.files.elems.len <= k {
+        try this*.files mut&.append(a, null);
+    }
+    if this*.files.elems[k]* != null {
+        return .ok;
+    }
+    text: List(u8) = .{ };
+    try text mut&.extend(a, MAGIC);
+    try text mut&.extend(a, this*.base);
+    try text mut&.extend(a, key);
+    name := std.hash.hex(std.hash.sha256(text.elems));
+    file := try a.create(File);
+    file* = .{ .name = try a.dupe(name&[..]) };
+    this*.files.elems[k]* = file;
+    entries := try this*.cache.packs_of("optimized"&);
+    bytes := (try entries.read(file*.name))? orelse return .ok;
+    if !bytes.starts_with(MAGIC) or bytes.len < HEAD {
+        return .ok;
+    }
+    rows := u64.read(bytes[MAGIC.len..], .little);
+    if rows > u64.from((bytes.len - HEAD) / ROW) {
+        return .ok;
+    }
+    file*.old = bytes;
+    file*.rows = usize.truncate(rows);
+    return .ok;
+};
+
+// The number at `at` in row `n` of the table.
+File.word := proc(this: *Self, n: usize, at: usize) -> u64 {
+    return u64.read(this*.old[HEAD + n * ROW + at..], .little);
+};
+
+// The entry of row `n`.
+File.entry := proc(this: *Self, n: usize) -> ?*[]u8 {
+    from := this.word(n, 16);
+    len := this.word(n, 24) & ((u64.from(1) << AGE) - 1);
+    all := u64.from(this*.old.len);
+    if from > all or len > all - from {
+        return null;
+    }
+    return this*.old[usize.truncate(from)..usize.truncate(from + len)];
+};
+
+// The entry of `key` in what earlier builds kept of unit `u`.
+Keep.entry := proc(this: *Self, u: u32, key: [2]u64) -> ?*[]u8 {
+    if usize.from(u) >= this*.files.elems.len {
+        return null;
+    }
+    file := this*.files.elems[usize.from(u)]*? orelse return null;
+    lo: usize = 0;
+    hi := file*.rows;
+    while lo < hi {
+        mid := lo + (hi - lo) / 2;
+        if file.word(mid, 0) < key[0] {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    while lo < file*.rows and file.word(lo, 0) == key[0] {
+        if file.word(lo, 8) == key[1] {
+            return file.entry(lo);
+        }
+        lo += 1;
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ keys
+
+// The key of `body`, not optimized yet, each procedure it calls (`bodies`)
+// being so: what the last build made with the same is taken over (true).
+// In memory from `a`, which outlives the optimizer; `scratch`: for doing
+// it.
+Keep.find := proc(this: *Self, a: Allocator, scratch: Allocator, body: *mut Body, bodies: *[]?*mut Body) -> Result(AllocError, bool) {
+    f := body*.f;
+    if body*.before? => b: {
+        body*.lowered = b*.lowered;
+        body*.first = b*.first;
+    } else if f*.kept? => k: {
+        body*.lowered = k*.hash;
+        body*.first = k*;
+    } else if body*.first == null { // (else written to be kept: Program.one)
+        form := Out{ .a = scratch };
+        names: Refs = .{ };
+        try forms.write(form mut&, scratch, names mut&, this*.places, f, null);
+        body*.lowered = hash_of(form.bytes.elems);
+        body*.first = .{ .refs = try alone(a, names&), .places = this*.places, .hash = body*.lowered, .bytes = try a.dupe(form.bytes.elems) };
+    }
+    first := body*.first?.refs&;
+    refs := Refs{ .index = try numbers_of(scratch, first*.list.elems, 8 + body*.leads.len) };
+    try refs.list mut&.extend(scratch, first*.list.elems);
+    try refs.uses mut&.extend(scratch, first*.uses.elems);
+    for ref: in body*.leads {
+        _ = try refs mut&.name(scratch, ref*);
+    }
+    named := refs.list.elems.len;
+    body*.own = named;
+    o := Out{ .a = scratch };
+    try o.bytes mut&.extend(scratch, this*.base);
+    for h: in body*.lowered {
+        try number_bytes(o mut&, h);
+    }
+    try o mut&.u(u64.from(ir.Inline.tag_of(f*.inline)));
+    try o mut&.flag(body*.calls == 1 and !body*.named);      // (its form is kept if a call `could` take it in)
+    // the procedures it calls, or may once it is known what a pointer
+    // points to: what may become part of it (not those that another thread
+    // may be at just now: Body.knows)
+    for k: in 0..named {
+        if refs.uses.elems[k]* == 0 {
+            continue;
+        }
+        other := bodies[ix(forms.symbol(refs.list.elems[k]*)? orelse continue)]*? orelse continue;
+        try o mut&.u(u64.from(k) + 1);
+        if other == body {
+            try o mut&.u(0);
+        } else if !body.knows(other) {
+            try o mut&.u(1);
+        } else if !opt_inline.could(other) {
+            try o mut&.u(4 if other*.same else 2);
+        } else {
+            try o mut&.u(5 if other*.same else 3);
+            try number_bytes(o mut&, other*.hash[0]);
+            try number_bytes(o mut&, other*.hash[1]);
+            try o mut&.u(u64.from(other*.size));
+            try o mut&.u(u64.from(other*.hot));
+            try o mut&.u(other*.sizes);
+            try o mut&.u(u64.from(ir.Inline.tag_of(other*.f*.inline)));
+            try o mut&.flag(other*.calls == 1 and !other*.named);
+            for ref: in other*.names {
+                try o mut&.u(try refs mut&.number(scratch, ref*));
+            }
+        }
+    }
+    try o mut&.u(0);
+    known := this*.m*.bytes;
+    next: usize = 0;                 // (more are found on the way, from constants)
+    while next < refs.list.elems.len {
+        ref := refs.list.elems[next]*;
+        next += 1;
+        if ref & PLACE != 0 {
+            try o mut&.u(0);
+            continue;
+        }
+        k := u32.truncate(ref);
+        s := this*.m*.syms.elems[ix(k)];
+        about := u64.from(ir.SymKind.tag_of(s*.kind)) << 1 | 1;
+        for yes: in [this*.m.near(k), this*.m.own_tls(k), k == this*.trace, s*.name.eq("f_mul_overflows_u128"&), k == known.move or k == known.copy, k == known.set, k == known.compare], bit: u6 in 4.. {
+            if yes {
+                about |= u64.from(1) << bit;
+            }
+        }
+        try o mut&.u(about);
+        // (what it holds, if the optimizer may read it)
+        if ix(k) < this*.m*.known.len and this*.m*.known[ix(k)]*? => c: {
+            try number_bytes(o mut&, c.hash);
+            for to: in c.moved {
+                try o mut&.u(0 if to*.sym == NONE else 1 + try refs mut&.number(scratch, u64.from(to*.sym)));
+                try o mut&.i(to*.addend);
+            }
+        }
+    }
+    body*.key = hash_of(o.bytes.elems);
+    body*.refs = try alone(a, refs&);
+    if body*.before? => b: and b*.key == body*.key and names_alike(b*.refs.list.elems, refs.list.elems) {
+        body.adopt(b);
+        return true;
+    }
+    body*.keyed = true;
+    entry := this.entry(body*.unit, body*.key)? orelse return false;
+    return this.take(a, body, entry);
+};
+
+// `refs` in memory from `a`, no more than they take and without an index.
+alone := proc(a: Allocator, refs: *Refs) -> Result(AllocError, Refs) {
+    list := refs*.list.elems;
+    uses := refs*.uses.elems;
+    return Refs{ .list = .{ .elems = try a.dupe(list), .capacity = list.len }, .uses = .{ .elems = try a.dupe(uses), .capacity = uses.len } };
+};
+
+// The number each of `list` has there, with room for `more`.
+numbers_of := proc(a: Allocator, list: *[]u64, more: usize) -> Result(AllocError, reuse.Numbers) {
+    index: reuse.Numbers = .{ };
+    try index mut&.reserve(a, list.len + more);
+    for ref: in list, k: u64 in 0.. {
+        try index mut&.put(a, ref*, k);
+    }
+    return index;
+};
+
+// Whether what the last round made (`had`) names the same as this one
+// does: the key only says that they are alike.
+names_alike := proc(had: *[]u64, names: *[]u64) -> bool {
+    return had.len >= names.len and had[0..names.len].eq(names);
+};
+
+number_bytes := proc(o: *mut Out, n: u64) -> Result(AllocError) {
+    room: [8]u8 = undefined;
+    n.write(room mut&, .little);
+    return o*.bytes mut&.extend(o*.a, room&);
+};
+
+// What a caller of `body`, optimized just now, can tell of it: whether two
+// calls of it may be one, and if it may take the place of a call, what the
+// caller's machine code becomes then. That is more than what the caller's
+// key has of it: the names of the symbols it names, and its places, but
+// for which lines those are on now (places.nox). So a unit of machine code whose callees all say the same as when
+// it was made is still right (opt_units.nox). Never 0 or 1.
+Keep.tell := proc(this: *Self, body: *Body) -> u64 {
+    if !opt_inline.could(body) {
+        return 3 if body*.same else 2;
+    }
+    h := mixed(body*.hash[0], body*.hash[1]);
+    h = mixed(h, u64.from(body*.size) << 32 | u64.from(body*.hot));
+    h = mixed(h, body*.sizes);
+    h = mixed(h, u64.from(ir.Inline.tag_of(body*.f*.inline)) << 2 | u64.from(body*.same) << 1 | u64.from(body*.calls == 1 and !body*.named));
+    sight := this*.sight? orelse return 4;
+    for ref: in body*.names {
+        if ref* & PLACE != 0 {
+            start := usize.truncate(ref* & ~PLACE);
+            end := start;
+            while sight.locs[end]* != 0 {
+                end += 1;
+            }
+            h = mixed(h, sight.places.tell(sight.locs[start..end]));
+        } else {
+            h = mixed(h, this.symbol_tell(sight&, u32.truncate(ref*), 0));
+        }
+    }
+    return std.math.max(h, 4);
+};
+
+// What symbol `k` says of the constant it is, if the optimizer may look
+// into it (0: it may not): its bytes, what its addresses are of, and the
+// same of the constants found that way (not many: lower.forget_large).
+Keep.constant_tell := proc(this: *Self, sight: *Sight, k: u32) -> u64 {
+    m := this*.m;
+    if ix(k) >= m*.known.len or m*.known[ix(k)]* == null {
+        return 0;
+    }
+    found: [lower.MOST_FOUND]u32 = undefined;
+    found[0] = k;
+    count: usize = 1;
+    next: usize = 0;
+    h: u64 = 0;
+    while next < count {
+        c := m*.known[ix(found[next])]*;
+        next += 1;
+        if c == null {
+            continue;
+        }
+        h = mixed(h, c?.hash);
+        for to: in c?.moved {
+            h = mixed(h, u64.bitcast(to*.addend));
+            if to*.sym == NONE {
+                continue;
+            }
+            h = mixed(h, this.symbol_tell(sight, to*.sym, 1));
+            if count < found.len and !contains(found&[..count], to*.sym) {
+                found[count] = to*.sym;
+                count += 1;
+            }
+        }
+    }
+    return h | 1;
+};
+
+contains := proc(list: *[]u32, k: u32) -> bool {
+    for x: in list {
+        if x* == k {
+            return true;
+        }
+    }
+    return false;
+};
+
+Keep.symbol_tell := proc(this: *Self, sight: *Sight, k: u32, depth: usize) -> u64 {
+    m := this*.m;
+    s := m*.syms.elems[ix(k)];
+    if s*.place {
+        text := m*.datas.elems[ix(sight*.datas[ix(k)]*)]*.bytes;
+        return mixed(2, sight*.places.tell(text[..text.len - 1]));
+    }
+    if (s*.local or s*.single) and sight*.datas[ix(k)]* != NONE and depth < 4 {
+        // (each unit has a copy of its own)
+        d := m*.datas.elems[ix(sight*.datas[ix(k)]*)];
+        h := mixed(std.hash.bytes(d*.bytes), d*.size ^ u64.from(d*.alignment) << 40);
+        if depth == 0 {
+            h = mixed(h, this.constant_tell(sight, k));
+        }
+        for r: in d*.relocs {
+            h = mixed(h, r*.offset ^ u64.bitcast(r*.addend) << 32);
+            h = mixed(h, this.symbol_tell(sight, r*.sym, depth + 1));
+        }
+        return h;
+    }
+    known := this.constant_tell(sight, k) if depth == 0 else 0;
+    return mixed(std.hash.bytes(sight*.names[ix(k)]*), known ^ u64.from(ir.SymKind.tag_of(s*.kind)));
+};
+
+mixed := proc(h: u64, next: u64) -> u64 {
+    return std.hash.mix(h ^ std.hash.mix(next));
+};
+
+// ------------------------------------------------------------ entries
+
+HAS_FORM: u64 = 1;
+HAS_CODE: u64 = 2;
+FITS: u64 = 4;
+SAME: u64 = 8;
+
+// Takes over what `entry` says became of `body`; false if it can't be
+// read.
+Keep.take := proc(this: *Self, a: Allocator, body: *mut Body, entry: *[]u8) -> Result(AllocError, bool) {
+    r := In{ .bytes = entry };
+    head := read_head(r mut&)? orelse return false;
+    names := try a.alloc(u64, head.names);
+    for ref: in names {
+        k := r mut&.u();
+        if k >= u64.from(body*.refs.list.elems.len) {
+            return false;
+        }
+        ref* = body*.refs.list.elems[usize.truncate(k)]*;
+    }
+    if !takes(body, head, names, r mut&) {
+        return false;
+    }
+    body*.entry = entry;
+    body*.kept = true;
+    if head.flags & HAS_CODE != 0 {
+        body*.code = entry[r.at..];
+    }
+    body*.f*.vars = .{ };                    // (as opt.nox leaves it)
+    return true;
+};
+
+// The same for one that only stands for a procedure (opt_units.nox),
+// whose optimized form names `names`.
+Keep.take_form := proc(this: *Self, body: *mut Body, entry: *[]u8, names: *[]u64) -> bool {
+    r := In{ .bytes = entry };
+    head := read_head(r mut&)? orelse return false;
+    if head.names != names.len {
+        return false;
+    }
+    for _ in 0..head.names {
+        _ = r mut&.u();
+    }
+    return takes(body, head, names, r mut&);
+};
+
+// How an entry starts: its flags, Body.size, hot, saved and sizes, and how
+// many names follow.
+Head := struct { flags: u64, size: u32, hot: u32, saved: u32, sizes: u64, names: usize };
+
+read_head := proc(r: *mut In) -> ?Head {
+    head := Head{ .flags = r.u(), .size = r.u32(), .hot = r.u32(), .saved = r.u32(), .sizes = r.u(), .names = 0 };
+    count := r.u();
+    if r*.bad or count > u64.from(r*.bytes.len) {
+        return null;
+    }
+    head.names = usize.truncate(count);
+    return head;
+};
+
+// `body` is what an entry says, `r` past its names, which are `names`
+// here.
+takes := proc(body: *mut Body, head: Head, names: *[]u64, r: *mut In) -> bool {
+    form: *[]u8 = []&;
+    if head.flags & HAS_FORM != 0 {
+        form = r.bytes_of();
+    }
+    if r*.bad {
+        return false;
+    }
+    body*.fits = head.flags & FITS != 0;
+    body*.same = head.flags & SAME != 0;
+    body*.size = head.size;
+    body*.hot = head.hot;
+    body*.saved = head.saved;
+    body*.sizes = head.sizes;
+    body*.names = names;
+    body*.form = form;
+    if form.len > 0 {
+        body*.hash = hash_of(form);
+    }
+    return true;
+};
+
+// Notes what `body`, optimized just now, is for those that call it, in
+// memory from `a`: its optimized form, if it may take the place of a call,
+// and what it names.
+Keep.made := proc(this: *Self, a: Allocator, scratch: Allocator, body: *mut Body) -> Result(AllocError) {
+    if !opt_inline.could(body) {
+        body*.names = try names_in(a, scratch, body*.f, this*.places);
+        return .ok;
+    }
+    refs: Refs = .{ };
+    o := Out{ .a = scratch };
+    try forms.write(o mut&, scratch, refs mut&, this*.places, body*.f, body*.g?);
+    body*.form = try a.dupe(o.bytes.elems);
+    body*.hash = hash_of(body*.form);
+    body*.names = try a.dupe(refs.list.elems);
+    return .ok;
+};
+
+// What `f` names, each once: symbols, and places in `places` (NONE: there
+// is no such symbol), in memory from `a`.
+names_in := proc(a: Allocator, scratch: Allocator, f: *ir.Func, places: u32) -> Result(AllocError, *[]u64) {
+    refs: Refs = .{ };
+    for b: in f*.blocks.elems {
+        for i: in b*.insts.elems {
+            if i*.op == .sym {
+                sym := u32.truncate(u64.bitcast(i*.imm));
+                _ = try refs mut&.number(scratch, PLACE | u64.bitcast(i*.imm2) if sym == places else u64.from(sym));
+            }
+            if i*.call? => c: and c*.sym != NONE {
+                _ = try refs mut&.number(scratch, u64.from(c*.sym));
+            }
+        }
+    }
+    return .{ .ok = try a.dupe(refs.list.elems) };
+};
+
+// Writes the entry of `body`, once its machine code `as` is made (null:
+// it has none, as nothing names it any more), in memory from `a`. None if
+// something in it can't be told in the next build.
+Keep.write_entry := proc(this: *Self, a: Allocator, scratch: Allocator, body: *mut Body, as: ?*x64_asm.Asm, done: x64.Compiled) -> Result(AllocError) {
+    body*.entry = []&;
+    if !body*.keyed or as == null and body*.form.len == 0 {
+        return .ok;
+    }
+    index := try numbers_of(scratch, body*.refs.list.elems, 0);
+    o := Out{ .a = scratch };
+    out := o mut&;
+    flags: u64 = 0;
+    if body*.form.len > 0 {
+        flags |= HAS_FORM;
+    }
+    if as != null {
+        flags |= HAS_CODE;
+    }
+    if body*.fits {
+        flags |= FITS;
+    }
+    if body*.same {
+        flags |= SAME;
+    }
+    try out.u(flags);
+    try out.u(u64.from(body*.size));
+    try out.u(u64.from(body*.hot));
+    try out.u(u64.from(body*.saved));
+    try out.u(body*.sizes);
+    try out.u(u64.from(body*.names.len));
+    for ref: in body*.names {
+        try out.u(index&.get(ref*)? orelse return .ok);
+    }
+    if body*.form.len > 0 {
+        try out.bytes_of(body*.form);
+    }
+    if as? => code: {
+        try out.u(done.stack);
+        try out.bytes_of(code*.code.elems);
+        try out.u(u64.from(code*.relocs.elems.len));
+        at: u64 = 0;
+        for rel: in code*.relocs.elems {
+            try out.u(rel*.offset - at);
+            at = rel*.offset;
+            try out.u(u64.from(x64_asm.RelocKind.tag_of(rel*.kind)));
+            // (a place: the relocation is from the end of its 4 bytes)
+            addend := rel*.addend;
+            ref := u64.from(rel*.sym);
+            if rel*.sym == this*.places {
+                ref = PLACE | u64.bitcast(rel*.addend + from_end(rel*.kind));
+                addend = -from_end(rel*.kind);
+            }
+            number := index&.get(ref);
+            if number == null {
+                number = this.system_number(body, rel*.sym);
+            }
+            try out.u(number? orelse return .ok);
+            try out.i(addend);
+        }
+        try out.bytes_of(done.unwind);
+        try out.u(u64.from(done.tells.len));
+        for t: in done.tells {
+            try out.u(t*);
+        }
+    }
+    body*.entry = try a.dupe(o.bytes.elems);
+    return .ok;
+};
+
+// The number, in the entry of `body`, of what its machine code reaches
+// though the procedure doesn't name it, after those of `refs` (reached): on
+// Windows what the system asks for, in WebAssembly the procedure itself,
+// whose signatures the relocation of an indirect call is among, and on
+// 32-bit Arm what does for its code what the processor can't.
+Keep.system_number := proc(this: *Self, body: *Body, sym: u32) -> ?u64 {
+    count := u64.from(body*.refs.list.elems.len);
+    if this*.m*.wasm {
+        return count if sym == body*.f*.sym else null;
+    }
+    if this*.m*.thumb {
+        for h: in this*.m*.helpers, n: in 0.. {
+            if h* == sym {
+                return count + n;
+            }
+        }
+        return null;
+    }
+    if !this*.m*.windows {
+        return null;
+    }
+    if sym == this*.m*.chkstk {
+        return count;
+    }
+    return count + 1 if sym == this*.m*.tls_index else null;
+};
+
+// The symbol of such a number (`k`: past those of `refs`).
+Keep.reached := proc(this: *Self, body: *Body, k: u64) -> ?u32 {
+    if this*.m*.wasm {
+        return body*.f*.sym if k == 0 else null;
+    }
+    if this*.m*.thumb {
+        return this*.m*.helpers[usize.truncate(k)]* if k < this*.m*.helpers.len else null;
+    }
+    if !this*.m*.windows or k > 1 {
+        return null;
+    }
+    return this*.m*.chkstk if k == 0 else this*.m*.tls_index;
+};
+
+// How far a relocation of `kind` is measured from, in bytes past it.
+from_end := proc(kind: x64_asm.RelocKind) -> i64 {
+    return 4 if kind == .pc32 or kind == .plt32 or kind == .gotpcrel else 0;
+};
+
+// The machine code of `body` as the last build made it, in memory from
+// `a`: null if it can't be read.
+Keep.code := proc(this: *Self, a: Allocator, body: *Body, as: *mut x64_asm.Asm) -> Result(AllocError, ?x64.Compiled) {
+    r := In{ .bytes = body*.code };
+    in_ := r mut&;
+    stack := in_.u();
+    code := in_.bytes_of();
+    n := in_.u();
+    if r.bad or n > u64.from(r.bytes.len) {
+        return null;
+    }
+    relocs := try a.alloc(x64_asm.Reloc, usize.truncate(n));
+    at: u64 = 0;
+    for rel: in relocs {
+        step := in_.u();
+        kind := forms.reloc_kind(in_)? orelse return null;
+        k := in_.u();
+        addend := in_.i();
+        named := u64.from(body*.refs.list.elems.len);
+        if r.bad or step > u64.from(code.len) {
+            return null;
+        }
+        at += step;
+        ref: u64 = 0;
+        if k >= named {
+            ref = u64.from(this.reached(body, k - named)? orelse return null);
+        } else {
+            ref = body*.refs.list.elems[usize.truncate(k)]*;
+        }
+        rel* = .{ .offset = at, .sym = u32.truncate(ref), .kind = kind, .addend = addend };
+        if ref & PLACE != 0 {
+            rel*.sym = this*.places;
+            rel*.addend = i64.bitcast(ref & ~PLACE) + addend;
+        }
+    }
+    unwind := in_.bytes_of();
+    n = in_.u();
+    if r.bad or n > u64.from(r.bytes.len) {
+        return null;
+    }
+    tells := try a.alloc(u64, usize.truncate(n));
+    for t: in tells {
+        t* = in_.u();
+    }
+    if r.bad {
+        return null;
+    }
+    as*.code = .{ .elems = (*mut []u8).unconst(code), .capacity = code.len };
+    as*.relocs = .{ .elems = relocs, .capacity = relocs.len };
+    return x64.Compiled{ .stack = stack, .slot_at = []&, .unwind = unwind, .tells = tells };
+};
+
+// Keeps the entries of `order` for the next builds: writes the file of
+// each unit that has one it didn't.
+Keep.save := proc(this: *Self, order: *[]*mut Body) -> Result(AllocError) {
+    a := this*.a;
+    by_unit := try a.alloc(List(*mut Body), this*.files.elems.len);
+    for list: in by_unit {
+        list* = .{ };
+    }
+    same := this*.whole;
+    count: usize = 0;
+    size: usize = 0;
+    for body: in order {
+        same += usize.from(body**.kept);
+        if body**.entry.len > 0 {
+            count += 1;
+            size += body**.entry.len;
+            try by_unit[usize.from(body**.unit)].append(a, body*);
+        }
+    }
+    if std.os.getenv("NOX_REUSE_REPORT"&) != null {
+        eprintln(f"optimized procedures: {same} as they were, {order.len + this*.whole - same} made, {count} kept ({size} bytes)");
+    }
+    for list: in by_unit, u: usize in 0.. {
+        for body: in list*.elems {
+            if !body**.kept {
+                try this.write_unit(this*.files.elems[u]*? orelse break, list*.elems);
+                break;
+            }
+        }
+    }
+    return this*.cache.write_packs();
+};
+
+// Writes `file` anew: the entries of `bodies`, and those it had that are
+// still worth keeping (OLDEST, SPARE).
+Keep.write_unit := proc(this: *Self, file: *File, bodies: *[]*mut Body) -> Result(AllocError) {
+    a := this*.a;
+    Row := struct { key: [2]u64, age: u64, entry: *[]u8 };
+    before := proc(x: Row, y: Row) -> bool { return x.key[0] < y.key[0] or x.key[0] == y.key[0] and x.key[1] < y.key[1] };
+    rows: List(Row) = .{ };
+    size: usize = 0;
+    for body: in bodies {
+        try rows mut&.append(a, .{ .key = body**.key, .age = 0, .entry = body**.entry });
+        size += body**.entry.len;
+    }
+    std.sort.sort_by(rows.elems, before);
+    used := rows.elems.len;
+    old: List(Row) = .{ };
+    k: usize = 0;
+    for n: in 0..file*.rows {
+        row := Row{ .key = [file.word(n, 0), file.word(n, 8)], .age = (file.word(n, 24) >> AGE) + 1, .entry = file.entry(n)? orelse continue };
+        while k < used and before(rows.elems[k]*, row) {
+            k += 1;
+        }
+        if row.age <= OLDEST and !(k < used and rows.elems[k]*.key == row.key) {
+            try old mut&.append(a, row);
+        }
+    }
+    std.sort.sort_by(old.elems, proc(x: Row, y: Row) -> bool { return x.age < y.age or x.age == y.age and (x.key[0] < y.key[0] or x.key[0] == y.key[0] and x.key[1] < y.key[1]) });
+    room := size + SPARE;
+    for row: in old.elems {
+        if row*.entry.len > room {
+            break;
+        }
+        room -= row*.entry.len;
+        size += row*.entry.len;
+        try rows mut&.append(a, row*);
+    }
+    std.sort.sort_by(rows.elems, before);
+    // (two procedures may be the same)
+    count: usize = 0;
+    for row: in rows.elems, n: usize in 0.. {
+        if n == 0 or row*.key != rows.elems[count - 1]*.key {
+            rows.elems[count]* = row*;
+            count += 1;
+        } else {
+            size -= row*.entry.len;
+        }
+    }
+    out := try a.alloc(u8, HEAD + count * ROW + size);
+    std.mem.copy(out[0..MAGIC.len], MAGIC);
+    u64.from(count).write(out[MAGIC.len..], .little);
+    at := HEAD + count * ROW;
+    for row: in rows.elems[0..count], n: usize in 0.. {
+        len := row*.entry.len;
+        for v: in [row*.key[0], row*.key[1], u64.from(at), u64.from(len) | row*.age << AGE], j: usize in 0.. {
+            v.write(out[HEAD + n * ROW + j * 8..], .little);
+        }
+        std.mem.copy(out[at..at + len], row*.entry);
+        at += len;
+    }
+    entries := try this*.cache.packs_of("optimized"&);
+    return entries.add(file*.name, out);
+};
+
+// ------------------------------------------------------------ forms
+
+// `body` with its optimized form there to be read, in memory from `a` (and
+// `long`: forms.read):
+// itself, unless only the bytes are there (an earlier build made it, or
+// Program.goes).
+Keep.opened := proc(this: *Self, a: Allocator, long: Allocator, body: *mut Body) -> Result(AllocError, *mut Body) {
+    if body*.g != null {
+        return body;
+    }
+    b := try a.create(Body);
+    b* = body*;
+    (form:, graph:) = try this.read_form(a, long, body);
+    b*.f = form;
+    b*.g = graph;
+    return b;
+};
+
+// (`long`: forms.read.)
+Keep.read_form := proc(this: *Self, a: Allocator, long: Allocator, body: *Body) -> Result(AllocError, (*mut ir.Func, *mut Graph)) {
+    f := try a.create(ir.Func);
+    f* = body*.f*;
+    f*.a = a;
+    f*.kept = null;
+    g := try a.create(Graph);
+    g* = .{ .a = a, .notes = .{ .from = a }, .f = f };
+    if !try forms.read(a, long, body*.form, body*.names, this*.places, f, g) {
+        std.panic("a file of the cache's optimized/ is damaged: remove it");
+    }
+    return (f, g);
+};

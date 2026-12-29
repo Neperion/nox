@@ -1,0 +1,618 @@
+// The last step of a procedure's WebAssembly (wasm.nox): the same code with
+// fewer `block`s and jumps.
+//
+// wasm.nox writes each block of the program where the block that dominates
+// it is, inside a `block` whose end is where other code jumps to
+// (Gen.structure). It notes where in the code those start and end and
+// where the jumps are (Mark); from that `shape` makes a tree and changes
+// it:
+//
+// - A jump to where the code goes on anyway is left out.
+// - `if a; br 1; end; b` where `b` is what is left of that `block`
+//   becomes `if a else b end`.
+// - `br_if 0; b` in the same place becomes `if b end`, of the opposite
+//   condition. The jumps out of `b` to the end of the `block` leave the
+//   `if` instead.
+// - A `block` that nothing leaves any more isn't one.
+// - Where every way out of a `block` or an `if` sets one local last, the
+//   value stays on the stack and the local is set once, after the end.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+x := import("x64_asm.nox");
+wasm := import("wasm.nox");
+
+export { Mark, What, Turn, shape }
+
+NONE := ir.NONE;
+
+BLOCK: u8 = 0x02;
+IF: u8 = 0x04;
+ELSE: u8 = 0x05;
+END: u8 = 0x0B;
+BR: u8 = 0x0C;
+BR_IF: u8 = 0x0D;
+GET: u8 = 0x20;
+SET: u8 = 0x21;
+TEE: u8 = 0x22;
+I32_EQZ: u8 = 0x45;
+NOTHING: u8 = 0x40;          // the type of what leaves no value
+
+// What starts, ends or goes somewhere at a mark: `whole`, a `block` with
+// the procedure's results; `choice`, an `if`; `way`, one of those of the
+// `br_table` before it.
+What := union { block:, loop:, choice:, whole:, end:, jump:, branch:, table:, way: };
+
+// How the condition before a mark can be turned into its opposite: by an
+// `i32.eqz` more or less, or as another comparison.
+Turn := union { more:, less:, other: };
+
+Mark := struct {
+    what: What,
+    at: u32,                 // its bytes in the code
+    end: u32,
+    to: u32 = NONE,          // a jump's: the mark of the `block` it leaves, the `loop` it starts again
+    set: u32 = NONE,         // the local that the code before it ends by setting
+    turn: Turn = .more,
+    ends: bool = false,      // the program doesn't come here from before it
+};
+
+// A piece of the tree: a mark's, or the code between two (`code`).
+Piece := struct {
+    what: What,
+    code: bool = false,
+    at: u32,
+    end: u32,
+    next: u32 = NONE,        // the piece after it
+    child: u32 = NONE,       // the first one inside it,
+    other: u32 = NONE,       // and the first in its `else`,
+    both: bool = false,      // which it has
+    to: u32 = NONE,          // a jump's: the piece that had what it leaves at first
+    same: u32 = NONE,        // the next jump that has the same `to`,
+    prior: u32 = NONE,       // and the one before
+    gone: bool = false,      // (a jump left out)
+    first: u32 = NONE,       // the first jump that has this one as its `to`,
+    last: u32 = NONE,        // and the last,
+    owner: u32 = NONE,       // and the piece that those leave now
+    label: u32 = NONE,       // the one of which this is the owner
+    place: u32 = 0,          // how many are around it
+    before: u32 = NONE,      // the piece before it
+    set: u32 = NONE,         // the local it sets last: for a `block`, of the value it leaves
+    turn: Turn = .more,
+    ends: bool = false,
+    leaves: u8 = NOTHING,    // the type of the value it leaves
+    tee: bool = false,       // it starts by reading the local that value goes to
+};
+
+// A way through the pieces: those inside `of`, or in its `else`.
+Walk := struct {
+    of: u32,
+    other: bool = false,
+    at: u32,                 // the next one
+    before: u32 = NONE,      // and the one before that
+    tail: u32 = 0,           // the end of these is the end of what is around them down to that place
+    limit: u32 = NONE,       // the pieces from this one on are in the `else` of something around these
+};
+
+Shape := struct {
+    a: Allocator,
+    code: *mut []u8,
+    types: *[]u8,
+    pieces: List(Piece) = .{ },
+    walks: List(Walk) = .{ },
+    out: List(u8) = .{ },
+};
+
+// `code` with `marks`, a procedure whose locals have `types`, made
+// smaller; `relocs` and `lines`, both in the order of the code, say where
+// they are in the new one.
+shape := proc(a: Allocator, code: *mut []u8, marks: *[]Mark, types: *[]u8, relocs: *mut []x.Reloc, lines: *mut []x.Line) -> Result(AllocError, *mut []u8) {
+    if marks.len == 0 {
+        return code;
+    }
+    w := Shape{ .a = a, .code = code, .types = types };
+    try w mut&.read(marks);
+    try w mut&.simplify();
+    try w mut&.values();
+    try w mut&.write(relocs, lines);
+    return w.out.elems;
+};
+
+Shape.piece := proc(this: *Self, k: u32) -> *mut Piece {
+    return this*.pieces.elems[usize.from(k)];
+};
+
+// The tree.
+Shape.read := proc(this: *mut Self, marks: *[]Mark) -> Result(AllocError) {
+    a := this*.a;
+    try this*.pieces mut&.reserve(a, 2 * marks.len + 2);
+    // (all of it is inside the first)
+    try this*.pieces mut&.append(a, .{ .what = .whole, .at = 0, .end = 0 });
+    of := try a.alloc(u32, marks.len);
+    around: List(Walk) = .{ };               // (`before`: the last piece so far)
+    try around mut&.append(a, .{ .of = 0, .at = NONE });
+    from: u32 = 0;
+    for m: in marks, k: usize in 0.. {
+        if m*.at > from {
+            try this.put(around mut&, .{ .what = .way, .code = true, .at = from, .end = m*.at, .set = m*.set, .turn = m*.turn, .ends = m*.ends });
+        }
+        from = m*.end;
+        if m*.what == .end {
+            _ = around mut&.pop();
+            continue;
+        }
+        n := u32.truncate(this*.pieces.elems.len);
+        of[k]* = n;
+        try this.put(around mut&, .{ .what = m*.what, .at = m*.at, .end = m*.end });
+        if m*.to != NONE {
+            to := of[usize.from(m*.to)]*;
+            this.piece(n)*.to = to;
+            label := this.piece(to);
+            if label*.first == NONE {
+                label*.first = n;
+            } else {
+                this.piece(label*.last)*.same = n;
+                this.piece(n)*.prior = label*.last;
+            }
+            label*.last = n;
+        }
+        if opens(m*.what) {
+            this.piece(n)*.owner = n;
+            this.piece(n)*.label = n;
+            try around mut&.append(a, .{ .of = n, .at = NONE });
+        }
+    }
+    size := u32.truncate(this*.code.len);
+    if size > from {
+        try this.put(around mut&, .{ .what = .way, .code = true, .at = from, .end = size });
+    }
+    return .ok;
+};
+
+opens := proc(what: What) -> bool {
+    return what == .block or what == .loop or what == .choice or what == .whole;
+};
+
+Shape.put := proc(this: *mut Self, around: *mut List(Walk), p: Piece) -> Result(AllocError) {
+    n := u32.truncate(this*.pieces.elems.len);
+    try this*.pieces mut&.append(this*.a, p);
+    w := around*.elems[around*.elems.len - 1];
+    this.link(w, n);
+    w*.before = n;
+    return .ok;
+};
+
+// Makes `n` what comes after `w*.before`.
+Shape.link := proc(this: *Self, w: *Walk, n: u32) {
+    if w*.before != NONE {
+        this.piece(w*.before)*.next = n;
+    } else if w*.other {
+        this.piece(w*.of)*.other = n;
+    } else {
+        this.piece(w*.of)*.child = n;
+    }
+};
+
+Shape.last_of := proc(this: *Self, first: u32) -> u32 {
+    k := first;
+    while k != NONE and this.piece(k)*.next != NONE {
+        k = this.piece(k)*.next;
+    }
+    return k;
+};
+
+// Goes into piece `n`, whose end is that of what `w` goes through if
+// nothing comes after it.
+Shape.enter := proc(this: *mut Self, w: Walk, n: u32) -> Result(AllocError) {
+    p := this.piece(n);
+    p*.place = u32.truncate(this*.walks.elems.len);
+    tail := w.tail if p*.next == NONE else p*.place;
+    return this*.walks mut&.append(this*.a, .{ .of = n, .at = p*.child, .tail = tail, .limit = p*.other if p*.both else w.limit });
+};
+
+// Whether the end of what `w` goes through is where the jumps to `label`
+// go: those jumps can be left out there.
+Shape.falls := proc(this: *Self, w: *Walk, label: u32) -> bool {
+    p := this.piece(this.piece(label)*.owner);
+    return (p*.what == .block or p*.what == .choice) and p*.place >= w*.tail;
+};
+
+// The first jump to `label` that isn't left out.
+Shape.first := proc(this: *Self, label: u32) -> u32 {
+    p := this.piece(label);
+    p*.first = this.past(p*.first);
+    return p*.first;
+};
+
+// Whether all the jumps to `label` from `n` on, to which nothing comes
+// after what `w` goes through, are in what comes after `n` there.
+Shape.all_in := proc(this: *Self, w: *Walk, label: u32, n: u32) -> bool {
+    p := this.piece(label);
+    if this.first(label) == NONE {
+        return true;
+    }
+    while this.piece(p*.last)*.gone {
+        p*.last = this.piece(p*.last)*.prior;
+    }
+    return p*.first >= n and p*.last < w*.limit;
+};
+
+// Whether some jump leaves piece `n`.
+Shape.left := proc(this: *Self, n: u32) -> bool {
+    label := this.piece(n)*.label;
+    return this.piece(label)*.owner == n and this.first(label) != NONE;
+};
+
+Shape.past := proc(this: *Self, n: u32) -> u32 {
+    k := n;
+    while k != NONE and this.piece(k)*.gone {
+        k = this.piece(k)*.same;
+    }
+    return k;
+};
+
+Shape.simplify := proc(this: *mut Self) -> Result(AllocError) {
+    try this*.walks mut&.append(this*.a, .{ .of = 0, .at = this.piece(0)*.child });
+    while true {
+        w := this*.walks.elems[this*.walks.elems.len - 1];
+        if w*.at == NONE {
+            // the end of these: its `else`, then what comes after it
+            done := this*.walks mut&.pop()?;
+            if this*.walks.elems.len == 0 {
+                return .ok;
+            }
+            p := this.piece(done.of);
+            if p*.both and !done.other {
+                try this*.walks mut&.append(this*.a, .{ .of = done.of, .other = true, .at = p*.other, .tail = done.tail, .limit = this*.walks.elems[this*.walks.elems.len - 1]*.limit });
+                continue;
+            }
+            up := this*.walks.elems[this*.walks.elems.len - 1];
+            up*.at = p*.next;
+            last := done.of;
+            if p*.what == .block and !this.left(done.of) {
+                // nothing leaves it: what is inside takes its place
+                if p*.child == NONE {
+                    this.link(up, p*.next);
+                    continue;
+                }
+                this.link(up, p*.child);
+                last = done.before;
+                this.piece(last)*.next = p*.next;
+            }
+            up*.before = last;
+            end := this.piece(last);
+            if end*.what == .choice and !end*.both and !this.left(last) {
+                // (it may end with a jump only now)
+                this.take_rest(up, last);
+                if end*.both {
+                    up*.at = NONE;
+                    end*.place = u32.truncate(this*.walks.elems.len);
+                    try this*.walks mut&.append(this*.a, .{ .of = last, .other = true, .at = end*.other, .tail = up*.tail, .limit = up*.limit });
+                }
+            }
+            continue;
+        }
+        n := w*.at;
+        p := this.piece(n);
+        if p*.what == .jump and p*.next == NONE and this.falls(w, p*.to) {
+            p*.gone = true;
+            this.link(w, NONE);
+            w*.at = NONE;
+            continue;
+        }
+        if p*.what == .branch and p*.next != NONE and this.falls(w, p*.to) and this.all_in(w, p*.to, n) {
+            // the rest is done if it doesn't jump: all the others that
+            // leave the same are in there
+            label := this.piece(p*.to);
+            label*.first = p*.same;
+            label*.owner = n;
+            if p*.same == NONE {
+                label*.last = NONE;
+            } else {
+                this.piece(p*.same)*.prior = NONE;
+            }
+            p*.what = .choice;
+            p*.label = p*.to;
+            p*.turn = this.turned(w*.before);
+            p*.at = NONE;
+            p*.child = p*.next;
+            p*.next = NONE;
+        } else if p*.what == .choice {
+            this.take_rest(w, n);
+        }
+        if opens(p*.what) {
+            try this.enter(w*, n);
+            continue;
+        }
+        w*.before = n;
+        w*.at = p*.next;
+    }
+    return .ok;
+};
+
+// `if a; br 1; end; b`: what comes after the `if` of piece `n` goes in its
+// `else` if the `if` ends with a jump over that.
+Shape.take_rest := proc(this: *Self, w: *Walk, n: u32) {
+    p := this.piece(n);
+    if p*.next == NONE or p*.child == NONE {
+        return;
+    }
+    before: u32 = NONE;
+    last := p*.child;
+    while this.piece(last)*.next != NONE {
+        before = last;
+        last = this.piece(last)*.next;
+    }
+    jump := this.piece(last);
+    if jump*.what != .jump or !this.falls(w, jump*.to) {
+        return;
+    }
+    jump*.gone = true;
+    if before == NONE {
+        p*.child = NONE;
+    } else {
+        this.piece(before)*.next = NONE;
+    }
+    p*.both = true;
+    p*.other = p*.next;
+    p*.next = NONE;
+    if this.all_in(w, jump*.to, n) {
+        this.piece(jump*.to)*.owner = n;
+        p*.label = jump*.to;
+    }
+};
+
+// Turns the condition that the code of piece `n` leaves into its opposite,
+// or tells that this takes an `i32.eqz` more.
+Shape.turned := proc(this: *Self, n: u32) -> Turn {
+    p := this.piece(n);
+    switch p*.turn {
+        .less do { p*.end -= 1 }
+        .other do {
+            op := this*.code[usize.from(p*.end - 1)];
+            op* = wasm.opposite(op*);
+        }
+        .more do { return .more }
+    }
+    p*.turn = .more;
+    return .less;
+};
+
+// Leaves values on the stack at the end of what they are made in.
+Shape.values := proc(this: *mut Self) -> Result(AllocError) {
+    try this*.walks mut&.append(this*.a, .{ .of = 0, .at = this.piece(0)*.child });
+    while true {
+        w := this*.walks.elems[this*.walks.elems.len - 1];
+        if w*.at == NONE {
+            done := this*.walks mut&.pop()?;
+            if this*.walks.elems.len == 0 {
+                return .ok;
+            }
+            p := this.piece(done.of);
+            if p*.both and !done.other {
+                try this*.walks mut&.append(this*.a, .{ .of = done.of, .other = true, .at = p*.other });
+                continue;
+            }
+            this.value_of(done.of);
+            up := this*.walks.elems[this*.walks.elems.len - 1];
+            up*.before = done.of;
+            up*.at = p*.next;
+            continue;
+        }
+        n := w*.at;
+        p := this.piece(n);
+        p*.before = w*.before;
+        if opens(p*.what) and !p*.code {
+            try this.enter(w*, n);
+            continue;
+        }
+        w*.before = n;
+        w*.at = p*.next;
+    }
+    return .ok;
+};
+
+// The local that is set wherever the program leaves piece `n`: then its
+// value is left on the stack there.
+Shape.value_of := proc(this: *Self, n: u32) {
+    p := this.piece(n);
+    if p*.what != .block and (p*.what != .choice or !p*.both) {
+        return;
+    }
+    local: u32 = NONE;
+    ways: usize = 0;
+    label := p*.label;
+    if this.left(n) {
+        k := this.first(label);
+        while k != NONE {
+            jump := this.piece(k);
+            if jump*.what != .jump or !this.sets(jump*.before, local mut&) {
+                return;
+            }
+            ways += 1;
+            k = this.past(jump*.same);
+        }
+    }
+    ends := [this.last_of(p*.child), this.last_of(p*.other)];
+    for end: in ends&, k: usize in 0.. {
+        if k == 1 and !p*.both {
+            break;
+        }
+        if end* != NONE and this.stops(end*) {
+            continue;
+        }
+        if !this.sets(end*, local mut&) {
+            return;
+        }
+        ways += 1;
+    }
+    if ways == 0 {
+        return;
+    }
+    read := p*.next != NONE and this.reads(p*.next, local);
+    if ways == 1 and !read {
+        return;
+    }
+    if this.left(n) {
+        k := this.first(label);
+        while k != NONE {
+            this.leave(this.piece(k)*.before);
+            k = this.past(this.piece(k)*.same);
+        }
+    }
+    for end: in ends& {
+        if end* != NONE and !this.stops(end*) {
+            this.leave(end*);
+        }
+    }
+    p*.leaves = this*.types[usize.from(local)]*;
+    if read {
+        this.piece(p*.next)*.tee = true;
+    } else {
+        p*.set = local;
+    }
+};
+
+// Whether the program never comes to the end of piece `n`, and a reader of
+// the code sees it there.
+Shape.stops := proc(this: *Self, n: u32) -> bool {
+    p := this.piece(n);
+    return p*.ends or p*.what == .jump or p*.what == .way and !p*.code;
+};
+
+// Whether piece `n` ends by setting `local` (if that is known).
+Shape.sets := proc(this: *Self, n: u32, local: *mut u32) -> bool {
+    if n == NONE {
+        return false;
+    }
+    set := this.piece(n)*.set;
+    if set == NONE or local* != NONE and local* != set {
+        return false;
+    }
+    local* = set;
+    return true;
+};
+
+// Leaves the value on the stack that piece `n` ends by setting a local to.
+Shape.leave := proc(this: *Self, n: u32) {
+    p := this.piece(n);
+    if p*.code {
+        p*.end -= 1 + size_of(p*.set);
+    }
+    p*.set = NONE;
+};
+
+// Whether the code of piece `n` starts by reading `local`.
+Shape.reads := proc(this: *Self, n: u32, local: u32) -> bool {
+    p := this.piece(n);
+    if !p*.code or p*.end - p*.at < 1 + size_of(local) or this*.code[usize.from(p*.at)]* != GET {
+        return false;
+    }
+    v := local;
+    k := usize.from(p*.at) + 1;
+    while v >= 0x80 {
+        if this*.code[k]* != (u8.truncate(v) | 0x80) {
+            return false;
+        }
+        v >>= 7;
+        k += 1;
+    }
+    return this*.code[k]* == u8.truncate(v);
+};
+
+// The bytes of number `v0` in the code.
+size_of := proc(v0: u32) -> u32 {
+    n: u32 = 1;
+    v := v0;
+    while v >= 0x80 {
+        n += 1;
+        v >>= 7;
+    }
+    return n;
+};
+
+// Where the relocations and lines of the old code that aren't written yet
+// start.
+Places := struct { relocs: *mut []x.Reloc, lines: *mut []x.Line, reloc: usize = 0, line: usize = 0 };
+
+// Writes the bytes from `at` to `end` of the old code.
+Shape.copy := proc(this: *mut Self, places: *mut Places, at: u32, end: u32) -> Result(AllocError) {
+    here := u64.from(this*.out.elems.len);
+    from := u64.from(at);
+    while places*.reloc < places*.relocs.len and places*.relocs[places*.reloc]*.offset < u64.from(end) {
+        r := places*.relocs[places*.reloc];
+        r*.offset = r*.offset - from + here;
+        places*.reloc += 1;
+    }
+    while places*.line < places*.lines.len and places*.lines[places*.line]*.offset < u64.from(end) {
+        l := places*.lines[places*.line];
+        l*.offset = here + (l*.offset - from if l*.offset > from else 0);
+        places*.line += 1;
+    }
+    return this*.out mut&.extend(this*.a, this*.code[usize.from(at)..usize.from(end)]);
+};
+
+Shape.write := proc(this: *mut Self, relocs: *mut []x.Reloc, lines: *mut []x.Line) -> Result(AllocError) {
+    a := this*.a;
+    out := this*.out mut&;
+    try out.reserve(a, this*.code.len + 16);
+    places := Places{ .relocs = relocs, .lines = lines };
+    try this*.walks mut&.append(a, .{ .of = 0, .at = this.piece(0)*.child });
+    while true {
+        w := this*.walks.elems[this*.walks.elems.len - 1];
+        if w*.at == NONE {
+            done := this*.walks mut&.pop()?;
+            if this*.walks.elems.len == 0 {
+                break;
+            }
+            p := this.piece(done.of);
+            if p*.both and !done.other {
+                try out.append(a, ELSE);
+                try this*.walks mut&.append(a, .{ .of = done.of, .other = true, .at = p*.other });
+                continue;
+            }
+            try out.append(a, END);
+            if p*.set != NONE {
+                try out.append(a, SET);
+                try wasm.uleb(a, out, u64.from(p*.set));
+            }
+            this*.walks.elems[this*.walks.elems.len - 1]*.at = p*.next;
+            continue;
+        }
+        p := this.piece(w*.at);
+        if p*.code {
+            start := out*.elems.len;
+            try this.copy(places mut&, p*.at, p*.end);
+            if p*.tee {
+                out*.elems[start]* = TEE;
+            }
+        } else if opens(p*.what) {
+            if p*.at == NONE or p*.leaves != NOTHING {
+                if p*.at == NONE and p*.turn == .more {
+                    try out.append(a, I32_EQZ);
+                }
+                try out.append(a, IF if p*.what == .choice else BLOCK);
+                try out.append(a, p*.leaves);
+            } else {
+                try this.copy(places mut&, p*.at, p*.end);
+            }
+            try this.enter(w*, w*.at);
+            continue;
+        } else if p*.what == .table {
+            // (its number of ways is all it has of its own)
+            try this.copy(places mut&, p*.at, p*.end);
+        } else {
+            if p*.what != .way {
+                try out.append(a, BR if p*.what == .jump else BR_IF);
+            }
+            to := this.piece(this.piece(p*.to)*.owner)*.place;
+            try wasm.uleb(a, out, this*.walks.elems.len - 1 - usize.from(to));
+        }
+        w*.at = p*.next;
+    }
+    // (what is left of them is at the end)
+    for l: in lines[places.line..] {
+        l*.offset = u64.from(out*.elems.len);
+    }
+    return .ok;
+};

@@ -1,0 +1,478 @@
+// What a number that changes in a loop stays within: part of the
+// optimizer (opt_values.nox).
+//
+// In `while i < n { ... i += 1; }`, `i` is never above `n`: it starts no
+// higher, and a turn that begins with it no higher leaves it so, as the
+// branches on the way to the turn's end tell. That is what `turns` asks,
+// of the limits those branches compare with and of where the number
+// starts, and what makes the checks of `bytes[i]` and of `bytes[start..i]`
+// needless, in the loop and behind it. The number may go up or down by
+// anything, in several places, and in loops inside.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+opt_values := import("opt_values.nox");
+Values := opt_values.Values;
+PHI := opt_values.PHI;
+ix := opt_graph.ix;
+
+export { count, counting }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// ------------------------------------------------------------ what the branches tell
+
+// What is asked of a branch.
+Ask := union {
+    clear: Val,                      // is this flag 0?
+    most: struct { a: Val, b: Val },     // is `a` at most `b`?
+    // is `high` above `low` by `far` or more? (it isn't below it; no `low`: above 0)
+    apart: struct { low: Val, high: Val, far: Val },
+    below: Val,                      // is this below some number?
+};
+
+// Whether the answer is yes if `v0` turned out to be `yes`: not 0.
+shown := proc(this: *mut Values, v0: Val, yes: bool, ask: Ask) -> bool {
+    v := this.find(v0);
+    d := this*.defs.elems[ix(v)]*;
+    switch d.op {
+        .band, .bor do { return yes == (d.op == .band) and (shown(this, d.a, yes, ask) or shown(this, d.b, yes, ask)) }
+        .bxor do { return this.konst(this.find(d.b)) == 1 and this.range(this.find(d.a)).hi <= 1 and shown(this, d.a, !yes, ask) }
+        .zext do { return shown(this, d.a, yes, ask) }
+        .trunc do { return (yes or this.range(this.find(d.a)).hi <= 0xFF) and shown(this, d.a, yes, ask) }
+        else { }
+    }
+    if ask.clear => flag: {
+        return !yes and v == flag;
+    }
+    if d.a == NONE or d.b == NONE {
+        return false;
+    }
+    c := opt_values.compared(d.op, this.find(d.a), this.find(d.b))? orelse return false;
+    if c.op == .slt {
+        return false;
+    }
+    sure := yes != c.not;
+    switch ask {
+        .most => m: do {
+            same := c.a == m.a and c.b == m.b;
+            other := c.a == m.b and c.b == m.a;
+            return sure and (same or other) if c.op == .eq else (same if sure else other);
+        }
+        .below => low: do { return c.op == .ult and sure and c.a == low }
+        .apart => two: do {
+            n := this.konst(two.far);
+            if n == 1 {
+                if c.op == .ult and sure and c.b == two.high and (c.a == two.low or two.low == NONE) {
+                    return true;
+                }
+                if c.op == .eq and !sure and (c.a == two.low and c.b == two.high or c.a == two.high and c.b == two.low) {
+                    return true;
+                }
+            }
+            if !is_gap(this, c.a, two.low, two.high) {
+                // `k < high - low`
+                if !(c.op == .ult and sure and is_gap(this, c.b, two.low, two.high)) {
+                    return false;
+                }
+                return c.a == two.far or n != null and (this.konst(c.a)? orelse return false) >= u64.saturating.sub(n?, 1);
+            }
+            if c.op == .eq {
+                return !sure and n == 1 and this.konst(c.b) == 0;
+            }
+            // `high - low >= k`
+            return !sure and (c.b == two.far or n != null and (this.konst(c.b)? orelse return false) >= n?);
+        }
+        else { return false }
+    }
+};
+
+// Whether `v` is how far `high` is above `low`.
+is_gap := proc(this: *Values, v: Val, low: Val, high: Val) -> bool {
+    if low == NONE {
+        return v == high;
+    }
+    d := this*.defs.elems[ix(v)]*;
+    return opt_values.subtracts(d.op) and this.find(d.a) == high and this.find(d.b) == low;
+};
+
+// A way out of a block: from its end to another one.
+Way := struct { from: u32, to: u32 };
+
+// Whether a branch on the way from the start of loop `h`, by the end of its
+// block `way.from`, to `way.to` says so. (`h` is on every way to that block.)
+on_way := proc(this: *mut Values, way: Way, h: u32, ask: Ask) -> bool {
+    if parts(this, way)? => br: {
+        if shown(this, br.cond, br.yes == way.to, ask) {
+            return true;
+        }
+    }
+    at := way.from;
+    while at != h {
+        p := this*.g*.idom[ix(at)]*;
+        if decides(this, p, at)? => br: {
+            if shown(this, br.cond, br.yes == at, ask) {
+                return true;
+            }
+        }
+        at = p;
+    }
+    return false;
+};
+
+// The branch that goes this way or another.
+parts := proc(this: *Values, way: Way) -> ?ir.Branch {
+    br := this*.f*.blocks.elems[ix(way.from)]*.term.branch orelse return null;
+    return br if br.yes != br.no else null;
+};
+
+// The branch at the end of block `p` that is the only way into `at`.
+decides := proc(this: *Values, p: u32, at: u32) -> ?ir.Branch {
+    list := this*.g*.preds.elems[ix(at)]*.elems;
+    return parts(this, .{ .from = p, .to = at }) if list.len == 1 and list[0]* == p else null;
+};
+
+// ------------------------------------------------------------ turns
+
+// Asks whether variable `phi` of loop `h` stays at most (`up`) or at least
+// `limit` in every turn. `top`: a limit it is known to be at most.
+Turns := struct {
+    this: *mut Values,
+    h: u32,
+    phi: Val,
+    limit: Val,
+    up: bool,
+    top: Val,
+    left: u32 = 32,                  // (how many values are looked at)
+    met: List(Val) = .{ },           // the variables of loops inside, taken to be so in the turn before
+};
+
+// What a branch has to say for `v` to be within the limit.
+Turns.asks := proc(t: *Self, v: Val) -> Ask {
+    return .{ .most = .{ .a = v, .b = t*.limit } if t*.up else .{ .a = t*.limit, .b = v } };
+};
+
+// Whether `v0` is within the limit on the way `at`, if `phi` was at the
+// start of the turn.
+Turns.stays := proc(t: *mut Self, v0: Val, at: Way) -> Result(AllocError, bool) {
+    this := t*.this;
+    v := this.find(v0);
+    if v == t*.phi or v == t*.limit {
+        return true;
+    }
+    for m: in t*.met.elems {
+        if m* == v {
+            return true;
+        }
+    }
+    if t*.left == 0 {
+        return false;
+    }
+    t*.left -= 1;
+    if fixed(this, v, t*.h) {
+        return within(this, v, t*.limit, t*.up);
+    }
+    if on_way(this, at, t*.h, t.asks(v)) {
+        return true;
+    }
+    d := this*.defs.elems[ix(v)]*;
+    if d.op == .select {
+        return (try t.stays(d.b, at)) and try t.stays(d.c, at);
+    }
+    if d.op == .call and d.imm2 == PHI {
+        if d.block == t*.h or !this*.g.dominates(t*.h, d.block) {
+            // (made outside the loop, in a block that not every way into it
+            // seemed to pass before this walk found the others dead)
+            return false;
+        }
+        try t*.met mut&.append(this*.a, v);
+        for phi: in this*.f*.blocks.elems[ix(d.block)]*.phis.elems {
+            if phi*.dst == v {
+                for p: in this*.g*.preds.elems[ix(d.block)]*.elems, w: in phi*.ins {
+                    if !try t.stays(w*, .{ .from = p*, .to = d.block }) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    adds := opt_values.adds(d.op);
+    if !adds and !opt_values.subtracts(d.op) {
+        return false;
+    }
+    x := this.find(d.a);
+    far := this.find(d.b);
+    if adds == t*.up {
+        // towards the limit: it was that far away
+        gap: Ask = .{ .apart = .{ .low = x, .high = t*.limit, .far = far } if adds else .{ .low = t*.limit, .high = x, .far = far } };
+        return on_way(this, at, t*.h, gap) and try t.stays(x, at);
+    }
+    // away from it, and not past the biggest number or 0
+    fits := (d.op == .add_ovf_u or d.op == .sub_ovf_u) and on_way(this, at, t*.h, .{ .clear = this*.second.elems[ix(v)]* });
+    if !fits and !adds {
+        fits = on_way(this, at, t*.h, .{ .apart = .{ .low = NONE, .high = x, .far = far } });
+    }
+    if !fits and adds and this.konst(far) == 1 {
+        fits = on_way(this, at, t*.h, .{ .below = x });
+    }
+    if !fits and adds and t*.top != NONE and on_way(this, at, t*.h, .{ .apart = .{ .low = x, .high = t*.top, .far = far } }) {
+        other := Self{ .this = this, .h = t*.h, .phi = t*.phi, .limit = t*.top, .up = true, .top = NONE };
+        fits = try other mut&.stays(x, at);
+    }
+    return fits and try t.stays(x, at);
+};
+
+// Whether `v` is the same in every turn of loop `h`.
+fixed := proc(this: *Values, v: Val, h: u32) -> bool {
+    d := this*.defs.elems[ix(v)]*;
+    return d.op == .iconst or d.block != h and this*.g.dominates(d.block, h);
+};
+
+// Whether `v` is at most (at least) `limit`, as far as is known here.
+within := proc(this: *mut Values, v: Val, limit: Val, up: bool) -> bool {
+    return v == limit or this.outcome(.{ .op = .ult, .not = false, .a = limit if up else v, .b = v if up else limit }) == false;
+};
+
+MOST_LIMITS := 6;
+
+// Adds the numbers that `v0`, which a branch is made by, compares with and
+// that are the same in every turn of loop `h`, to `limits`.
+gather := proc(this: *Values, v0: Val, h: u32, ty: ir.Ty, limits: *mut List(Val)) -> Result(AllocError) {
+    v := this.find(v0);
+    d := this*.defs.elems[ix(v)]*;
+    if d.op == .zext or d.op == .trunc {
+        return gather(this, d.a, h, ty, limits);
+    }
+    if d.a == NONE or d.b == NONE {
+        return .ok;
+    }
+    if d.op == .band or d.op == .bor or d.op == .bxor {
+        try gather(this, d.a, h, ty, limits);
+        return gather(this, d.b, h, ty, limits);
+    }
+    if !opt_values.is_compare(d.op) {
+        return .ok;
+    }
+    for side: in [d.a, d.b] {
+        w := this.find(side);
+        e := this*.defs.elems[ix(w)]*;
+        if opt_values.subtracts(e.op) {
+            w = this.find(e.a);
+        }
+        if limits*.elems.len == MOST_LIMITS or this.ty(w) != ty or !fixed(this, w, h) {
+            continue;
+        }
+        new := true;
+        for l: in limits*.elems {
+            new = new and l* != w;
+        }
+        if new {
+            try limits.append(this*.a, w);
+        }
+    }
+    return .ok;
+};
+
+// The numbers that the branches of a turn of loop `h` compare with, on the
+// ways to its ends (all of them behind `h`); none if variable `phi` doesn't go up or down in steps.
+compared_with := proc(this: *Values, h: u32, phi: *ir.Phi) -> Result(AllocError, List(Val)) {
+    g := this*.g;
+    limits: List(Val) = .{ };
+    for p: in g*.preds.elems[ix(h)]*.elems, w: in phi*.ins {
+        if this*.done[ix(p*)]* {
+            continue;
+        }
+        next := this.find(w*);
+        d := this*.defs.elems[ix(next)]*;
+        if next != phi*.dst and !(opt_values.adds(d.op) or opt_values.subtracts(d.op) or d.op == .select or d.imm2 == PHI) {
+            return List(Val){ };
+        }
+        if parts(this, .{ .from = p*, .to = h })? => br: {
+            try gather(this, br.cond, h, this.ty(phi*.dst), limits mut&);
+        }
+        at := p*;
+        while at != h {
+            before := g*.idom[ix(at)]*;
+            if decides(this, before, at)? => br: {
+                try gather(this, br.cond, h, this.ty(phi*.dst), limits mut&);
+            }
+            at = before;
+        }
+    }
+    return limits;
+};
+
+// Notes the limits of `phi`, a variable of loop `h`, which is where the
+// walk over the procedure is.
+turns := proc(this: *mut Values, h: u32, phi: *ir.Phi) -> Result(AllocError) {
+    v := phi*.dst;
+    preds := this*.g*.preds.elems[ix(h)]*.elems;
+    limits := try compared_with(this, h, phi);
+    for p: in preds, w: in phi*.ins {
+        start := this.find(w*);
+        if this*.done[ix(p*)]* and this.konst(start) != 0 {
+            try limits mut&.append(this*.a, start);
+        }
+    }
+    top := NONE;
+    for up: in [true, false] {
+        for limit: in limits.elems {
+            t := Turns{ .this = this, .h = h, .phi = v, .limit = limit*, .up = up, .top = top };
+            if try t mut&.always(phi) {
+                if up {
+                    top = limit*;
+                }
+                try this.learn_compare(.{ .op = .ult, .not = false, .a = limit* if up else v, .b = v if up else limit* }, false);
+            }
+        }
+    }
+    return .ok;
+};
+
+// Whether `phi`, which `t` asks about, starts within the limit and every
+// turn leaves it so.
+Turns.always := proc(t: *mut Self, phi: *ir.Phi) -> Result(AllocError, bool) {
+    this := t*.this;
+    preds := this*.g*.preds.elems[ix(t*.h)]*.elems;
+    for p: in preds, w: in phi*.ins {
+        if this*.done[ix(p*)]* and !within(this, this.find(w*), t*.limit, t*.up) {
+            // (or the way in says so)
+            br := parts(this, .{ .from = p*, .to = t*.h })? orelse return false;
+            if !shown(this, br.cond, br.yes == t*.h, t.asks(this.find(w*))) {
+                return false;
+            }
+        }
+    }
+    for p: in preds, w: in phi*.ins {
+        if !this*.done[ix(p*)]* and !try t.stays(w*, .{ .from = p*, .to = t*.h }) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ counting by one
+
+// Notes the bounds of `phi`, a variable of loop `h`, which is where the
+// walk over the procedure is.
+count := proc(this: *mut Values, h: u32, phi: *ir.Phi) -> Result(AllocError) {
+    for p: in this*.g*.preds.elems[ix(h)]*.elems {
+        if !this*.done[ix(p*)]* and !this*.g.dominates(h, p*) {
+            return .ok;                  // (a loop entered in its middle too: `h` doesn't begin every turn)
+        }
+    }
+    if !try by_ones(this, h, phi) {
+        try turns(this, h, phi);
+    }
+    return .ok;
+};
+
+// The bounds of a counter: one more each time around, and the loop left
+// when it is a limit it starts no higher than (`for i in 0..n` tests for
+// the last at the end of its body: Lower's loops). Whether it is one.
+by_ones := proc(this: *mut Values, h: u32, phi: *ir.Phi) -> Result(AllocError, bool) {
+    g := this*.g;
+    v := phi*.dst;
+    ty := this.ty(v);
+    start := NONE;
+    latch := NONE;
+    next := NONE;
+    for p: in g*.preds.elems[ix(h)]*.elems, w: in phi*.ins {
+        if this*.done[ix(p*)]* {
+            if start != NONE and start != w* {
+                return false;
+            }
+            start = w*;
+        } else {
+            if latch != NONE {
+                return false;
+            }
+            latch = p*;
+            next = this.find(w*);
+        }
+    }
+    if start == NONE or latch == NONE {
+        return false;
+    }
+    d := this*.defs.elems[ix(next)]*;
+    if !opt_values.adds(d.op) or this.find(d.a) != v or this.konst(this.find(d.b)) != 1 {
+        return false;
+    }
+    first := this.range(start);
+    bits := this.bits(ty);
+    // up from the end of the loop: a test of the counter against a limit,
+    // the loop going on when it isn't that yet
+    at := latch;
+    while at != h {
+        p := g*.idom[ix(at)]*;
+        if decides(this, p, at)? => br: {
+            c := this*.defs.elems[ix(this.find(br.cond))]*;
+            if (c.op == .eq and br.no == at or c.op == .ne and br.yes == at) and beside(this, c, v)? => limit: {
+                r := this.range(limit);
+                fixed := g.dominates(this*.defs.elems[ix(limit)]*.block, h) and this*.defs.elems[ix(limit)]*.block != h;
+                if fixed and (first.hi <= r.lo or this.outcome(.{ .op = .ult, .not = false, .a = limit, .b = start }) == false) {
+                    try this.narrow(v, opt_values.unsigned(first.lo, r.hi));
+                    try this.learn_compare(.{ .op = .ult, .not = false, .a = limit, .b = v }, false);
+                    e := this*.defs.elems[ix(limit)]*;
+                    if e.op == .add and this.konst(this.find(e.b)) == opt_values.most_of(bits) and this.ty(this.find(e.a)) == ty and this.range(this.find(e.a)).lo > 0 {
+                        // (the limit is the number of times less one)
+                        try this.learn_compare(.{ .op = .ult, .not = false, .a = v, .b = this.find(e.a) }, true);
+                    }
+                    return true;
+                }
+            }
+        }
+        at = p;
+    }
+    // no such limit: it never goes below where it starts, if going past
+    // the biggest number stops the program
+    if d.op == .add_ovf_s and on_way(this, .{ .from = latch, .to = h }, h, .{ .clear = this*.second.elems[ix(next)]* }) {
+        r := opt_values.unsigned(0, u64.max);
+        r.least = first.least;
+        try this.narrow(v, r);
+    }
+    return false;
+};
+
+// What `by_ones` looks at of `phi`, at the start of loop `h`, as a number:
+// 0 if it doesn't count the times around, else what the limits it is
+// compared with make. (Of the others another walk hardly ever finds more.)
+counting := proc(this: *Values, h: u32, phi: *ir.Phi) -> u64 {
+    g := this*.g;
+    latch := h;
+    seen: u64 = 0;
+    for p: in g*.preds.elems[ix(h)]*.elems, w: in phi*.ins {
+        if !this*.done[ix(p*)]* or g.dominates(h, p*) {
+            d := this*.defs.elems[ix(this.find(w*))]*;
+            if seen != 0 or !g.dominates(h, p*) or !opt_values.adds(d.op) or this.find(d.a) != phi*.dst or this.konst(this.find(d.b)) != 1 {
+                return 0;
+            }
+            latch = p*;
+            seen = 1;
+        }
+    }
+    at := latch;
+    while seen != 0 and at != h {
+        p := g*.idom[ix(at)]*;
+        if decides(this, p, at)? => br: {
+            c := this*.defs.elems[ix(this.find(br.cond))]*;
+            if (c.op == .eq and br.no == at or c.op == .ne and br.yes == at) and beside(this, c, phi*.dst)? => limit: and fixed(this, limit, h) {
+                seen = u64.wrapping.mul(seen + u64.from(limit), 0x9E37_79B9_7F4A_7C15) | 1;
+            }
+        }
+        at = p;
+    }
+    return seen;
+};
+
+// What `v` is compared with, if it is one side of comparison `c`.
+beside := proc(this: *Values, c: opt_values.Def, v: Val) -> ?Val {
+    if this.find(c.a) == v {
+        return this.find(c.b);
+    }
+    return this.find(c.a) if this.find(c.b) == v else null;
+};

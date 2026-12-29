@@ -1,0 +1,2908 @@
+// The code generator (compiler/cgen.nox): constants, procedures, globals,
+// C functions and variables, and the whole program with its `main`.
+std := import("std.nox");
+as_text := import("text.nox").as_text;
+put := import("text.nox").put;
+builtin := import("builtin");
+using std.prelude;
+cgen := import("cgen.nox");
+check := import("check.nox");
+using cgen;
+T := import("typed.nox");
+decls := import("decls.nox");
+modules := import("modules.nox");
+ctfloat := import("ctfloat.nox");
+g := import("grammar.nox");
+lower := import("lower.nox");
+reuse := import("reuse.nox");
+stmt_part := import("cgen_stmt.nox");
+units_part := import("cgen_units.nox");
+own_windows := import("own_windows.nox");
+BigInt := std.math.big.BigInt;
+
+export { Entry, separate_assembly, gdb_script_assembly }
+
+Gen := cgen.Gen;
+Fn := cgen.Fn;
+
+// A procedure the program starts from: `main`, or a test by its name.
+Entry := struct { name: *str, def: *mut ProcDef };
+
+PRELUDE := builtin.read_file("prelude.c");
+
+// ------------------------------------------------------------ constants
+
+// The C literal of an integer of type `t`.
+Gen.int_code := proc(this: *mut Self, n: BigInt, t0: Type) -> Result(GenError, *str) {
+    a := this*.a;
+    t := try this.settle(t0);
+    if !(t*.kind.int => _) {
+        if is_f16(t) {
+            return this.float_code(try ctfloat.from_int(a, n, ctfloat.F16), t);
+        }
+        if (try this.soft_float(t))? => soft: {
+            return this.float_code(try ctfloat.from_int(a, n, ctfloat.F80 if soft.eq("f80"&) else ctfloat.F128), t);
+        }
+        if t*.kind.float => _ {
+            return try f"(({try this.ctype(t)}){n&.fmt()}.0)".allocate(a);
+        }
+        // an untyped constant: as wide as it needs
+        if n.to(i64)? => v: {
+            if v >= -2147483647 and v <= 2147483647 {
+                return try f"({v})".allocate(a);
+            }
+            return try f"({v}LL)".allocate(a);
+        }
+        return try f"({n&.fmt()}ULL)".allocate(a);
+    }
+    if (try this.wide_of(t))? => i: {
+        // 128 bits: the two halves of its two's complement
+        m := n;
+        if n.sign() < 0 {
+            m = try n.add(a, try (try BigInt.from(a, 1)).shl(a, 128));
+        }
+        hi := try m.shr(a, 64);
+        lo := try m.sub(a, try hi.shl(a, 64));
+        return try f"{try this.wide_op(i, "c"&)}({hi&.fmt()}ULL, {lo&.fmt()}ULL)".allocate(a);
+    }
+    ct := try this.ctype(t);
+    if n.to(i64)? => v: {
+        if v >= 0 and v <= 2147483647 {
+            return try f"{v}".allocate(a);
+        }
+        if v >= -2147483647 and v < 0 {
+            return try f"(({ct})({v}))".allocate(a);
+        }
+        if v == i64.min {
+            return try f"(({ct})(-9223372036854775807LL - 1))".allocate(a);
+        }
+        return try f"(({ct}){v}LL)".allocate(a);
+    }
+    if n.to(u64)? => v: {
+        return try f"(({ct}){v}ULL)".allocate(a);
+    }
+    return unsupported(Pos{ .line = 0, .col = 0 });      // wider than its type
+};
+
+// The C literal of a float of type `t`: hexadecimal, exact.
+Gen.float_code := proc(this: *mut Self, x: ctfloat.Float, t0: Type) -> Result(GenError, *str) {
+    a := this*.a;
+    t := try this.settle(t0);
+    if is_f16(t) {
+        // its value for `_Float16`, and its bits where `nox_f16` is them
+        rounded := try x.to(a, ctfloat.F16);
+        bits := try rounded.to_bits(a, 16);
+        d := (try this*.ty.builtin("f64"&))?;
+        return try f"NOX_F16_LIT({try this.float_code(rounded, d)}, 0x{try bits.to_string(a, 16)#s})".allocate(a);
+    }
+    if (try this.soft_float(t))? => soft: {
+        // its bits (NOX_F80_LIT, NOX_F128_LIT)
+        if soft.eq("f80"&) {
+            return try cgen.soft_literal(a, soft, try lower.f80_bits(a, x));
+        }
+        return try cgen.soft_literal(a, soft, try (try x.to(a, ctfloat.F128)).to_bits(a, 128));
+    }
+    ct := "double"&;
+    suffix := ""&;
+    if t*.kind.float => tf: {
+        ct = this.float_ctype(tf);
+        if ct.eq("float"&) {
+            suffix = "f"&;
+        } else if ct.eq("long double"&) {
+            suffix = "L"&;
+        } else if ct.eq("__float128"&) {
+            suffix = "Q"&;
+        }
+    }
+    switch x {
+        .nan do { return try f"(({ct})__builtin_nan(\"\"))".allocate(a) }
+        .inf => negative: do {
+            if negative {
+                return try f"(({ct})(-__builtin_inf()))".allocate(a);
+            }
+            return try f"(({ct})__builtin_inf())".allocate(a);
+        }
+        .finite => f: do {
+            hex := try f.m.to_string(a, 16);
+            sign := "-"& if f.neg else ""&;
+            return try f"(({ct}){sign}0x{hex#s}p{f.e}{suffix})".allocate(a);
+        }
+    }
+};
+
+// A pointer to a static array holding these bytes, with a 0 after them
+// for a `c.str` (`zero`); no other string is promised one. Equal bytes
+// share an array, which then has the 0 if any of them needs it.
+Gen.str_data := proc(this: *mut Self, bytes: *[]u8, zero: bool = false) -> Result(AllocError, *str) {
+    a := this*.a;
+    k := this*.strings.elems.len;
+    if this*.string_names&.get(bytes)? => found: {
+        k = found;
+    } else {
+        name := try this.unique(try f"nox_s{std.hash.bytes(bytes) % 1_000_000_000}".allocate(a));   // (by the bytes: Gen.type_number)
+        kept := try a.dupe(bytes);           // (they may be in memory that is freed before the C is written: Native.asks_from)
+        try this*.strings mut&.append(a, StringData{ .name = name, .bytes = kept, .zero = false });
+        try this*.string_names mut&.put(a, kept, k);
+    }
+    s := this*.strings.elems[k];
+    if zero {
+        s*.zero = true;
+    }
+    // read-only (in flash without an OS); `*str` has no `const` in C
+    return try f"((uint8_t *){s*.name})".allocate(a);
+};
+
+// The arrays of Gen.str_data, as C. One without a 0 is filled exactly
+// by its C string, whose own 0 is then left out (C11 6.7.9).
+Gen.string_literals := proc(this: *mut Self, out: *mut List(u8)) -> Result(AllocError) {
+    a := this*.a;
+    for s: in this*.strings.elems {
+        text := try cgen.c_string(a, s*.bytes);
+        if s*.zero or s*.bytes.len == 0 {
+            try this.emit(out, f"NOX_LOCAL const uint8_t {s*.name}[{s*.bytes.len + 1}] = {text};");
+        } else {
+            try this.emit(out, f"NOX_LOCAL const uint8_t {s*.name}[{s*.bytes.len}] NOX_NONSTRING = {text};");
+        }
+    }
+    return .ok;
+};
+
+// A `*str` of these bytes. A place in the source
+// (`builtin.caller_location()`) is written out, for Gen.units to put in a
+// table: an array named by its bytes would be another one for each line
+// added above it.
+Gen.str_code := proc(this: *mut Self, bytes: *[]u8) -> Result(AllocError, *str) {
+    if units_part.place_row(bytes) != null {
+        return try f"((nox_str)\{ ((uint8_t *){try cgen.c_string(this*.a, bytes)}), {bytes.len} \})".allocate(this*.a);
+    }
+    return try f"((nox_str)\{ {try this.str_data(bytes)}, {bytes.len} \})".allocate(this*.a);
+};
+
+// A value known at compile time, as C: an expression, or with `init`, an
+// initializer of a static variable (braces, no compound literals).
+Gen.value_code := proc(this: *mut Self, v: Value, t0: Type, pos: Pos, init: bool = false) -> Result(GenError, *str) {
+    a := this*.a;
+    t := try this.settle(t0);
+    switch t*.kind {
+        .void do { return "((void)0)"& }
+        .opt => elem: do {
+            if v == .@"null" {
+                if init {
+                    if (try this.ptr_like(t)) {
+                        return "NULL"&;
+                    }
+                    if (this*.ty.opt_repr(t)).ok => r: and r.niche => n: {
+                        return try f"\{ .x.n = {try this.niche_lit(n, n.start)} \}".allocate(a);
+                    }
+                    return "{ 0 }"&;
+                }
+                return this.opt_null(t);
+            }
+            inner := try this.value_code(v, elem, pos, init);
+            if init {
+                if try this.ptr_like(t) {
+                    return inner;
+                }
+                if (this*.ty.opt_repr(t)).ok => r: and r.niche => _ {
+                    return try f"\{ .v = {inner} \}".allocate(a);
+                }
+                if (try this.settle(elem)) == this*.ty*.void_type {
+                    return "{ .has = true }"&;
+                }
+                return try f"\{ .v = {inner}, .has = true \}".allocate(a);
+            }
+            return this.make_opt(t, inner);
+        }
+        else { }
+    }
+    switch v {
+        .int => n: do {
+            if t*.kind.@"struct" => _ or t*.kind.array => _ or t*.kind.tuple => _ or t*.kind == .bool and !init {
+                return this.bits_value(n, t);
+            }
+            return this.int_code(n, t);
+        }
+        .typed_int => n: do { return this.int_code(n.value, t) }
+        .float => x: do { return this.float_code(x, t) }
+        .bool => b: do { return "true"& if b else "false"& }
+        .@"null" do { return "NULL"& }
+        .str => bytes: do { return this.str_value(bytes, t, pos, init) }
+        .enum_lit => name: do { return this.tag_value(t, name, null, pos, init) }
+        .tag => tag: do { return this.tag_value(t, tag.name, tag.payload, pos, init) }
+        .@"proc" => def: do { return this.proc_code(def, t) }
+        .extern_proc => sym: do { return this.extern_code(sym, t, pos) }
+        .void do {
+            if t == this*.ty*.void_type {
+                return "((void)0)"&;
+            }
+            // `undefined` (Machine.blank): zero bytes, as a C static has
+            if try this.zero_sized(t) {
+                return "{ }"& if init else try f"(({try this.ctype(t)})\{ \})".allocate(a);
+            }
+            return "{ 0 }"& if init else try f"(({try this.ctype(t)})\{ 0 \})".allocate(a);
+        }
+        .aggregate => items: do { return this.aggregate_value(items, t, pos, init) }
+        .byte => b: do {
+            return try f"(({try this.ctype(t)})({try this.str_data(b.data)} + {b.index}))".allocate(a);
+        }
+        .ref => cell: do {
+            // a pointer to compile-time memory: that memory, as a static variable
+            pt := t*.kind.ptr orelse return unsupported(pos);
+            if is_slice(t) {
+                return unsupported(pos);
+            }
+            return try f"(&{try this.cell_object(cell, pt.elem, pos)})".allocate(a);
+        }
+        .slice => items: do {
+            name := try this.slice_object(items, t, pos);
+            if init {
+                return try f"\{ {name}.a, {items.len} \}".allocate(a);
+            }
+            return try f"(({try this.ctype(t)})\{ {name}.a, {items.len} \})".allocate(a);
+        }
+        .global_ref => r: do {
+            for shown: in try this.shown_as(r.global*.type_of, t) {
+                try this.entry_read(shown*.s, shown*.k);
+            }
+            name := try this.global_name(r.global, pos);
+            if r.len? => n: {
+                if init {
+                    return try f"\{ {name}.a, {n} \}".allocate(a);
+                }
+                return try f"(({try this.ctype(t)})\{ {name}.a, {n} \})".allocate(a);
+            }
+            if t*.kind.many_ptr => _ {
+                return try f"(({try this.ctype(t)})&{name})".allocate(a);    // `table[&]`: its first item
+            }
+            if t*.kind.ptr => pt: and (try this.settle(pt.elem)) != (try this.settle(r.global*.type_of)) {
+                return try f"(({try this.ctype(t)})&{name})".allocate(a);    // `(*Handle).from(hidden&)`
+            }
+            return try f"(&{name})".allocate(a);
+        }
+        .raw_ptr => r: do {
+            if r.len? => n: {
+                if init {
+                    return try f"\{ (void *){r.at}u, {n} \}".allocate(a);
+                }
+                return try f"(({try this.ctype(t)})\{ (void *){r.at}u, {n} \})".allocate(a);
+            }
+            return try f"(({try this.ctype(t)}){r.at}u)".allocate(a);
+        }
+        else { return unsupported(pos) }
+    }
+};
+
+// A value of type `t` with these bits (`Rgba.bitcast(0x11223344)`, known
+// at compile time).
+Gen.bits_value := proc(this: *mut Self, n: BigInt, t: Type) -> Result(GenError, *str) {
+    a := this*.a;
+    try this.complete(t);
+    size := (try this.layout(t)).size;
+    bits: u64 = 8;
+    while bits < size * 8 {
+        bits *= 2;
+    }
+    if bits > 64 {
+        u128t := (try this*.ty.builtin("u128"&))? orelse return unsupported(Pos{ .line = 0, .col = 0 });
+        return try f"((union \{ nox_u128 i; {try this.ctype(t)} v; \})\{ .i = {try this.int_code(n, u128t)} \}).v".allocate(a);
+    }
+    u64t := (try this*.ty.builtin("u64"&))? orelse return unsupported(Pos{ .line = 0, .col = 0 });
+    word := try f"uint{bits}_t".allocate(a);
+    return try f"((union \{ {word} i; {try this.ctype(t)} v; \})\{ .i = ({word}){try this.int_code(n, u64t)} \}).v".allocate(a);
+};
+
+// A static variable holding a compile-time value (what a pointer known at
+// compile time points to).
+Gen.static_object := proc(this: *mut Self, v: Value, t: Type, pos: Pos) -> Result(GenError, *str) {
+    outer := this*.holding;
+    defer this*.holding = outer;
+    this*.holding = .off;
+    try this.complete(t);
+    name := ""&;
+    if this*.native != null {
+        name = try this.unique("nox_c"&);
+    } else {
+        // named by what it holds (Gen.type_number); each its own object
+        name = try this.unique(try f"nox_c{std.hash.bytes(try this.value_code(v, t, pos, true)) % 1_000_000_000}".allocate(this*.a));
+    }
+    if this*.native? => n: and try lower.write_data(n, this, name, v, t, .{ .writable = true, .single = true }, pos) {
+        try this*.object_data mut&.append(this*.a, .{ .name = name, .t = t });
+        return name;
+    }
+    value := try this.value_code(v, t, pos, true);
+    storage := this.local_storage();     // (machine code reaches it)
+    try this.emit(this*.globals mut&, f"{storage}{try this.ctype(t)} {name} = {value};");
+    try this.declare_data(storage, try this.ctype(t), name);
+    return name;
+};
+
+// The static variable holding compile-time memory a pointer points at
+// (one for each cell).
+Gen.cell_object := proc(this: *mut Self, cell: *mut Value, elem: Type, pos: Pos) -> Result(GenError, *str) {
+    if this*.cell_objects&.get(cell)? => known: {
+        return known;
+    }
+    name := try this.static_object(cell*, elem, pos);
+    try this*.cell_objects mut&.put(this*.a, cell, name);
+    return name;
+};
+
+// The static array holding the items of a slice known at compile time
+// (`t`: the slice's type).
+Gen.slice_object := proc(this: *mut Self, items: *mut []Value, t: Type, pos: Pos) -> Result(GenError, *str) {
+    pt := t*.kind.ptr orelse return unsupported(pos);
+    elem := (try this.settle(pt.elem))*.kind.unsized orelse return unsupported(pos);
+    array := try this*.ty.get(.{ .array = .{ .len = u64.from(items.len), .elem = elem } });
+    return this.static_object(Value{ .aggregate = items }, array, pos);
+};
+
+// A string constant as a value of type `t`: `*str`, `[*]u8`, `[N]u8`, `Format`.
+Gen.str_value := proc(this: *mut Self, bytes: *[]u8, t: Type, pos: Pos, init: bool) -> Result(GenError, *str) {
+    a := this*.a;
+    switch t*.kind {
+        .ptr do {
+            if is_slice(t) {
+                if init {
+                    return try f"\{ {try this.str_data(bytes)}, {bytes.len} \}".allocate(a);
+                }
+                return try this.str_code(bytes);
+            }
+            return try f"(({try this.ctype(t)}){try this.str_data(bytes)})".allocate(a);
+        }
+        .many_ptr do {
+            // with a 0 after it: a `c.str` constant passed on as a pointer
+            // (a C function's `const char *`) is read up to its end
+            return try f"(({try this.ctype(t)}){try this.str_data(bytes, true)})".allocate(a);
+        }
+        .ended do { return try f"(({try this.ctype(t)}){try this.str_data(bytes, true)})".allocate(a) }
+        .array => arr: do {
+            text := try cgen.c_string(a, bytes);
+            if init {
+                return try f"\{ {text} \}".allocate(a);
+            }
+            return try f"(({try this.ctype(t)})\{ {text} \})".allocate(a);
+        }
+        .format do { return this.format_text(bytes) }
+        .unsized do { return try this.str_code(bytes) }
+        else { return unsupported(pos) }
+    }
+};
+
+// A union value of variant `name` known at compile time.
+Gen.tag_value := proc(this: *mut Self, t: Type, name: *str, payload: ?*mut Value, pos: Pos, init: bool) -> Result(GenError, *str) {
+    a := this*.a;
+    u := t*.kind.@"union" orelse return unsupported(pos);
+    var := this.variant_of(t, name)? orelse return unsupported(pos);
+    code: ?*str = null;
+    pt := this*.ty.payload(var*);
+    if payload? => cell: and pt? => ptype: {
+        code = try this.value_code(cell*, ptype, pos, init);
+    }
+    if !init {
+        return this.make_union(t, name, code);
+    }
+    try this.complete(t);
+    switch (this*.ty.union_repr(t)).ok orelse .tagged {
+        .niche => r: do {
+            index := this.variant_index(u, name);
+            if index == r*.main {
+                main := code? orelse "{ 0 }"&;
+                return try f"\{ .v = {main} \}".allocate(a);
+            }
+            for vi: in r*.others, k: usize in 0.. {
+                if vi* == index {
+                    value := try this.niche_lit(r*.niche, r*.niche.start + u64.from(k));
+                    if code? => c: {
+                        return try f"\{ .v{k}.n = {value}, .v{k}.val = {c} \}".allocate(a);
+                    }
+                    return try f"\{ .x.n = {value} \}".allocate(a);
+                }
+            }
+            return unsupported(pos);
+        }
+        .raw do {
+            if code? => c: {
+                return try f"\{ .{try this.field(name)} = {c} \}".allocate(a);
+            }
+            return "{ 0 }"&;
+        }
+        .tagged do {
+            if code? => c: {
+                return try f"\{ .tag = {var*.tag}, .u.{try this.field(name)} = {c} \}".allocate(a);
+            }
+            return try f"\{ .tag = {var*.tag} \}".allocate(a);
+        }
+    }
+};
+
+// A struct, tuple or array known at compile time.
+Gen.aggregate_value := proc(this: *mut Self, items: *[]Value, t: Type, pos: Pos, init: bool) -> Result(GenError, *str) {
+    a := this*.a;
+    try this.complete(t);
+    out: List(u8) = .{ };
+    switch t*.kind {
+        .@"struct" => s: do {
+            if items.len != s*.fields.len {
+                return unsupported(pos);
+            }
+            for f: in s*.fields, k: usize in 0.. {
+                ft := try this.settle(f*.type_of);
+                if ft == this*.ty*.void_type {
+                    continue;
+                }
+                bits_of := try this.bits_field(t, f*.name);
+                if bits_of? => bf: and bf.size == 0 {
+                    continue;                // no bits, no member
+                }
+                if out.elems.len > 0 {
+                    try out mut&.extend(a, ", "&);
+                }
+                if bits_of? => bf: {
+                    // its bits (cgen.nox, BitsField): C can't convert in a static initializer
+                    if (try this.bits_constant(bf, items[k]*))? => bits: {
+                        try out mut&.extend(a, bits);
+                    } else if init {
+                        return unsupported(pos);
+                    } else {
+                        try out mut&.extend(a, try this.bits_items(bf, try this.value_code(items[k]*, ft, pos)));
+                    }
+                    continue;
+                }
+                code := (try this.entry_code(t, k, items[k]*, ft))? orelse try this.value_code(items[k]*, ft, pos, init);
+                try out mut&.extend(a, try f".{try this.field(f*.name)} = {code}".allocate(a));
+            }
+        }
+        .tuple => elems: do {
+            if items.len != elems.len {
+                return unsupported(pos);
+            }
+            for e: in elems, k: usize in 0.. {
+                et := try this.settle(e*);
+                if et == this*.ty*.void_type {
+                    continue;
+                }
+                if out.elems.len > 0 {
+                    try out mut&.extend(a, ", "&);
+                }
+                try out mut&.extend(a, try f".f{k} = {try this.value_code(items[k]*, et, pos, init)}".allocate(a));
+            }
+        }
+        .array => arr: do {
+            try out mut&.extend(a, "{ "&);
+            for item: in items, k: usize in 0.. {
+                if k > 0 {
+                    try out mut&.extend(a, ", "&);
+                }
+                try out mut&.extend(a, try this.value_code(item*, arr.elem, pos, true));
+            }
+            try out mut&.extend(a, " }"&);
+            if items.len == 0 {
+                out.elems = out.elems[..0];
+                try out mut&.extend(a, "{ }"&);
+            }
+            if init {
+                return try f"\{ .a = {out.elems#s} \}".allocate(a);
+            }
+            return try f"(({try this.ctype(t)})\{ .a = {out.elems#s} \})".allocate(a);
+        }
+        .vec => vt: do {
+            // a GCC vector: its items in braces
+            for item: in items, k: usize in 0.. {
+                if k > 0 {
+                    try out mut&.extend(a, ", "&);
+                }
+                try out mut&.extend(a, try this.value_code(item*, vt.elem, pos, init));
+            }
+        }
+        else { return unsupported(pos) }
+    }
+    if out.elems.len == 0 {
+        // no members
+        return "{ }"& if init else try f"(({try this.ctype(t)})\{ \})".allocate(a);
+    }
+    if init {
+        return try f"\{ {out.elems#s} \}".allocate(a);
+    }
+    return try f"(({try this.ctype(t)})\{ {out.elems#s} \})".allocate(a);
+};
+
+// A `Format` that writes these bytes.
+Gen.format_text := proc(this: *mut Self, bytes: *[]u8) -> Result(GenError, *str) {
+    return try f"((nox_format)\{ {try this.format_text_run(bytes)}, NULL \})".allocate(this*.a);
+};
+
+// The C procedure of a `Format` that writes these bytes (one for each text).
+Gen.format_text_run := proc(this: *mut Self, bytes: *[]u8) -> Result(GenError, *str) {
+    key := try f"text {bytes#s}".allocate(this*.a);
+    if this*.helpers&.get(key)? => name: {
+        try this.stack_taken(name, FORMAT_KEY, "an f-string"&);
+        return name;
+    }
+    name := (try this.format_new(null, key)).run;
+    try this*.helpers mut&.put(this*.a, key, name);
+    bt := try this.ctype(try this.format_type("Buffer"&));
+    storage := this.local_storage();     // (machine code takes its address)
+    proto := try f"{storage}void {name}(const void *env_, void *b_)".allocate(this*.a);
+    proto_at := this*.helper_protos.elems.len;
+    try this.emit(this*.helper_protos mut&, f"{proto};");
+    try this.note(.helper_protos, proto_at, name, true);
+    write_bytes := try this.format_proc("write_bytes"&);
+    def_at := this*.helper_defs.elems.len;
+    try this.emit(this*.helper_defs mut&, f"{proto} \{\n    (void)env_;\n    {write_bytes}(({bt} *)b_, {try this.str_code(bytes)});\n\}");
+    try this.note(.helper_defs, def_at, name, true);
+    return name;
+};
+
+// ------------------------------------------------------------ lib/builtin/format.nox
+
+Gen.format_sym := proc(this: *mut Self, name: *str) -> Result(GenError, Value) {
+    m := try this*.d*.program.builtin_module();
+    fmt_sym := m*.scope*.syms&.get("format"&)? orelse return unsupported(Pos{ .line = 0, .col = 0 });
+    fmt := try this*.d.resolve(fmt_sym);
+    module := fmt.module orelse return unsupported(Pos{ .line = 0, .col = 0 });
+    sym := module*.scope*.syms&.get(name)? orelse return unsupported(Pos{ .line = 0, .col = 0 });
+    return try this*.d.resolve(sym);
+};
+
+// `Buffer` or `Spec` of lib/builtin/format.nox.
+Gen.format_type := proc(this: *mut Self, name: *str) -> Result(GenError, Type) {
+    v := try this.format_sym(name);
+    t := v.type_value orelse return unsupported(Pos{ .line = 0, .col = 0 });
+    try this*.d.resolve_members(t);
+    try this.complete(t);
+    return t;
+};
+
+// The C name of a procedure of lib/builtin/format.nox (`write_bytes`,
+// `flush`), or of `write(T, ...)` for type `t`.
+Gen.format_proc := proc(this: *mut Self, name: *str, t: ?Type = null) -> Result(GenError, *str) {
+    v := try this.format_sym(name);
+    def := v.@"proc" orelse return unsupported(Pos{ .line = 0, .col = 0 });
+    if t? => vt: {
+        args := try this*.a.alloc(Value, 1);
+        args[0]* = Value{ .type_value = vt };
+        def = try this*.c.instance_for(def, args, def*.pos);
+    }
+    return this.proc_name(def);
+};
+
+// ------------------------------------------------------------ procedures
+
+// Whether `builtin.assemble`'s texts are assembled as files of their own
+// (driver.nox) rather than as the C file's `__asm__`: on WebAssembly,
+// where Clang 18 crashes on a function the C code never calls.
+separate_assembly := proc(target_name: *str) -> bool {
+    return target_name.starts_with("wasm32-"&);
+};
+
+// The C name of a procedure: written once, later (the queue). Lowering
+// a procedure asks it as a request (lower.nox Native.sym, reuse.nox).
+Gen.proc_name := proc(this: *mut Self, def: *mut ProcDef) -> Result(GenError, *str) {
+    n := this*.native? orelse return this.name_proc(def);
+    if n*.rec == null {
+        return this.name_proc(def);
+    }
+    outer := reuse.begin(n);
+    defer reuse.leave(n, outer);
+    name := try this.name_proc(def);
+    try reuse.heard(n, outer, .{ .@"proc" = .{ .def = def, .name = name } });
+    return name;
+};
+
+Gen.name_proc := proc(this: *mut Self, def: *mut ProcDef) -> Result(GenError, *str) {
+    if this*.proc_names&.get(def)? => name: {
+        return name;
+    }
+    base := try cgen.c_ident(this*.a, def*.name);
+    if base.len > 48 {
+        base = base.part(0, 48);
+    }
+    name := ""&;
+    if this.plain_proc(def)? => owner: {
+        if owner.len > 0 and def*.name.index_of("."&) == null {
+            base = try [owner, "_"&, base]&[..].concat(this*.a);   // a method: `f_Checker_expr`
+        }
+        name = try this.unique(try ["f_"&, base]&[..].concat(this*.a));
+    } else {
+        // an instance, a method of one, a procedure literal: a number from
+        // what it is (Gen.proc_key), not from when it was first named, so
+        // that an edit elsewhere renames none (cgen_units.nox)
+        key: List(u8) = .{ };
+        try this.proc_key(key mut&, def, 0);
+        name = try this.unique(try cgen.numbered(this*.a, try ["f_"&, base]&[..].concat(this*.a), std.hash.bytes(key.elems) % 1_000_000_000));
+    }
+    if this.exported(def)? => symbol: {
+        name = symbol;
+        _ = try this*.used mut&.insert(this*.a, name);
+    }
+    try this*.proc_names mut&.put(this*.a, def, name);
+    try this*.queue mut&.append(this*.a, def);
+    return name;
+};
+
+// For a procedure declared at the top level of a module, or a method of
+// a type declared there (not an instance of a generic procedure, a method
+// of an instance of a type function or a procedure literal): "", or the
+// name of the method's type.
+Gen.plain_proc := proc(this: *mut Self, def: *mut ProcDef) -> ?*str {
+    if this*.c*.of_instance&.get(def) != null {
+        return null;
+    }
+    sc: ?*modules.Scope = def*.scope;
+    while sc? => s: {
+        if s*.kind == .ct or s*.kind == .@"proc" or s*.kind == .block {
+            return null;
+        }
+        sc = s*.parent;
+    }
+    t := def*.scope.get_self_type()? orelse return ""&;
+    switch t*.kind {
+        .@"struct" => st: do { return cgen.c_ident(this*.a, st*.name).ok }
+        .@"union" => u: do { return cgen.c_ident(this*.a, u*.name).ok }
+        .int => i: do { return cgen.c_ident(this*.a, i.name).ok }
+        .float => fl: do { return cgen.c_ident(this*.a, fl.name).ok }
+        else { return null }
+    }
+};
+
+// What tells a procedure's declaration from the others: its module and
+// name, the type it is declared for, and for one declared in a body its
+// place in it, which edits elsewhere in the module don't move.
+Gen.declaration_key := proc(this: *mut Self, out: *mut List(u8), def: *mut ProcDef) -> Result(AllocError) {
+    a := this*.a;
+    at := def;
+    while true {
+        outer := this*.c*.closure_home&.get(at);
+        if at*.scope.get_self_type()? => owner: and outer == null {
+            try this.describe_type(out, owner, 0);
+            try out.append(a, '|');
+            outer = this*.c*.local_type_home&.get(owner);
+        }
+        home := outer? orelse break;
+        try put(out, a, f"{at*.name}@{i64.from(at*.pos.line) - i64.from(home*.pos.line)}:{at*.pos.col}|");
+        at = home;
+    }
+    try put(out, a, f"{decls.module_path(at*.scope)}|{at*.name}");
+    return .ok;
+};
+
+// What tells a procedure from the others: its declaration, the type its
+// scope is a member of, and the compile-time values bound around it (an
+// instance's arguments, a type function's).
+Gen.proc_key := proc(this: *mut Self, out: *mut List(u8), def: *mut ProcDef, depth: u32) -> Result(AllocError) {
+    a := this*.a;
+    try this.declaration_key(out, def);
+    if depth > 6 {
+        return .ok;
+    }
+    if def*.scope.get_self_type()? => t: {
+        try put(out, a, f"|self {try this.type_number(t)}");
+    }
+    if this*.c*.of_instance&.get(def)? => inst: {
+        try out.extend(a, "|("&);
+        for v: in inst*.args {
+            try this.value_key(out, v*, depth);
+            try out.extend(a, ","&);
+        }
+        try out.extend(a, ")"&);
+    }
+    // the compile-time values of the scopes around it, by name
+    sc: ?*modules.Scope = def*.scope;
+    while sc? => s: {
+        if s*.kind == .ct {
+            names: List(*str) = .{ };
+            with it := s*.syms&.iterator() while it mut&.next()? => e: {
+                try names mut&.append(a, e.key*);
+            }
+            std.sort.sort_by(names.elems, proc(x: *str, y: *str) -> bool { return x.order(y) == .less });
+            for name: in names.elems {
+                sym := s*.syms&.get(name*)?;
+                if this*.d*.states&.get(sym)? => state: and state.done => v: {
+                    try put(out, a, f"|{name*}=");
+                    try this.value_key(out, v, depth);
+                }
+            }
+        }
+        sc = s*.parent;
+    }
+    return .ok;
+};
+
+// A compile-time value in Gen.proc_key.
+Gen.value_key := proc(this: *mut Self, out: *mut List(u8), v: Value, depth: u32) -> Result(AllocError) {
+    a := this*.a;
+    switch v {
+        .type_value => t: do { try put(out, a, f"T{try this.type_number(t)}") }
+        .int => n: do { try out.extend(a, try n.to_string(a)) }
+        .typed_int => n: do { try put(out, a, f"{try this.type_number(n.type_of)}:{try n.value.to_string(a)#s}") }
+        .str => bytes: do { try put(out, a, f"s{std.hash.bytes(bytes)}") }
+        .float => x: do { try out.extend(a, try x.key(a)) }
+        .bool => b: do { try put(out, a, f"{b}") }
+        .enum_lit => name: do { try put(out, a, f".{name}") }
+        .@"tag" => tag: do { try put(out, a, f"{try this.type_number(tag.type_of)}.{tag.name}") }
+        .@"proc" => p: do {
+            try out.extend(a, "proc["&);
+            try this.proc_key(out, p, depth + 1);
+            try out.extend(a, "]"&);
+        }
+        .aggregate => items: do {
+            try out.extend(a, "{"&);
+            for item: in items {
+                try this.value_key(out, item*, depth);
+                try out.extend(a, ","&);
+            }
+            try out.extend(a, "}"&);
+        }
+        else {
+            for var: in decls.Value.variants {
+                if var.active(v) {
+                    try out.extend(a, var.name&);
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// `extern f := proc ...`: the C symbol it is defined as.
+Gen.exported := proc(this: *mut Self, def: *mut ProcDef) -> ?*str {
+    for e: in this*.exports.elems {
+        if e*.def == def {
+            return e*.name;
+        }
+    }
+    return null;
+};
+
+// The closures whose environments a procedure takes as hidden parameters:
+// its own first (`nox_self`), then those given for its compile-time
+// parameters (`nox_env0`, ...).
+Gen.env_closures := proc(this: *mut Self, def: *mut ProcDef) -> Result(GenError, *[]*mut ProcDef) {
+    out: List(*mut ProcDef) = .{ };
+    if this*.c*.homes&.get(def) != null {
+        try out mut&.append(this*.a, def);
+    }
+    if this*.c*.of_instance&.get(def)? => inst: {
+        for v: in inst*.args {
+            if v*.@"proc" => closure: and this*.c*.homes&.get(closure) != null {
+                try out mut&.append(this*.a, closure);
+            }
+        }
+    }
+    return out.elems;
+};
+
+// Whether `def` is one of `nox test`'s tests.
+Gen.is_test_entry := proc(this: *Self, def: *mut ProcDef) -> bool {
+    for e: in this*.tests? orelse return false {
+        if e*.def == def {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The C prototype of a procedure, its parameters named `names`.
+Gen.proto := proc(this: *mut Self, def: *mut ProcDef, names: *[]*str) -> Result(GenError, *str) {
+    a := this*.a;
+    sig := try this*.c.signature(def);
+    lit := def*.lit;
+    params: List(u8) = .{ };
+    for pt: in sig.params, k: usize in 0.. {
+        if (try this.settle(pt*)) == this*.ty*.void_type {
+            continue;
+        }
+        try this.complete(pt*);
+        if params.elems.len > 0 {
+            try params mut&.extend(a, ", "&);
+        }
+        try params mut&.extend(a, try f"{try this.ctype(pt*)} {names[k]*}".allocate(a));
+    }
+    for closure: in try this.env_closures(def), k: usize in 0.. {
+        if params.elems.len > 0 {
+            try params mut&.extend(a, ", "&);
+        }
+        if closure* == def {
+            try params mut&.extend(a, "void *nox_self"&);
+        } else {
+            try params mut&.extend(a, try f"void *nox_env{k}".allocate(a));
+        }
+    }
+    if params.elems.len == 0 {
+        try params mut&.extend(a, "void"&);
+    }
+    ret := try this.settle(sig.ret);
+    try this.complete(ret);
+    storage := "NOX_LOCAL "&;
+    if this.exported(def)? => name: {
+        storage = "NOX_EXPORT "&;
+        if this*.ty*.target.name.eq("wasm32-freestanding"&) and !name.starts_with("nox_"&) {
+            // an export of the module, which the host calls (std's `nox_`
+            // procedures are for the C code only)
+            storage = try f"NOX_EXPORT __attribute__((export_name({try cgen.c_string(a, name)}))) ".allocate(a);
+        }
+    } else if this*.native != null {
+        storage = "NOX_HIDDEN "&;                     // (machine code calls it, or is it)
+    } else if lit*.inline {
+        storage = "static inline __attribute__((always_inline)) "&;
+    } else if lit*.noinline or this.is_test_entry(def) {
+        storage = "NOX_LOCAL __attribute__((noinline)) "&;
+    }
+    if lit*.section? => n: and (try this*.d.section_name(n, def*.scope))? => sect: {
+        storage = try f"{storage}__attribute__((section({try cgen.c_string(a, sect)}))) ".allocate(a);   // `proc.linksection(".ramfunc")`
+    }
+    noreturn := "NOX_NORETURN "& if ret*.kind == .never else ""&;
+    return try f"{storage}{noreturn}{try this.ctype(ret)} {cgen_callconv(sig.callconv)}{try this.proc_name(def)}({params.elems#s})".allocate(a);
+};
+
+cgen_callconv := proc(name: ?*str) -> *str {
+    n := name? orelse return ""&;
+    for cc: in g.CALLCONVS {
+        if cc.name.eq(n) {
+            return cc.attribute;
+        }
+    }
+    return ""&;
+};
+
+// The name a parameter would like in C (Gen.var_names).
+Gen.param_name := proc(this: *mut Self, p: *A_Param, k: usize) -> Result(AllocError, *str) {
+    if p*.name? => name: {
+        if !name.eq("_"&) {
+            return try cgen.c_ident(this*.a, name);
+        }
+    }
+    return try f"p{k}".allocate(this*.a);
+};
+
+A_Param := import("ast.nox").Param;
+
+// Writes the procedures the program reaches, each once.
+Gen.drain := proc(this: *mut Self) -> Result(GenError) {
+    while true {
+        while this*.written < this*.queue.elems.len {
+            if this*.last_first { // (swapped with the next: the last of the queue written first)
+                last := this*.queue.elems.len - 1;
+                tmp := this*.queue.elems[last]*;
+                this*.queue.elems[last]* = this*.queue.elems[this*.written]*;
+                this*.queue.elems[this*.written]* = tmp;
+            }
+            def := this*.queue.elems[this*.written]*;
+            if this*.native? => n: and n*.coming? => coming: and try coming.holds(this, n, def) {
+                // (a copy lowers its module: back in the queue once it has, parts.nox)
+                this*.queue.elems[this*.written]* = this*.queue.elems[this*.queue.elems.len - 1]*;
+                this*.queue mut&.truncate(this*.queue.elems.len - 1);
+                continue;
+            }
+            this*.written += 1;
+            try this.write_proc(def);
+        }
+        if this*.native? => n: and n*.coming? => coming: and try coming.next(this*.queue mut&) {
+            continue;
+        }
+        if !(try this.take_asked()) {
+            return .ok;
+        }
+    }
+};
+
+// For the driver's measuring (StackInfo.measures; driver.nox,
+// measure_stack_needs and in_rounds; or Native.asked, native_rounds): the
+// procedures `builtin.stack_need(f&)` asked about at compile time since the
+// last time (their callers' bodies are checked as they are written), queued
+// to be written whether called or not; whether there were any.
+Gen.take_asked := proc(this: *mut Self) -> Result(GenError, bool) {
+    asked := this*.d*.stack_asked.elems;
+    if this*.stack == null and this*.native? => n: {
+        from := n*.asked.elems.len;
+        for ask: in asked[from..] {
+            try n*.asked mut&.append(this*.a, .{ .key = ask*.key, .cname = try this.taken_proc(ask*.def, ask*.ptr), .ctype = ""& });
+        }
+        return asked.len > from;
+    }
+    info := this*.stack? orelse return false;
+    if !info*.measures or info*.asked.elems.len == asked.len {
+        return false;
+    }
+    for ask: in asked[info*.asked.elems.len..] {
+        // (taken as a pointer, as `builtin.stack_need(p)` at run time measures)
+        ctype := try this.stack_key(try this.settle(ask*.ptr));
+        try info*.asked mut&.append(this*.a, .{ .key = ask*.key, .cname = try this.taken_proc(ask*.def, ask*.ptr), .ctype = ctype });
+    }
+    return true;
+};
+
+// ... and taken in the C, so that the C compiler keeps each one.
+Gen.asked_table := proc(this: *mut Self) -> Result(GenError) {
+    info := this*.stack? orelse return .ok;
+    if info*.asked.elems.len == 0 {
+        return .ok;
+    }
+    list: List(u8) = .{ };
+    for ask: in info*.asked.elems {
+        try list mut&.extend(this*.a, try f"(const void *){ask*.cname}, ".allocate(this*.a));
+    }
+    try this.emit(this*.helper_defs mut&, f"__attribute__((used)) static const void *const nox_stack_asked[] = \{ {list.elems#s}0 \};");
+    return .ok;
+};
+
+// The names in the C file's texts and assembly, and the exports, for the
+// procedures the optimizer may leave out (Native.named).
+Gen.native_named := proc(this: *mut Self, n: *mut lower.Native, texts: *[]*[]u8) -> Result(AllocError) {
+    a := this*.a;
+    names: std.HashSet(*str) = .{ };
+    for e: in this*.exports.elems {
+        _ = try names mut&.insert(a, e*.name);
+    }
+    if this*.stack? => info: {
+        for ask: in info*.asked.elems {
+            _ = try names mut&.insert(a, ask*.cname);       // (Gen.asked_table)
+        }
+    }
+    for ask: in n*.asked.elems {
+        _ = try names mut&.insert(a, ask*.cname);
+    }
+    for part: in [texts, this*.c*.assembly.elems]& {
+        for text: in part* {
+            try words(a, text*, null, names mut&);
+        }
+    }
+    n*.named = names;
+    return .ok;
+};
+
+// Adds every name in `t` (that is one of `wanted`) to `names`.
+words := proc(a: Allocator, t: *[]u8, wanted: ?*std.HashSet(*str), names: *mut std.HashSet(*str)) -> Result(AllocError) {
+    i: usize = 0;
+    while i < t.len {
+        b := t[i]*;
+        if !name_char(b) {
+            i += 1;
+            continue;
+        }
+        j := i + 1;
+        while j < t.len and name_char(t[j]*) {
+            j += 1;
+        }
+        if !(b >= '0' and b <= '9') and (wanted == null or wanted?.contains(as_text(t[i..j]))) {
+            _ = try names.insert(a, as_text(t[i..j]));
+        }
+        i = j;
+    }
+    return .ok;
+};
+
+// The prototypes of the procedures written as machine code, and the
+// declarations of the object's data, that the C file names (`texts`: its
+// procedures, helpers, globals' data, `main`, global assembly), and of
+// the procedures exported: the others need none, nor the C of their
+// types, which takes long to write.
+Gen.declare_native := proc(this: *mut Self, texts: *[]*[]u8) -> Result(GenError) {
+    a := this*.a;
+    wanted: std.HashSet(*str) = .{ };
+    for def: in this*.native_defs.elems {
+        _ = try wanted mut&.insert(a, try this.proc_name(def*));
+    }
+    for data: in this*.object_data.elems {
+        _ = try wanted mut&.insert(a, data*.name);
+    }
+    named: std.HashSet(*str) = .{ };
+    for text: in texts {
+        try words(a, text*, wanted&, named mut&);
+    }
+    // (before what C defines, which may hold its address)
+    data_text: List(u8) = .{ };
+    for data: in this*.object_data.elems {
+        if data*.name.len > 0 and named&.contains(data*.name) {
+            t := data*.t?;                   // (what C names, something looked at: Gen.global_name)
+            try this.complete(t);
+            thread := "NOX_THREAD_LOCAL "& if data*.thread and !data*.ours else ""&;
+            try this.emit(data_text mut&, f"extern NOX_HIDDEN {thread}{try this.ctype(t)}{" const"& if data*.constant else ""&} {data*.name};");
+        }
+    }
+    try data_text mut&.extend(a, this*.globals.elems);
+    this*.globals = data_text;
+    for def: in this*.native_defs.elems {
+        if this.exported(def*) == null and !named&.contains(try this.proc_name(def*)) and this*.stack == null {
+            continue;                       // (`nox stack`: all, for the table `builtin.stack_need` reads)
+        }
+        if in_prelude(try this.proc_name(def*)) {
+            continue;                       // (declared there with C's types)
+        }
+        names: List(*str) = .{ };
+        for _ in (try this*.c.signature(def*)).params {
+            try names mut&.append(a, try f"p{names.elems.len}".allocate(a));
+        }
+        try this.emit(this*.protos mut&, f"{try this.proto(def*, names.elems)};");
+    }
+    return .ok;
+};
+
+// A program of machine code: its C file has few of its types, those that
+// the C names (`texts`: all of it), written now that this is known.
+Gen.write_types := proc(this: *mut Self, texts: *[]*[]u8) -> Result(GenError) {
+    a := this*.a;
+    names: std.HashSet(*str) = .{ };
+    for text: in texts {
+        try words(a, text*, null, names mut&);
+    }
+    used: List((*str, Type)) = .{ };
+    for t: in this*.named_types.elems {
+        name := try this.compound_name(t*);
+        if names&.contains(name) {
+            try used mut&.append(a, (name, t*));
+        }
+    }
+    // (in the order of their names, whatever the build named first)
+    try std.sort.stable_sort_by(a, used.elems, proc(x:, y:) -> { return x.0.order(y.0) == .less });
+    for u: in used.elems {
+        _ = try this.compound(u*.1);
+        if (this*.type_state&.get(u*.1)? orelse 0) == 1 {
+            try this.define_type(u*.1);
+        }
+    }
+    return .ok;
+};
+
+// Whether prelude.c declares (and defines, weak) the C function `name`,
+// which std/start/without_c.nox defines in Nox for machine code without a
+// C file: the C file then has no prototype of its own for it.
+in_prelude := proc(name: *str) -> bool {
+    for known: in ["memcpy"&, "memmove"&, "memset"&, "memcmp"&, "nox_rt_panic_again"&, "nox_rt_mark_freed"&, "nox_rt_mark_undefined"&, "nox_rt_mark_defined"&] {
+        if name.eq(known) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The checked body of `def` (Checker.check), or its error, kept with the
+// file it is in (an error in a library's procedure: its file).
+Gen.checked_body := proc(this: *mut Self, def: *mut ProcDef) -> Result(GenError, T.Body) {
+    switch this*.c.check(def) {
+        .ok => checked: do { return checked }
+        .err => e: do {
+            if this*.failed_in == null {
+                this*.failed_in = cgen.module_path(def*.scope);
+            }
+            return e;
+        }
+    }
+};
+
+// A letter, digit or `_`: part of a C name.
+name_char := proc(b: u8) -> bool {
+    return b == '_' or (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9');
+};
+
+Gen.write_proc := proc(this: *mut Self, def: *mut ProcDef) -> Result(GenError) {
+    a := this*.a;
+    known: ?T.Body = null;
+    if this*.c*.closures&.get(def)? => b: {
+        known = b;
+    } else if this*.native == null or this*.native?*.reuse == null {
+        known = try this.checked_body(def);
+    }
+    // (a procedure reused from an earlier build is checked only if its
+    // machine code needs the body, its signature only if its code needs
+    // it: lower.try_proc)
+    if this*.native? => n: and n*.apart? => apart: {
+        // a copy lowering apart (apart.nox): what its modules reach, but
+        // the procedures declared in the modules other copies lower (an
+        // instance, wherever its generic is, here too), and no C
+        path := cgen.module_path(def*.scope);
+        plain := this.plain_proc(def) != null;
+        if plain and apart*.others&.contains(path) {
+            _ = try apart*.passed mut&.insert(a, def);
+            return .ok;
+        }
+        if !(plain and apart*.mine.contains(path)) {
+            if !(plain and modules.in_lib(path) == null) and !try n.claims(this, def) {
+                return .ok;
+            }
+            if apart*.waits {
+                try apart*.later mut&.append(a, def);
+                return .ok;
+            }
+            if try n.is_kept(this, def) {
+                return .ok;
+            }
+        }
+        _ = try lower.try_proc(n, this, def, known mut&);
+        return .ok;
+    }
+    if this*.native? => n: {
+        // machine code, if the native code generator handles all of it:
+        // the C file declares it if it names it (Gen.declare_native)
+        if try lower.try_proc(n, this, def, known mut&) {
+            try this*.native_defs mut&.append(a, def);
+            return .ok;
+        }
+    }
+    return this.write_c(def, known);
+};
+
+// A procedure an earlier build's unit of machine code stood for, written
+// after all (lower.nox Native.late_units): as machine code again, or in
+// C.
+Gen.write_again := proc(this: *mut Self, def: *mut ProcDef) -> Result(GenError) {
+    known: ?T.Body = null;
+    if try lower.try_proc(this*.native?, this, def, known mut&) {
+        return .ok;
+    }
+    for d: in this*.native_defs.elems, k: usize in 0.. {
+        if d* == def {
+            _ = this*.native_defs mut&.remove(k);
+            break;
+        }
+    }
+    return this.write_c(def, known);
+};
+
+// `def` in C (`known`: its checked body, if checked).
+Gen.write_c := proc(this: *mut Self, def: *mut ProcDef, known: ?T.Body) -> Result(GenError) {
+    a := this*.a;
+    body := known? orelse try this.checked_body(def);
+    sig := try this*.c.signature(def);
+    fn := try a.create(Fn);
+    file := cgen.module_path(def*.scope);
+    safe := this*.safe;
+    if (try this*.c.safety_of(file))? => on: {
+        safe = on;                       // `builtin.set_runtime_safety(b);` at the file's top level
+    }
+    fn* = Fn{ .def = def, .file = file, .ret = try this.settle(sig.ret), .safe = safe };
+    saved := this*.fn;
+    had := this*.has_fn;
+    this*.fn = fn;
+    this*.has_fn = true;
+    defer {
+        this*.fn = saved;
+        this*.has_fn = had;
+    }
+    @failure defer {
+        if this*.failed_in == null {
+            this*.failed_in = fn*.file;     // (the innermost procedure: for the message)
+        }
+    }
+    params: List(*str) = .{ };
+    for p: in body.params, k: usize in 0.. {
+        token := try this.var_token(try this.param_name(def*.lit*.params[sig.index[k]*], k));
+        try params mut&.append(a, token);
+        try fn*.locals mut&.put(a, p*, token);
+    }
+    for closure: in try this.env_closures(def), k: usize in 0.. {
+        if closure* == def {
+            env := try this.env_of(def);
+            fn*.own_env = env;
+            try fn*.envs mut&.put(a, def, "nox_self"&);
+            for x: in env*.forwards, j: usize in 0.. {
+                try fn*.envs mut&.put(a, x*, try f"(((struct {env*.name} *)nox_self)->f{j})".allocate(a));
+            }
+        } else {
+            try fn*.envs mut&.put(a, closure*, try f"nox_env{k}".allocate(a));
+        }
+    }
+    try fn*.scopes mut&.append(a, .{ });
+    try this.stmts(body.stmts);
+    try this.write_exits(fn*.ret*.kind == .void);
+    proto := try this.proto(def, params.elems);
+    // the C names of its locals and parameters, now that all its C is known
+    texts: [3]*[]u8 = [proto, fn*.decls.elems, fn*.body.elems];
+    names := try this.var_names(texts&[..]);
+    proto = try fill_vars(a, proto, names);
+    proto_start := this*.protos.elems.len;
+    try this.emit(this*.protos mut&, f"{proto};");
+    proto_end := this*.protos.elems.len;
+    start := this*.funcs.elems.len;
+    try this.line_mark(this*.funcs mut&, def*.pos.line);
+    try this.emit(this*.funcs mut&, f"{proto} \{");
+    try this*.funcs mut&.extend(a, try fill_vars(a, fn*.decls.elems, names));
+    try this*.funcs mut&.extend(a, try fill_vars(a, fn*.body.elems, names));
+    if fn*.ret*.kind != .void and fn*.ret*.kind != .never {
+        try this.emit(this*.funcs mut&, f"    __builtin_unreachable();");
+    }
+    try this.emit(this*.funcs mut&, f"\}");
+    if this*.lines {
+        try this.emit(this*.funcs mut&, f"{cgen.LINE_RESET}");
+    }
+    declared: List(u8) = .{ };
+    try this.declaration_key(declared mut&, def);
+    try this*.spans mut&.append(a, .{ .start = start, .end = this*.funcs.elems.len, .proto_start = proto_start, .proto_end = proto_end, .name = try this.proc_name(def), .file = fn*.file, .line = def*.pos.line, .declared = std.hash.bytes(declared.elems), .inline = def*.lit*.inline });
+    break @failure;
+    return .ok;
+};
+
+// A local's C name in the procedure being written (declared at its top).
+Gen.local_name := proc(this: *mut Self, l: *Local) -> Result(GenError, *str) {
+    fn := this*.fn;
+    if fn*.locals&.get(l)? => name: {
+        return name;
+    }
+    name := try this.var_token(try cgen.c_ident(this*.a, l*.name));
+    try fn*.locals mut&.put(this*.a, l, name);
+    t := try this.settle(l*.type_of);
+    if t != this*.ty*.void_type and t*.kind != .never {
+        try this.complete(t);
+        aligned := ""&;
+        if l*.alignment > 0 {
+            aligned = try f"_Alignas({l*.alignment}) ".allocate(this*.a);
+        }
+        try this.emit(fn*.decls mut&, f"    {aligned}{try this.ctype(t)} {name};");
+    }
+    return name;
+};
+
+// A local or parameter of the procedure being written: a stand-in
+// (`\x01k\x02`) for its C name, which Gen.var_names chooses when the
+// procedure is done, so that it can be the Nox name (`count`) wherever C
+// allows that: what a debugger shows and takes.
+Gen.var_token := proc(this: *mut Self, want: *str) -> Result(AllocError, *str) {
+    fn := this*.fn;
+    k := fn*.vars.elems.len;
+    try fn*.vars mut&.append(this*.a, want);
+    return try f"\x01{k}\x02".allocate(this*.a);
+};
+
+// The C names of the procedure's locals and parameters, in the order of
+// Gen.var_token: each its Nox name if C allows it there (not a C keyword
+// or macro, not `_x`, `nox_x` or `x_t`, not all capitals, and not a name
+// its C uses otherwise or an earlier one took), else that name with `_2`,
+// `_3`, ...
+Gen.var_names := proc(this: *mut Self, texts: *[]*[]u8) -> Result(AllocError, *[]*str) {
+    a := this*.a;
+    taken: std.HashSet(*str) = .{ };
+    for text: in texts {
+        try c_identifiers(a, text*, taken mut&);
+    }
+    out: List(*str) = .{ };
+    for want: in this*.fn*.vars.elems {
+        name := want*;
+        if !plain_c_name(name) or taken&.contains(name) {
+            base := want*;
+            if base.starts_with("__"&) or base.len > 1 and base[0]* == '_' and base[1]* >= 'A' and base[1]* <= 'Z' {
+                base = try f"v{base}".allocate(a);       // (reserved everywhere in C)
+            }
+            k: u32 = 2;
+            name = try f"{base}_{k}".allocate(a);
+            while taken&.contains(name) or c_keyword(name) {
+                k += 1;
+                name = try f"{base}_{k}".allocate(a);
+            }
+        }
+        _ = try taken mut&.insert(a, name);
+        try out mut&.append(a, name);
+    }
+    return out.elems;
+};
+
+// Whether a C variable can be named `name` as it is (Gen.var_names).
+plain_c_name := proc(name: *str) -> bool {
+    if name.len == 0 or name[0]* == '_' or c_keyword(name) {
+        return false;
+    }
+    if name.starts_with("nox_"&) or name.starts_with("NOX_"&) or name.ends_with("_t"&) {
+        return false;                    // the prelude's names, C's types (`size_t`)
+    }
+    for c: in name {
+        if c* >= 'a' and c* <= 'z' {
+            return true;
+        }
+    }
+    return false;                        // all capitals: maybe a macro (`EOF`)
+};
+
+c_keyword := proc(name: *str) -> bool {
+    for k: in g.C_KEYWORDS {
+        if k.eq(name) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Adds the identifiers of C code that a variable of it could clash with:
+// not those in literals, comments and preprocessor lines, nor members
+// (after `.` or `->`) and tags (after `struct`, `union` or `enum`).
+c_identifiers := proc(a: Allocator, text: *[]u8, out: *mut std.HashSet(*str)) -> Result(AllocError) {
+    k: usize = 0;
+    line_start := true;
+    member := false;
+    tag := false;
+    while k < text.len {
+        c := text[k]*;
+        if c == '\n' {
+            line_start = true;
+            k += 1;
+            continue;
+        }
+        if c == ' ' or c == '\t' {
+            k += 1;
+            continue;
+        }
+        if line_start and c == '#' {
+            while k < text.len and text[k]* != '\n' {
+                k += 1;
+            }
+            continue;
+        }
+        line_start = false;
+        if c == '"' or c == '\'' {
+            k += 1;
+            while k < text.len and text[k]* != c {
+                k += 2 if text[k]* == '\\' else 1;
+            }
+            k += 1;
+            member = false;
+            tag = false;
+            continue;
+        }
+        if c == '/' and k + 1 < text.len and text[k + 1]* == '*' {
+            k += 2;
+            while k + 1 < text.len and !(text[k]* == '*' and text[k + 1]* == '/') {
+                k += 1;
+            }
+            k += 2;
+            continue;
+        }
+        if c >= '0' and c <= '9' {
+            while k < text.len and (c_ident_char(text[k]*) or text[k]* == '.') {
+                k += 1;                  // a number (`0x1p3`, `1.5e3f`)
+            }
+            member = false;
+            tag = false;
+            continue;
+        }
+        if c_ident_char(c) {
+            start := k;
+            while k < text.len and c_ident_char(text[k]*) {
+                k += 1;
+            }
+            id := as_text(text[start..k]);
+            if !member and !tag {
+                _ = try out.insert(a, id);
+            }
+            member = false;
+            tag = id.eq("struct"&) or id.eq("union"&) or id.eq("enum"&);
+            continue;
+        }
+        member = c == '.' or c == '-' and k + 1 < text.len and text[k + 1]* == '>';
+        k += 2 if c == '-' and member else 1;
+        tag = false;
+    }
+    return .ok;
+};
+
+c_ident_char := proc(c: u8) -> bool {
+    return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c >= '0' and c <= '9' or c == '_';
+};
+
+// `text` with the stand-ins of Gen.var_token replaced by `names`.
+fill_vars := proc(a: Allocator, text: *[]u8, names: *[]*str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    k: usize = 0;
+    start: usize = 0;
+    while k < text.len {
+        if text[k]* != 0x01 {
+            k += 1;
+            continue;
+        }
+        try out mut&.extend(a, text[start..k]);
+        k += 1;
+        n: usize = 0;
+        while text[k]* != 0x02 {
+            n = n * 10 + usize.from(text[k]* - '0');
+            k += 1;
+        }
+        k += 1;
+        try out mut&.extend(a, names[n]*);
+        start = k;
+    }
+    if start == 0 {
+        return as_text(text);
+    }
+    try out mut&.extend(a, text[start..]);
+    return as_text(out.elems);
+};
+
+// A temporary of the procedure being written, of type `t`.
+Gen.temp := proc(this: *mut Self, t: Type, base: *str = "t"&) -> Result(GenError, *str) {
+    fn := this*.fn;
+    try this.complete(t);
+    name := try f"{base}_{fn*.temps}".allocate(this*.a);
+    fn*.temps += 1;
+    try this.emit(fn*.decls mut&, f"    {try this.ctype(t)} {name};");
+    return name;
+};
+
+// A closure's environment: the locals around it that its body uses.
+Gen.env_of := proc(this: *mut Self, def: *mut ProcDef) -> Result(GenError, *cgen.Env) {
+    if this*.envs&.get(def)? => env: {
+        return env;
+    }
+    a := this*.a;
+    items := try this.env_items(def);
+    key: List(u8) = .{ };
+    try this.proc_key(key mut&, def, 0);
+    name := try this.unique(try f"nox_env_{std.hash.bytes(key.elems) % 1_000_000_000}".allocate(a));   // (Gen.proc_name)
+    fields: List(u8) = .{ };
+    for l: in items*.locals, k: usize in 0.. {
+        t := try this.settle(l**.type_of);
+        try this.complete(t);
+        try fields mut&.extend(a, try f"{try this.ctype(t)} *c{k}; ".allocate(a));
+    }
+    for k: usize in 0..items*.forwards.len {
+        try fields mut&.extend(a, try f"void *f{k}; ".allocate(a));
+    }
+    if fields.elems.len == 0 {
+        try fields mut&.extend(a, "char unused; "&);
+    }
+    env_at := this*.helper_protos.elems.len;
+    try this.emit(this*.helper_protos mut&, f"struct {name} \{ {fields.elems#s}\};");
+    try this.note(.helper_protos, env_at, name);
+    env := try a.create(cgen.Env);
+    env* = cgen.Env{ .name = name, .locals = items*.locals, .forwards = items*.forwards };
+    try this*.envs mut&.put(a, def, env);
+    return env;
+};
+
+// What closure `def`'s environment points at, in order (Gen.env_of),
+// without the C of the environment: what machine code needs (lower.nox),
+// which changes nothing of the build (reuse.nox keeps the procedure).
+Gen.env_items := proc(this: *mut Self, def: *mut ProcDef) -> Result(GenError, *cgen.EnvItems) {
+    if this*.env_items_of&.get(def)? => known: {
+        return known;
+    }
+    a := this*.a;
+    body := this*.c*.closures&.get(def)? orelse return unsupported(def*.pos);
+    cx := Collect{ .a = a, .c = this*.c, .root = def };
+    _ = try cx.seen mut&.insert(a, def);
+    for p: in body.params {
+        _ = try cx.own mut&.insert(a, p*);
+    }
+    try collect_stmts(cx mut&, body.stmts);
+    items := try a.create(cgen.EnvItems);
+    items* = .{ .locals = cx.used.elems, .forwards = cx.forwards.elems };
+    try this*.env_items_of mut&.put(a, def, items);
+    return items;
+};
+
+// The locals a closure's body uses that it doesn't declare (or that the
+// closures written in it use), and the closures it passes on whose
+// environments come from outside (`forwards`).
+Collect := struct {
+    a: Allocator,
+    c: *mut Checker,
+    root: *mut ProcDef,                  // the closure whose environment this is
+    forwards: List(*mut ProcDef) = .{ },
+    own: std.HashSet(*Local) = .{ },
+    used: List(*Local) = .{ },
+    seen: std.HashSet(*ProcDef) = .{ },
+};
+
+collect_stmts := proc(cx: *mut Collect, list: *[]Stmt) -> Result(AllocError) {
+    for s: in list {
+        try collect_stmt(cx, s*);
+    }
+    return .ok;
+};
+
+collect_stmt := proc(cx: *mut Collect, s: Stmt) -> Result(AllocError) {
+    switch s {
+        .local => l: do {
+            _ = try cx*.own mut&.insert(cx*.a, l.local);
+            if l.value? => v: {
+                try collect_expr(cx, v);
+            }
+        }
+        .assign => asg: do {
+            try collect_expr(cx, asg.target);
+            try collect_expr(cx, asg.value);
+        }
+        .expr => e: do { try collect_expr(cx, e) }
+        .block => b: do { try collect_stmts(cx, b) }
+        .labeled => l: do { try collect_stmts(cx, l*.body) }
+        .@"if" => i: do {
+            try collect_conds(cx, i*.conds);
+            try collect_stmts(cx, i*.then);
+            try collect_stmts(cx, i*.else_);
+        }
+        .@"while" => w: do {
+            try collect_conds(cx, w*.conds);
+            try collect_stmts(cx, w*.body);
+        }
+        .loop => l: do {
+            for item: in l*.items {
+                if item*.local? => local: {
+                    _ = try cx*.own mut&.insert(cx*.a, local);
+                }
+                try collect_expr(cx, item*.over);
+                if item*.end? => end: {
+                    try collect_expr(cx, end);
+                }
+            }
+            try collect_stmts(cx, l*.body);
+        }
+        .unrolled => u: do {
+            for step: in u*.steps {
+                try collect_stmts(cx, step*);
+            }
+        }
+        .@"switch" => sw: do {
+            try collect_expr(cx, sw*.subject);
+            for arm: in sw*.arms {
+                if arm*.capture? => c: {
+                    _ = try cx*.own mut&.insert(cx*.a, c);
+                }
+                for p: in arm*.patterns {
+                    switch p* {
+                        .value => v: do { try collect_expr(cx, v) }
+                        .range => r: do {
+                            if r.lo? => lo: {
+                                try collect_expr(cx, lo);
+                            }
+                            if r.hi? => hi: {
+                                try collect_expr(cx, hi);
+                            }
+                        }
+                        else { }
+                    }
+                }
+                try collect_stmts(cx, arm*.body);
+            }
+        }
+        .destructure => d: do {
+            try collect_expr(cx, d*.value);
+            for target: in d*.targets {
+                switch target* {
+                    .local => l: do { _ = try cx*.own mut&.insert(cx*.a, l) }
+                    .place => p: do { try collect_expr(cx, p) }
+                    else { }
+                }
+            }
+        }
+        .@"return" => r: do {
+            if r.value? => v: {
+                try collect_expr(cx, v);
+            }
+        }
+        .@"defer" => d: do { try collect_stmts(cx, d*.body) }
+        .again => ag: do { try collect_expr(cx, ag*.value) }
+        else { }
+    }
+    return .ok;
+};
+
+collect_conds := proc(cx: *mut Collect, conds: *[]T.Cond) -> Result(AllocError) {
+    for c: in conds {
+        switch c* {
+            .expr => e: do { try collect_expr(cx, e) }
+            .bind => f: do { try collect_fallible(cx, f) }
+        }
+    }
+    return .ok;
+};
+
+collect_fallible := proc(cx: *mut Collect, f: *T.Fallible) -> Result(AllocError) {
+    if f*.capture? => c: {
+        _ = try cx*.own mut&.insert(cx*.a, c);
+    }
+    try collect_expr(cx, f*.subject);
+    if f*.index? => i: {
+        try collect_expr(cx, i);
+    }
+    if f*.assign? => asg: {
+        try collect_expr(cx, asg*.target);
+    }
+    if f*.unpack? => d: {
+        for target: in d*.targets {
+            switch target* {
+                .local => l: do { _ = try cx*.own mut&.insert(cx*.a, l) }
+                .place => p: do { try collect_expr(cx, p) }
+                else { }
+            }
+        }
+    }
+    return .ok;
+};
+
+// Whether a closure given in the body is one the root closure's procedure
+// was given (a closure parameter passed on): written neither around the
+// root nor inside it, so its locals aren't reachable from here, only its
+// environment, which the root's environment then carries.
+forwarded := proc(cx: *Collect, closure: *mut ProcDef) -> bool {
+    homes := cx*.c*.homes&;
+    home := homes.get(closure)? orelse return false;
+    p: ?*mut ProcDef = home;
+    while p? => d: {
+        if d == cx*.root {
+            return false;                    // written inside the root
+        }
+        p = homes.get(d);
+    }
+    p = homes.get(cx*.root);
+    while p? => d: {
+        if d == home {
+            return false;                    // written around it
+        }
+        p = homes.get(d);
+    }
+    return true;
+};
+
+has_def := proc(list: *[]*mut ProcDef, def: *mut ProcDef) -> bool {
+    for d: in list {
+        if d* == def {
+            return true;
+        }
+    }
+    return false;
+};
+
+collect_closure := proc(cx: *mut Collect, def: *ProcDef) -> Result(AllocError) {
+    b := cx*.c*.closures&.get(def)? orelse return .ok;
+    if !(try cx*.seen mut&.insert(cx*.a, def)) {
+        return .ok;
+    }
+    for p: in b.params {
+        _ = try cx*.own mut&.insert(cx*.a, p*);
+    }
+    try collect_stmts(cx, b.stmts);
+    return .ok;
+};
+
+collect_expr := proc(cx: *mut Collect, e: *Expr) -> Result(AllocError) {
+    if e*.kind.call => c: and c*.callee.@"proc" => def: and cx*.c*.of_instance&.get(def)? => inst: {
+        // closures written here, given to a call: what they use from
+        // outside is used here too
+        for v: in inst*.args {
+            if v*.@"proc" => closure: {
+                if forwarded(cx, closure) {
+                    if !has_def(cx*.forwards.elems, closure) {
+                        try cx*.forwards mut&.append(cx*.a, closure);
+                    }
+                } else {
+                    try collect_closure(cx, closure);
+                }
+            }
+        }
+    }
+    switch e*.kind {
+        .local => l: do {
+            if !cx*.own&.contains(l) {
+                for u: in cx*.used.elems {
+                    if u* == l {
+                        return .ok;
+                    }
+                }
+                try cx*.used mut&.append(cx*.a, l);
+            }
+        }
+        .unary => u: do { try collect_expr(cx, u.operand) }
+        .binary => b: do {
+            try collect_expr(cx, b.left);
+            try collect_expr(cx, b.right);
+        }
+        .convert => cv: do {
+            try collect_expr(cx, cv.value);
+            if cv.how.items => items: {
+                for item: in items {
+                    try collect_expr(cx, item*);
+                }
+            }
+        }
+        .call => c: do {
+            if c*.callee.pointer => p: {
+                try collect_expr(cx, p);
+            }
+            for arg: in c*.args {
+                try collect_expr(cx, arg*);
+            }
+        }
+        .member, .payload, .is_variant => m: do { try collect_expr(cx, m.value) }
+        .len, .tag, .ptr_of, .deref, .address, .unwrap, .@"try" => x: do { try collect_expr(cx, x) }
+        .index => ix: do {
+            try collect_expr(cx, ix.target);
+            try collect_expr(cx, ix.index);
+        }
+        .slice => sl: do {
+            try collect_expr(cx, sl*.target);
+            if sl*.lo? => lo: {
+                try collect_expr(cx, lo);
+            }
+            if sl*.hi? => hi: {
+                try collect_expr(cx, hi);
+            }
+        }
+        .literal, .anon => items: do {
+            for item: in items {
+                try collect_expr(cx, item*.value);
+            }
+        }
+        .array_anon, .tuple_anon => elems: do {
+            for x: in elems {
+                try collect_expr(cx, x*);
+            }
+        }
+        .format => parts: do {
+            for part: in parts {
+                if part*.value => fv: {
+                    try collect_expr(cx, fv.value);
+                }
+            }
+        }
+        .or_else => o: do {
+            try collect_fallible(cx, o*.value);
+            try collect_expr(cx, o*.default);
+        }
+        .if_expr => i: do {
+            try collect_expr(cx, i*.cond);
+            try collect_expr(cx, i*.then);
+            try collect_expr(cx, i*.else_);
+        }
+        .matches => f: do { try collect_fallible(cx, f) }
+        .exit => s: do { try collect_stmt(cx, s*) }
+        else { }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ globals
+
+// The C of global `gl`: what it is made or declared as at its first use.
+Gen.global_name := proc(this: *mut Self, gl: *T.Global, pos: Pos) -> Result(GenError, *str) {
+    try this.make_global(gl, pos);
+    if this*.global_names&.get(gl)? => name: {
+        return name;
+    }
+    // in the machine code's object, and named in C for the first time
+    data := this*.object_data.elems[this*.object_globals&.get(gl)?];
+    used := data*.name;
+    if data*.ours {
+        used = try f"(*({try this.ctype(data*.t?)} *)nox_own_thread(&{used}))".allocate(this*.a);
+    } else if data*.constant {
+        used = try f"(*({try this.ctype(data*.t?)} *)&{used})".allocate(this*.a);
+    }
+    try this*.global_names mut&.put(this*.a, gl, used);
+    return used;
+};
+
+// Makes global `gl`, or declares it, if nothing named it yet: machine
+// code names it by its symbol (`raw_globals`).
+Gen.make_global := proc(this: *mut Self, gl: *T.Global, pos: Pos) -> Result(GenError) {
+    if this*.raw_globals&.contains(gl) or this*.global_names&.contains(gl) {
+        return .ok;
+    }
+    a := this*.a;
+    if gl*.sym? => sym: and this*.kept_globals mut&.get_ptr(usize.from(sym))? => kept: {
+        // (its data is there, as an earlier build made it)
+        data := this*.object_data.elems[kept*.at];
+        data*.t = try this.settle(gl*.type_of);
+        kept*.looked_at = true;
+        try this*.raw_globals mut&.put(a, gl, data*.name);
+        try this*.object_globals mut&.put(a, gl, kept*.at);
+        return .ok;
+    }
+    if gl*.is_group {
+        // (a kernel's workgroup memory, named in a procedure the CPU runs)
+        file := this*.fn*.file if this*.has_fn else ""&;
+        return decls.failing(a, .{ .problem = .{ .text = try f"'{gl*.name}' is workgroup memory (`static.group`): only a kernel and the procedures it calls use it, not code the CPU runs".allocate(a) }, .pos = pos, .file = file });
+    }
+    t := try this.settle(gl*.type_of);
+    if gl*.is_extern {
+        try this.complete(t);
+        ct := try this.ctype(t);
+        if gl*.sym? => sym: and sym*.kind.lazy => d: and d*.@"extern"? => lib: and from_host(this*.ty*.target.name, lib) {
+            _ = try wasm_import_data(a, gl*.name, lib, this*.ty*.target.name, pos);
+        }
+        name := try this.unique(try f"nox_ext_{try cgen.c_ident(a, gl*.name)}".allocate(a));
+        try this*.global_names mut&.put(a, gl, name);
+        try this.emit(this*.externs mut&, f"extern {ct} {name} __asm__(NOX_SYM(\"{this.c_label(gl*.sym, gl*.name)}\"));");
+        return .ok;
+    }
+    name := try this.unique(try f"g_{try cgen.c_ident(a, gl*.name)}".allocate(a));
+    if this*.called? => info: {
+        file := ""&;
+        if gl*.sym? => sym: {
+            file = cgen.module_path(sym*.scope);
+        }
+        try info*.names mut&.put(a, name, .{ .name = gl*.name, .file = file, .line = gl*.pos.line });
+    }
+    // a constant that C sets before the program starts is read-only (in
+    // flash without an OS, even unoptimized); code reaches it through a
+    // cast, as it does a constant literal (`Gen.static_literal`)
+    read_only := false;
+    if !gl*.is_static and !gl*.is_thread and gl*.init? => known: {
+        read_only = known*.value != null or try this.c_constant(known);
+    }
+    // or one a procedure computes (`PRIMES := primes(10);`): run now, and
+    // stored as data rather than computed when the program starts
+    // (a static too: `static table: [8]u32 = crc_table();` starts as data)
+    data: ?Value = null;
+    if !read_only and gl*.init? => known: {
+        if known*.value == null and !try this.c_constant(known) {
+            data = try this*.c.run_data(known);
+            read_only = data != null and !gl*.is_static and !gl*.is_thread;
+        }
+    }
+    if t*.kind.vec => _ {
+        read_only = false;                       // (GCC: a `const` vector's `(V){ ... }` "is not constant")
+    }
+    try this*.raw_globals mut&.put(a, gl, name);
+    if this*.native? => n: {
+        // machine code: the object's data (C defines what the data writer
+        // doesn't handle)
+        at := this*.object_data.elems.len;
+        try this*.object_data mut&.append(a, .{ .name = name, .t = t, .constant = read_only, .thread = gl*.is_thread });
+        try this*.object_globals mut&.put(a, gl, at);
+        if (try this.start_value(gl, data))? => v: {
+            how := lower.DataHow{ .writable = !read_only, .thread = gl*.is_thread and !n*.m.one_thread, .alignment = gl*.alignment, .section = gl*.section, .holds = gl*.section == null };
+            if try lower.write_data(n, this, name, v, t, how, pos) {
+                this*.object_data.elems[at]*.ours = gl*.is_thread and n*.m.windows;
+                try n.keep_global(this*.ty, gl);
+                return .ok;
+            }
+        }
+        this*.object_data.elems[at]*.name = ""&;     // (not the object's)
+        _ = this*.object_globals mut&.remove(gl);
+    }
+    try this.complete(t);
+    ct := try this.ctype(t);
+    used := name;
+    if read_only {
+        used = try f"(*({ct} *)&{name})".allocate(a);
+    }
+    if gl*.is_thread and this*.native == null and this*.ty*.target.name.ends_with("-windows"&) and !(t*.kind.int => _ or t*.kind.float => _ or t*.kind == .bool) {
+        used = try f"NOX_THREAD_AT({name})".allocate(a);
+    }
+    try this*.global_names mut&.put(a, gl, used);
+    storage := "NOX_LOCAL NOX_THREAD_LOCAL "& if gl*.is_thread else "NOX_LOCAL "&;
+    if this*.native != null {
+        storage = "NOX_HIDDEN NOX_THREAD_LOCAL "& if gl*.is_thread else "NOX_HIDDEN "&;   // (machine code reaches it)
+    }
+    ct_const := ct;          // after the type: a pointer constant is `T *const`, itself in flash
+    if read_only {
+        ct_const = try f"{ct} const".allocate(a);
+    }
+    aligned := ""&;
+    if gl*.alignment > 0 {
+        aligned = try f"_Alignas({gl*.alignment}) ".allocate(a);
+    }
+    if gl*.section? => sect: {
+        // kept even if nothing in the program names it: the linker script
+        // does (`retain`: also by a link that drops unused sections)
+        aligned = try f"{aligned}__attribute__((section({try cgen.c_string(a, sect)}), used, retain)) ".allocate(a);
+    }
+    try this.declare_data(storage, ct_const, name);
+    if gl*.init == null {
+        try this.emit(this*.globals mut&, f"{storage}{aligned}{ct_const} {name};");
+        return .ok;
+    }
+    init := gl*.init?;
+    head := try f"{storage}{aligned}{ct_const} {name}".allocate(a);
+    if gl*.section != null {
+        try this.entries_read(t);            // (something else may read it)
+    }
+    if init*.value? => v: {
+        try this.global_value(head, v, t, pos);
+        return .ok;
+    }
+    if data? => v: {
+        try this.global_value(head, v, t, pos);
+        return .ok;
+    }
+    if try this.c_constant(init) {
+        if this*.holds_back and (try this.entries_in(t)).len > 0 {
+            if (try this*.c.run_data(init))? => v: {
+                try this.emit(this*.globals mut&, f"{head};");
+                try this.global_value(head, v, t, pos);
+                return .ok;
+            }
+        }
+        // set by C: declared first, for an initializer holding its address
+        try this.emit(this*.globals mut&, f"{storage}{aligned}{ct_const} {name};");
+        if (try this.static_code(init))? => code: {
+            try this.emit(this*.globals mut&, f"{storage}{aligned}{ct_const} {name} = {code};");
+            return .ok;
+        }
+        // what C can't spell there (a packed field held as bits: cgen.nox,
+        // BitsField): its value, run now
+        if (try this*.c.run_data(init))? => v: {
+            try this.emit(this*.globals mut&, f"{storage}{aligned}{ct_const} {name} = {try this.value_code(v, t, pos, true)};");
+            return .ok;
+        }
+    }
+    // known only when the program runs: an error, since no code runs
+    // before `main` (C++'s start-up order problems, a library's
+    // constructors, a chip not set up yet)
+    file := ""&;
+    if gl*.sym? => sym: {
+        file = cgen.module_path(sym*.scope);
+        if this*.failed_in == null {
+            this*.failed_in = file;
+        }
+    }
+    notes: ?*[]*str = null;
+    if gl*.init? => init: {
+        _ = try this*.c.run_data(init);        // (again: where it stops, for the note)
+        notes = try this*.c.unknown_global_notes(file);
+    }
+    return decls.failing(a, .{ .problem = .{ .text = try check.unknown_global(a, gl) }, .pos = gl*.pos, .notes = notes });
+};
+
+// The value global `gl` starts with, known while compiling (`data`: what
+// its initializer gave when run, if it did): null when not known here;
+// `.void` (zero bytes) when it has no initializer.
+Gen.start_value := proc(this: *mut Self, gl: *T.Global, data: ?Value) -> Result(GenError, ?Value) {
+    zero: Value = .void;
+    init := gl*.init? orelse return zero;
+    if init*.value? => v: {
+        return v;
+    }
+    if data? => v: {
+        return v;
+    }
+    if try this.c_constant(init) {
+        return try this*.c.run_data(init);     // (what C's initializer would say)
+    }
+    return null;
+};
+
+// Whether C can set a global to `e` (Checker.c_constant).
+Gen.c_constant := proc(this: *mut Self, e: *Expr) -> Result(GenError, bool) {
+    return try this*.c.c_constant(e);
+};
+
+// The C code of a static initializer `e` (null: it needs code that runs).
+Gen.static_code := proc(this: *mut Self, e: *Expr) -> Result(GenError, ?*str) {
+    a := this*.a;
+    fn := try a.create(Fn);
+    fn* = Fn{ .file = ""&, .ret = this*.ty*.void_type, .safe = this*.safe };
+    saved := this*.fn;
+    had := this*.has_fn;
+    was := this*.static_init;
+    this*.fn = fn;
+    this*.has_fn = true;
+    this*.static_init = true;
+    try fn*.scopes mut&.append(a, .{ });
+    code := this.expr(e);
+    this*.fn = saved;
+    this*.has_fn = had;
+    this*.static_init = was;
+    text := try code;
+    if fn*.decls.elems.len > 0 or fn*.body.elems.len > 0 or has_text(text, "(\{"&) {
+        return null;
+    }
+    return try plain_initializer(a, text);
+};
+
+// C initializer `code` without the compound literals it holds: `((T){ x })`
+// becomes `{ x }` where it is all of a member's value. Before version 13
+// gcc doesn't take a compound literal inside a static variable's
+// initializer ("initializer element is not constant").
+plain_initializer := proc(a: Allocator, code: *str) -> Result(AllocError, *str) {
+    out: List(u8) = .{ };
+    open: List(u8) = .{ };       // the brackets around the place reached
+    left_out: List(usize) = .{ };       // where the `)` of removed `((T)` are
+    before: u8 = '=';            // the last character that isn't a blank
+    k: usize = 0;
+    while k < code.len {
+        c := code[k]*;
+        if left_out.elems.len > 0 and left_out.elems[left_out.elems.len - 1]* == k {
+            _ = left_out mut&.pop();
+            k += 1;
+            continue;
+        }
+        if c == '"' or c == '\'' {
+            end := after_quoted(code, k);
+            try out mut&.extend(a, code[k..end]);
+            before = c;
+            k = end;
+            continue;
+        }
+        if c == '(' and (before == '=' or before == ',' or before == '{') and (open.elems.len == 0 or open.elems[open.elems.len - 1]* == '{') {
+            if whole_literal(code, k)? => l: {
+                try left_out mut&.append(a, l.end);
+                k = l.brace;
+                continue;
+            }
+        }
+        if c == '(' or c == '{' or c == '[' {
+            try open mut&.append(a, c);
+        } else if c == ')' or c == '}' or c == ']' {
+            _ = open mut&.pop();
+        }
+        try out mut&.append(a, c);
+        if c != ' ' {
+            before = c;
+        }
+        k += 1;
+    }
+    return try f"{out.elems#s}".allocate(a);
+};
+
+// Just after the C string or character literal that starts at `start`.
+after_quoted := proc(code: *str, start: usize) -> usize {
+    k := start + 1;
+    while k < code.len and code[k]* != code[start]* {
+        k += 2 if code[k]* == '\\' else 1;
+    }
+    return k + 1 if k < code.len else code.len;
+};
+
+// The `((T){ ... })` that starts at `start` and has nothing but `,`, `}` or
+// the end after it: where its `{` and its last `)` are.
+whole_literal := proc(code: *str, start: usize) -> ?struct { brace: usize, end: usize } {
+    k := start + 1;
+    if k >= code.len or code[k]* != '(' {
+        return null;
+    }
+    k += 1;
+    while k < code.len and (std.ascii.is_alnum(code[k]*) or code[k]* == '_' or code[k]* == ' ') {
+        k += 1;
+    }
+    if k + 1 >= code.len or code[k]* != ')' or code[k + 1]* != '{' {
+        return null;
+    }
+    brace := k + 1;
+    depth: usize = 0;
+    k = brace;
+    while k < code.len {
+        c := code[k]*;
+        if c == '"' or c == '\'' {
+            k = after_quoted(code, k);
+            continue;
+        }
+        if c == '{' {
+            depth += 1;
+        } else if c == '}' {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        k += 1;
+    }
+    end := k + 1;
+    if end >= code.len or code[end]* != ')' {
+        return null;
+    }
+    k = end + 1;
+    while k < code.len and code[k]* == ' ' {
+        k += 1;
+    }
+    if k < code.len and code[k]* != ',' and code[k]* != '}' {
+        return null;
+    }
+    return .{ .brace = brace, .end = end };
+};
+
+has_text := proc(s: *str, part: *str) -> bool {
+    if part.len > s.len {
+        return false;
+    }
+    for k: usize in 0..s.len - part.len + 1 {
+        if s[k..k + part.len].eq(part) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The C symbol a declaration binds to (a header's asm label, if any).
+Gen.c_label := proc(this: *mut Self, sym: ?*modules.Sym, name: *str) -> *str {
+    s := sym? orelse return name;
+    for cs: in this*.d*.program*.c_symbols.elems {
+        if cs*.name.eq(name) and decls.scope_module(s*.scope)? => m: and cs*.module == m {
+            return cs*.label;
+        }
+    }
+    return name;
+};
+
+// The symbol of `sym`, an `extern` declaration, for machine code. The
+// procedures the host of a WebAssembly program gives (`extern "env" f`)
+// are named by their module too, as link_wasm.nox takes them apart.
+Gen.outside_label := proc(this: *mut Self, sym: ?*modules.Sym, name: *str) -> Result(AllocError, *str) {
+    if sym? => s: and s*.kind.lazy => d: and d*.@"extern"? => module: and from_host(this*.ty*.target.name, module) {
+        return try f"{module}{HOST_MARK}{name}".allocate(this*.a);
+    }
+    return this.c_label(sym, name);
+};
+
+// What the machine code of a Windows program calls that is `extern`, by its
+// name: the library each is from.
+Gen.outside := proc(this: *mut Self) -> Result(AllocError, std.HashMap(*str, own_windows.From)) {
+    out: std.HashMap(*str, own_windows.From) = .{ };
+    if this*.ty*.target.name.eq("x86_64-windows"&) {
+        with it := this*.extern_names&.iterator() while it mut&.next()? => e: {
+            sym := e.key*;
+            d := sym*.kind.lazy orelse continue;
+            here := decls.scope_module(sym*.scope)? orelse continue;
+            try out mut&.put(this*.a, this.c_label(sym, sym*.name), .{ .library = d*.@"extern"? orelse ""&, .known = modules.in_lib(here*.path) != null });
+        }
+    }
+    return out;
+};
+
+// Whether `extern "lib" f` is what the host of a WebAssembly program for
+// `target_name` gives, in its module `lib`, not a library's: without WASI
+// everything is, with it what the modules of WASI's own names have
+// (`wasi_snapshot_preview1`).
+from_host := proc(target_name: *str, lib: *str) -> bool {
+    return target_name.eq("wasm32-freestanding"&) or target_name.eq("wasm32-wasi"&) and lib.starts_with("wasi_"&);
+};
+
+// Between the module and the name of what a WebAssembly program's host
+// gives (outside_label).
+HOST_MARK := "\x01"&;
+
+// A C function or variable (`extern exit: proc(status: c.int);`).
+// A procedure used as a value of pointer type `t` (`small&`).
+Gen.taken_proc := proc(this: *mut Self, def: *mut ProcDef, t: Type) -> Result(GenError, *str) {
+    name := try this.proc_name(def);
+    if this*.stack != null and is_proc_pointer(t) {
+        try this.stack_taken(name, try this.stack_key(t));
+    }
+    if this*.native? => n: {
+        try n.note_taken(this, def, name, t);
+    }
+    return name;
+};
+
+Gen.taken_extern := proc(this: *mut Self, sym: *mut modules.Sym, t: Type, pos: Pos) -> Result(GenError, *str) {
+    name := try this.extern_name(sym, pos);
+    if this*.stack != null and is_proc_pointer(t) {
+        try this.stack_taken(name, try this.stack_key(t), sym*.name);
+    }
+    return name;
+};
+
+// Procedure `def` as a value of type `t`, in C.
+Gen.proc_code := proc(this: *mut Self, def: *mut ProcDef, t: Type) -> Result(GenError, *str) {
+    name := try this.taken_proc(def, t);
+    sig := try this*.c.signature(def);
+    return this.as_pointer(name, try this*.ty.get(.{ .@"proc" = .{ .params = sig.params, .ret = sig.ret, .callconv = sig.callconv } }), t);
+};
+
+Gen.extern_code := proc(this: *mut Self, sym: *mut modules.Sym, t: Type, pos: Pos) -> Result(GenError, *str) {
+    name := try this.taken_extern(sym, t, pos);
+    d := sym*.kind.lazy orelse return unsupported(pos);
+    te := d.type_expr()? orelse return unsupported(pos);
+    return this.as_pointer(name, try this*.d.eval_type(te, sym*.scope), t);
+};
+
+// C function `name`, of a procedure of type `own`, as a value of type `t`:
+// cast if that is a pointer to another (`(*proc(...)).from(f&)`), which
+// Clang takes for a mistake.
+Gen.as_pointer := proc(this: *mut Self, name: *str, own: Type, t: Type) -> Result(GenError, *str) {
+    if !is_proc_pointer(t) {
+        return name;
+    }
+    want := try this.stack_key(t);
+    return name if (try this.stack_key(own)).eq(want) else try f"(({want}){name})".allocate(this*.a);
+};
+
+// `extern "env" x: T` of a value: WebAssembly modules import globals, but
+// C can't say so.
+wasm_import_data := proc(a: Allocator, name: *str, module: *str, target: *str, pos: Pos) -> Result(GenError, *str) {
+    return decls.fail(a, .{ .text = try f"'{name}': a host's module (`extern \"{module}\"`) gives a program for {target} procedures only".allocate(a) }, pos);
+};
+
+// An error when `sym`, an `extern`, is a function of WGSL's (`gpu.wgsl`)
+// and not one that is linked in.
+Gen.not_wgsl := proc(this: *mut Self, sym: *mut modules.Sym, pos: Pos, file: ?*str) -> Result(GenError) {
+    if (try this*.c.wgsl_function(sym))? => _ {
+        text := try f"'{sym*.name}' is WGSL (`gpu.wgsl(text);` at the top level of its file): only a kernel and the procedures it calls use it, not code the CPU runs".allocate(this*.a);
+        return decls.failing(this*.a, .{ .problem = .{ .text = text }, .pos = pos, .file = file? orelse decls.scope_module(sym*.scope)?*.path });
+    }
+    return .ok;
+};
+
+Gen.extern_name := proc(this: *mut Self, sym: *mut modules.Sym, pos: Pos) -> Result(GenError, *str) {
+    if this*.extern_names&.get(sym)? => name: {
+        return name;
+    }
+    a := this*.a;
+    try this.not_wgsl(sym, sym*.pos, null);         // (a call says where it is)
+    d := sym*.kind.lazy orelse return unsupported(pos);
+    // Wasm without WASI: `extern "env" f` imports `f` from the host's module
+    // `env` (the page's JavaScript), not a library to link; its C name says
+    // the module too, so `env`'s `f` and another module's `f` can both be used
+    import_attr := ""&;
+    import_module := ""&;
+    if d*.@"extern"? => lib: and from_host(this*.ty*.target.name, lib) {
+        import_attr = try f" __attribute__((import_module({try cgen.c_string(a, lib)}), import_name({try cgen.c_string(a, sym*.name)})))".allocate(a);
+        import_module = lib;
+    } else if d*.@"extern"? => lib: {
+        known := false;
+        for l: in this*.link_libs.elems {
+            known = known or l*.eq(lib);
+        }
+        if !known {
+            try this*.link_libs mut&.append(this*.a, lib);
+        }
+    }
+    te := d.type_expr()? orelse return unsupported(pos);
+    t := try this*.d.eval_type(te, sym*.scope);
+    name := try this.unique(try f"nox_ext_{try cgen.c_ident(a, sym*.name)}".allocate(a));
+    try this*.extern_names mut&.put(a, sym, name);
+    label := this.c_label(sym, sym*.name);
+    if import_module.len > 0 {
+        label = try f"{import_module}.{label}".allocate(a);
+    }
+    if t*.kind.@"proc" => p: and p.callconv? => cc: and cc.eq("suspending"&) and import_module.len == 0 {
+        return decls.fail(a, .{ .text = try f"'{sym*.name}' is `proc.suspending`: a WebAssembly import of a program for wasm32-freestanding (`extern \"module\" {sym*.name}: ...`), not for {this*.ty*.target.name}".allocate(a) }, pos);
+    }
+    if t*.kind.@"proc" => p: {
+        params: List(u8) = .{ };
+        for pt: in p.params, k: usize in 0.. {
+            if k > 0 {
+                try params mut&.extend(a, ", "&);
+            }
+            try this.complete(pt*);
+            try params mut&.extend(a, try this.ctype(pt*));
+        }
+        if p.variadic {
+            try params mut&.extend(a, ", ..."&);
+        }
+        if params.elems.len == 0 {
+            try params mut&.extend(a, "void"&);
+        }
+        try this.complete(p.ret);
+        try this.emit(this*.externs mut&, f"extern {try this.ctype(p.ret)} {cgen_callconv(p.callconv)}{name}({params.elems#s}) __asm__(NOX_SYM(\"{label}\")){import_attr};");
+    } else {
+        if import_module.len > 0 {
+            return wasm_import_data(a, sym*.name, import_module, this*.ty*.target.name, pos);
+        }
+        try this.complete(t);
+        try this.emit(this*.externs mut&, f"extern {try this.ctype(t)} {name} __asm__(NOX_SYM(\"{label}\"));");
+    }
+    return name;
+};
+
+// ------------------------------------------------------------ the program
+
+// The C lines that write the error of result `r` (a variable of type
+// `rt`) to a C stream.
+Gen.write_error := proc(this: *mut Self, rt: Type, r: *str, stream: *str) -> Result(GenError, *str) {
+    a := this*.a;
+    buffer := try this.format_type("Buffer"&);
+    bt := try this.ctype(buffer);
+    if this*.helpers&.get("stdio"&) == null {
+        try this*.helpers mut&.put(a, "stdio"&, "nox_write_stdio"&);
+        proto := "NOX_LOCAL bool nox_write_stdio(size_t ctx, nox_str s)"&;
+        proto_at := this*.helper_protos.elems.len;
+        try this.emit(this*.helper_protos mut&, f"{proto};");
+        try this.note(.helper_protos, proto_at, "nox_write_stdio"&, true);
+        def_at := this*.helper_defs.elems.len;
+        try this.emit(this*.helper_defs mut&, f"{proto} \{\n    return fwrite(s.ptr, 1, s.len, (FILE *)ctx) == s.len;\n\}");
+        try this.note(.helper_defs, def_at, "nox_write_stdio"&, true);
+    }
+    out: List(u8) = .{ };
+    try out mut&.extend(a, try f"{bt} eb; eb.ctx = (size_t){stream}; eb.sink = nox_write_stdio; eb.len_ = 0; eb.failed = false; ".allocate(a));
+    if this.variant_of(rt, "err"&)? => var: and this*.ty.payload(var*)? => pt: {
+        spec := try this.format_type("Spec"&);
+        payload := try this.union_payload(rt, "err"&, r);
+        write := try this.format_proc("write"&, pt);
+        try out mut&.extend(a, try f"{write}(&eb, {payload}, &({try this.ctype(spec)})\{ 0 \}); ".allocate(a));
+    }
+    flush := try this.format_proc("flush"&);
+    try out mut&.extend(a, try f"{flush}(&eb);".allocate(a));
+    return as_text(out.elems);
+};
+
+// In a debug build for an ELF target, a `.debug_gdb_scripts` section
+// naming lib/gdb/nox-gdb.py, which gdb then loads (once allowed: `set
+// auto-load safe-path`), to show slices, optionals and unions as Nox does.
+Gen.gdb_script := proc(this: *mut Self) -> Result(AllocError, *str) {
+    script := try this.gdb_script_path();
+    if script.len == 0 {
+        return ""&;
+    }
+    return try f"/* ---- gdb loads lib/gdb/nox-gdb.py ---- */\n__asm__(\".pushsection .debug_gdb_scripts, \\\"MS\\\", %progbits, 1\\n\\t.byte 1\\n\\t.asciz \\\"{script}\\\"\\n\\t.popsection\");\n".allocate(this*.a);
+};
+
+// The script's path for that section ("": none).
+Gen.gdb_script_path := proc(this: *mut Self) -> Result(AllocError, *str) {
+    a := this*.a;
+    target := this*.ty*.target.name;
+    if !this*.mode.eq("debug"&) or target.starts_with("wasm"&) {
+        return ""&;
+    }
+    for os: in ["-windows"&, "-macos"&, "-ios"&, "-wasi"&] {
+        if target.ends_with(os) {
+            return ""&;          // (not ELF)
+        }
+    }
+    lib := (try modules.lib_dirs(a))[0]*;
+    if !std.path.is_absolute(lib) {
+        buffer: [std.os.path_max + 1]u8;
+        cwd := std.os.current_dir(buffer mut&).ok orelse return ""&;
+        lib = as_text(try std.path.join(a, [cwd, lib]&[..]));
+    }
+    script := as_text(try std.path.join(a, [lib, "gdb"&, "nox-gdb.py"&]&[..]));
+    if !std.fs.exists(std.Stream.blocking(), script) {
+        return ""&;
+    }
+    for c: in script {
+        if c* < 32 or c* > 126 or c* == '"' or c* == '\\' {
+            return ""&;          // (a path the assembler line can't hold as it is)
+        }
+    }
+    return script;
+};
+
+// That section in assembly (for the assembler of a build without C,
+// asm.nox).
+gdb_script_assembly := proc(a: Allocator, script: *str) -> Result(AllocError, *str) {
+    return try f".pushsection .debug_gdb_scripts, \"MS\", %progbits, 1\n\t.byte 1\n\t.asciz \"{script}\"\n\t.popsection\n".allocate(a);
+};
+
+// The complete C file of a program (`kind`: "exe", "test", "lib").
+Gen.program := proc(this: *mut Self, entries: *[]Entry, kind: *str) -> Result(GenError, *str) {
+    a := this*.a;
+    // a pseudo procedure for the globals' initializers
+    glue: List(u8) = .{ };
+    main_ret := "return 0;"&;
+    // no OS (`ARCH-freestanding`): no C `main`; the start-up code calls `nox_start`
+    free := this*.ty*.target.name.ends_with("-freestanding"&);
+    // a program whose code is machine code, one that can start without C:
+    // its `main` too, so that it needs no C file (lower.main_glue)
+    native_main := false;
+    if this*.native? => n: and (!free or n*.m.wasm) and (!this*.ty*.target.libc or n*.own_start) and (kind.eq("test"&) or (kind.eq("exe"&) and entries.len > 0)) {
+        list := try a.alloc(lower.Entry, entries.len);
+        for e: in entries, k: usize in 0.. {
+            _ = try this.proc_name(e*.def);
+            list[k]* = .{ .name = e*.name, .def = e*.def };
+        }
+        if kind.eq("test"&) {
+            this*.tests = entries;
+        }
+        try this.drain();                    // (the tests first: what they use decides the hooks after each)
+        native_main = try lower.main_glue(n, this, list, kind.eq("test"&));
+    }
+    if native_main {
+        // (no C `main`)
+    } else if kind.eq("test"&) {
+        // the tests first: what they use decides the hooks after each
+        this*.tests = entries;
+        for e: in entries {
+            _ = try this.proc_name(e*.def);
+        }
+        try this.drain();
+        try this.emit(glue mut&, f"    int passed = 0, failed = 0, skipped = 0;");
+        for e: in entries {
+            try this.test_glue(glue mut&, e*);
+        }
+        try this.emit(glue mut&, f"    printf(\"%d passed, %d failed\", passed, failed);");
+        try this.emit(glue mut&, f"    if (skipped) printf(\", %d skipped\", skipped);");
+        try this.emit(glue mut&, f"    printf(\"\\n\");");
+        main_ret = "return failed ? 1 : 0;"&;
+    } else if kind.eq("exe"&) and entries.len > 0 and free {
+        main_ret = try this.free_main_glue(glue mut&, entries[0]*);
+    } else if kind.eq("exe"&) and entries.len > 0 {
+        main_ret = try this.main_glue(glue mut&, entries[0]*);
+    } else if free {
+        main_ret = "nox_rt_exit(0);"&;
+    }
+    try this.drain();
+    all_c: [4]*[]u8 = [this*.funcs.elems, this*.helper_defs.elems, glue.elems, main_ret];
+    trace_macros := try this.trace_macros(all_c&[..]);
+    try this.drain();                        // (the runtime's trace procedures, when named)
+    try this.late_values();
+    if this*.native? => n: {
+        if n*.m.optimize {
+            try this.native_named(n, [this*.funcs.elems, this*.helper_defs.elems, this*.helper_protos.elems, this*.globals.elems, glue.elems, main_ret, trace_macros]&[..]);
+        }
+        try lower.finish(n, this);
+        try lower.write_proc_map(n, this);
+        try lower.write_stack_table(n, this);
+    }
+    try this.asked_table();
+    try this.stack_names();
+    try this.proc_table();
+    if this*.native != null {
+        this*.writing_types = true;
+        texts: List(*[]u8) = .{ };
+        all_parts: [7]*[]u8 = [this*.funcs.elems, this*.helper_defs.elems, this*.helper_protos.elems, this*.globals.elems, glue.elems, main_ret, trace_macros];
+        for text: in all_parts {
+            try texts mut&.append(a, text);
+        }
+        try texts mut&.extend(a, this*.c*.assembly.elems);
+        try this.declare_native(texts.elems);
+        for text: in [this*.inline_defs.elems, this*.data_decls.elems, this*.externs.elems]& {
+            try texts mut&.append(a, text*);
+        }
+        try this.write_types(texts.elems);       // (the declarations' own: written with them)
+    }
+    argv := try this*.ty.slice(try this*.ty.slice(this*.ty*.u8_type, false), false);
+    argv_c := try this.ctype(argv);
+    try this.complete(argv);
+    try this.flush_types();
+    out: List(u8) = .{ };
+    try this.emit(out mut&, f"/* Generated by nox -- the Nox compiler. Do not edit. */");
+    if this*.link_libs.elems.len > 0 {
+        // what `extern "lib"` declarations need, for whoever compiles this
+        // file by hand (and bootstrap/seeds.nox's seeds)
+        names := this*.link_libs.elems;
+        try std.sort.stable_sort_by(a, names, proc(x:, y:) -> { return x.order(y) == .less });
+        line: List(u8) = .{ };
+        for l: in names {
+            try line mut&.extend(a, try f" -l{l*}".allocate(a));
+        }
+        try this.emit(out mut&, f"/* Link with:{line.elems#s} */");
+    }
+    try this.emit(out mut&, f"#define NOX_PANIC_EXIT {g.PANIC_EXIT_CODE}");
+    if this*.native != null {
+        try this.emit(out mut&, f"#define NOX_NATIVE 1");
+        if this*.native?*.m.thumb {
+            // (std/start/arm_memory.nox has them)
+            try this.emit(out mut&, f"#define NOX_OWN_MEMORY 1");
+        }
+    }
+    if this*.safe {
+        try this.emit(out mut&, f"#define NOX_CHECKED 1");
+    }
+    if this*.safe and this*.trap_checks {
+        try this.emit(out mut&, f"#define NOX_TRAP_CHECKS 1");
+    }
+    for e: in this*.exports.elems {
+        if e*.name.eq("nox_std_panic"&) {
+            // std is in the program: failed checks panic through it
+            try this.emit(out mut&, f"#define NOX_STD_PANIC 1");
+        }
+    }
+    if free {
+        try this.emit(out mut&, f"#define NOX_FREESTANDING 1");
+        if !kind.eq("lib"&) {
+            try this.emit(out mut&, f"#define NOX_PROGRAM 1");
+        }
+    } else if !this*.ty*.target.libc {
+        // std's start-up code calls `main` (lib/std/start/linux.nox)
+        try this.emit(out mut&, f"#define NOX_NO_LIBC 1");
+        if this*.call_stack_used {
+            // what the C compiler's unwinder asks the C library (prelude.c)
+            try this.emit(out mut&, f"#define NOX_CALL_STACK 1");
+        }
+    }
+    if native_main {
+        // (std/start's modules have what the prelude defines for `main`)
+        try this.emit(out mut&, f"#define NOX_OWN_START 1");
+    }
+    if this*.safe and !kind.eq("lib"&) and !free and !native_main {
+        try this.emit(out mut&, f"#define NOX_CRASH_HANDLER 1");
+    }
+    // f80 and f128 as their bits where C has no such float (Gen.soft_float)
+    if !this*.ty*.target&.c_has_f80() {
+        try this.emit(out mut&, f"#define NOX_SOFT_F80 1");
+    }
+    if !this*.ty*.target&.c_has_f128() {
+        try this.emit(out mut&, f"#define NOX_SOFT_F128 1");
+    }
+    if !separate_assembly(this*.ty*.target.name) {
+        for text: in this*.c*.assembly.elems {
+            try this.emit(this*.assembly mut&, f"__asm__({try cgen.c_string(a, text*)});");
+        }
+    }
+    gdb := try this.gdb_script();
+    strings: List(u8) = .{ };
+    try this.string_literals(strings mut&);
+    // `main`, for an operating system
+    main: List(u8) = .{ };
+    hosted := !kind.eq("lib"&) and !free and !native_main;
+    if hosted {
+        try this.emit(main mut&, f"/* the arguments live as long as the program: a global keeps them (not a leak, for LeakSanitizer) */");
+        try this.emit(main mut&, f"nox_str *nox_args_memory;");
+        try this.emit(main mut&, f"int main(int argc, char **argv) \{");
+        try this.emit(main mut&, f"    nox_crash_init(&argc);");
+        if this*.coverage {
+            try this.emit(main mut&, f"    atexit(nox_cov_write);");
+        }
+        try this.emit(main mut&, f"    nox_str *nox_args = nox_args_memory = (nox_str *)nox_xalloc(sizeof(nox_str) * (size_t)argc);");
+        try this.emit(main mut&, f"    for (int i = 0; i < argc; i++) \{");
+        try this.emit(main mut&, f"        nox_args[i].ptr = (uint8_t *)argv[i];");
+        try this.emit(main mut&, f"        nox_args[i].len = strlen(argv[i]);");
+        try this.emit(main mut&, f"    \}");
+        try this.emit(main mut&, f"    nox_argv_global = ({argv_c})\{ nox_args, (size_t)argc \};");
+        try main mut&.extend(a, glue.elems);
+        try this.emit(main mut&, f"    fflush(stdout);");
+        try this.emit(main mut&, f"    {main_ret}");
+        try this.emit(main mut&, f"\}");
+    }
+    if free and !kind.eq("lib"&) {
+        try this.emit(main mut&, f"/* no OS: the start-up code calls this (prelude.c has the Cortex-M one) */");
+        try this.emit(main mut&, f"void nox_start(void) \{");
+        try main mut&.extend(a, glue.elems);
+        try this.emit(main mut&, f"    {main_ret}");
+        try this.emit(main mut&, f"\}");
+    }
+    if hosted or free and !kind.eq("lib"&) or native_main and this*.ty*.target.libc {
+        parts := units_part.Parts{ .defines = out.elems, .prelude = PRELUDE&, .gdb = gdb, .strings = strings.elems, .argv_c = argv_c, .trace_macros = trace_macros, .main = main.elems, .native_main = native_main, .asks_environ = try this.asks_windows_environ() };
+        if (this*.units_wanted > 1 or this*.units_forced > 0) and this*.native == null and !this*.coverage and (this*.stack == null or this*.stack?*.lines) {
+            this*.unit_texts = try this.units(parts);
+            if this*.unit_texts.len > 0 {
+                return ""&;                  // (the files are the program)
+            }
+        } else if this*.native != null and !this*.coverage and this*.stack == null {
+            parts.defines = try a.dupe(out.elems);   // (`out` goes on)
+            this*.file_parts = parts;        // (Gen.native_file)
+        }
+    }
+    try out mut&.extend(a, PRELUDE&);
+    try this.emit(out mut&, f"/* ---- types ---- */");
+    try out mut&.extend(a, this*.forwards.elems);
+    try out mut&.extend(a, this*.type_defs.elems);
+    try this.emit(out mut&, f"/* ---- externs ---- */");
+    try out mut&.extend(a, this*.externs.elems);
+    try this.emit(out mut&, f"/* ---- global assembly (builtin.assemble) ---- */");
+    try out mut&.extend(a, this*.assembly.elems);
+    try out mut&.extend(a, gdb);
+    try this.emit(out mut&, f"/* ---- string literals ---- */");
+    try out mut&.extend(a, strings.elems);
+    try this.emit(out mut&, f"/* ---- prototypes ---- */");
+    try out mut&.extend(a, this*.protos.elems);
+    try out mut&.extend(a, this*.helper_protos.elems);
+    try this.emit(out mut&, f"/* ---- globals ---- */");
+    argv_storage := this.local_storage();    // (`builtin.args` in machine code)
+    if native_main {
+        argv_storage = "extern NOX_HIDDEN "&;    // (the machine code's)
+    }
+    try this.emit(out mut&, f"{argv_storage}{argv_c} nox_argv_global;");
+    try out mut&.extend(a, this*.globals.elems);
+    try out mut&.extend(a, trace_macros);
+    if this*.coverage {
+        try this.coverage_tables(out mut&);
+    }
+    try this.emit(out mut&, f"/* ---- procedures ---- */");
+    try out mut&.extend(a, this*.inline_defs.elems);
+    try out mut&.extend(a, this*.funcs.elems);
+    try out mut&.extend(a, this*.helper_defs.elems);
+    if kind.eq("lib"&) {
+        return as_text(out.elems);
+    }
+    try out mut&.extend(a, main.elems);
+    return as_text(out.elems);
+};
+
+// Whether the program reads the environment on Windows, which only the C
+// library's header can spell (prelude.c, `nox_windows_environ`).
+Gen.asks_windows_environ := proc(this: *mut Self) -> Result(GenError, bool) {
+    n := this*.native? orelse return false;
+    if !n*.m.windows {
+        return false;
+    }
+    for m: in this*.d*.program*.modules.elems {
+        if !modules.path_ends_with(m**.path, "std/libc.nox"&) {
+            continue;
+        }
+        sym := m**.scope*.syms&.get("windows_environment"&)? orelse return false;
+        def := (try this*.d.resolve(sym)).@"proc" orelse return false;
+        return try n.reaches(this, def);
+    }
+    return false;
+};
+
+// `--coverage`: the counters of the statements (Gen.count_line), where
+// each is, and what writes them when the program ends (a panic too, which
+// exits through `exit`): a line `FILE<tab>LINE<tab>COUNT` per counter, to
+// the file `NOX_COVERAGE_FILE` names (else nox-coverage.out), which `nox
+// test --coverage` and `nox run --coverage` read.
+Gen.coverage_tables := proc(this: *mut Self, out: *mut List(u8)) -> Result(GenError) {
+    a := this*.a;
+    n := std.math.max(this*.covered.elems.len, 1);
+    try this.emit(out, f"/* ---- coverage ---- */");
+    try this.emit(out, f"static uint64_t nox_cov_hits[{n}];");
+    try this.emit(out, f"static const struct \{ const char *file; uint32_t line; \} nox_cov_sites[{n}] = \{");
+    for site: in this*.covered.elems {
+        try this.emit(out, f"    \{ {try cgen.c_string(a, site*.file)}, {site*.line} \},");
+    }
+    if this*.covered.elems.len == 0 {
+        try this.emit(out, f"    \{ \"\", 0 \},");
+    }
+    try this.emit(out, f"\};");
+    try this.emit(out, f"static void nox_cov_write(void) \{");
+    try this.emit(out, f"    const char *path = getenv(\"NOX_COVERAGE_FILE\");");
+    try this.emit(out, f"    FILE *f = fopen(path ? path : \"nox-coverage.out\", \"wb\");");     // binary: no \r on Windows (the report reads `\n` rows)
+    try this.emit(out, f"    if (!f) return;");
+    try this.emit(out, f"    for (size_t i = 0; i < {this*.covered.elems.len}; i++) fprintf(f, \"%s\\t%u\\t%llu\\n\", nox_cov_sites[i].file, (unsigned)nox_cov_sites[i].line, (unsigned long long)nox_cov_hits[i]);");
+    try this.emit(out, f"    fclose(f);");
+    try this.emit(out, f"\}");
+    return .ok;
+};
+
+// `nox stack` and `nox size`: the Nox names and places of the procedures
+// written, and which take a Format.
+Gen.stack_names := proc(this: *mut Self) -> Result(GenError) {
+    info := this*.called? orelse return .ok;
+    a := this*.a;
+    for def: in this*.queue.elems {
+        cname := this*.proc_names&.get(def*)? orelse continue;
+        name := try this.shown_name(def*);
+        if !info*.names&.contains(cname) {
+            try info*.names mut&.put(a, cname, .{ .name = name, .file = module_path(def**.scope), .line = def**.pos.line });
+        }
+        sig := try this*.c.signature(def*);
+        for pt: in sig.params {
+            if (try this.settle(pt*))*.kind == .format {
+                _ = try info*.format_params mut&.insert(a, cname);
+            }
+        }
+    }
+    return .ok;
+};
+
+// A procedure's name as the program writes it: `List(u8).append`, and an
+// instance of a `with` block procedure as `copy[u8]` (also when made again
+// for a procedure parameter).
+Gen.shown_name := proc(this: *mut Self, def: *mut ProcDef) -> Result(AllocError, *str) {
+    name := def*.name;
+    from: *mut ProcDef = def;
+    while true {
+        if this*.d*.labels&.get(from)? => label: {
+            name = label;
+            break;
+        }
+        inst := this*.c*.of_instance&.get(from)? orelse break;
+        from = inst*.generic;
+    }
+    if def*.scope.get_self_type()? => owner: {
+        prefix := try f"{owner.name()}.".allocate(this*.a);
+        if !name.starts_with(prefix) {
+            name = try f"{prefix}{name}".allocate(this*.a);
+        }
+    }
+    return name;
+};
+
+// `builtin.proc_name(start)`: every procedure of the program by the
+// address where it starts, `name (file)`.
+Gen.proc_table := proc(this: *mut Self) -> Result(GenError) {
+    if !this*.proc_table_used {
+        return .ok;
+    }
+    a := this*.a;
+    rows: List(u8) = .{ };
+    for def: in this*.queue.elems {
+        cname := this*.proc_names&.get(def*)? orelse continue;
+        text := try this.proc_label(def*);
+        try rows mut&.extend(a, try f"    \{ (const void *){cname}, {try cgen.c_string(a, text)} \},\n".allocate(a));
+    }
+    storage := this.local_storage();     // (machine code calls it)
+    try this.emit(this*.helper_defs mut&, f"static const struct \{ const void *f; const char *name; \} nox_proc_table[] = \{\n{rows.elems#s}    \{ 0, 0 \}\n\};\n{storage}nox_str nox_proc_name(uintptr_t start_) \{\n    for (size_t i_ = 0; nox_proc_table[i_].f; i_++)\n        if ((uintptr_t)nox_proc_table[i_].f == start_) return (nox_str)\{ (uint8_t *)nox_proc_table[i_].name, strlen(nox_proc_table[i_].name) \};\n    return (nox_str)\{ (uint8_t *)\"\", 0 \};\n\}");
+    return .ok;
+};
+
+// A procedure as builtin.proc_name names it: `List(u8).append
+// (std/list.nox)`.
+Gen.proc_label := proc(this: *mut Self, def: *mut ProcDef) -> Result(GenError, *str) {
+    path := module_path(def*.scope);
+    if modules.in_lib(path)? => rest: {
+        path = rest;
+    } else if path.starts_with("./"&) {
+        path = path.part(2, path.len);
+    }
+    return try f"{try this.shown_name(def)} ({path})".allocate(this*.a);
+};
+
+// How `main` is called: with no parameters or `argv: *[]*[]u8`.
+Gen.entry_call := proc(this: *mut Self, e: Entry) -> Result(GenError, *str) {
+    sig := try this*.c.signature(e.def);
+    name := try this.proc_name(e.def);
+    if sig.params.len == 0 {
+        return try f"{name}()".allocate(this*.a);
+    }
+    return try f"{name}(nox_argv_global)".allocate(this*.a);
+};
+
+Gen.main_glue := proc(this: *mut Self, out: *mut List(u8), e: Entry) -> Result(GenError, *str) {
+    sig := try this*.c.signature(e.def);
+    call := try this.entry_call(e);
+    rt := try this.settle(sig.ret);
+    if rt*.kind == .void or rt*.kind == .never {
+        try this.emit(out, f"    {call};");
+        return "return 0;"&;
+    }
+    if rt*.kind.int => _ {
+        return try f"return (int)({call});".allocate(this*.a);
+    }
+    if this.variant_of(rt, "err"&)? => var: {
+        try this.emit(out, f"    {try this.ctype(rt)} r = {call};");
+        tag := try this.union_tag(rt, "r"&);
+        try this.emit(out, f"    if ({tag} == {var*.tag}) \{");
+        try this.emit(out, f"        fflush(stdout);");
+        try this.emit(out, f"        fputs(\"error: \", stderr);");
+        report := try this.write_error(rt, "r"&, "stderr"&);
+        try this.emit(out, f"        {report}");
+        try this.emit(out, f"        fputs(\"\\n\", stderr);");
+        try this.emit(out, f"        nox_trace_print();");
+        try this.emit(out, f"        return 1;");
+        try this.emit(out, f"    \}");
+        return "return 0;"&;
+    }
+    try this.emit(out, f"    (void){call};");
+    return "return 0;"&;
+};
+
+// `--backend native`: the error return trace is runtime.nox's
+// (lib/std/start), which the machine code keeps, so the C that uses the
+// prelude's (`main` and the test runner print it, a procedure left to C
+// pushes to it) names that one instead: macros put after the globals.
+// "" when no C names it, or for the C backend.
+Gen.trace_macros := proc(this: *mut Self, texts: *[]*[]u8) -> Result(GenError, *str) {
+    if this*.native == null {
+        return ""&;
+    }
+    used := false;
+    for text: in texts {
+        used = used or text*.contains("nox_trace_"&);
+    }
+    if !used {
+        return ""&;
+    }
+    push := try this.proc_name(try this.runtime_proc("trace_push"&));
+    print := try this.proc_name(try this.runtime_proc("trace_print"&));
+    len_sym := this.runtime_sym("trace_len"&)? orelse return unsupported(.{ .line = 0, .col = 0 });
+    d := len_sym*.kind.lazy orelse return unsupported(len_sym*.pos);
+    gl := try this*.c.placed_global(len_sym, d);
+    len := try this.global_name(gl, gl*.pos);
+    return try f"#define nox_trace_push(loc) {push}((uint8_t *)(loc))\n#define nox_trace_print() {print}()\n#define nox_trace_len {len}\n".allocate(this*.a);
+};
+
+// The declaration `name` of std/start's modules, which a native build
+// loads (lower.Native.runtime); null otherwise.
+Gen.runtime_sym := proc(this: *mut Self, name: *str) -> ?*mut modules.Sym {
+    n := this*.native? orelse return null;
+    for m: in n*.runtime.elems {
+        if m**.scope*.syms&.get(name)? => sym: {
+            return sym;
+        }
+    }
+    return null;
+};
+
+Gen.runtime_proc := proc(this: *mut Self, name: *str) -> Result(GenError, *mut ProcDef) {
+    sym := this.runtime_sym(name)? orelse return unsupported(.{ .line = 0, .col = 0 });
+    def := (try this*.d.resolve(sym)).@"proc" orelse return unsupported(sym*.pos);
+    return def;
+};
+
+// The C name of std/start's generic procedure `name` for type `t`
+// (runtime.nox's `exit_code(R)`...: lower.nox, Lower.main_body).
+Gen.runtime_instance := proc(this: *mut Self, name: *str, t: Type) -> Result(GenError, *str) {
+    def := try this.runtime_proc(name);
+    args := try this*.a.alloc(Value, 1);
+    args[0]* = Value{ .type_value = t };
+    return this.proc_name(try this*.c.instance_for(def, args, def*.pos));
+};
+
+// The C name of the generic procedure `name` of std's module `path` for
+// type `t` (null: the program doesn't have the module).
+Gen.std_instance := proc(this: *mut Self, path: *str, name: *str, t: Type) -> Result(GenError, ?*str) {
+    m := (try this*.d*.program.library_module(path))? orelse return null;
+    sym := m*.scope*.syms&.get(name)? orelse return null;
+    def := (try this*.d.resolve(sym)).@"proc" orelse return null;
+    args := try this*.a.alloc(Value, 1);
+    args[0]* = Value{ .type_value = t };
+    return try this.proc_name(try this*.c.instance_for(def, args, def*.pos));
+};
+
+// `main` without an OS: its result becomes `nox_rt_exit`'s code (an
+// error: 1). In a page, std prints the error (io.nox, `_main_failed`); on
+// a chip nothing does, which would link the code that formats it.
+Gen.free_main_glue := proc(this: *mut Self, out: *mut List(u8), e: Entry) -> Result(GenError, *str) {
+    sig := try this*.c.signature(e.def);
+    call := try this.entry_call(e);
+    rt := try this.settle(sig.ret);
+    if rt*.kind == .void or rt*.kind == .never {
+        try this.emit(out, f"    {call};");
+        return "nox_rt_exit(0);"&;
+    }
+    if rt*.kind.int => _ {
+        return try f"nox_rt_exit((int)({call}));".allocate(this*.a);
+    }
+    if this.variant_of(rt, "err"&)? => var: {
+        try this.emit(out, f"    {try this.ctype(rt)} r = {call};");
+        tag := try this.union_tag(rt, "r"&);
+        if this*.ty*.target.name.eq("wasm32-freestanding"&) and this*.ty.payload(var*)? => pt: {
+            if (try this.std_instance("std/io.nox"&, "_main_failed"&, pt))? => report: {
+                payload := try this.union_payload(rt, "err"&, "r"&);
+                try this.emit(out, f"    if ({tag} == {var*.tag}) {report}(&{payload}, (size_t)nox_trace, nox_trace_len < NOX_TRACE_MAX ? nox_trace_len : NOX_TRACE_MAX, nox_trace_len);");
+            }
+        }
+        return try f"nox_rt_exit({tag} == {var*.tag} ? 1 : 0);".allocate(this*.a);
+    }
+    try this.emit(out, f"    (void){call};");
+    return "nox_rt_exit(0);"&;
+};
+
+Gen.test_glue := proc(this: *mut Self, out: *mut List(u8), e: Entry) -> Result(GenError) {
+    sig := try this*.c.signature(e.def);
+    call := try this.entry_call(e);
+    rt := try this.settle(sig.ret);
+    try this.emit(out, f"    printf(\"test %s ... \", {try cgen.c_string(this*.a, e.name)}); fflush(stdout);");
+    try this.emit(out, f"    \{");
+    try this.emit(out, f"        bool ok = true;");
+    try this.emit(out, f"        nox_trace_len = 0;");
+    err := this.variant_of(rt, "err"&);
+    if err != null {
+        try this.emit(out, f"        {try this.ctype(rt)} r = {call};");
+    } else {
+        try this.emit(out, f"        {call};");
+    }
+    leak := try this.testing_hook("t_alloc"&, "leaked"&);
+    skip := try this.testing_hook("skip"&, "skipped"&);
+    if leak? => name: {
+        try this.emit(out, f"        size_t leaks = {name}();");
+    }
+    if skip? => name: {
+        try this.emit(out, f"        nox_str why = {name}();");
+        try this.emit(out, f"        if (why.len) \{ printf(\"SKIP (%.*s)\\n\", (int)why.len, (const char *)why.ptr); skipped++; \}");
+        try this.emit(out, f"        else \{");
+    } else {
+        try this.emit(out, f"        \{");
+    }
+    if err? => var: {
+        tag := try this.union_tag(rt, "r"&);
+        try this.emit(out, f"        if ({tag} == {var*.tag}) \{");
+        try this.emit(out, f"            ok = false;");
+        try this.emit(out, f"            printf(\"FAIL (\");");
+        report := try this.write_error(rt, "r"&, "stdout"&);
+        try this.emit(out, f"            {report}");
+        try this.emit(out, f"            printf(\")\\n\");");
+        try this.emit(out, f"            fflush(stdout);");
+        try this.emit(out, f"            nox_trace_print();");
+        try this.emit(out, f"        \}");
+    }
+    if leak != null {
+        try this.emit(out, f"        if (ok && leaks) \{ ok = false; printf(\"FAIL (allocations not freed: %zu)\\n\", leaks); \}");
+    }
+    try this.emit(out, f"        if (ok) \{ passed++; printf(\"ok\\n\"); \} else failed++;");
+    try this.emit(out, f"        \}");
+    try this.emit(out, f"    \}");
+    return .ok;
+};
+
+// A procedure of std.testing the test runner calls after each test (if
+// the program loaded std.testing).
+Gen.testing_hook := proc(this: *mut Self, holder: *str, name: *str) -> Result(GenError, ?*str) {
+    for m: in this*.d*.program*.modules.elems {
+        if !modules.path_ends_with(m**.path, "std/testing.nox"&) {
+            continue;
+        }
+        // only when the tests used what it reports on (`holder`)
+        used := m**.scope*.syms&.get(holder)? orelse return null;
+        used_def := (try this*.d.resolve(used)).@"proc" orelse return null;
+        reached := this*.proc_names&.contains(used_def);
+        if this*.native? => n: {
+            reached = try n.reaches(this, used_def);
+        }
+        if !reached {
+            return null;
+        }
+        sym := m**.scope*.syms&.get(name)? orelse return null;
+        v := try this*.d.resolve(sym);
+        def := v.@"proc" orelse return null;
+        return try this.proc_name(def);
+    }
+    return null;
+};

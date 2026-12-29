@@ -1,0 +1,252 @@
+// io_uring (Linux 5.11 and later): two queues shared with the kernel, one
+// of operations to start (submission entries) and one of the operations
+// done (completion entries). `stream.Evented` submits its reads, receives
+// and accepts here and sleeps until one completes. Linux only: other
+// systems never open a `Ring`.
+
+export {
+    Ring,
+    Sqe,
+    Cqe,
+    op_recvmsg,
+    op_accept,
+    op_async_cancel,
+    op_poll_add,
+    op_read,
+    op_recv,
+    op_send,
+    MsgHdr,
+    IoVec,
+}
+
+builtin := import("builtin");
+mem := import("../mem.nox");
+c := import("c");
+sys := import("../os/linux.nox");
+on_linux := builtin.target.os == .linux;
+
+// A submission entry: what to do (the opcode's fields; see io_uring_enter(2)).
+Sqe := struct.ordered {
+    opcode: u8,
+    flags: u8,
+    ioprio: u16,
+    fd: i32,
+    off: u64,                            // or addr2
+    addr: u64,
+    len: u32,
+    op_flags: u32,                       // rw_flags, msg_flags, accept_flags...
+    user_data: u64,
+    buf_index: u16,
+    personality: u16,
+    file_index: u32,
+    addr3: u64,
+    pad: u64,
+};
+
+// A completion entry: `res` is the operation's result, or -errno.
+Cqe := struct.ordered { user_data: u64, res: i32, flags: u32 };
+
+op_recvmsg: u8 = 10;
+op_accept: u8 = 13;
+op_async_cancel: u8 = 14;
+op_poll_add: u8 = 6;
+op_read: u8 = 22;
+op_send: u8 = 26;
+op_recv: u8 = 27;
+
+// `struct msghdr` and `struct iovec` (recvmsg), laid out as C's on 32-bit
+// and 64-bit targets alike (no padding of its own).
+MsgHdr := struct.ordered {
+    name: ?[*mut]u8,
+    name_len: u32,
+    iov: *mut IoVec,
+    iov_len: usize,
+    control: ?[*mut]u8 = null,
+    control_len: usize = 0,
+    flags: i32 = 0,
+};
+IoVec := struct.ordered { base: [*mut]u8, len: usize };
+
+SqOffsets := struct.ordered {
+    head: u32,
+    tail: u32,
+    ring_mask: u32,
+    ring_entries: u32,
+    flags: u32,
+    dropped: u32,
+    array: u32,
+    resv1: u32,
+    user_addr: u64,
+};
+CqOffsets := struct.ordered {
+    head: u32,
+    tail: u32,
+    ring_mask: u32,
+    ring_entries: u32,
+    overflow: u32,
+    cqes: u32,
+    flags: u32,
+    resv1: u32,
+    user_addr: u64,
+};
+Params := struct.ordered {
+    sq_entries: u32,
+    cq_entries: u32,
+    flags: u32,
+    sq_thread_cpu: u32,
+    sq_thread_idle: u32,
+    features: u32,
+    wq_fd: u32,
+    resv: [3]u32,
+    sq_off: SqOffsets,
+    cq_off: CqOffsets,
+};
+GetEventsArg := struct.ordered { sigmask: u64 = 0, sigmask_size: u32 = 0, pad: u32 = 0, ts: u64 = 0 };
+Timespec := struct.ordered { sec: i64, nsec: i64 };
+
+setup_clamp: u32 = 0x10;
+feat_single_mmap: u32 = 0x1;
+feat_nodrop: u32 = 0x2;
+feat_ext_arg: u32 = 0x100;
+enter_getevents: u32 = 0x1;
+enter_ext_arg: u32 = 0x8;
+
+Ring := struct {
+    fd: c.int,
+    ring: [*mut]u8,
+    ring_size: usize,
+    sqes: [*mut]Sqe,
+    sqes_size: usize,
+    sq_head: *mut u32,
+    sq_tail: *mut u32,
+    sq_array: [*mut]u32,
+    sq_mask: u32,
+    sq_entries: u32,
+    cq_head: *mut u32,
+    cq_tail: *mut u32,
+    cq_mask: u32,
+    cqes: [*mut]Cqe,
+    tail: u32,                           // the next entry to fill
+    queued: u32,                         // filled, not submitted yet
+};
+
+// A ring of `entries` submission entries; null where io_uring is missing,
+// turned off (kernel.io_uring_disabled, seccomp) or older than 5.11.
+Ring.open := proc(entries: u32) -> ?Self {
+    if !on_linux {
+        return null;                     // (in `else`: only Linux has the calls)
+    } else {
+        p := mem.zeroes(Params);
+        p.flags = setup_clamp;
+        made := sys.syscall(sys.SYS.io_uring_setup, (usize.from(entries), usize.from(p mut&)));
+        if sys.error_of(made) != null {
+            return null;
+        }
+        fd := c.int.truncate(isize.bitcast(made));
+        need := feat_single_mmap | feat_nodrop | feat_ext_arg;
+        if (p.features & need) != need {
+            _ = sys.close(fd);
+            return null;
+        }
+        r: Self;
+        r.fd = fd;
+        sq_size := usize.from(p.sq_off.array) + usize.from(p.sq_entries) * 4;
+        cq_size := usize.from(p.cq_off.cqes) + usize.from(p.cq_entries) * 16;
+        r.ring_size = sq_size if sq_size > cq_size else cq_size;
+        r.sqes_size = usize.from(p.sq_entries) * 64;
+        shared := sys.PROT.READ | sys.PROT.WRITE;
+        flags := sys.MAP.SHARED | 0x8000;                 // MAP_POPULATE
+        ring := sys.mmap(0, r.ring_size, shared, flags, r.fd, 0);
+        if sys.error_of(ring) != null {
+            _ = sys.close(r.fd);
+            return null;
+        }
+        sqes := sys.mmap(0, r.sqes_size, shared, flags, r.fd, 0x1000_0000);
+        if sys.error_of(sqes) != null {
+            _ = sys.munmap(ring, r.ring_size);
+            _ = sys.close(r.fd);
+            return null;
+        }
+        r.ring = ([*mut]u8).from(ring);
+        r.sqes = ([*mut]Sqe).from(sqes);
+        r.sq_head = r&.field(p.sq_off.head);
+        r.sq_tail = r&.field(p.sq_off.tail);
+        r.sq_array = ([*mut]u32).from(r&.field(p.sq_off.array));
+        r.sq_mask = r&.field(p.sq_off.ring_mask)*;
+        r.sq_entries = r&.field(p.sq_off.ring_entries)*;
+        r.cq_head = r&.field(p.cq_off.head);
+        r.cq_tail = r&.field(p.cq_off.tail);
+        r.cq_mask = r&.field(p.cq_off.ring_mask)*;
+        r.cqes = ([*mut]Cqe).from(usize.from(r.ring) + usize.from(p.cq_off.cqes));
+        r.tail = r.sq_tail*;
+        r.queued = 0;
+        return r;
+    }
+};
+
+Ring.field := proc(this: *Self, offset: u32) -> *mut u32 {
+    return (*mut u32).from(usize.from(this*.ring) + usize.from(offset));
+};
+
+Ring.close := proc(this: *mut Self) {
+    if !on_linux {
+        return;
+    } else {
+        _ = sys.munmap(usize.from(this*.sqes), this*.sqes_size);
+        _ = sys.munmap(usize.from(this*.ring), this*.ring_size);
+        _ = sys.close(this*.fd);
+        this* = undefined;
+    }
+};
+
+// A cleared entry to fill, queued for the next `enter`; null while the
+// queue is full (`enter` empties it).
+Ring.next := proc(this: *mut Self) -> ?*mut Sqe {
+    head := builtin.atomic_load(this*.sq_head, .acquire);
+    if this*.tail - head >= this*.sq_entries {
+        return null;
+    }
+    i := this*.tail & this*.sq_mask;
+    sqe := this*.sqes[usize.from(i)];
+    sqe* = mem.zeroes(Sqe);
+    this*.sq_array[usize.from(i)]* = i;
+    this*.tail += 1;
+    builtin.atomic_store(this*.sq_tail, this*.tail, .release);
+    this*.queued += 1;
+    return sqe;
+};
+
+// Submits the queued entries and waits for a completion: at most
+// `timeout_ns` (0: doesn't wait; negative: no limit). False if the kernel
+// refused (the queued entries stay queued).
+Ring.enter := proc(this: *mut Self, timeout_ns: i64) -> bool {
+    if !on_linux {
+        return false;
+    } else {
+        ts := Timespec{ .sec = timeout_ns / 1_000_000_000, .nsec = timeout_ns % 1_000_000_000 };
+        arg := GetEventsArg{ };
+        if timeout_ns >= 0 {
+            arg.ts = u64.from(usize.from(ts&));
+        }
+        wait: usize = 0 if timeout_ns == 0 else 1;
+        flags := enter_getevents | enter_ext_arg;
+        n := sys.syscall(sys.SYS.io_uring_enter, (usize.bitcast(isize.from(this*.fd)), usize.from(this*.queued), wait, usize.from(flags), usize.from(arg&), GetEventsArg.size));
+        if sys.error_of(n)? => code: {
+            return code == 62 or code == 4 or code == 16;   // ETIME, EINTR, EBUSY (take some first): not errors
+        }
+        submitted := u32.truncate(n);
+        this*.queued -= submitted if submitted <= this*.queued else this*.queued;
+        return true;
+    }
+};
+
+// The next completion, taken off the queue; null when there is none.
+Ring.take := proc(this: *mut Self) -> ?Cqe {
+    head := this*.cq_head*;
+    if head == builtin.atomic_load(this*.cq_tail, .acquire) {
+        return null;
+    }
+    out := this*.cqes[usize.from(head & this*.cq_mask)]*;
+    builtin.atomic_store(this*.cq_head, head + 1, .release);
+    return out;
+};

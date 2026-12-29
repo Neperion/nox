@@ -1,0 +1,2727 @@
+// Where each value of an optimized procedure is kept (opt.nox): the
+// register allocator for code worth more time than regalloc.nox takes.
+//
+// A value lives from where it is made to its last uses, with holes: the
+// blocks it isn't needed in. A phi and the values that go to it share one
+// place when they don't live at the same time, so that going around a
+// loop moves nothing. Then registers are given out by what they save: the
+// values used most for how long they live choose first, each a register
+// that nothing it lives with has (every register has a map of the
+// positions it is taken at); what is left when none is free stays in the
+// frame. A call takes the registers it doesn't keep at its position, so
+// a value that lives across one gets one that calls keep.
+//
+// A value without a register that was loaded from a slot nothing changes
+// while it lives stays where it is (a parameter on the stack, a call's
+// result in memory): it needs no load, and no place of its own.
+//
+// Then what is in the frame gets the registers left over for a while
+// (Regs.split): for a loop that only reads it, or from one use to the
+// next ones of its block, a new value holds it.
+//
+// Constants and addresses of slots and symbols have no place: they are
+// made where they are used (regalloc.nox, Loc). Neither have the loads
+// that are part of the instruction after them (ir.FOLDED): what is read
+// for those has to live until then.
+//
+// Positions: each instruction has four. It reads its operands at the
+// first, uses registers of its own at the two in the middle (Effect), and
+// makes its values at the last.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+ra := import("regalloc.nox");
+opt_graph := import("opt_graph.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+export { either_way, Known, Machine, Effect, Wanted, Like, Placing, NOWHERE, place, place_all }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// The registers a target gives out: integer ones by number, in the order
+// it prefers, those calls keep last, and vector ones (`kept`: a mask of
+// those calls keep, the vector ones from bit `base` on); what an
+// instruction does to them; and the registers the values of calls and of
+// the procedure's parameters are passed in. (`win`: by the other calling
+// convention the processor has, Windows' or Apple's.)
+Machine := struct {
+    ints: *[]u8,
+    kept: u64,
+    floats: *[]u8,
+    base: u8,
+    halves: u64 = 0,                 // the vector ones calls keep only the low 8 bytes of
+    saving: f32 = 2,                 // what saving one of `kept` and putting it back costs, in loads and stores
+    win: bool = false,
+    three: bool = false,             // what an instruction makes may go to any register (AArch64), it isn't put where the first number was
+    flags: bool = false,             // what only asks for a comparison right after it reads the flags (Gen.read_as_flags)
+    word: u32 = 8,                   // the bytes of an integer register, and of a place in the frame (a larger value takes two)
+    spare: bool = false,             // it asks for Placing.free
+    small: bool = false,             // `-O small`: every block counts the same, however often it runs
+    effect: *proc(f: *ir.Func, i: *ir.Inst, win: bool) -> Effect,
+    wanted: *proc(a: Allocator, f: *ir.Func, call: ?*ir.Call, win: bool, out: *mut List(Wanted)) -> Result(AllocError),
+    likes: *proc(i: *ir.Inst) -> Like,
+};
+
+// The registers an instruction uses for itself (vector ones from bit
+// Machine.base on): what it reads may be in them, unless it uses them before it
+// has read everything (`before`), and then what it makes isn't either.
+// `around`: a call, before and after which what lives on in one may be
+// saved and put back (Regs.keep_around).
+Effect := struct { taken: u64 = 0, before: bool = false, around: bool = false };
+
+Wanted := struct { v: Val, reg: u8 };
+
+// The register that is best for a value of an instruction (`v` NONE:
+// none is); `keeps`: the instruction takes it for itself (Effect) only to
+// put the value there, so one that is there already stays.
+Like := struct { v: Val = NONE, reg: u8 = 0, keeps: bool = false };
+
+// Placing.at of a value that isn't in the frame.
+NOWHERE := u64.max;
+
+Placing := struct {
+    locs: *mut []ra.Loc,
+    used: *[]u8,                     // the registers given out that calls keep (vector ones from Machine.base on)
+    reads: *[]u32,
+    order: *[]u32,                   // the blocks in the order they are laid out
+    first: *[]u32,                   // the position of each
+    at: *[]u64,                      // for a value in the frame: its place among the `room` bytes
+    homes: *[]?ra.SlotAt,            // or in a slot
+    room: u64,
+    own: usize,                      // how many values there were before Regs.split and Regs.keep_around
+    free: *[]*[]u8 = []&,            // for each instruction of each block, and its end, which of the first eight registers hold nothing (Machine.spare)
+};
+
+// Positions `from` up to `to`.
+Span := struct { from: u32, to: u32 };
+
+// (`block` NONE: it reads another value now, Regs.split)
+Use := struct { block: u32, at: u32, next: u32 };
+
+// Values that share a place. (`fixed`: the register one of them comes in or
+// goes in, a parameter or a result; `over`: one of 16 bytes lives on after a
+// call, which keeps 8 of them at most.)
+Web := struct { spans: List(Span) = .{ }, weight: f32 = 0, up: u32 = NONE, hints: u32 = NONE, kept: u32 = NONE, fixed: u8 = NO_REG, over: bool = false, row: u32 = NONE };
+
+// Webs that one instruction reads or writes, best in registers next to each
+// other (AArch64's `ld3`, `st3`: ir.APART).
+Row := struct { webs: [4]u32, k: usize };
+
+// A web may stay in register `reg` where the instruction at `at` takes it
+// (Like.keeps).
+Kept := struct { at: u32, reg: u8, next: u32 };
+
+// Something a web would like: the register `reg`, or the one of web
+// `web`.
+Hint := struct { web: u32, reg: u8, weight: f32, next: u32 };
+
+// The instruction at position `at` reads, or writes, bytes `lo` to `hi` of
+// a slot; `makes`: a load, of that value.
+Access := struct { at: u32, lo: i64, hi: i64, write: bool, makes: Val = NONE, next: u32 };
+
+// A call at position `at` (instruction `k` of block `b`), and the registers
+// it changes.
+Call := struct { at: u32, b: u32, k: u32, taken: u64 };
+
+Regs := struct {
+    a: Allocator,
+    g: *mut Graph,
+    f: *mut ir.Func,
+    m: *Machine,
+    loose: *[]bool,                  // the values that are the low bytes of their register, whatever is above
+    order: *[]u32,
+    first: *mut []u32,               // each block's first position
+    end: *mut []u32,                 // and where the next starts
+    run: *mut []u32,                 // the first block of the run it is in: each goes on in the next one, which nothing else goes to, in the same loop
+    often: *mut []f32,               // how often it runs, as a guess
+    uses: List(Use) = .{ },
+    use_of: *mut []u32,              // the last use noted of each value
+    def_at: *mut []u32,
+    def_in: *mut []u32,
+    weight: *mut []f32,
+    reads: *mut []u32,
+    web_of: *mut []u32,
+    webs: List(Web) = .{ },
+    hints: List(Hint) = .{ },
+    kept: List(Kept) = .{ },
+    rows: List(Row) = .{ },
+    calls: List(Call) = .{ },        // in the order of their positions
+    ends: List(Wanted) = .{ },       // the parameters and results, by register
+    owners: [64]u32 = [NONE].repeat(64),     // by register: the web of the parameter that comes in it, or of the result that goes in it, and may stay there
+    locs: *mut []ra.Loc,
+    taken: *mut []*mut []u64,        // by register: the positions it is taken at
+    mark: *mut []u32,                // (Regs.life)
+    marks: u32 = 0,
+    held: List(Val) = .{ },          // the constants held in registers (ir.HELD), where making one again costs little
+    upto: *mut []u32,
+    seen: List(u32) = .{ },
+    todo: List(u32) = .{ },
+    opened: u64 = 0,                 // the registers calls keep that are given out
+    accesses: List(Access) = .{ },
+    access_of: *mut []u32,           // the last access noted of each slot
+    shown: *mut []bool,              // the slots whose address goes elsewhere
+    homes: *mut []?ra.SlotAt,
+    added: List(Added) = .{ },
+    more: List(More) = .{ },
+    giving: ?*mut Giving = null,
+    lent: List(Lent) = .{ },
+    holes: List(Hole) = .{ },
+    ways: List(Ways) = .{ },
+    all: bool = false,               // (place_all)
+};
+
+// Register `reg` holds something else in the loop of block `h` than around
+// it (Regs.lend).
+Lent := struct { reg: u8, h: u32 };
+
+// And between two instructions of a block, at `span` (Regs.lend_block).
+Hole := struct { reg: u8, span: Span };
+
+// The blocks the loop of block `h` leads to, if nothing else does (`only`);
+// how often it is left, and whether it calls something.
+Ways := struct { h: u32, outs: List(u32) = .{ }, only: bool = true, often: f32 = 0, calls: bool = false };
+
+// An instruction added before the one at `k` of block `b` (Regs.split), and
+// a value.
+Added := struct { b: u32, k: u32, i: ir.Inst };
+More := struct { loc: ra.Loc, reads: u32 };
+
+// What the code generator says of the values: which are the low byte of
+// their register, whatever is above it, and which go from one instruction
+// to the next in `reg`, one that is never given out.
+Known := struct { loose: *[]bool = []&, passed: *[]bool = []&, reg: u8 = 0 };
+
+place := proc(a: Allocator, g: *mut Graph, m: *ir.Module, machine: *Machine, known: Known) -> Result(AllocError, Placing) {
+    return (try placed(a, g, m, machine, known, false))? orelse unreachable();
+};
+
+// The same without a frame: null when not every value gets a register, one
+// that needn't be saved (opt_late.nox). It adds no values.
+place_all := proc(a: Allocator, g: *mut Graph, m: *ir.Module, machine: *Machine, known: Known) -> Result(AllocError, ?Placing) {
+    return placed(a, g, m, machine, known, true);
+};
+
+placed := proc(a: Allocator, g: *mut Graph, m: *ir.Module, machine: *Machine, known: Known, all: bool) -> Result(AllocError, ?Placing) {
+    f := g*.f;
+    n := f*.vals.elems.len;
+    nb := f*.blocks.elems.len;
+    cold := try g.cold_blocks(a);
+    r := Regs{
+        .a = a,
+        .g = g,
+        .f = f,
+        .m = machine,
+        .loose = known.loose,
+        .order = try laid_out(a, g, cold),
+        .first = try filled(u32, a, nb, 0),
+        .end = try filled(u32, a, nb, 0),
+        .run = try filled(u32, a, nb, NONE),
+        .often = try g.guess(a, cold, true) if !machine*.small else try filled(f32, a, nb, 1),
+        .use_of = try filled(u32, a, n, NONE),
+        .def_at = try filled(u32, a, n, NONE),
+        .def_in = try filled(u32, a, n, NONE),
+        .weight = try filled(f32, a, n, 0),
+        .reads = try filled(u32, a, n, 0),
+        .web_of = try filled(u32, a, n, NONE),
+        .locs = try filled(ra.Loc, a, n, .frame),
+        .taken = try a.alloc(*mut []u64, 64),
+        .mark = try filled(u32, a, nb, 0),
+        .upto = try filled(u32, a, nb, 0),
+        .access_of = try filled(u32, a, f*.slots.elems.len, NONE),
+        .shown = try filled(bool, a, f*.slots.elems.len, false),
+        .homes = try filled(?ra.SlotAt, a, n, null),
+        .all = all,
+    };
+    this := r mut&;
+    try this.remade(m);
+    for p: in known.passed, l: in this*.locs[..known.passed.len] {
+        if p* {
+            l* = .{ .reg = known.reg };
+        }
+    }
+    // the positions
+    at: u32 = 4;
+    for b: in this*.order {
+        k := ix(b*);
+        this*.first[k]* = at;
+        at += 4 * u32.truncate(f*.blocks.elems[k]*.insts.elems.len + 2);     // (the phis' moves, the end)
+        this*.end[k]* = at;
+    }
+    before := NONE;
+    for b: in this*.order {
+        preds := g*.preds.elems[ix(b*)]*.elems;
+        on := before != NONE and preds.len == 1 and preds[0]* == before and g*.inner[ix(b*)]* == g*.inner[ix(before)]*;
+        this*.run[ix(b*)]* = this*.run[ix(before)]* if on else b*;
+        before = b*;
+    }
+    words := usize.from(at) / 64 + 1;
+    for t: in this*.taken, k: usize in 0.. {
+        t* = try filled(u64, a, words if this.gives(u8.truncate(k)) else 0, 0);
+    }
+    try this.scan();
+    if machine*.flags {
+        this.in_flags();
+    }
+    for v: in this*.held.elems {
+        this*.weight[ix(v*)]* *= 0.5;
+    }
+    for v: usize in 0..n {
+        if this*.def_at[v]* != NONE and this*.locs[v]* == .frame {
+            try this.live(u32.truncate(v));
+        }
+    }
+    try this*.m*.wanted*(a, f, null, this*.m*.win, this*.ends mut&);
+    for w: in this*.ends.elems {
+        web := NONE if w*.v == NONE else this.web(w*.v);
+        if web != NONE {
+            this*.webs.elems[ix(web)]*.fixed = w*.reg;
+        }
+    }
+    for v: usize in 0..n {
+        web := this.web(u32.truncate(v)) if f*.vals.elems[v]* == .v128 else NONE;
+        if web != NONE {
+            spans := this*.webs.elems[ix(web)]*.spans.elems;
+            if spans.len == 0 {
+                continue;
+            }
+            over := false;
+            for c: in this.crossed(spans) {
+                over = over or crosses(c, spans);
+            }
+            this*.webs.elems[ix(web)]*.over = over;
+        }
+    }
+    try this.share();
+    try this.stay(2 * u32.from(machine*.word));
+    try this.wants();
+    try this.give();
+    for c: in this*.calls.elems {
+        for reg: u8 in 0..64 {
+            if c*.taken >> u6.truncate(reg) & 1 != 0 and this*.taken[reg]*.len > 0 {
+                take(this*.taken[reg]*, .{ .from = c*.at + 1, .to = c*.at + 3 });
+            }
+        }
+    }
+    this.unheld();
+    if all {
+        // (`this*.more`: saved around a call)
+        if this*.more.elems.len > 0 or this*.opened & machine*.kept != 0 {
+            return null;
+        }
+        for v: usize in 0..n {
+            if this*.def_at[v]* != NONE and this*.reads[v]* > 0 and this*.locs[v]* == .frame {
+                return null;
+            }
+        }
+    } else {
+        try this.split();
+    }
+    used: List(u8) = .{ };
+    for reg: in machine*.ints {
+        if this*.opened >> u6.truncate(reg*) & 1 != 0 {
+            try used mut&.append(a, reg*);
+        }
+    }
+    for reg: in machine*.floats {
+        if this*.opened >> u6.truncate(reg* + machine*.base) & 1 != 0 {
+            try used mut&.append(a, reg* + machine*.base);
+        }
+    }
+    places := try filled(u64, a, n + this*.more.elems.len, NOWHERE);
+    room := try this.frame(places);
+    if this*.more.elems.len > 0 {
+        locs := try filled(ra.Loc, a, places.len, .frame);
+        reads := try filled(u32, a, places.len, 0);
+        homes := try filled(?ra.SlotAt, a, places.len, null);
+        std.mem.copy(locs[..n], this*.locs);
+        std.mem.copy(reads[..n], this*.reads);
+        std.mem.copy(homes[..n], this*.homes);
+        for m: in this*.more.elems, k: usize in n.. {
+            locs[k]* = m*.loc;
+            reads[k]* = m*.reads;
+            if m*.loc == .frame {
+                places[k]* = room;                    // (Regs.keep_around)
+                room += 8;                            // (as large as any but a v128, which isn't)
+            }
+        }
+        this*.locs = locs;
+        this*.reads = reads;
+        this*.homes = homes;
+        both := 2 * u64.from(machine*.word);
+        room = (room + both - 1) / both * both;
+    }
+    free: *[]*[]u8 = []& if !machine*.spare else try this.all_free();
+    return Placing{ .locs = this*.locs, .used = used.elems, .reads = this*.reads, .order = this*.order, .first = this*.first, .at = places, .homes = this*.homes, .room = room, .own = n, .free = free };
+};
+
+// Placing.free.
+Regs.all_free := proc(this: *Self) -> Result(AllocError, *[]*[]u8) {
+    a := this*.a;
+    out := try filled(*[]u8, a, this*.f*.blocks.elems.len, []&);
+    n: usize = 0;                            // (Regs.added is in the order of the blocks' numbers: put_added)
+    for blk: in this*.f*.blocks.elems, b: usize in 0.. {
+        while n < this*.added.elems.len and ix(this*.added.elems[n]*.b) < b {
+            n += 1;
+        }
+        if this*.end[b]* == 0 {
+            continue;                        // (nothing goes there)
+        }
+        list := try a.alloc(u8, blk*.insts.elems.len + 1);
+        at := this*.first[b]*;
+        for one: in list[..blk*.insts.elems.len], i: in blk*.insts.elems {
+            if n < this*.added.elems.len and ix(this*.added.elems[n]*.b) == b and this*.first[b]* + 4 * this*.added.elems[n]*.k == at {
+                // (one added there: between the two)
+                n += 1;
+                one* = this.free_at(at - 4 if at > this*.first[b]* else at, at + 4);
+                continue;
+            }
+            // (a call's: while what it is given gets where it goes)
+            one* = this.free_at(at, at + (1 if i*.op == .call else 4));
+            at += 4;
+        }
+        list[blk*.insts.elems.len]* = this.free_at(at, this*.end[b]*);
+        out[b]* = list;
+    }
+    return out;
+};
+
+// Those of the first eight registers that hold nothing from position `from`
+// to `to`, as a mask.
+Regs.free_at := proc(this: *Self, from: u32, to: u32) -> u8 {
+    mask: u8 = 0;
+    for reg: u8 in 0..8 {
+        if is_free(this*.taken[reg]*, [Span{ .from = from, .to = to }]&) {
+            mask |= u8.from(1) << u3.truncate(reg);
+        }
+    }
+    return mask;
+};
+
+// Whether calls keep register `k`, and whether that takes saving it first:
+// nothing is in it yet.
+Regs.stays := proc(this: *Self, k: u8) -> bool {
+    return this*.m*.kept >> u6.truncate(k) & 1 != 0;
+};
+
+Regs.closed := proc(this: *Self, k: u8) -> bool {
+    return this.stays(k) and this*.opened >> u6.truncate(k) & 1 == 0;
+};
+
+// Register `k` has a value now.
+Regs.open := proc(this: *mut Self, k: u8) {
+    if this.stays(k) {
+        this*.opened |= u64.from(1) << u6.truncate(k);
+    }
+};
+
+// Whether register `k` is given out.
+Regs.gives := proc(this: *Self, k: u8) -> bool {
+    for reg: in this*.m*.ints {
+        if reg* == k {
+            return true;
+        }
+    }
+    for reg: in this*.m*.floats {
+        if reg* + this*.m*.base == k {
+            return true;
+        }
+    }
+    return false;
+};
+
+is_whole := proc(t: ir.Ty) -> bool {
+    return t == .i8 or t == .i16 or t == .i32 or t == .i64 or t == .ptr;
+};
+
+is_real := proc(t: ir.Ty) -> bool {
+    return t == .f32 or t == .f64 or t == .v128;
+};
+
+// The values made where they are used. (Not the address of a thread's
+// variable on Windows, which takes a few loads.)
+Regs.remade := proc(this: *mut Self, m: *ir.Module) -> Result(AllocError) {
+    f := this*.f;
+    for b: in this*.g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            switch i*.op {
+                .iconst, .fconst do {
+                    if is_whole(f.ty(i*.dst)) or is_real(f.ty(i*.dst)) {
+                        this*.locs[ix(i*.dst)]* = .{ .konst = i*.imm };
+                    }
+                }
+                .mov do {
+                    if i*.flags & ir.HELD != 0 and !m*.aarch64 {
+                        try this*.held mut&.append(this*.a, i*.dst);
+                    }
+                }
+                .slot do { this*.locs[ix(i*.dst)]* = .{ .slot = .{ .slot = u32.truncate(i*.imm), .offset = 0 } } }
+                .sym do {
+                    if i*.imm2 >= -0x8000_0000 and i*.imm2 < 0x8000_0000 and !((m*.windows or m*.aarch64) and m*.syms.elems[usize.truncate(i*.imm)]*.kind == .tls) {
+                        this*.locs[ix(i*.dst)]* = .{ .sym = .{ .sym = u32.truncate(i*.imm), .offset = i*.imm2 } };
+                    }
+                }
+                .add do {
+                    // (some way into one)
+                    n := this*.locs[ix(i*.b)]*.konst orelse continue;
+                    if n < -0x100_0000 or n > 0x100_0000 {
+                        continue;
+                    }
+                    switch this*.locs[ix(i*.a)]* {
+                        .slot => at: do { this*.locs[ix(i*.dst)]* = .{ .slot = .{ .slot = at.slot, .offset = at.offset + n } } }
+                        .sym => at: do {
+                            if at.offset + n >= -0x8000_0000 and at.offset + n < 0x8000_0000 {
+                                this*.locs[ix(i*.dst)]* = .{ .sym = .{ .sym = at.sym, .offset = at.offset + n } };
+                            }
+                        }
+                        else { }
+                    }
+                }
+                else { }
+            }
+        }
+    }
+    return .ok;
+};
+
+// The constants and addresses held in registers (ir.HELD) that got none:
+// made where they are used again.
+Regs.unheld := proc(this: *mut Self) {
+    for b: in this*.order {
+        for i: in this*.f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.flags & ir.HELD != 0 and this*.locs[ix(i*.dst)]* == .frame {
+                switch this*.locs[ix(i*.a)]* {
+                    .konst, .slot, .sym do { this*.locs[ix(i*.dst)]* = this*.locs[ix(i*.a)]* }
+                    else { }
+                }
+            }
+        }
+    }
+};
+
+// ------------------------------------------------------------ the order of the blocks
+
+// The blocks in the order their code is written: each loop in one piece,
+// with its test at the end where it has one at its start, and what ends
+// in a panic behind everything else.
+laid_out := proc(a: Allocator, g: *mut Graph, cold: *[]bool) -> Result(AllocError, *mut []u32) {
+    f := g*.f;
+    nb := f*.blocks.elems.len;
+    // what each loop has, in order: blocks, and loops by their heads
+    has := try filled(List(u32), a, nb + 1, .{ });
+    for b: in g*.order.elems {
+        if cold[ix(b*)]* and b* != 0 {
+            continue;
+        }
+        h := g*.inner[ix(b*)]*;
+        if h == b* {
+            up := g*.outer[ix(b*)]*;
+            try has[nb if up == NONE else ix(up)].append(a, b* | LOOP);
+        }
+        try has[nb if h == NONE else ix(h)].append(a, b*);
+    }
+    out: List(u32) = .{ };
+    try lay(a, g, has, nb, out mut&);
+    for b: in g*.order.elems {
+        if cold[ix(b*)]* and b* != 0 {
+            try out mut&.append(a, b*);
+        }
+    }
+    return out.elems;
+};
+
+LOOP: u32 = 0x8000_0000;
+
+lay := proc(a: Allocator, g: *Graph, has: *[]List(u32), which: usize, out: *mut List(u32)) -> Result(AllocError) {
+    for item: in has[which]*.elems {
+        if item* & LOOP == 0 {
+            try out.append(a, item*);
+            continue;
+        }
+        h := item* & ~LOOP;
+        start := out*.elems.len;
+        try lay(a, g, has, ix(h), out);
+        n := out*.elems.len;
+        if n - start < 2 or out*.elems[start]* != h or h == 0 {
+            continue;
+        }
+        // (`while` tests at its start: at the end, a turn takes one jump)
+        br := g*.f*.blocks.elems[ix(h)]*.term.branch orelse continue;
+        leaves := !g.within(br.yes, h) or !g.within(br.no, h);
+        last := g*.f*.blocks.elems[ix(out*.elems[n - 1]*)]*.term.jump orelse NONE;
+        if leaves and last == h {
+            for j: in start + 1..n {
+                out*.elems[j - 1]* = out*.elems[j]*;
+            }
+            out*.elems[n - 1]* = h;
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ where values live
+
+Noting := struct { this: *mut Regs, block: u32, at: u32, failed: bool = false };
+
+note_use := proc(n: *mut Noting, v: *mut Val) {
+    t := n*.this;
+    k := ix(v*);
+    t*.reads[k]* += 1;
+    t*.weight[k]* += t*.often[ix(n*.block)]*;
+    if t*.uses mut&.append(t*.a, .{ .block = n*.block, .at = n*.at, .next = t*.use_of[k]* }) != .ok {
+        n*.failed = true;
+        return;
+    }
+    t*.use_of[k]* = u32.truncate(t*.uses.elems.len - 1);
+};
+
+note_def := proc(n: *mut Noting, v: Val) {
+    t := n*.this;
+    t*.def_at[ix(v)]* = n*.at + 3;
+    t*.def_in[ix(v)]* = n*.block;
+    t*.weight[ix(v)]* += t*.often[ix(n*.block)]*;
+};
+
+// Notes where each value is made and used, and what each instruction does
+// to the registers.
+Regs.scan := proc(this: *mut Self) -> Result(AllocError) {
+    f := this*.f;
+    n := Noting{ .this = this, .block = 0, .at = 0 };
+    for p: in f*.params.elems {
+        for v: in [p*.val, p*.vals[0], p*.vals[1], p*.vals[2], p*.vals[3]] {
+            if v != NONE {
+                note_def(n mut&, v);
+            }
+        }
+    }
+    pair: [2]u32 = undefined;
+    for b: in this*.order {
+        blk := f*.blocks.elems[ix(b*)];
+        n.block = b*;
+        n.at = this*.first[ix(b*)]*;
+        for phi: in blk*.phis.elems {
+            this*.def_at[ix(phi*.dst)]* = n.at;
+            this*.def_in[ix(phi*.dst)]* = b*;
+        }
+        for i: in blk*.insts.elems {
+            if i*.flags & ir.FOLDED != 0 {
+                // (read by the one after it: Regs.reads_now)
+                n.at += 4;
+                opt_graph.each_use(i, note_use, n mut&);
+                try this.touch(i, n.at);
+                this*.locs[ix(i*.dst)]* = .{ .disp = .{ .val = NONE, .offset = 0 } };
+                continue;
+            }
+            opt_graph.each_use(i, note_use, n mut&);
+            opt_graph.each_def(i, note_def, n mut&);
+            try this.touch(i, n.at);
+            e := this*.m*.effect*(f, i, this*.m*.win);
+            this*.opened |= e.taken & this*.m*.kept;
+            if e.around {
+                try this*.calls mut&.append(this*.a, .{ .at = n.at, .b = b*, .k = (n.at - this*.first[ix(b*)]*) / 4, .taken = e.taken });
+            } else if e.taken != 0 {
+                from := n.at if e.before else n.at + 1;
+                to := n.at + 4 if e.before else n.at + 3;
+                for reg: u8 in 0..64 {
+                    if e.taken >> u6.truncate(reg) & 1 != 0 and this*.taken[reg]*.len > 0 {
+                        take(this*.taken[reg]*, .{ .from = from, .to = to });
+                    }
+                }
+            }
+            n.at += 4;
+        }
+        // the moves to the phis of the block after it
+        to := opt_graph.targets(blk*.term, pair mut&);
+        if to.len == 1 {
+            next := f*.blocks.elems[ix(to[0]*)];
+            if next*.phis.elems.len > 0 {
+                k := this*.g.pred(b*, to[0]*);
+                for phi: in next*.phis.elems {
+                    note_use(n mut&, phi*.ins[k]);
+                    this*.weight[ix(phi*.dst)]* += this*.often[ix(b*)]*;
+                }
+            }
+        }
+        n.at += 4;
+        opt_graph.each_end_use(blk, note_use, n mut&);
+        opt_graph.each_end_use(blk, shows, this);
+        for phi: in blk*.phis.elems {
+            for v: in phi*.ins {
+                shows(this, v);
+            }
+        }
+    }
+    if n.failed {
+        return .out_of_memory;
+    }
+    return .ok;
+};
+
+// The comparisons that only the choices right after them ask for, or the
+// branch: what comes of these stays in the flags, so it needs no register.
+Regs.in_flags := proc(this: *mut Self) {
+    f := this*.f;
+    for b: in this*.order {
+        blk := f*.blocks.elems[ix(b*)];
+        insts := blk*.insts.elems;
+        for i: in insts, k: usize in 0.. {
+            if !leaves_flags(i*.op) {
+                continue;
+            }
+            count: u32 = 0;
+            for s: in insts[k + 1..] {
+                if s*.op != .select or s*.a != i*.dst or !this.steady(s*.b) or !this.steady(s*.c) {
+                    break;
+                }
+                count += 1;
+            }
+            if k + 1 == insts.len and blk*.term.branch => br: and br.cond == i*.dst {
+                count = 1;
+            }
+            if count > 0 and this*.reads[ix(i*.dst)]* == count {
+                this*.locs[ix(i*.dst)]* = .{ .disp = .{ .val = NONE, .offset = 0 } };
+            }
+        }
+    }
+};
+
+leaves_flags := proc(op: ir.Op) -> bool {
+    switch op {
+        .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge, .flt, .fle, .fgt, .fge do { return true }
+        else { return false }
+    }
+};
+
+// Whether reading `v` leaves the flags as they are, whatever place it gets.
+Regs.steady := proc(this: *Self, v: Val) -> bool {
+    switch this*.locs[ix(v)]* {
+        .frame do { return !has(this*.held.elems, v) }
+        .konst, .reg, .xmm do { return true }
+        else { return false }
+    }
+};
+
+take := proc(map: *mut []u64, s: Span) {
+    k := s.from;
+    while k < s.to {
+        // (a word at a time)
+        bit := k % 64;
+        n := std.math.min(64 - bit, s.to - k);
+        mask: u64 = u64.max if n == 64 else ((u64.from(1) << u6.truncate(n)) - 1) << u6.truncate(bit);
+        map[ix(k / 64)]* |= mask;
+        k += n;
+    }
+};
+
+clear := proc(map: *mut []u64, s: Span) {
+    k := s.from;
+    while k < s.to {
+        bit := k % 64;
+        n := std.math.min(64 - bit, s.to - k);
+        mask: u64 = u64.max if n == 64 else ((u64.from(1) << u6.truncate(n)) - 1) << u6.truncate(bit);
+        map[ix(k / 64)]* &= ~mask;
+        k += n;
+    }
+};
+
+// Whether two webs live at the same time anywhere.
+overlap := proc(x: *[]Span, y: *[]Span) -> bool {
+    i: usize = 0;
+    j: usize = 0;
+    while i < x.len and j < y.len {
+        if x[i]*.from < y[j]*.to and y[j]*.from < x[i]*.to {
+            return true;
+        }
+        if x[i]*.to <= y[j]*.to { i += 1 } else { j += 1 }
+    }
+    return false;
+};
+
+is_free := proc(map: *[]u64, spans: *[]Span) -> bool {
+    for s: in spans {
+        k := s*.from;
+        while k < s*.to {
+            bit := k % 64;
+            n := std.math.min(64 - bit, s*.to - k);
+            mask: u64 = u64.max if n == 64 else ((u64.from(1) << u6.truncate(n)) - 1) << u6.truncate(bit);
+            if map[ix(k / 64)]* & mask != 0 {
+                return false;
+            }
+            k += n;
+        }
+    }
+    return true;
+};
+
+// Where value `v` lives, as a web of its own.
+Regs.live := proc(this: *mut Self, v: Val) -> Result(AllocError) {
+    w := Web{ .weight = this*.weight[ix(v)]*, .spans = try this.life(v) };
+    this*.web_of[ix(v)]* = u32.truncate(this*.webs.elems.len);
+    return this*.webs mut&.append(this*.a, w);
+};
+
+// Where value `v` lives: from its uses back to where it is made. (`seen`:
+// the runs besides the one of that block, each up to `upto`.)
+Regs.life := proc(this: *mut Self, v: Val) -> Result(AllocError, List(Span)) {
+    a := this*.a;
+    g := this*.g;
+    spans: List(Span) = .{ };
+    from := this*.def_at[ix(v)]*;
+    phi := from == this*.first[ix(this*.def_in[ix(v)]*)]*;
+    home := this*.run[ix(this*.def_in[ix(v)]*)]*;
+    last := from + 1;                        // where it ends in the run that makes it
+    todo := this*.todo mut&;
+    this*.seen mut&.truncate(0);             // the other runs it lives in, up to `upto`
+    this*.marks += 1;
+    mark := this*.marks;
+    u := this*.use_of[ix(v)]*;
+    while u != NONE {
+        use := this*.uses.elems[ix(u)];
+        u = use*.next;
+        if use*.block == NONE {
+            continue;
+        }
+        run := this*.run[ix(use*.block)]*;
+        k := ix(run);
+        if run == home and use*.at >= from {
+            last = std.math.max(last, use*.at + 1);
+        } else if this*.mark[k]* == mark {
+            this*.upto[k]* = std.math.max(this*.upto[k]*, use*.at + 1);
+        } else {
+            this*.mark[k]* = mark;
+            this*.upto[k]* = use*.at + 1;
+            try this*.seen mut&.append(a, run);
+            try todo.append(a, run);
+        }
+    }
+    while todo.pop()? => b: {
+        for p: in g*.preds.elems[ix(b)]*.elems {
+            run := this*.run[ix(p*)]*;
+            k := ix(run);
+            end := this*.end[ix(p*)]*;
+            if run == home and end > from {
+                last = std.math.max(last, end);
+            } else if this*.mark[k]* == mark {
+                this*.upto[k]* = std.math.max(this*.upto[k]*, end);
+            } else {
+                this*.mark[k]* = mark;
+                this*.upto[k]* = end;
+                try this*.seen mut&.append(a, run);
+                try todo.append(a, run);
+            }
+        }
+    }
+    try spans mut&.append(a, .{ .from = from, .to = last });
+    for b: in this*.seen.elems {
+        try spans mut&.append(a, .{ .from = this*.first[ix(b*)]*, .to = this*.upto[ix(b*)]* });
+    }
+    if phi {
+        // (made by the moves at the end of each block before)
+        for p: in g*.preds.elems[ix(this*.def_in[ix(v)]*)]*.elems {
+            end := this*.end[ix(p*)]*;
+            try spans mut&.append(a, .{ .from = end - 5, .to = end });
+        }
+    }
+    spans.elems = joined(spans.elems);
+    return spans;
+};
+
+// Spans in order, those that touch joined.
+joined := proc(list: *mut []Span) -> *mut []Span {
+    if list.len <= FEW_SPANS {
+        // (nearly all: each put where it goes among those before it)
+        for k: in 1..list.len {
+            s := list[k]*;
+            at := k;
+            while at > 0 and list[at - 1]*.from > s.from {
+                list[at]* = list[at - 1]*;
+                at -= 1;
+            }
+            list[at]* = s;
+        }
+    } else {
+        std.sort.sort_by(list, proc(x: Span, y: Span) -> bool {
+            return x.from < y.from;
+        });
+    }
+    n: usize = 0;
+    for s: in list {
+        if n > 0 and s*.from <= list[n - 1]*.to {
+            list[n - 1]*.to = std.math.max(list[n - 1]*.to, s*.to);
+        } else {
+            list[n]* = s*;
+            n += 1;
+        }
+    }
+    return list[0..n];
+};
+
+FEW_SPANS: usize = 24;
+
+// ------------------------------------------------------------ values that share a place
+
+Regs.web := proc(this: *Self, v: Val) -> u32 {
+    w := this*.web_of[ix(v)]*;
+    return NONE if w == NONE else this.whole(w);
+};
+
+// The web that web `w` is a part of now. (What is on the way there is
+// brought nearer to it: a web can be made of thousands.)
+Regs.whole := proc(this: *Self, w: u32) -> u32 {
+    webs := this*.webs.elems;
+    at := w;
+    while webs[ix(at)]*.up != NONE {
+        up := webs[ix(at)]*.up;
+        if webs[ix(up)]*.up != NONE {
+            webs[ix(at)]*.up = webs[ix(up)]*.up;
+        }
+        at = up;
+    }
+    return at;
+};
+
+// The first of `spans` that ends at `at` or after it (how many there are:
+// none does).
+first_to := proc(spans: *[]Span, at: u32) -> usize {
+    from: usize = 0;
+    to := spans.len;
+    while from < to {
+        k := (from + to) / 2;
+        if spans[k]*.to < at {
+            from = k + 1;
+        } else {
+            to = k;
+        }
+    }
+    return from;
+};
+
+// Of two lists of spans, one is so much shorter that its spans are looked
+// for in the other one.
+MANY: usize = 16;
+
+apart := proc(x: *[]Span, y: *[]Span) -> bool {
+    if x.len < y.len {
+        return apart(y, x);
+    }
+    if x.len >= MANY * y.len {
+        for s: in y {
+            at := first_to(x, s*.from + 1);
+            if at < x.len and x[at]*.from < s*.to {
+                return false;
+            }
+        }
+        return true;
+    }
+    j: usize = 0;
+    k: usize = 0;
+    while j < x.len and k < y.len {
+        if x[j]*.to <= y[k]*.from {
+            j += 1;
+        } else if y[k]*.to <= x[j]*.from {
+            k += 1;
+        } else {
+            return false;
+        }
+    }
+    return true;
+};
+
+// The operands an operation could turn into its result where they are, the
+// better one first (NONE: no such).
+made_from := proc(f: *ir.Func, i: *ir.Inst) -> [2]Val {
+    first := NONE;
+    second := NONE;
+    switch i*.op {
+        .add, .mul, .band, .bor, .bxor, .fadd, .fmul, .add_ovf_s, .add_ovf_u, .mul_ovf_s, .adc do {
+            first = i*.a;
+            second = i*.b;
+        }
+        .sub, .shl, .shr, .sar, .neg, .bnot, .bswap, .sub_ovf_s, .sub_ovf_u, .sbb, .fshl, .fsub, .fdiv, .fneg, .sext, .zext, .trunc, .mov, .bits do { first = i*.a }
+        .fshr do { first = i*.b }
+        .vec do {
+            // (what is added to, where three are read)
+            first = i*.a if i*.c == NONE or ir.vec_op(i) == .pick else i*.c;
+            second = i*.b if either_way(ir.vec_op(i)) else NONE;
+        }
+        .select do {
+            first = i*.c;
+            second = i*.b;
+        }
+        else { }
+    }
+    out := [first, second];
+    for v: in out mut& {
+        if v* != NONE and is_whole(f.ty(v*)) != is_whole(f.ty(i*.dst)) {
+            v* = NONE;
+        }
+    }
+    return out;
+};
+
+// Whether `op` on vectors gives the same with its operands the other way
+// around.
+either_way := proc(op: ir.VecOp) -> bool {
+    switch op {
+        .add, .mul, .mul_high, .mul_high_s, .mul_even, .band, .bor, .bxor, .fadd, .fmul, .fxor, .add_sat, .add_sat_s, .umin, .umax, .min, .max, .sum_products, .eq do { return true }
+        else { return false }
+    }
+};
+
+// The same if this machine's instruction needs it so.
+Regs.first_from := proc(this: *Self, i: *ir.Inst) -> [2]Val {
+    if this*.m*.three and i*.op != .mov {
+        op: ir.VecOp = ir.vec_op(i) if i*.op == .vec else .add;
+        // (these write what they make before they have read everything)
+        first := op == .narrow_s or op == .narrow_u or op == .down_half or op == .down_near;
+        if !first and (i*.op != .vec or i*.c == NONE or op == .pick) {
+            return [NONE, NONE];
+        }
+    }
+    return made_from(this*.f, i);
+};
+
+Pair := struct { x: Val, y: Val, weight: f32, short: bool = false };
+
+// A number and the wider one with zeros above it are the same in a
+// register, and so are a vector and its first number: they share a place,
+// whatever else they overlap. Phis share the
+// place of what goes to them if they can, those that run most first.
+Regs.share := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    f := this*.f;
+    pairs: List(Pair) = .{ };
+    for b: in this*.order {
+        blk := f*.blocks.elems[ix(b*)];
+        for i: in blk*.insts.elems {
+            low := i*.op == .trunc and this*.loose.len > 0 and this*.loose[ix(i*.dst)]*;
+            same := i*.op == .zext or i*.op == .bits or i*.op == .mov or low;
+            if same and is_whole(f.ty(i*.dst)) and is_whole(f.ty(i*.a)) or i*.op == .bits and !is_whole(f.ty(i*.dst)) and !is_whole(f.ty(i*.a)) {
+                x := this.web(i*.dst);
+                y := this.web(i*.a);
+                if x != NONE and y != NONE and x != y {
+                    try this.merge(x, y);
+                }
+            } else {
+                // (what is computed takes the place of what it is made from)
+                for v: in this.first_from(i), n: u32 in 1.. {
+                    if v != NONE {
+                        try pairs mut&.append(a, .{ .x = i*.dst, .y = v, .weight = this*.often[ix(b*)]* / f32.from(2 * n), .short = true });
+                    }
+                }
+            }
+        }
+        for phi: in blk*.phis.elems {
+            for p: in this*.g*.preds.elems[ix(b*)]*.elems, v: in phi*.ins {
+                try pairs mut&.append(a, .{ .x = phi*.dst, .y = v*, .weight = this*.often[ix(p*)]* });
+            }
+        }
+    }
+    std.sort.sort_by(pairs.elems, proc(x: Pair, y: Pair) -> bool {
+        return x.weight > y.weight or x.weight == y.weight and (x.x < y.x or x.x == y.x and x.y < y.y);
+    });
+    for p: in pairs.elems {
+        x := this.web(p*.x);
+        y := this.web(p*.y);
+        if x == NONE or y == NONE or x == y {
+            continue;
+        }
+        if p*.short and !are_short(this*.webs.elems[ix(x)]*.spans.elems, this*.webs.elems[ix(y)]*.spans.elems) {
+            continue;
+        }
+        one := this*.webs.elems[ix(x)]*.fixed;
+        other := this*.webs.elems[ix(y)]*.fixed;
+        if p*.short and one != other and one != NO_REG and other != NO_REG {
+            continue;
+        }
+        if apart(this*.webs.elems[ix(x)]*.spans.elems, this*.webs.elems[ix(y)]*.spans.elems) {
+            try this.merge(x, y);
+        }
+    }
+    return .ok;
+};
+
+// How long two webs of a computation are together at most, to be one.
+SHORT: u32 = 64;
+
+length := proc(spans: *[]Span) -> u32 {
+    n: u32 = 0;
+    for s: in spans {
+        n += s*.to - s*.from;
+    }
+    return n;
+};
+
+// Whether two lists of spans aren't longer than `SHORT` together.
+are_short := proc(x: *[]Span, y: *[]Span) -> bool {
+    left := SHORT;
+    for spans: in [x, y] {
+        for s: in spans {
+            n := s*.to - s*.from;
+            if n > left {
+                return false;
+            }
+            left -= n;
+        }
+    }
+    return true;
+};
+
+// Puts `s` into `spans`, one with those it touches.
+put_span := proc(spans: *mut List(Span), a: Allocator, s: Span) -> Result(AllocError) {
+    list := spans*.elems;
+    at := first_to(list, s.from);
+    if at == list.len or list[at]*.from > s.to {
+        return spans.insert(a, at, s);
+    }
+    end := at + 1;
+    while end < list.len and list[end]*.from <= s.to {
+        end += 1;
+    }
+    list[at]* = .{ .from = std.math.min(list[at]*.from, s.from), .to = std.math.max(list[end - 1]*.to, s.to) };
+    spans.remove_range(at + 1, end);
+    return .ok;
+};
+
+// Web `y` becomes part of web `x`.
+Regs.merge := proc(this: *mut Self, x: u32, y: u32) -> Result(AllocError) {
+    a := this*.a;
+    p1 := this*.webs.elems[ix(x)];
+    p2 := this*.webs.elems[ix(y)];
+    p1*.weight += p2*.weight;
+    p1*.fixed = p2*.fixed if p1*.fixed == NO_REG else p1*.fixed;
+    p1*.over = p1*.over or p2*.over;
+    p2*.up = x;
+    if p1*.spans.elems.len < p2*.spans.elems.len {
+        std.mem.swap(p1*.spans mut&, p2*.spans mut&);
+    }
+    if p1*.spans.elems.len >= MANY * p2*.spans.elems.len {
+        for s: in p2*.spans.elems {
+            try put_span(p1*.spans mut&, a, s*);
+        }
+        p2*.spans = .{ };
+        return .ok;
+    }
+    // (each in order: the earlier of the two next)
+    all: List(Span) = .{ };
+    first := p1*.spans.elems;
+    second := p2*.spans.elems;
+    try all mut&.reserve(a, first.len + second.len);
+    j: usize = 0;
+    k: usize = 0;
+    while j < first.len or k < second.len {
+        s: Span = undefined;
+        if k >= second.len or j < first.len and first[j]*.from <= second[k]*.from {
+            s = first[j]*;
+            j += 1;
+        } else {
+            s = second[k]*;
+            k += 1;
+        }
+        n := all.elems.len;
+        if n > 0 and s.from <= all.elems[n - 1]*.to {
+            all.elems[n - 1]*.to = std.math.max(all.elems[n - 1]*.to, s.to);
+        } else {
+            try all mut&.append(a, s);
+        }
+    }
+    p1*.spans = all;
+    p2*.spans = .{ };
+    return .ok;
+};
+
+// ------------------------------------------------------------ values that stay in a slot
+
+// The address `v` goes somewhere: what is there may change at any time.
+shows := proc(this: *mut Regs, v: *mut Val) {
+    if this*.locs[ix(v*)]*.slot => at: {
+        this*.shown[ix(at.slot)]* = true;
+    }
+};
+
+Regs.access := proc(this: *mut Self, v: Val, off: i64, size: u64, at: u32, write: bool, makes: Val = NONE) -> Result(AllocError) {
+    to := this*.locs[ix(v)]*.slot orelse return .ok;
+    lo := to.offset + off;
+    try this*.accesses mut&.append(this*.a, .{ .at = at, .lo = lo, .hi = lo + i64.bitcast(size), .write = write, .makes = makes, .next = this*.access_of[ix(to.slot)]* });
+    this*.access_of[ix(to.slot)]* = u32.truncate(this*.accesses.elems.len - 1);
+    return .ok;
+};
+
+// Notes what instruction `i`, at position `at`, does to slots.
+Regs.touch := proc(this: *mut Self, i: *mut ir.Inst, at: u32) -> Result(AllocError) {
+    f := this*.f;
+    switch i*.op {
+        .load do {
+            if i*.c != NONE or i*.flags != 0 {
+                shows(this, i*.a mut&);
+                return .ok;
+            }
+            return this.access(i*.a, i*.imm, u64.from(f.bytes(f.ty(i*.dst))), at, false, i*.dst);
+        }
+        .store do {
+            shows(this, i*.b mut&);
+            if i*.c != NONE or i*.flags != 0 {
+                shows(this, i*.a mut&);
+                return .ok;
+            }
+            return this.access(i*.a, i*.imm, u64.from(f.bytes(f.ty(i*.b))), at, true);
+        }
+        .copy do {
+            try this.access(i*.a, 0, u64.bitcast(i*.imm), at, true);
+            return this.access(i*.b, 0, u64.bitcast(i*.imm), at, false);
+        }
+        .fill do { return this.access(i*.a, 0, u64.bitcast(i*.imm), at, true) }
+        .add do {
+            if this*.locs[ix(i*.dst)]* != .slot {
+                shows(this, i*.a mut&);
+            }
+            shows(this, i*.b mut&);
+        }
+        .call do {
+            c := i*.call?;
+            if c*.callee != NONE {
+                shows(this, c*.callee mut&);
+            }
+            for arg: in c*.args {
+                if arg*.agg? => agg: and arg*.val != NONE {
+                    try this.access(arg*.val, 0, agg*.size, at, false);
+                } else if arg*.val != NONE {
+                    shows(this, arg*.val mut&);
+                }
+                for v: in arg*.vals mut& {
+                    if v* != NONE {
+                        shows(this, v);
+                    }
+                }
+                for p: in arg*.parts {
+                    shows(this, p*.val mut&);
+                }
+            }
+            if c*.ret_to != NONE {
+                return this.access(c*.ret_to, 0, c*.ret_agg?*.size, at, true);
+            }
+        }
+        else { opt_graph.each_use(i, shows, this) }
+    }
+    return .ok;
+};
+
+// Finds the webs that can stay in the slot one of their values is loaded
+// from. (Not in one aligned to more than the stack pointer, `most`: where
+// it is shows only at run time.)
+Regs.stay := proc(this: *mut Self, most: u32) -> Result(AllocError) {
+    a := this*.a;
+    f := this*.f;
+    n := this*.webs.elems.len;
+    slots := false;
+    for k: in this*.access_of, shown: in this*.shown {
+        slots = slots or k* != NONE and !shown*;
+    }
+    if !slots {
+        return .ok;
+    }
+    // each web's values
+    first := try filled(u32, a, n, NONE);
+    next := try filled(u32, a, this*.web_of.len, NONE);
+    for v: usize in 0..this*.web_of.len {
+        w := this.web(u32.truncate(v));
+        if w != NONE {
+            next[v]* = first[ix(w)]*;
+            first[ix(w)]* = u32.truncate(v);
+        }
+    }
+    for shown: in this*.shown, slot: usize in 0.. {
+        if shown* or f*.slots.elems[slot]*.alignment > most {
+            continue;
+        }
+        k := this*.access_of[slot]*;
+        while k != NONE {
+            each := this*.accesses.elems[ix(k)]*;
+            k = each.next;
+            if each.makes == NONE or this*.locs[ix(each.makes)]* != .frame {
+                continue;
+            }
+            w := this.web(each.makes);
+            if w != NONE and this*.homes[ix(first[ix(w)]*)]* == null and this.may_stay(w, slot, each, first[ix(w)]*, next) {
+                v := first[ix(w)]*;
+                while v != NONE {
+                    this*.homes[ix(v)]* = .{ .slot = u32.truncate(slot), .offset = each.lo };
+                    v = next[ix(v)]*;
+                }
+                web := this*.webs.elems[ix(w)];
+                web*.weight = std.math.max(web*.weight - this*.often[ix(this*.def_in[ix(each.makes)]*)]*, 0);
+            }
+        }
+    }
+    return .ok;
+};
+
+// Whether web `w` can be kept in the bytes of `slot` that `load` reads.
+Regs.may_stay := proc(this: *Self, w: u32, slot: usize, load: Access, first: Val, next: *[]Val) -> bool {
+    g := this*.g;
+    // the values not loaded from there are written there: then nothing
+    // else may read those bytes, and the load comes once, before them
+    writes := false;
+    v := first;
+    while v != NONE {
+        if i64.from(this*.f.bytes(this*.f.ty(v))) > load.hi - load.lo {
+            return false;                    // (Regs.share: a wider one)
+        }
+        writes = writes or v != load.makes;
+        v = next[ix(v)]*;
+    }
+    home := this*.def_in[ix(load.makes)]*;
+    if writes {
+        if g*.loops[ix(home)]* > 0 {
+            return false;
+        }
+        v = first;
+        while v != NONE {
+            if v != load.makes {
+                b := this*.def_in[ix(v)]*;
+                if b == home and this*.def_at[ix(v)]* < load.at {
+                    return false;
+                }
+                while b != home {
+                    if b == 0 {
+                        return false;
+                    }
+                    b = g*.idom[ix(b)]*;
+                }
+            }
+            v = next[ix(v)]*;
+        }
+    }
+    spans := this*.webs.elems[ix(w)]*.spans.elems;
+    k := this*.access_of[slot]*;
+    while k != NONE {
+        each := this*.accesses.elems[ix(k)];
+        k = each*.next;
+        if each*.lo >= load.hi or each*.hi <= load.lo {
+            continue;
+        }
+        if each*.write {
+            if !apart(spans, [Span{ .from = each*.at + 1, .to = each*.at + 4 }]&) {
+                return false;
+            }
+        } else if writes and each*.makes != load.makes {
+            return false;
+        }
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ registers
+
+Regs.hint := proc(this: *mut Self, v: Val, reg: u8, other: Val, weight: f32) -> Result(AllocError) {
+    if v == NONE {
+        return .ok;
+    }
+    w := this.web(v);
+    o := NONE if other == NONE else this.web(other);
+    if w == NONE or w == o or other != NONE and o == NONE {
+        return .ok;
+    }
+    web := this*.webs.elems[ix(w)];
+    try this*.hints mut&.append(this*.a, .{ .web = o, .reg = reg, .weight = weight, .next = web*.hints });
+    web*.hints = u32.truncate(this*.hints.elems.len - 1);
+    return .ok;
+};
+
+// What each web would like: the register a call takes or gives a value
+// in, and the one of the value it is copied from.
+Regs.wants := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    f := this*.f;
+    list: List(Wanted) = .{ };
+    for w: in this*.ends.elems {
+        try this.hint(w*.v, w*.reg, NONE, 1);
+        web := NONE if w*.v == NONE else this.web(w*.v);
+        if web != NONE {
+            spans := this*.webs.elems[ix(web)]*.spans.elems;
+            stays := true;
+            for c: in this.crossed(spans) {
+                stays = stays and !crosses(c, spans);
+            }
+            if stays {
+                this*.owners[w*.reg] = web;
+            }
+        }
+    }
+    for b: in this*.order {
+        blk := f*.blocks.elems[ix(b*)];
+        often := this*.often[ix(b*)]*;
+        for i: in blk*.insts.elems, k: u32 in 0.. {
+            if i*.call? => c: {
+                if i*.dst != NONE and c*.ret_agg == null {
+                    try this.hint(i*.dst, 0 if is_whole(f.ty(i*.dst)) else this*.m*.base, NONE, often);
+                }
+                list mut&.truncate(0);
+                try this*.m*.wanted*(a, f, c, this*.m*.win, list mut&);
+                for w: in list.elems {
+                    try this.hint(w*.v, w*.reg, NONE, often);
+                }
+                continue;
+            }
+            if (i*.op == .load or i*.op == .store) and i*.flags & ir.APART != 0 {
+                try this.row(blk*.insts.elems[k..]);
+            }
+            like := this*.m*.likes*(i);
+            w := NONE if like.v == NONE else this.web(like.v);
+            if w != NONE {
+                try this.hint(like.v, like.reg, NONE, often);
+                if like.keeps {
+                    web := this*.webs.elems[ix(w)];
+                    try this*.kept mut&.append(a, .{ .at = this*.first[ix(b*)]* + 4 * k, .reg = like.reg, .next = web*.kept });
+                    web*.kept = u32.truncate(this*.kept.elems.len - 1);
+                }
+            }
+            for v: in this.first_from(i), n: u32 in 1.. {
+                if v != NONE {
+                    try this.hint(i*.dst, 0, v, often / f32.from(n));
+                    try this.hint(v, 0, i*.dst, often / f32.from(n));
+                }
+            }
+        }
+        for phi: in blk*.phis.elems {
+            for p: in this*.g*.preds.elems[ix(b*)]*.elems, v: in phi*.ins {
+                try this.hint(phi*.dst, 0, v*, this*.often[ix(p*)]*);
+                try this.hint(v*, 0, phi*.dst, this*.often[ix(p*)]*);
+            }
+        }
+    }
+    return .ok;
+};
+
+// Notes what the loads or stores at the start of `insts` take together.
+Regs.row := proc(this: *mut Self, insts: *[]ir.Inst) -> Result(AllocError) {
+    all := ir.apart_group(insts)? orelse return .ok;
+    row := Row{ .webs = [NONE].repeat(4), .k = all.k };
+    for v: in all.vals&[..all.k], k: usize in 0.. {
+        w := this.web(v*);
+        if w == NONE or this*.webs.elems[ix(w)]*.row != NONE {
+            return .ok;
+        }
+        for x: in row.webs&[..k] {
+            if x* == w {
+                return .ok;
+            }
+        }
+        row.webs[k] = w;
+    }
+    for w: in row.webs&[..all.k] {
+        this*.webs.elems[ix(w*)]*.row = u32.truncate(this*.rows.elems.len);
+    }
+    return this*.rows mut&.append(this*.a, row);
+};
+
+// Registers next to each other for the webs of `row`. Whether there were
+// some.
+Regs.find_row := proc(this: *mut Self, g: *mut Giving, row: *Row) -> Result(AllocError, bool) {
+    may: u64 = 0;
+    for r: in this*.m*.floats {
+        may |= u64.from(1) << u6.truncate(r*);
+    }
+    wishes: [4]Wish = undefined;
+    for w: in row*.webs&[..row*.k], wish: in wishes mut& {
+        if g*.given[ix(w*)]* != NO_REG {
+            return false;
+        }
+        wish* = this.wish(g, w*);
+    }
+    best := NO_REG;
+    most: f32 = -1000;
+    for r: in this*.m*.floats {
+        much: f32 = 0;
+        for w: in row*.webs&[..row*.k], wish: in wishes&, k: u8 in 0.. {
+            reg := r* + k + this*.m*.base;
+            gain: ?f32 = null;
+            if r* + k < 32 and may >> u6.truncate(r* + k) & 1 != 0 and is_free(this*.taken[reg]*, this*.webs.elems[ix(w*)]*.spans.elems) {
+                gain = this.gain(g, w*, wish, reg);
+            }
+            much = much + (gain? orelse -1.0e9);
+        }
+        if much > most {
+            most = much;
+            best = r*;
+        }
+    }
+    if best == NO_REG {
+        return false;
+    }
+    for w: in row*.webs&[..row*.k], wish: in wishes&, k: u8 in 0.. {
+        reg := best + k + this*.m*.base;
+        try this.put_in(g, w*, reg, wish, this.gain(g, w*, wish, reg)? orelse 0);
+    }
+    return true;
+};
+
+Turn := struct { web: u32, worth: f32 };
+
+// The calls from the first position of `spans` to the last.
+Regs.crossed := proc(this: *Self, spans: *[]Span) -> *[]Call {
+    calls := this*.calls.elems;
+    from: usize = 0;
+    to := calls.len;
+    while from < to {
+        k := (from + to) / 2;
+        if calls[k]*.at + 3 <= spans[0]*.from {
+            from = k + 1;
+        } else {
+            to = k;
+        }
+    }
+    end := from;
+    while end < calls.len and calls[end]*.at + 1 < spans[spans.len - 1]*.to {
+        end += 1;
+    }
+    return calls[from..end];
+};
+
+// Whether a call loses part of `v` in vector register `k`, one it keeps.
+Regs.loses := proc(this: *Self, v: Val, k: u8) -> bool {
+    return this*.f.ty(v) == .v128 and this*.m*.halves >> u6.truncate(k) & 1 != 0;
+};
+
+// The first call something in a register from `from` to `to` lives over.
+Regs.call_in := proc(this: *Self, from: u32, to: u32) -> ?*Call {
+    span := Span{ .from = from, .to = to };
+    for c: in this.crossed([span]&) {
+        if crosses(c, [span]&) {
+            return c;
+        }
+    }
+    return null;
+};
+
+// Whether what lives at `spans` lives on after call `c`.
+crosses := proc(c: *Call, spans: *[]Span) -> bool {
+    k := first_to(spans, c*.at + 2);
+    return k < spans.len and spans[k]*.from < c*.at + 3;
+};
+
+// Web `w`, in a register calls don't keep, saved before each call it lives
+// on after, and put back after it; from one call to the next of a block,
+// only if something reads it there, or makes it again. (`first`, `next`:
+// the values of each web; `v`: the widest of them.)
+Regs.keep_around := proc(this: *mut Self, w: u32, v: Val, first: *[]Val, next: *[]Val) -> Result(AllocError) {
+    a := this*.a;
+    spans := this*.webs.elems[ix(w)]*.spans.elems;
+    kept := try this.another(v, .frame, 0);
+    last: ?Call = null;
+    for c: in this.crossed(spans) {
+        if !crosses(c, spans) {
+            continue;
+        }
+        made := true;
+        read := true;
+        if last? => l: and l.b == c*.b {
+            made = false;
+            read = false;
+            each := first[ix(w)]*;
+            while each != NONE {
+                made = made or this*.def_at[ix(each)]* >= l.at + 3 and this*.def_at[ix(each)]* <= c*.at;
+                u := this*.use_of[ix(each)]*;
+                while u != NONE {
+                    use := this*.uses.elems[ix(u)];
+                    read = read or use*.at > l.at and use*.at <= c*.at;
+                    u = use*.next;
+                }
+                each = next[ix(each)]*;
+            }
+        }
+        if last? => l: and (read or made) {
+            try this.back(l, v, kept);
+        }
+        if made {
+            try this*.added mut&.append(a, .{ .b = c*.b, .k = c*.k, .i = .{ .op = .mov, .dst = kept, .a = v } });
+        }
+        last = c*;
+    }
+    if last? => l: {
+        try this.back(l, v, kept);
+    }
+    return .ok;
+};
+
+// `v` from where it was `kept`, after call `c`.
+Regs.back := proc(this: *mut Self, c: Call, v: Val, kept: Val) -> Result(AllocError) {
+    this*.more.elems[ix(kept) - this*.def_at.len]*.reads += 1;
+    return this*.added mut&.append(this*.a, .{ .b = c.b, .k = c.k + 1, .i = .{ .op = .mov, .dst = v, .a = kept } });
+};
+
+// What giving out the registers knows of each web: the register it has;
+// its kind, its widest value, and all of them (the first, and the next of
+// each value); what it saves where it is, and what saving it around calls
+// costs there. And the webs each register was given to (some of them have
+// lost it: Regs.make_room).
+Giving := struct {
+    given: *mut []u8,
+    kinds: *mut []ir.Ty,
+    one: *mut []Val,
+    first: *mut []Val,
+    next: *mut []Val,
+    saves: *mut []f32,
+    around: *mut []f32,
+    has: *mut []List(u32),
+    looks: usize = LOOKS,            // how many more pairs of webs are compared
+};
+
+LOOKS: usize = 200_000;
+
+// What a web would like, by register; and what saving it around calls
+// costs, in a register they change (more than it is worth is enough to
+// know).
+Wish := struct { like: [64]f32, around: f32 };
+
+Regs.wish := proc(this: *mut Self, g: *Giving, web: u32) -> Wish {
+    w := this*.webs.elems[ix(web)];
+    wish: Wish = undefined;
+    for l: in wish.like mut& {
+        l* = 0;
+    }
+    h := w*.hints;
+    while h != NONE {
+        hint := this*.hints.elems[ix(h)];
+        reg := hint*.reg;
+        if hint*.web != NONE {
+            reg = g*.given[ix(this.whole(hint*.web))]*;
+        }
+        if reg != NO_REG {
+            wish.like[reg] += hint*.weight;
+        }
+        h = hint*.next;
+    }
+    wish.around = 0;
+    for c: in this.crossed(w*.spans.elems) {
+        if wish.around > 0 and wish.around >= w*.weight {
+            break;
+        }
+        if crosses(c, w*.spans.elems) {
+            wish.around += 2 * this*.often[ix(c*.b)]*;
+        }
+    }
+    return wish;
+};
+
+// What register `reg` is better for a web than another one (null: it is no
+// use in it).
+Regs.gain := proc(this: *Self, g: *Giving, web: u32, wish: *Wish, reg: u8) -> ?f32 {
+    w := this*.webs.elems[ix(web)];
+    one := g*.one[ix(web)]*;
+    much := wish*.like[reg];
+    if this.closed(reg) {
+        // (it has to be saved and restored)
+        if w*.weight <= 1.25 * this*.m*.saving {
+            return null;
+        }
+        much -= this*.m*.saving;
+    }
+    if wish*.around > 0 and (!this.stays(reg) or this.loses(one, reg)) {
+        if w*.weight <= wish*.around or this*.f.ty(one) == .v128 {
+            return null;
+        }
+        much -= wish*.around;
+    }
+    return much;
+};
+
+// The positions where an instruction would only take a register to put web
+// `web` there: free for it, or taken (again).
+Regs.open_kept := proc(this: *mut Self, web: u32, free: bool) {
+    at := this*.webs.elems[ix(web)]*.kept;
+    while at != NONE {
+        k := this*.kept.elems[ix(at)];
+        span := Span{ .from = k*.at + 1, .to = k*.at + 3 };
+        if free {
+            clear(this*.taken[k*.reg]*, span);
+        } else {
+            take(this*.taken[k*.reg]*, span);
+        }
+        at = k*.next;
+    }
+};
+
+Regs.put_in := proc(this: *mut Self, g: *mut Giving, web: u32, reg: u8, wish: *Wish, much: f32) -> Result(AllocError) {
+    w := this*.webs.elems[ix(web)];
+    g*.given[ix(web)]* = reg;
+    g*.saves[ix(web)]* = w*.weight + much;
+    g*.around[ix(web)]* = wish*.around if !this.stays(reg) else 0;
+    try g*.has[reg]* mut&.append(this*.a, web);
+    for s: in w*.spans.elems {
+        take(this*.taken[reg]*, s*);
+    }
+    this.open(reg);
+    return .ok;
+};
+
+// The register that is best for a web among those free where it lives:
+// whether there is one.
+Regs.find_room := proc(this: *mut Self, g: *mut Giving, web: u32) -> Result(AllocError, bool) {
+    w := this*.webs.elems[ix(web)];
+    if g*.given[ix(web)]* != NO_REG {
+        return true;                             // (with others: find_row)
+    }
+    if w*.row != NONE and try this.find_row(g, this*.rows.elems[ix(w*.row)]) {
+        return true;
+    }
+    whole := is_whole(g*.kinds[ix(web)]*);
+    list := this*.m*.ints if whole else this*.m*.floats;
+    base: u8 = 0 if whole else this*.m*.base;
+    wish := this.wish(g, web);
+    this.open_kept(web, true);
+    best := NO_REG;
+    most: f32 = -1000;
+    for r: in list {
+        reg := r* + base;
+        much := this.gain(g, web, wish&, reg)? orelse continue;
+        owner := this*.owners[reg];
+        if owner != NONE and owner != web and g*.given[ix(owner)]* == NO_REG and overlap(w*.spans.elems, this*.webs.elems[ix(owner)]*.spans.elems) {
+            much -= 1;                           // (what comes or goes in it would have to be moved)
+        }
+        if best != NO_REG and much <= most {
+            continue;
+        }
+        if is_free(this*.taken[reg]*, w*.spans.elems) {
+            best = reg;
+            most = much;
+        }
+    }
+    this.open_kept(web, false);
+    if best == NO_REG {
+        return .{ .ok = false };
+    }
+    try this.put_in(g, web, best, wish&, most);
+    return .{ .ok = true };
+};
+
+// A web none was free for gets the register of others, if it saves more
+// than all of them there: long lives come last (Regs.give), whatever they
+// save. The others look for another one.
+Regs.make_room := proc(this: *mut Self, g: *mut Giving, web: u32) -> Result(AllocError) {
+    a := this*.a;
+    w := this*.webs.elems[ix(web)];
+    whole := is_whole(g*.kinds[ix(web)]*);
+    list := this*.m*.ints if whole else this*.m*.floats;
+    base: u8 = 0 if whole else this*.m*.base;
+    wish := this.wish(g, web);
+    best := NO_REG;
+    most: f32 = 0;
+    much: f32 = 0;
+    out: List(u32) = .{ };
+    for r: in list {
+        reg := r* + base;
+        like := this.gain(g, web, wish&, reg)? orelse continue;
+        rest := w*.weight + like - most;
+        there: List(u32) = .{ };
+        for o: in g*.has[reg]*.elems {
+            if rest <= 0 or g*.looks == 0 {
+                break;
+            }
+            if g*.given[ix(o*)]* != reg {
+                continue;
+            }
+            g*.looks -= 1;
+            if !apart(this*.webs.elems[ix(o*)]*.spans.elems, w*.spans.elems) {
+                rest -= g*.saves[ix(o*)]*;
+                try there mut&.append(a, o*);
+            }
+        }
+        if rest <= 0 or g*.looks == 0 {
+            continue;
+        }
+        // (nothing else takes it there?)
+        this.leave(there.elems, reg);
+        this.open_kept(web, true);
+        free := is_free(this*.taken[reg]*, w*.spans.elems);
+        this.open_kept(web, false);
+        for o: in there.elems {
+            for s: in this*.webs.elems[ix(o*)]*.spans.elems {
+                take(this*.taken[reg]*, s*);
+            }
+        }
+        if free {
+            best = reg;
+            much = like;
+            most += rest;
+            out = there;
+        }
+    }
+    if best == NO_REG {
+        return .ok;
+    }
+    this.leave(out.elems, best);
+    for o: in out.elems {
+        g*.given[ix(o*)]* = NO_REG;
+    }
+    try this.put_in(g, web, best, wish&, much);
+    for o: in out.elems {
+        _ = try this.find_room(g, o*);
+    }
+    return .ok;
+};
+
+// Register `reg` without `webs`, which are in it.
+Regs.leave := proc(this: *mut Self, webs: *[]u32, reg: u8) {
+    for o: in webs {
+        for s: in this*.webs.elems[ix(o*)]*.spans.elems {
+            clear(this*.taken[reg]*, s*);
+        }
+    }
+    for o: in webs {
+        this.open_kept(o*, false);
+    }
+};
+
+// Gives out the registers, to the webs they save most first for how long
+// these live.
+Regs.give := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    f := this*.f;
+    n := this*.webs.elems.len;
+    g := Giving{
+        .given = try filled(u8, a, n, NO_REG),
+        .kinds = try filled(ir.Ty, a, n, .none),
+        .one = try filled(u32, a, n, NONE),
+        .first = try filled(u32, a, n, NONE),
+        .next = try filled(u32, a, this*.web_of.len, NONE),
+        .saves = try filled(f32, a, n, 0),
+        .around = try filled(f32, a, n, 0),
+        .has = try filled(List(u32), a, 64, .{ }),
+    };
+    for v: usize in 0..this*.web_of.len {
+        w := this.web(u32.truncate(v));
+        if w != NONE {
+            g.kinds[ix(w)]* = f*.vals.elems[v]*;
+            g.next[v]* = g.first[ix(w)]*;
+            g.first[ix(w)]* = u32.truncate(v);
+            // (one of 16 bytes that is gone at every call isn't what is saved there)
+            size := f.bytes(f*.vals.elems[v]*);
+            most := 0 if g.one[ix(w)]* == NONE else f.bytes(f.ty(g.one[ix(w)]*));
+            if !this*.webs.elems[ix(w)]*.over {
+                most = 0 if most > 8 else most;
+                size = 1 if size > 8 else size;
+            }
+            if size > most {
+                g.one[ix(w)]* = u32.truncate(v);
+            }
+        }
+    }
+    turns: List(Turn) = .{ };
+    for w: in this*.webs.elems, k: usize in 0.. {
+        if w*.up != NONE or !is_whole(g.kinds[k]*) and !is_real(g.kinds[k]*) {
+            continue;
+        }
+        // (each has to get one: then those that start first come first, which
+        // takes the fewest registers)
+        spans := w*.spans.elems;
+        worth := w*.weight / f32.from(length(spans) + 8) if !this*.all or spans.len == 0 else -f32.from(spans[0]*.from);
+        try turns mut&.append(a, .{ .web = u32.truncate(k), .worth = worth });
+    }
+    sort_turns(turns.elems);
+    left: List(Turn) = .{ };
+    for t: in turns.elems {
+        if !(try this.find_room(g mut&, t*.web)) {
+            try left mut&.append(a, .{ .web = t*.web, .worth = this*.webs.elems[ix(t*.web)]*.weight });
+        }
+    }
+    sort_turns(left.elems);
+    for t: in left.elems {
+        try this.make_room(g mut&, t*.web);
+    }
+    for w: u32 in 0..u32.truncate(n) {
+        if g.given[ix(w)]* != NO_REG and g.around[ix(w)]* > 0 {
+            try this.keep_around(w, g.one[ix(w)]*, g.first, g.next);
+        }
+    }
+    for v: usize in 0..this*.web_of.len {
+        w := this.web(u32.truncate(v));
+        if w != NONE and g.given[ix(w)]* != NO_REG {
+            reg := g.given[ix(w)]*;
+            this*.locs[v]* = .{ .reg = reg } if reg < this*.m*.base else .{ .xmm = reg - this*.m*.base };
+        }
+    }
+    this*.giving = try a.create(Giving);
+    this*.giving?* = g;
+    return .ok;
+};
+
+sort_turns := proc(turns: *mut []Turn) {
+    std.sort.sort_by(turns, proc(x: Turn, y: Turn) -> bool {
+        return x.worth > y.worth or x.worth == y.worth and x.web < y.web;
+    });
+};
+
+NO_REG: u8 = 0xFF;
+
+// ------------------------------------------------------------ registers for a while
+
+Chance := struct { v: Val, block: u32, worth: f32 };
+
+// Gives values in the frame a register where they are used most, if one is
+// free there.
+Regs.split := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    f := this*.f;
+    loops: List(Chance) = .{ };
+    blocks: List(Chance) = .{ };
+    for v: usize in 0..this*.def_at.len {
+        ty := f*.vals.elems[v]*;
+        if this*.locs[v]* != .frame or this*.def_at[v]* == NONE or this*.reads[v]* == 0 or !is_whole(ty) and !is_real(ty) {
+            continue;
+        }
+        this.stays_put(u32.truncate(v));
+        // (its uses, block by block: noted in the order of the code)
+        in_loops: f32 = 0;
+        u := this*.use_of[v]*;
+        while u != NONE {
+            b := this*.uses.elems[ix(u)]*.block;
+            count: u32 = 0;
+            while u != NONE and this*.uses.elems[ix(u)]*.block == b {
+                count += 1;
+                u = this*.uses.elems[ix(u)]*.next;
+            }
+            if b == NONE {
+                continue;
+            }
+            often := this*.often[ix(b)]*;
+            if this*.g*.inner[ix(b)]* != NONE and !this*.g.within(this*.def_in[v]*, this*.g*.inner[ix(b)]*) {
+                in_loops += often * f32.from(count);
+            }
+            if this*.def_in[v]* == b {
+                count += 1;
+            }
+            if count > 1 {
+                try blocks mut&.append(a, .{ .v = u32.truncate(v), .block = b, .worth = often * f32.from(count - 1) });
+            }
+        }
+        if in_loops > 0 {
+            try loops mut&.append(a, .{ .v = u32.truncate(v), .block = NONE, .worth = in_loops });
+        }
+    }
+    sort_chances(loops.elems);
+    for c: in loops.elems {
+        try this.split_loops(c*.v);
+    }
+    sort_chances(blocks.elems);
+    for c: in blocks.elems {
+        try this.split_block(c*.v, c*.block);
+    }
+    // what is left, block by block
+    std.sort.sort_by(blocks.elems, proc(x: Chance, y: Chance) -> bool {
+        return x.block < y.block or x.block == y.block and (x.worth > y.worth or x.worth == y.worth and x.v < y.v);
+    });
+    from: usize = 0;
+    while from < blocks.elems.len {
+        b := blocks.elems[from]*.block;
+        to := from;
+        while to < blocks.elems.len and blocks.elems[to]*.block == b {
+            to += 1;
+        }
+        for _ in 0..LENT {
+            if !try this.lend_block(b, blocks.elems[from..to]) {
+                break;
+            }
+        }
+        from = to;
+    }
+    return this.put_added();
+};
+
+// How many registers a block borrows, and how many instructions fewer that
+// use the frame make it worth two more.
+LENT: usize = 3;
+LEAST: u32 = 3;
+
+// Where `v` is used in a block, from what makes it, or from its first use:
+// what a register for it saves there.
+Stretch := struct { v: Val, span: Span, saves: u32, best: u32 = 0, before: u32 = NONE, with_it: bool = false };
+
+Regs.stretch := proc(this: *Self, v: Val, b: u32) -> ?Stretch {
+    f := this*.f;
+    if this*.locs[ix(v)]* != .frame or !is_whole(f.ty(v)) {
+        return null;
+    }
+    insts := f*.blocks.elems[ix(b)]*.insts.elems;
+    first := this*.first[ix(b)]*;
+    out := Stretch{ .v = v, .span = .{ .from = NONE, .to = 0 }, .saves = 0 };
+    others := false;
+    u := this*.use_of[ix(v)]*;
+    while u != NONE {
+        use := this*.uses.elems[ix(u)];
+        u = use*.next;
+        if use*.block != b {
+            others = others or use*.block != NONE;
+            continue;
+        }
+        if use*.at >= first + 4 * u32.truncate(insts.len) {
+            return null;                         // (what the block ends with comes after the last place to give it back)
+        }
+        out.span.from = std.math.min(out.span.from, first + (use*.at - first) / 4 * 4);
+        out.span.to = std.math.max(out.span.to, use*.at + 1);
+        out.saves += 1;
+    }
+    if out.saves == 0 {
+        return null;
+    }
+    if this*.def_in[ix(v)]* == b and this*.homes[ix(v)]* == null and this*.def_at[ix(v)]* > first {
+        k := (this*.def_at[ix(v)]* - 3 - first) / 4;
+        if insts[ix(k)]*.dst == v and insts[ix(k)]*.dst2 == NONE {
+            out.span.from = first + 4 * k + 3;
+            out.saves += 1 if !others else 0;
+            return out;
+        }
+    }
+    out.saves -= 1;
+    return out if out.saves > 0 else null;
+};
+
+// Whether a move may come before instruction `k` of `blk` (or before what
+// it ends with): not where two instructions are one for the processor.
+may_part := proc(blk: *ir.Block, k: usize) -> bool {
+    insts := blk*.insts.elems;
+    if k > 0 {
+        p := insts[k - 1];
+        if p*.op == .load and p*.flags & ir.FOLDED != 0 {
+            return false;
+        }
+        if k == insts.len {
+            return blk*.term == .jump;
+        }
+        i := insts[k];
+        if asks_mask(i, p) or (p*.op == .load or p*.op == .store) and p*.flags & ir.APART != 0 and i*.op == p*.op and i*.flags & ir.APART != 0 {
+            return false;
+        }
+    }
+    return k < insts.len and !flags_pass(insts[k]*.op);
+};
+
+// A register for some of `chances` in block `b`, one after the other, that
+// holds something which nothing there uses meanwhile: that is in the frame
+// until then. Whether there was one, and it was worth it.
+Regs.lend_block := proc(this: *mut Self, b: u32, chances: *[]Chance) -> Result(AllocError, bool) {
+    a := this*.a;
+    f := this*.f;
+    list: List(Stretch) = .{ };
+    sum: u32 = 0;
+    for c: in chances {
+        if this.stretch(c*.v, b)? => one: {
+            sum += one.saves;
+            try list mut&.append(a, one);
+            if list.elems.len == 64 {
+                break;
+            }
+        }
+    }
+    if sum < LEAST {
+        return false;
+    }
+    // those that save the most and don't meet
+    std.sort.sort_by(list.elems, proc(x: Stretch, y: Stretch) -> bool {
+        return x.span.to < y.span.to or x.span.to == y.span.to and x.v < y.v;
+    });
+    for x: in list.elems, k: usize in 0.. {
+        x*.best = x*.saves;
+        n := k;
+        while n > 0 {
+            n -= 1;
+            if list.elems[n]*.span.to <= x*.span.from {
+                x*.before = u32.truncate(n);
+                x*.best += list.elems[n]*.best;
+                break;
+            }
+        }
+        x*.with_it = true;
+        if k > 0 and list.elems[k - 1]*.best >= x*.best {
+            x*.best = list.elems[k - 1]*.best;
+            x*.with_it = false;
+            x*.before = u32.truncate(k - 1);
+        }
+    }
+    if list.elems[list.elems.len - 1]*.best < LEAST {
+        return false;
+    }
+    chosen: List(Val) = .{ };
+    first := this*.first[ix(b)]*;
+    blk := f*.blocks.elems[ix(b)];
+    from: usize = blk*.insts.elems.len;
+    to: usize = 0;
+    at := u32.truncate(list.elems.len - 1);
+    while at != NONE {
+        x := list.elems[ix(at)];
+        if x*.with_it {
+            try chosen mut&.append(a, x*.v);
+            from = std.math.min(from, ix((x*.span.from - first) / 4));
+            to = std.math.max(to, ix((x*.span.to - 1 - first) / 4) + 1);
+        }
+        at = x*.before;
+    }
+    while from > 0 and !may_part(blk, from) {
+        from -= 1;
+    }
+    while to < blk*.insts.elems.len and !may_part(blk, to) {
+        to += 1;
+    }
+    if !may_part(blk, from) or !may_part(blk, to) {
+        return false;
+    }
+    span := Span{ .from = first + 4 * u32.truncate(from), .to = first + 4 * u32.truncate(to) };
+    giving := this*.giving?;
+    calls := this.call_in(span.from, span.to) != null;
+    for r: in this*.m*.ints {
+        reg := r*;
+        if calls and !this.stays(reg) {
+            continue;
+        }
+        again := false;
+        for l: in this*.lent.elems {
+            again = again or l*.reg == reg and this*.g.within(b, l*.h);
+        }
+        for l: in this*.holes.elems {
+            again = again or l*.reg == reg and l*.span.from < span.to and span.from < l*.span.to;
+        }
+        if again {
+            continue;
+        }
+        owner := this.owner_of(giving, reg, [span]&);
+        if owner == NONE or !this.idle_at(giving, owner, b, span) {
+            continue;
+        }
+        // (it lives all through it then, so nothing else is there)
+        one := giving*.one[ix(owner)]*;
+        if !is_whole(f.ty(one)) {
+            continue;
+        }
+        kept := try this.another(one, .frame, 1);
+        this*.reads[ix(one)]* += 1;                  // (`another` counts the move from it)
+        try this*.added mut&.append(a, .{ .b = b, .k = u32.truncate(from), .i = .{ .op = .mov, .dst = kept, .a = one } });
+        try this*.added mut&.append(a, .{ .b = b, .k = u32.truncate(to), .i = .{ .op = .mov, .dst = one, .a = kept } });
+        clear(this*.taken[reg]*, span);
+        for v: in chosen.elems {
+            try this.split_block(v*, b);
+        }
+        take(this*.taken[reg]*, span);
+        try this*.holes mut&.append(a, .{ .reg = reg, .span = span });
+        return true;
+    }
+    return false;
+};
+
+// The only web in register `reg` at `spans`, if there is one.
+Regs.owner_of := proc(this: *Self, giving: *Giving, reg: u8, spans: *[]Span) -> u32 {
+    owner := NONE;
+    for w: in giving*.has[reg]*.elems {
+        if giving*.given[ix(w*)]* == reg and !apart(this*.webs.elems[ix(w*)]*.spans.elems, spans) {
+            if owner != NONE and owner != w* {
+                return NONE;
+            }
+            owner = w*;
+        }
+    }
+    return owner;
+};
+
+// Whether nothing at `span` of block `b` makes or reads a value of web `w`.
+Regs.idle_at := proc(this: *Self, giving: *Giving, w: u32, b: u32, span: Span) -> bool {
+    v := giving*.first[ix(w)]*;
+    while v != NONE {
+        if this*.def_in[ix(v)]* == b and this*.def_at[ix(v)]* >= span.from and this*.def_at[ix(v)]* < span.to {
+            return false;
+        }
+        u := this*.use_of[ix(v)]*;
+        while u != NONE {
+            use := this*.uses.elems[ix(u)];
+            if use*.block == b and use*.at >= span.from and use*.at < span.to {
+                return false;
+            }
+            u = use*.next;
+        }
+        v = giving*.next[ix(v)]*;
+    }
+    return true;
+};
+
+// A phi that shares the place of `v` needs no move from it: no use to be
+// given a register.
+Regs.stays_put := proc(this: *mut Self, v: Val) {
+    f := this*.f;
+    u := this*.use_of[ix(v)]*;
+    while u != NONE {
+        use := this*.uses.elems[ix(u)];
+        u = use*.next;
+        blk := f*.blocks.elems[ix(use*.block)];
+        if use*.at != this*.first[ix(use*.block)]* + 4 * u32.truncate(blk*.insts.elems.len) {
+            continue;
+        }
+        to := blk*.term.jump orelse continue;
+        k := this*.g.pred(use*.block, to);
+        for phi: in f*.blocks.elems[ix(to)]*.phis.elems {
+            if phi*.ins[k]* == v and this.web(phi*.dst) == this.web(v) {
+                use*.block = NONE;
+                break;
+            }
+        }
+    }
+};
+
+sort_chances := proc(list: *mut []Chance) {
+    std.sort.sort_by(list, proc(x: Chance, y: Chance) -> bool {
+        return x.worth > y.worth or x.worth == y.worth and (x.v < y.v or x.v == y.v and x.block < y.block);
+    });
+};
+
+// A register for `v` in the loops that read it, the outermost that
+// have one free.
+Regs.split_loops := proc(this: *mut Self, v: Val) -> Result(AllocError) {
+    a := this*.a;
+    g := this*.g;
+    todo: List(u32) = .{ };
+    u := this*.use_of[ix(v)]*;
+    while u != NONE {
+        use := this*.uses.elems[ix(u)];
+        u = use*.next;
+        if use*.block == NONE {
+            continue;
+        }
+        // the outermost loop around the use that `v` comes into from before
+        h := g*.inner[ix(use*.block)]*;
+        top := NONE;
+        while h != NONE and !g.within(this*.def_in[ix(v)]*, h) {
+            top = h;
+            h = g*.outer[ix(h)]*;
+        }
+        if top != NONE and !has(todo.elems, top) {
+            try todo mut&.append(a, top);
+        }
+    }
+    k: usize = 0;
+    while k < todo.elems.len {
+        h := todo.elems[k]*;
+        k += 1;
+        if try this.split_loop(v, h) {
+            continue;
+        }
+        // or those in it
+        u = this*.use_of[ix(v)]*;
+        while u != NONE {
+            use := this*.uses.elems[ix(u)];
+            u = use*.next;
+            if use*.block == NONE {
+                continue;
+            }
+            at := g*.inner[ix(use*.block)]*;
+            while at != NONE and g*.outer[ix(at)]* != h {
+                at = g*.outer[ix(at)]*;
+            }
+            if at != NONE and at != h and !has(todo.elems, at) {
+                try todo mut&.append(a, at);
+            }
+        }
+    }
+    return .ok;
+};
+
+has := proc(list: *[]u32, n: u32) -> bool {
+    for x: in list {
+        if x* == n {
+            return true;
+        }
+    }
+    return false;
+};
+
+Regs.split_loop := proc(this: *mut Self, v: Val, h: u32) -> Result(AllocError, bool) {
+    a := this*.a;
+    g := this*.g;
+    f := this*.f;
+    // the block that leads to it
+    before := NONE;
+    for p: in g*.preds.elems[ix(h)]*.elems {
+        if !g.within(p*, h) {
+            if before != NONE {
+                return false;
+            }
+            before = p*;
+        }
+    }
+    if before == NONE or f*.blocks.elems[ix(before)]*.term != .jump {
+        return false;
+    }
+    _ = try this.life(v);
+    spans: List(Span) = .{ };
+    last := u32.truncate(f*.blocks.elems[ix(before)]*.insts.elems.len);
+    try spans mut&.append(a, .{ .from = this*.first[ix(before)]* + 4 * last, .to = this*.end[ix(before)]* });
+    for b: in this*.seen.elems {
+        if g.within(b*, h) {
+            try spans mut&.append(a, .{ .from = this*.first[ix(b*)]*, .to = this*.upto[ix(b*)]* });
+        }
+    }
+    worth: f32 = 0;
+    count: u32 = 0;
+    u := this*.use_of[ix(v)]*;
+    while u != NONE {
+        use := this*.uses.elems[ix(u)];
+        if use*.block != NONE and g.within(use*.block, h) {
+            worth += this*.often[ix(use*.block)]*;
+            count += 1;
+        }
+        u = use*.next;
+    }
+    if worth <= this*.often[ix(before)]* {
+        return count == 0;
+    }
+    whole := is_whole(f.ty(v));
+    base: u8 = 0 if whole else this*.m*.base;
+    regs := this*.m*.ints if whole else this*.m*.floats;
+    calls := false;
+    for s: in spans.elems {
+        calls = calls or this.call_in(s*.from, s*.to) != null;
+    }
+    for r: in regs {
+        if this.closed(r* + base) and worth <= 2.5 or calls and this.loses(v, r* + base) {
+            continue;
+        }
+        if !is_free(this*.taken[r* + base]*, spans.elems) {
+            continue;
+        }
+        for s: in spans.elems {
+            take(this*.taken[r* + base]*, s*);
+        }
+        this.open(r* + base);
+        try this.held_in(v, h, r* + base, before, count);
+        return true;
+    }
+    return this.lend(v, h, before, spans.elems, worth, count);
+};
+
+// Loop `h` reads what `v` holds from register `reg`, where the end of block
+// `before` puts it.
+Regs.held_in := proc(this: *mut Self, v: Val, h: u32, reg: u8, before: u32, count: u32) -> Result(AllocError) {
+    base := this*.m*.base;
+    now := try this.another(v, .{ .reg = reg } if reg < base else .{ .xmm = reg - base }, count);
+    last := u32.truncate(this*.f*.blocks.elems[ix(before)]*.insts.elems.len);
+    try this*.added mut&.append(this*.a, .{ .b = before, .k = last, .i = .{ .op = .mov, .dst = now, .a = v } });
+    u := this*.use_of[ix(v)]*;
+    while u != NONE {
+        use := this*.uses.elems[ix(u)];
+        if use*.block != NONE and this*.g.within(use*.block, h) {
+            this.reads_now(use*, v, now);
+            use*.block = NONE;
+        }
+        u = use*.next;
+    }
+    return .ok;
+};
+
+// The same in a register of something that lives through the loop, but
+// isn't used in it: that is in the frame meanwhile. (`spans`: where `v` is
+// needed, `worth`: what a register for it saves.)
+Regs.lend := proc(this: *mut Self, v: Val, h: u32, before: u32, spans: *[]Span, worth: f32, count: u32) -> Result(AllocError, bool) {
+    a := this*.a;
+    g := this*.g;
+    f := this*.f;
+    if f.ty(v) == .v128 or worth <= 3.5 * this*.often[ix(before)]* {
+        return false;
+    }
+    ways := try this.ways_out(h);
+    calls := ways.calls;
+    if !ways.only or worth <= 1.25 * (2 * this*.often[ix(before)]* + ways.often) {
+        return false;
+    }
+    whole := is_whole(f.ty(v));
+    base: u8 = 0 if whole else this*.m*.base;
+    regs := this*.m*.ints if whole else this*.m*.floats;
+    giving := this*.giving?;
+    for r: in regs {
+        reg := r* + base;
+        if calls and (!this.stays(reg) or this.loses(v, reg)) {
+            continue;
+        }
+        again := false;
+        for l: in this*.lent.elems {
+            again = again or l*.reg == reg and (g.within(l*.h, h) or g.within(h, l*.h));
+        }
+        if again {
+            continue;
+        }
+        owner := this.owner_of(giving, reg, spans);
+        if owner == NONE or !this.idle(giving, owner, h, before) {
+            continue;
+        }
+        mine := this*.webs.elems[ix(owner)]*.spans.elems;
+        one := giving*.one[ix(owner)]*;
+        if f.ty(one) == .v128 {
+            continue;
+        }
+        kept := try this.another(one, .frame, 0);
+        last := u32.truncate(f*.blocks.elems[ix(before)]*.insts.elems.len);
+        try this*.added mut&.append(a, .{ .b = before, .k = last, .i = .{ .op = .mov, .dst = kept, .a = one } });
+        for t: in ways.outs.elems {
+            at := this*.first[ix(t*)]*;
+            if !apart(mine, [Span{ .from = at, .to = at + 1 }]&) {
+                this*.more.elems[ix(kept) - this*.def_at.len]*.reads += 1;
+                try this*.added mut&.append(a, .{ .b = t*, .k = 0, .i = .{ .op = .mov, .dst = one, .a = kept } });
+            }
+        }
+        for s: in spans {
+            take(this*.taken[reg]*, s*);
+        }
+        try this*.lent mut&.append(a, .{ .reg = reg, .h = h });
+        try this.held_in(v, h, reg, before, count);
+        return true;
+    }
+    return false;
+};
+
+Regs.ways_out := proc(this: *mut Self, h: u32) -> Result(AllocError, Ways) {
+    g := this*.g;
+    for w: in this*.ways.elems {
+        if w*.h == h {
+            return w*;
+        }
+    }
+    w := Ways{ .h = h };
+    pair: [2]u32 = undefined;
+    for b: in this*.order {
+        if !g.within(b*, h) {
+            continue;
+        }
+        w.calls = w.calls or this.call_in(this*.first[ix(b*)]*, this*.end[ix(b*)]*) != null;
+        for t: in opt_graph.targets(this*.f*.blocks.elems[ix(b*)]*.term, pair mut&) {
+            if g.within(t*, h) or has(w.outs.elems, t*) {
+                continue;
+            }
+            try w.outs mut&.append(this*.a, t*);
+            w.often += this*.often[ix(t*)]*;
+            for p: in g*.preds.elems[ix(t*)]*.elems {
+                w.only = w.only and g.within(p*, h);
+            }
+        }
+    }
+    try this*.ways mut&.append(this*.a, w);
+    return w;
+};
+
+// Whether nothing in loop `h`, nor what leads to it at the end of block
+// `before`, makes or reads a value of web `w`.
+Regs.idle := proc(this: *Self, giving: *Giving, w: u32, h: u32, before: u32) -> bool {
+    g := this*.g;
+    last := this*.end[ix(before)]* - 8;          // (where the phis are moved to)
+    v := giving*.first[ix(w)]*;
+    while v != NONE {
+        if this*.def_in[ix(v)]* != NONE and g.within(this*.def_in[ix(v)]*, h) {
+            return false;
+        }
+        u := this*.use_of[ix(v)]*;
+        while u != NONE {
+            use := this*.uses.elems[ix(u)];
+            if use*.block != NONE and (g.within(use*.block, h) or use*.block == before and use*.at >= last) {
+                return false;
+            }
+            u = use*.next;
+        }
+        v = giving*.next[ix(v)]*;
+    }
+    return true;
+};
+
+// A new value that holds what `v` does, for `count` of its uses.
+Regs.another := proc(this: *mut Self, v: Val, loc: ra.Loc, count: u32) -> Result(AllocError, Val) {
+    try this*.more mut&.append(this*.a, .{ .loc = loc, .reads = count });
+    this*.reads[ix(v)]* = this*.reads[ix(v)]* + 1 - count;
+    return this*.f.val(this*.f.ty(v));
+};
+
+Change := struct { from: Val, to: Val };
+
+change := proc(c: *mut Change, v: *mut Val) {
+    if v* == c*.from {
+        v* = c*.to;
+    }
+};
+
+// What is at `use` reads `now` instead of `v`.
+Regs.reads_now := proc(this: *mut Self, use: Use, v: Val, now: Val) {
+    f := this*.f;
+    blk := f*.blocks.elems[ix(use.block)];
+    k := ix((use.at - this*.first[ix(use.block)]*) / 4);
+    c := Change{ .from = v, .to = now };
+    if k < blk*.insts.elems.len {
+        opt_graph.each_use(blk*.insts.elems[k], change, c mut&);
+        if k > 0 and blk*.insts.elems[k - 1]*.flags & ir.FOLDED != 0 {
+            opt_graph.each_use(blk*.insts.elems[k - 1], change, c mut&);
+        }
+    } else if k > blk*.insts.elems.len {
+        opt_graph.each_end_use(blk, change, c mut&);
+    } else {
+        // the load that is part of what the block ends with, or the moves
+        // to the phis of the block after it
+        if k > 0 and blk*.insts.elems[k - 1]*.flags & ir.FOLDED != 0 {
+            opt_graph.each_use(blk*.insts.elems[k - 1], change, c mut&);
+        }
+        to := blk*.term.jump orelse return;
+        from := this*.g.pred(use.block, to);
+        for phi: in f*.blocks.elems[ix(to)]*.phis.elems {
+            change(c mut&, phi*.ins[from]);
+        }
+    }
+};
+
+// How far from `from` on register `r`'s map is free, at most to `to`.
+free_until := proc(map: *[]u64, from: u32, to: u32) -> u32 {
+    at := from;
+    while at < to {
+        word := map[ix(at / 64)]* >> u6.truncate(at % 64);
+        if word != 0 {
+            return std.math.min(to, at + u32.from(std.math.ctz(word)));
+        }
+        at = (at / 64 + 1) * 64;
+    }
+    return to;
+};
+
+// A register for `v` from one use in block `b` to others after it.
+Regs.split_block := proc(this: *mut Self, v: Val, b: u32) -> Result(AllocError) {
+    a := this*.a;
+    f := this*.f;
+    blk := f*.blocks.elems[ix(b)];
+    first := this*.first[ix(b)]*;
+    // its uses there, in order
+    list: List(u32) = .{ };
+    u := this*.use_of[ix(v)]*;
+    while u != NONE {
+        if this*.uses.elems[ix(u)]*.block == b {
+            try list mut&.append(a, u);
+        }
+        u = this*.uses.elems[ix(u)]*.next;
+    }
+    list.elems.reverse();
+    whole := is_whole(f.ty(v));
+    base: u8 = 0 if whole else this*.m*.base;
+    regs := this*.m*.ints if whole else this*.m*.floats;
+    // where it is made, if an instruction of the block does no more
+    made: ?u32 = null;
+    if this*.def_in[ix(v)]* == b and this*.homes[ix(v)]* == null and this*.def_at[ix(v)]* > first {
+        k := (this*.def_at[ix(v)]* - 3 - first) / 4;
+        if blk*.insts.elems[ix(k)]*.dst == v and blk*.insts.elems[ix(k)]*.dst2 == NONE {
+            made = k;
+        }
+    }
+    n: usize = 0;
+    while n < list.elems.len {
+        // from here on
+        // (at most the end: `ret (v, v)`)
+        k := std.math.min((this*.uses.elems[ix(list.elems[n]*)]*.at - first) / 4, u32.truncate(blk*.insts.elems.len));
+        start := first + 4 * k;
+        if made? => m: {
+            start = first + 4 * m + 3;
+        } else {
+            // (not between a comparison and what uses its flags, but after
+            // what makes the value)
+            while k > 0 and ix(k) < blk*.insts.elems.len and flags_pass(blk*.insts.elems[ix(k)]*.op) and this*.def_at[ix(v)]* != start - 1 {
+                k -= 1;
+                start -= 4;
+            }
+            if k > 0 and ix(k) < blk*.insts.elems.len and flags_pass(blk*.insts.elems[ix(k)]*.op) and flags_pass(blk*.insts.elems[ix(k - 1)]*.op) {
+                // (both choose by the same flags, the first makes the value)
+                n += 1;
+                continue;
+            }
+            // (nor between a mask and the comparison that asks whether it
+            // is 0: they are one `test`, maybe of what is in memory)
+            if k > 0 and ix(k) < blk*.insts.elems.len and asks_mask(blk*.insts.elems[ix(k)], blk*.insts.elems[ix(k - 1)]) and this*.def_at[ix(v)]* != start - 1 {
+                k -= 1;
+                start -= 4;
+            }
+        }
+        best := NO_REG;
+        far := start;
+        for r: in regs {
+            if this.closed(r* + base) {
+                continue;
+            }
+            to := free_until(this*.taken[r* + base]*, start, this*.end[ix(b)]*);
+            if this.loses(v, r* + base) and to > start {
+                if this.call_in(start, to)? => c: {
+                    to = c*.at + 1;
+                }
+            }
+            if to > far {
+                best = r*;
+                far = to;
+            }
+        }
+        count: u32 = 0;
+        last := start;
+        for each: in list.elems[n..] {
+            at := this*.uses.elems[ix(each*)]*.at;
+            if at >= far {
+                break;
+            }
+            last = at + 1;
+            count += 1;
+        }
+        // (what is made is put in the frame too, from the register: not
+        // between two choices by the same flags, but after the last)
+        after: u32 = 0;
+        if made? => m: {
+            after = m + 1;
+            while ix(after) < blk*.insts.elems.len and flags_pass(blk*.insts.elems[ix(after)]*.op) {
+                after += 1;
+            }
+            saved := first + 4 * after + 1;
+            if after > m + 1 and saved > far {
+                count = 0;
+            } else if after > m + 1 {
+                last = std.math.max(last, saved);
+            }
+        }
+        if best == NO_REG or count == 0 or count < 2 and made == null {
+            if made == null {
+                n += 1;
+            }
+            made = null;
+            continue;
+        }
+        take(this*.taken[best + base]*, .{ .from = start, .to = last });
+        now := try this.another(v, .{ .reg = best } if whole else .{ .xmm = best }, count);
+        for each: in list.elems[n..n + usize.from(count)] {
+            use := this*.uses.elems[ix(each*)];
+            this.reads_now(use*, v, now);
+            use*.block = NONE;
+        }
+        n += usize.from(count);
+        if made? => m: {
+            blk*.insts.elems[ix(m)]*.dst = now;
+            this*.reads[ix(v)]* -= 1;                   // (`another` counts a move from it)
+            if this*.reads[ix(v)]* > 0 {
+                this*.more.elems[this*.more.elems.len - 1]*.reads += 1;
+                try this*.added mut&.append(a, .{ .b = b, .k = after, .i = .{ .op = .mov, .dst = v, .a = now } });
+            }
+            made = null;
+        } else {
+            try this*.added mut&.append(a, .{ .b = b, .k = k, .i = .{ .op = .mov, .dst = now, .a = v } });
+        }
+    }
+    return .ok;
+};
+
+// Whether an instruction may read the flags of the one before it.
+flags_pass := proc(op: ir.Op) -> bool {
+    return op == .select or op == .adc or op == .sbb;
+};
+
+// Whether `i` compares what `mask`, the instruction before it, makes.
+asks_mask := proc(i: *ir.Inst, mask: *ir.Inst) -> bool {
+    return (i*.op == .eq or i*.op == .ne) and mask*.op == .band and i*.a == mask*.dst;
+};
+
+// The instructions added, where they belong.
+Regs.put_added := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    list := this*.added.elems;
+    if list.len == 0 {
+        return .ok;
+    }
+    std.sort.sort_by(list, proc(x: Added, y: Added) -> bool {
+        return x.b < y.b or x.b == y.b and (x.k < y.k or x.k == y.k and x.i.dst < y.i.dst);
+    });
+    n: usize = 0;
+    while n < list.len {
+        blk := this*.f*.blocks.elems[ix(list[n]*.b)];
+        b := list[n]*.b;
+        old := blk*.insts.elems;
+        out: List(ir.Inst) = .{ };
+        try out mut&.reserve(a, old.len + 8);
+        from: usize = 0;
+        while n < list.len and list[n]*.b == b {
+            k := ix(list[n]*.k);
+            try out mut&.extend(a, old[from..k]);
+            from = k;
+            try out mut&.append(a, list[n]*.i);
+            n += 1;
+        }
+        try out mut&.extend(a, old[from..]);
+        blk*.insts = out;
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ the frame
+
+Hull := struct { web: u32, from: u32, to: u32, size: u64 };
+
+// Places in the frame for the webs without a register, each used again
+// once what is there has ended; how many bytes they take.
+Regs.frame := proc(this: *mut Self, places: *mut []u64) -> Result(AllocError, u64) {
+    a := this*.a;
+    n := this*.webs.elems.len;
+    word := u64.from(this*.m*.word);
+    list: List(Hull) = .{ };
+    done := try filled(bool, a, n, false);
+    full := try filled(bool, a, n, false);
+    for v: usize in 0..this*.web_of.len {
+        w := this.web(u32.truncate(v));
+        if w != NONE and u64.from(this*.f.bytes(this*.f*.vals.elems[v]*)) > word {
+            full[ix(w)]* = true;
+        }
+    }
+    for v: usize in 0..this*.web_of.len {
+        w := this.web(u32.truncate(v));
+        if w == NONE or this*.locs[v]* != .frame or this*.homes[v]* != null or done[ix(w)]* {
+            continue;
+        }
+        done[ix(w)]* = true;
+        spans := this*.webs.elems[ix(w)]*.spans.elems;
+        try list mut&.append(a, .{ .web = w, .from = spans[0]*.from, .to = spans[spans.len - 1]*.to, .size = 2 * word if full[ix(w)]* else word });
+    }
+    std.sort.sort_by(list.elems, proc(x: Hull, y: Hull) -> bool {
+        return x.from < y.from or x.from == y.from and x.web < y.web;
+    });
+    at := try filled(u64, a, n, 0);
+    room: u64 = 0;
+    busy: List(Hull) = .{ };                 // (`web`: its place, counted in words)
+    free: List(u32) = .{ };                  // places of a word
+    wide: List(u32) = .{ };                  // and of two
+    ends := u32.max;                         // the first position at which something in `busy` ends
+    for h: in list.elems {
+        k := busy.elems.len;
+        if ends <= h*.from {
+            k = 0;
+            ends = u32.max;
+        }
+        while k < busy.elems.len {
+            if busy.elems[k]*.to <= h*.from {
+                b := busy mut&.swap_remove(k);
+                if b.size > word {
+                    try wide mut&.append(a, b.web);
+                } else {
+                    try free mut&.append(a, b.web);
+                }
+            } else {
+                ends = std.math.min(ends, busy.elems[k]*.to);
+                k += 1;
+            }
+        }
+        ends = std.math.min(ends, h*.to);
+        spot := (free mut&.pop() if h*.size == word else wide mut&.pop())? orelse NONE;
+        if spot == NONE {
+            if h*.size > word {
+                room = (room + 2 * word - 1) / (2 * word) * (2 * word);
+            }
+            spot = u32.truncate(room / word);
+            room += h*.size;
+        }
+        at[ix(h*.web)]* = u64.from(spot) * word;
+        try busy mut&.append(a, .{ .web = spot, .from = h*.from, .to = h*.to, .size = h*.size });
+    }
+    for v: usize in 0..this*.web_of.len {
+        w := this.web(u32.truncate(v));
+        if w != NONE {
+            places[v]* = at[ix(w)]*;
+        }
+    }
+    return (room + 2 * word - 1) / (2 * word) * (2 * word);
+};
