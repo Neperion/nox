@@ -140,7 +140,7 @@ open document.
 | `cformat.nox` | printf and scanf calls checked against their format string |
 | `fstring.nox` | f-string format specifiers, and formatting values known at compile time |
 | **Compile time** | |
-| `ctrun.nox` | `Machine`: runs typed bodies while compiling (`SQUARE := square(7);`, `List(i32)`, top-level statements); every item is a cell pointers can point at, as in Zig |
+| `ctrun.nox` | `Machine`: runs typed bodies while compiling (`SQUARE := square(7);`, `List(i32)`, top-level statements); every item is a cell pointers can point at, as in Zig. A constant's value is made once (`Checker.constants`), by a `Machine` of its own, so that neither the value nor the limit on steps hangs on who reads it first; one that code could change through a pointer it holds is made for each read |
 | `ctfloat.nox` | exact floats (`m * 2^e`), rounded to each type's precision as the hardware rounds; untyped float constants have `f128`'s precision |
 | **Back end** | |
 | `cgen.nox` | `Gen`: the parts of the C file, C names, C types in dependency order with a `_Static_assert` of each layout; `StackInfo` for `nox stack` |
