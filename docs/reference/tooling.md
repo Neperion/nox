@@ -1034,9 +1034,10 @@ rename, formatting, signature help inside a call, quick fixes for the
 explicit `&`, `mut&` and `*` Nox asks for (and `_` for an unused name),
 symbol search across the workspace, call hierarchy and Run/Test code
 lenses. One process lives as long as the editor and checks each version of
-a file once, after a short pause in typing (0.2 to 0.4 s, longer for a
-program that takes longer to check); it looks again only at the files that
-changed, as `nox check` does. The check is `nox check`'s, and
+a file once, after a short pause in typing (0.05 s, up to 0.4 s for a
+program that takes longer to check); it looks again only at what changed,
+as `nox check` does. An editor sends it only what was typed, and gets only
+the colors that changed (`semanticTokens/full/delta`). The check is `nox check`'s, and
 hover and go to definition ask it what each name stands for (past aliases,
 with the values known at compile time), falling back on a name resolution
 that works on any text where the check didn't go (a generic never used, a

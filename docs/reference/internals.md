@@ -384,15 +384,25 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   (`check.NameNote`: the declaration, past aliases, inside generic
   instances, with its value). Hover and definition use these notes
   (`ide.nox`), and fall back on `names.nox` where the checker didn't go.
-- **What the language server keeps.** A check in the editor skips the
-  bodies of the files that didn't change, as `nox check` does (*Checked
-  only when changed*, below). An instance of the open file's generic
-  procedure may be made by one of those: asked for a name inside such a
-  procedure, the server checks the bodies skipped after all
-  (`Ide.notes_on`). `names.nox` reads the files a document imports
-  itself; each is split into tokens and parsed once, without the bodies
-  of its procedures, for every version of every document (`Kept`), until
-  its text changes and no open document uses it (`sweep`).
+- **What the language server keeps.** A check in the editor skips what
+  didn't change, as `nox check` does (*Checked only when changed*,
+  below), in the open file too. Asked for a name in a body it skipped,
+  the server checks that one after all (`diagnose.check_at`), and in a
+  generic procedure, whose instances any file's bodies may make, all of
+  them (`Ide.notes_on`). The record for the next check is written once
+  the editor has the errors (`Ide.keep`). `names.nox` reads the files a
+  document imports itself; each is split into tokens and parsed once,
+  without the bodies of its procedures, for every version of every
+  document (`Kept`), until it changes (told by its size and time where
+  those can tell) and no open document uses it (`sweep`). The names of
+  the library are found once for all (`Library`): its entities and
+  tables are `shared`, and no document's analysis changes them. A file of
+  lib/ is analyzed without it, and so is one that adds a method to a type
+  of the library, or imports one that does (`adding`). What each name of
+  the document stands for is noted at its token (`Tok.e`). The colors
+  are sent as what is different from those the editor has
+  (`on_semantic_tokens`), and the memory of a document's version is used
+  again for the next one (`Server.spare`).
 - **The C file.** In order: `prelude.c`, the types (forward typedefs,
   then definitions in dependency order, each followed by a
   `_Static_assert` of the size and alignment `types.nox` computed), the C
