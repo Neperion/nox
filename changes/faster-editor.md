@@ -6,7 +6,7 @@
   edit instead of 560, and 25 ms when nothing changed.
 - **The editor answers sooner, with less memory.** Errors show 0.06 s
   after the last keystroke in a small program and 0.09 s in a file of
-  8,000 lines, instead of 0.4 and 1.6 s; the names and colors there take
+  12,000 lines, instead of 0.4 and 1.6 s; the names and colors there take
   0.04 s. The open file's own procedures that didn't change aren't
   checked again either, and the library's names are found once.
 - **Hover and go to definition inside a generic procedure work in a
