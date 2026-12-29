@@ -943,7 +943,9 @@ its own linker.
   without one, or was edited in many places since, isn't checked whole
   each time: what was said is put down to the body it was said of
   (`check.Span`; of an instance of a generic procedure, to the bodies
-  that use it), and only those are checked again. The next check starts
+  that use it), and only those are checked again. So is a body that
+  imports a file nothing else does (`Span.loads`): skipped, it would
+  leave that file out of the program. The next check starts
   from the one of the two whose files differ less from what they are now
   (`Plan.nearer`): the second while mistakes are mended one by one, the
   first once what brought them is taken back. (A file with a mistake in
@@ -1933,8 +1935,9 @@ its own linker.
 - **Units kept whole.** A build with a cache keeps each unit it laid
   out whose procedures are all kept (`reuse.Store.keep_unit`): its
   object, a graph of its procedures (`whole.written`), and for each name
-  in it that several procedures or globals were given, which modules
-  took those names (a digest, `Native.share_names`). In the graph a
+  in it that several procedures or globals were given, which of them took
+  which number (a digest, `Native.share_names`): the numbers follow their
+  places in the files, so two that change places there exchange them. In the graph a
   procedure is a number, with what it is (`reuse.who_of`: its place in
   its module, an instance's arguments, by `identity.nox`), the
   procedures it names (one of the unit by its number, another by its
