@@ -2293,9 +2293,6 @@ Lower.variant_data := proc(this: *mut Self, blob: *mut Blob, at: u64, t: Type, n
 Lower.bits_data := proc(this: *mut Self, v: Value, t: Type, blob: *mut Blob, at: u64, bit: u64, width: u64, pos: Pos) -> Result(LowerError) {
     a := this*.a;
     size := (try this*.g.layout(t)).size;
-    if size > 16 {
-        return no("a field of a packed struct over 16 bytes starting inside a byte"&);
-    }
     part := Blob{ .bytes = try zeroed(a, size) };
     try this.data_into(v, t, part mut&, 0, pos);
     if part.relocs.elems.len > 0 {
@@ -4127,6 +4124,7 @@ Lower := struct {
     volatiles: std.HashSet(Val) = .{ },          // addresses reached through a volatile pointer (Lower.through)
     loose: std.HashSet(Val) = .{ },              // on a strict processor (ir.Module), those in a packed struct: no multiples of what their type asks for
     stand_ins: std.HashMap(*Expr, Val) = .{ },   // what `orelse` converts (T.Fallible.payload)
+    held: List(Held) = .{ },                     // copies of fields without an address (Lower.assign_held)
     // closures (Gen.env_closures): this one's own environment and its
     // pointer (`nox_self`), and the pointer to each closure's environment
     // this procedure has (given, or made in its entry block)
@@ -5323,6 +5321,9 @@ Lower.packed_path := proc(this: *mut Self, e: *Expr) -> Result(LowerError, ?Pack
     bit: u64 = 0;
     at := e;
     while at*.kind.member => m: {
+        if this.held_at(at) != null {
+            return out;
+        }
         vt := try g.settle(m.value*.type_of);
         via_ptr := false;
         if vt*.kind.ptr => p: {
@@ -5368,6 +5369,136 @@ Lower.bit_field := proc(this: *mut Self, e: *Expr) -> Result(LowerError, ?BitFie
         clear = s*.ones_clear;
     }
     return BitField{ .base = base, .size = size, .bit = path.bit, .width = width, .type_of = ft, .clear = clear };
+};
+
+// A member with no address of its own, and where a copy of it is.
+Held := struct { of: *Expr, at: Val };
+
+// Whether member `e` is bits of its struct, with no address of its own.
+Lower.in_bits := proc(this: *mut Self, e: *Expr) -> Result(LowerError, bool) {
+    path := (try this.packed_path(e))? orelse return false;
+    ft := try this*.g.settle(e*.type_of);
+    return path.bit % 8 != 0 or (try this.packed_bits(ft)) != 8 * (try this*.g.layout(ft)).size;
+};
+
+// The outermost member with no address of its own that place `e` is an
+// item of (`n.name[3]`, `h.inners[1].y`): it is copied out, changed and
+// written back (Lower.assign_held). Null when there is none (fields alone
+// are a BitField).
+Lower.held_member := proc(this: *mut Self, e: *Expr) -> Result(LowerError, ?*Expr) {
+    found: ?*Expr = null;
+    item := false;
+    at := e;
+    while this.held_at(at) == null {
+        if at*.kind.slice => sl: and (try this*.g.settle(sl*.target*.type_of))*.kind.array => _ {
+            item = true;
+            at = sl*.target;
+        } else if at*.kind.member => m: {
+            if item and try this.in_bits(at) {
+                found = at;
+            }
+            if (try this*.g.settle(m.value*.type_of))*.kind.ptr => _ {
+                break;
+            }
+            at = m.value;
+        } else if at*.kind.index => ix: and (try this*.g.settle(ix.target*.type_of))*.kind.array => _ {
+            item = true;
+            at = ix.target;
+        } else {
+            break;
+        }
+    }
+    return found;
+};
+
+// Where the copy of member `e` is, while an assignment inside it is made.
+Lower.held_at := proc(this: *Self, e: *Expr) -> ?Val {
+    for h: in this*.held.elems {
+        if h*.of == e {
+            return h*.at;
+        }
+    }
+    return null;
+};
+
+// The assignment `asg` to a place inside `m` (Lower.held_member).
+Lower.assign_held := proc(this: *mut Self, asg: T.Assign, m: *Expr) -> Result(LowerError) {
+    bf := (try this.bit_field(m))? orelse return no("an item of a field that isn't bits"&);
+    at := try this.bit_read(bf);
+    try this*.held mut&.append(this*.a, .{ .of = m, .at = at });
+    try this.assign(asg);
+    _ = this*.held mut&.pop();
+    return this.bit_write(bf, at);
+};
+
+// Value `v` of type `t` into place `e`.
+Lower.write := proc(this: *mut Self, e: *Expr, v: Val, t: Type) -> Result(LowerError) {
+    outer := (try this.held_member(e))? orelse e;
+    if outer*.kind.member => _ {
+        if (try this.bit_field(outer))? => bf: {
+            if outer == e {
+                return this.bit_write(bf, v);
+            }
+            at := try this.bit_read(bf);
+            try this*.held mut&.append(this*.a, .{ .of = outer, .at = at });
+            try this.write(e, v, t);
+            _ = this*.held mut&.pop();
+            return this.bit_write(bf, at);
+        }
+    }
+    return this.put(try this.place_addr(e), v, t);
+};
+
+// Where the array `e` is: a copy when it or a field around it is bits with
+// no address, and `parts` how that one is made again (Lower.copy_again),
+// the outermost field first.
+Copied := struct { bf: BitField, at: Val };
+Found := struct { at: Val, parts: *[]Copied };
+
+Lower.copy_out := proc(this: *mut Self, e: *Expr) -> Result(LowerError, Found) {
+    out: List(Copied) = .{ };
+    n := this*.held.elems.len;
+    outer := try this.held_member(e);
+    while outer? => m: {
+        bf := (try this.bit_field(m))? orelse return no("an item of a field that isn't bits"&);
+        at := try this.bit_read(bf);
+        try out mut&.append(this*.a, .{ .bf = bf, .at = at });
+        try this*.held mut&.append(this*.a, .{ .of = m, .at = at });
+        outer = try this.held_member(e);
+    }
+    at: Val = NONE;
+    if e*.kind.member => _ and this.held_at(e) == null and !T.volatile_place(e) {
+        if (try this.bit_field(e))? => bf: {
+            at = try this.bit_read(bf);
+            try out mut&.append(this*.a, .{ .bf = bf, .at = at });
+        }
+    }
+    if at == NONE {
+        at = try this.place_addr(e);
+    }
+    while this*.held.elems.len > n {
+        _ = this*.held mut&.pop();
+    }
+    return Found{ .at = at, .parts = out.elems };
+};
+
+Lower.copy_again := proc(this: *mut Self, parts: *[]Copied) -> Result(LowerError) {
+    for c: in parts {
+        if (try this.shape(c*.bf.type_of)).memory => lay: {
+            try this.copy(c*.at, try this.bit_read(c*.bf), lay.size, lay.alignment);
+        }
+    }
+    return .ok;
+};
+
+// The value of place `e` inside `m` (Lower.held_member).
+Lower.read_held := proc(this: *mut Self, e: *Expr, m: *Expr) -> Result(LowerError, Val) {
+    bf := (try this.bit_field(m))? orelse return no("an item of a field that isn't bits"&);
+    at := try this.bit_read(bf);
+    try this*.held mut&.append(this*.a, .{ .of = m, .at = at });
+    v := try this.expr(e);
+    _ = this*.held mut&.pop();
+    return v;
 };
 
 // Field `k` of the packed struct of type `st` at `base`, as a BitField
@@ -5462,7 +5593,35 @@ piece_of := proc(left: u64) -> u64 {
 
 // The value of a BitField.
 Lower.bit_read := proc(this: *mut Self, bf: BitField) -> Result(LowerError, Val) {
+    if in_words(bf) {
+        lay := (try this.shape(bf.type_of)).memory orelse return no("a number of over 120 bits starting inside a byte"&);
+        at := try this.temp_of(lay);
+        k: u64 = 0;
+        while k < bf.width {
+            w := std.math.min(bf.width - k, 64);
+            sp := word_span(bf, k, w);
+            x := try this.load_span(bf.base, sp.offset, sp.n);
+            if sp.shift > 0 {
+                x = try this.op(.shr, this*.f.ty(x), x, try this.iconst(.i32, i64.from(sp.shift)));
+            }
+            try this.store_span(at, k / 8, (w + 7) / 8, try this.resize(x, .i64));
+            k += w;
+        }
+        return at;
+    }
     return this.bit_value(bf, try this.bit_load(bf));
+};
+
+// Whether a BitField is over 16 bytes with those it starts and ends in: it
+// is read and written 64 bits at a time.
+in_words := proc(bf: BitField) -> bool {
+    return bf.size > 16 and (bf.bit % 8 + bf.width + 7) / 8 > 16;
+};
+
+// The bytes of `w` of its bits, from bit `k`.
+word_span := proc(bf: BitField, k: u64, w: u64) -> Span {
+    bit := bf.bit + k;
+    return Span{ .offset = bit / 8, .n = (bit % 8 + w + 7) / 8, .shift = bit % 8 };
 };
 
 // The bytes a BitField is in (Span), read as an integer.
@@ -5557,6 +5716,26 @@ Lower.ones := proc(this: *mut Self, ty: ir.Ty, width: u64, shift: u64) -> Result
 // (`BitField.clear`, as cgen_stmt does), so a write clears no flag but
 // its own field's.
 Lower.bit_write := proc(this: *mut Self, bf: BitField, v: Val, bytes: Val = NONE) -> Result(LowerError) {
+    if in_words(bf) {
+        _ = (try this.shape(bf.type_of)).memory orelse return no("a number of over 120 bits starting inside a byte"&);
+        k: u64 = 0;
+        while k < bf.width {
+            w := std.math.min(bf.width - k, 64);
+            x := try this.load_span(v, k / 8, (w + 7) / 8);
+            sp := word_span(bf, k, w);
+            old := try this.load_span(bf.base, sp.offset, sp.n);
+            wide := this*.f.ty(old);
+            x = try this.op(.band, .i64, x, try this.ones(.i64, w, 0));
+            x = try this.resize(x, wide);
+            if sp.shift > 0 {
+                x = try this.op(.shl, wide, x, try this.iconst(.i32, i64.from(sp.shift)));
+            }
+            keep := try this.op(.band, wide, old, try this.op(.bnot, wide, try this.ones(wide, w, sp.shift)));
+            try this.store_span(bf.base, sp.offset, sp.n, try this.op(.bor, wide, keep, x));
+            k += w;
+        }
+        return .ok;
+    }
     sp := try span_of(bf);
     old := bytes;
     if old == NONE {
@@ -5679,8 +5858,8 @@ Lower.opt_unless := proc(this: *mut Self, t: Type, v: Val, none: Val) -> Result(
 };
 
 // `x?` of an optional in memory: where its value is, checked.
-Lower.unwrapped := proc(this: *mut Self, x: *Expr, xt: Type, pos: Pos) -> Result(LowerError, Val) {
-    at := try this.at_of(x);
+Lower.unwrapped := proc(this: *mut Self, x: *Expr, xt: Type, pos: Pos, only_read: bool) -> Result(LowerError, Val) {
+    at := try this.seen_at(x) if only_read else try this.at_of(x);
     if this*.safe {
         has := try this.opt_has(at, xt);
         try this.check(try this.op(.bxor, .i8, has, try this.iconst(.i8, 1)), "attempt to unwrap null"&, pos);
@@ -5925,12 +6104,27 @@ Lower.at_of := proc(this: *mut Self, e: *Expr) -> Result(LowerError, Val) {
     return this.expr(e);
 };
 
+// The same for a value that is only read: of a field inside a byte, a copy.
+Lower.seen_at := proc(this: *mut Self, e: *Expr) -> Result(LowerError, Val) {
+    if e*.place {
+        if (try this.held_member(e))? => outer: {
+            return this.read_held(e, outer);
+        }
+        if e*.kind.member => _ {
+            if (try this.bit_field(e))? => bf: {
+                return this.bit_read(bf);
+            }
+        }
+    }
+    return this.at_of(e);
+};
+
 // `u.name`: where the payload of a union's variant is, the variant checked
-// (a C union's isn't).
-Lower.payload := proc(this: *mut Self, m: T.Member, pos: Pos) -> Result(LowerError, Val) {
+// (a C union's isn't). `only_read`: it isn't written through that address.
+Lower.payload := proc(this: *mut Self, m: T.Member, pos: Pos, only_read: bool) -> Result(LowerError, Val) {
     vt := try this*.g.settle(m.value*.type_of);
     u := vt*.kind.@"union" orelse return no("a payload of something other than a union"&);
-    at := try this.at_of(m.value);
+    at := try this.seen_at(m.value) if only_read else try this.at_of(m.value);
     if !u*.raw and this*.safe {
         pr := try this.probe(at, vt);
         ok := try this.holds(pr, vt, m.name);
@@ -6348,17 +6542,25 @@ Lower.expr := proc(this: *mut Self, e: *Expr) -> Result(LowerError, Val) {
         .deref => x: do { return this.deref(x, t, sh) }
         .member => m: do {
             if sh != .zero {
+                if (try this.held_member(e))? => outer: {
+                    return this.read_held(e, outer);
+                }
                 if (try this.bit_field(e))? => bf: {
                     return this.bit_read(bf);
                 }
             }
-            base := try this.member_addr(m);
+            base := try this.member_at(e, m);
             if sh == .zero {
                 return NONE;
             }
             return this.read(base, sh);
         }
-        .index => ix: do { return this.index(ix, t, sh, e*.pos) }
+        .index => ix: do {
+            if (try this.held_member(e))? => outer: {
+                return this.read_held(e, outer);
+            }
+            return this.index(ix, t, sh, e*.pos);
+        }
         .unary => u: do { return this.unary(u, t, sh, e*.pos) }
         .binary => b: do { return this.binary(b, t, sh, e*.pos) }
         .convert => cv: do { return this.convert(cv, t, sh, e) }
@@ -6369,7 +6571,7 @@ Lower.expr := proc(this: *mut Self, e: *Expr) -> Result(LowerError, Val) {
         .unwrap => x: do {
             xt := try g.settle(x*.type_of);
             if !(try g.ptr_like(xt)) {
-                return this.read(try this.unwrapped(x, xt, e*.pos), sh);
+                return this.read(try this.unwrapped(x, xt, e*.pos, true), sh);
             }
             p := try this.expr(x);
             bad := try this.op(.eq, .i8, p, try this.iconst(.ptr, 0));
@@ -6391,14 +6593,19 @@ Lower.expr := proc(this: *mut Self, e: *Expr) -> Result(LowerError, Val) {
             v := this*.stand_ins&.get(e)? orelse return no("a value `orelse` converts"&);
             return v;
         }
-        .payload => m: do { return this.read(try this.payload(m, e*.pos), sh) }
+        .payload => m: do { return this.read(try this.payload(m, e*.pos, true), sh) }
         .is_variant => m: do {
             vt := try g.settle(m.value*.type_of);
-            pr := try this.probe(try this.at_of(m.value), vt);
+            pr := try this.probe(try this.seen_at(m.value), vt);
             return this.holds(pr, vt, m.name);
         }
-        .@"tag" => x: do { return this.tag_value(try this.at_of(x), try g.settle(x*.type_of)) }
+        .@"tag" => x: do { return this.tag_value(try this.seen_at(x), try g.settle(x*.type_of)) }
         .slice => sl: do {
+            if t*.kind.array => _ {
+                if (try this.held_member(e))? => outer: {
+                    return this.read_held(e, outer);
+                }
+            }
             part := try this.part(sl, e*.pos);
             if t*.kind.array => _ {
                 return part.ptr;             // a part of an array, its bounds known: in place
@@ -6523,6 +6730,9 @@ Lower.undefined_value := proc(this: *mut Self, t: Type, sh: Shape) -> Result(Low
 // machine instruction of the value's width, none left out or merged:
 // Lower.through.)
 Lower.place_addr := proc(this: *mut Self, e: *Expr) -> Result(LowerError, Val) {
+    if this.held_at(e)? => at: {
+        return at;
+    }
     switch e*.kind {
         .local => l: do { return this.local_addr(l) }
         .global => gl: do { return this.global_addr(gl, e*.pos) }
@@ -6538,12 +6748,12 @@ Lower.place_addr := proc(this: *mut Self, e: *Expr) -> Result(LowerError, Val) {
             }
             return this.through(try this.expr(x), xt);
         }
-        .member => m: do { return this.member_addr(m) }
-        .payload => m: do { return this.payload(m, e*.pos) }
+        .member => m: do { return this.member_at(e, m) }
+        .payload => m: do { return this.payload(m, e*.pos, false) }
         .unwrap => x: do {
             xt := try this*.g.settle(x*.type_of);
             if !(try this*.g.ptr_like(xt)) {
-                return this.unwrapped(x, xt, e*.pos);
+                return this.unwrapped(x, xt, e*.pos, false);
             }
             // a pointer, null when there is none: where it is
             at := try this.at_of(x);
@@ -6670,6 +6880,36 @@ Lower.slice_of := proc(this: *mut Self, part: Part) -> Result(LowerError, Val) {
     return at;
 };
 
+// Where member `e` (`m`) is. One of a packed struct that is itself bits of
+// another can start at a byte again: found from the outermost struct.
+Lower.member_at := proc(this: *mut Self, e: *Expr, m: T.Member) -> Result(LowerError, Val) {
+    if m.value*.kind.member => _ and try this.in_packed_bits(m.value) and !(try this.in_bits(e)) {
+        path := (try this.packed_path(e))?;
+        base: Val = NONE;
+        if path.via_ptr or !path.outer*.place {
+            base = try this.through(try this.expr(path.outer), try this*.g.settle(path.outer*.type_of));
+        } else {
+            base = try this.place_addr(path.outer);
+        }
+        try this.loosen(base, path.st);
+        return this.offset(base, path.bit / 8);
+    }
+    return this.member_addr(m);
+};
+
+// Whether packed struct `e`, a member, is bits of the one around it, or
+// that one of the next.
+Lower.in_packed_bits := proc(this: *mut Self, e: *Expr) -> Result(LowerError, bool) {
+    at := e;
+    while at*.kind.member => m: and this.held_at(at) == null {
+        if try this.in_bits(at) {
+            return true;
+        }
+        at = m.value;
+    }
+    return false;
+};
+
 // The address of a field: of a struct in memory, or through a pointer.
 Lower.member_addr := proc(this: *mut Self, m: T.Member) -> Result(LowerError, Val) {
     vt := try this*.g.settle(m.value*.type_of);
@@ -6767,7 +7007,7 @@ Lower.unpack := proc(this: *mut Self, d: *T.Destructure, at: Val) -> Result(Lowe
             }
             .place => p: do {
                 if it != g*.ty*.void_type {
-                    try this.put(try this.place_addr(p), try this.read(item, try this.shape(it)), it);
+                    try this.write(p, try this.read(item, try this.shape(it)), it);
                 }
             }
         }
@@ -6926,7 +7166,13 @@ Lower.address := proc(this: *mut Self, x: *Expr, t: Type, pos: Pos) -> Result(Lo
             .extern_proc => es: do { return this.extern_addr(es, t, pos) }
             .str => bytes: do {
                 if t*.kind.ptr => pt: and pt.is_mut {
-                    return no("a string literal that may change (`\"...\" mut&`)"&);
+                    // `"hello" mut&`: a copy that may change
+                    copy := try this.slot_addr(try this*.f.slot(std.math.max(u64.from(bytes.len), 1), 1));
+                    try this.copy(copy, try this.sym_addr(try this.data(bytes, false)), u64.from(bytes.len));
+                    out := try this.temp(t);
+                    try this.store(out, copy, 0);
+                    try this.store_word(out, try this.count(u64.from(bytes.len)), 1);
+                    return out;
                 }
                 return this.str_value(bytes, t);
             }
@@ -7895,7 +8141,7 @@ Lower.float_neg := proc(this: *mut Self, ty: ir.Ty, v: Val) -> Result(LowerError
 // `x == null`, `x != null` of an optional pointer.
 Lower.null_test := proc(this: *mut Self, x: *Expr, xt: Type, op: *str) -> Result(LowerError, Val) {
     if !(try this*.g.ptr_like(xt)) {
-        has := try this.opt_has(try this.at_of(x), xt);
+        has := try this.opt_has(try this.seen_at(x), xt);
         if op.eq("=="&) {
             return this.op(.bxor, .i8, has, try this.iconst(.i8, 1));
         }
@@ -7995,7 +8241,7 @@ Lower.float_compare := proc(this: *mut Self, op: *str, ty: ir.Ty, xv: Val, yv: V
 
 // `u == .name` (`op` "==") or `u != .name`.
 Lower.is_named := proc(this: *mut Self, x: *Expr, t: Type, name: *str, op: *str) -> Result(LowerError, Val) {
-    same := try this.holds(try this.probe(try this.at_of(x), t), t, name);
+    same := try this.holds(try this.probe(try this.seen_at(x), t), t, name);
     if op.eq("!="&) {
         return this.op(.eq, .i8, same, try this.iconst(.i8, 0));
     }
@@ -11321,6 +11567,9 @@ Lower.assign := proc(this: *mut Self, asg: T.Assign) -> Result(LowerError) {
         return this.effect(asg.value);          // `_ = x;`
     }
     t := try g.settle(asg.target*.type_of);
+    if (try this.held_member(asg.target))? => m: {
+        return this.assign_held(asg, m);
+    }
     if asg.op.eq("="&) {
         if asg.target*.kind.slice => sl: and (types.is_slice(t) or t*.kind.unsized => _) {
             // `out[8..24] = src`: a copy, of the same length
@@ -11920,7 +12169,7 @@ Lower.fall := proc(this: *mut Self, f: *T.Fallible) -> Result(LowerError, Fell) 
     switch f*.how {
         .optional do {
             if !(try g.ptr_like(st)) {
-                at := try this.at_of(f*.subject);
+                at := try this.at_of(f*.subject) if f*.by_ref else try this.seen_at(f*.subject);
                 return Fell{ .has = try this.opt_has(at, st), .at = at };
             }
             if f*.by_ref {
@@ -11932,7 +12181,7 @@ Lower.fall := proc(this: *mut Self, f: *T.Fallible) -> Result(LowerError, Fell) 
             return Fell{ .has = try this.op(.ne, .i8, p, try this.iconst(.ptr, 0)), .value = p };
         }
         .variant => name: do {
-            at := try this.at_of(f*.subject);
+            at := try this.at_of(f*.subject) if f*.by_ref else try this.seen_at(f*.subject);
             pr := try this.probe(at, st);
             has := try this.holds(pr, st, name);
             u := st*.kind.@"union";
@@ -11946,7 +12195,7 @@ Lower.fall := proc(this: *mut Self, f: *T.Fallible) -> Result(LowerError, Fell) 
             ie := f*.index? orelse return no("an item without an index"&);
             switch st*.kind {
                 .array => arr: do {
-                    base := try this.at_of(f*.subject);
+                    base := try this.at_of(f*.subject) if f*.by_ref else try this.seen_at(f*.subject);
                     i := try this.expr(ie);
                     has := try this.op(.ult, .i8, i, try this.count(arr.len));
                     return Fell{ .has = has, .at = try this.item(base, i, arr.elem) };
@@ -11989,9 +12238,6 @@ Lower.bind := proc(this: *mut Self, f: *T.Fallible, fl: Fell) -> Result(LowerErr
         value = try this.read(fl.at, try this.shape(read_as));
     }
     if f*.converted? => cv: {
-        if f*.by_ref {
-            return no("`mut& =>` converted for `orelse`"&);
-        }
         try this*.stand_ins mut&.put(this*.a, f*.payload?, value);
         value = try this.expr(cv);
     }
@@ -12060,7 +12306,8 @@ Edge := struct { edge: Val, none: Val, message: *str, pos: Pos };
 // `by_ref`: the local is a pointer to the item (a slice's, a pointer's to
 // an array); else the item itself. `last` (NONE: forwards): the last item's
 // index, where a walk backwards starts.
-Items := struct { base: Val, elem: Type, size: u64, stride: u64, by_ref: bool, last: Val };
+// `parts`: the items are in a copy, made again before each (Lower.copy_out).
+Items := struct { base: Val, elem: Type, size: u64, stride: u64, by_ref: bool, last: Val, parts: *[]Copied = []& };
 
 // `for x: in a, i: in 0.. { }`: in lockstep, as many times as the
 // shortest says (Gen.loop): the index runs to the least last index of the
@@ -12159,14 +12406,18 @@ Lower.loop := proc(this: *mut Self, l: *T.Loop) -> Result(LowerError) {
         switch t*.kind {
             .array => arr: do {
                 base: Val = NONE;
+                parts: *[]Copied = []&;
                 if it*.over*.place {
-                    base = try this.place_addr(it*.over);   // read where it is: writes during the loop are seen
+                    // read where it is: writes during the loop are seen
+                    found := try this.copy_out(it*.over);
+                    base = found.at;
+                    parts = found.parts;
                 } else {
                     base = try this.expr(it*.over);
                 }
                 try this.items_last(last, empty, try this.iconst(ct, i64.bitcast(T.passes(arr.len, it*.step))), ct);
                 size := (try g.layout(arr.elem)).size;
-                try walks mut&.append(a, Walk{ .items = .{ .base = base, .elem = arr.elem, .size = size, .stride = stride, .last = try this.last_item(try this.count(arr.len), it*.step), .by_ref = false } });
+                try walks mut&.append(a, Walk{ .items = .{ .base = base, .elem = arr.elem, .size = size, .stride = stride, .last = try this.last_item(try this.count(arr.len), it*.step), .by_ref = false, .parts = parts } });
             }
             .unsized => elem: do {
                 s := try this.expr(it*.over);
@@ -12262,6 +12513,7 @@ Lower.loop := proc(this: *mut Self, l: *T.Loop) -> Result(LowerError) {
                     far = try this.op(.mul, word, try this.op(.sub, word, its.last, way), try this.count(its.size));
                 }
                 item := try this.op(.add, .ptr, its.base, far);
+                try this.copy_again(its.parts);
                 if its.by_ref {
                     try this.store(at, item);
                 } else {
