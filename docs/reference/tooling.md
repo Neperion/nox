@@ -510,7 +510,11 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   it declares `extern` procedures of Windows' DLLs or of that runtime, and
   one for macOS on Apple silicon, with the libraries that are part of
   macOS (it runs on macOS 11 and later, or from the version that
-  `MACOSX_DEPLOYMENT_TARGET` names). One
+  `MACOSX_DEPLOYMENT_TARGET` names). Libraries for these systems are made
+  the same way: `--lib` never needs a C compiler where the code uses no C
+  (threads do on Linux, where a library has the C library's), nor
+  does `--shared` for Windows and macOS; for Linux it asks the C compiler,
+  once, where the C library is. A program
   that uses more of C, nox links with the C
   library itself, and the C compiler compiles only what is C in it (C
   files, a header's inline functions). It builds the programs for x86-64

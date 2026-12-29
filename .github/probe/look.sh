@@ -1,34 +1,51 @@
-# on GitHub's Mac: libraries built with no C compiler to be found
+# on GitHub's Mac: is a library that is closed always gone?
 exec 2>&1
 export NOX_CACHE_DIR=$HOME/noxc
-R=$PWD; W=$HOME/w; mkdir -p $W/farm $W/old
+R=$PWD; W=$HOME/w; mkdir -p $W
 sysctl -n machdep.cpu.brand_string; sw_vers -productVersion
-bin/nox build -O safe compiler/nox.nox -o bin/nox-new
-git fetch -q --depth 1 origin mac-alone && git worktree add -q $W/old FETCH_HEAD
-mkdir -p $W/old/bin; cp bin/nox-new $W/old/bin/nox; ( cd $W/old && bin/nox build -O safe compiler/nox.nox -o bin/nox-old ); OLD=$W/old/bin/nox-old; NEW=$R/bin/nox-new
-echo "== the tests"
-for b in native c; do bin/nox run tests/run.nox -- --compiler bin/nox-new --backend $b -j 3 "libraries made" "tests/lib" "without a C compiler" 2>&1 | tail -30; done
-echo "== by hand"
-for f in /bin/* /usr/bin/*; do ln -s $f $W/farm/ 2>/dev/null; done
-for f in cc c++ gcc g++ clang clang++ cpp ld as xcrun xcodebuild xcode-select ar libtool c89 c99; do rm -f $W/farm/$f; done
+bin/nox build -O safe compiler/nox.nox -o bin/nox-new; NEW=$R/bin/nox-new
 cd $W; T=$R/tests/alone
-for m in debug safe fast small; do
-  for f in first second plugin; do PATH=$W/farm NOX_LINK_REPORT=1 $NEW build --lib -O $m $T/$f.nox -o lib$f-$m.a; PATH=$W/farm NOX_LINK_REPORT=1 $NEW build --shared -O $m $T/$f.nox -o lib$f-$m.dylib; dyld_info -validate_only lib$f-$m.dylib; done
-  cc $T/both.c libfirst-$m.a libsecond-$m.a -o both-$m && ./both-$m | tail -1; cc $T/both.c libfirst-$m.dylib libsecond-$m.dylib -o both2-$m && ./both2-$m | tail -1
-  cc -Wl,-ld_classic $T/both.c libfirst-$m.a libsecond-$m.a -o both3-$m 2>/dev/null && ./both3-$m | tail -1
-  $NEW build -O $m $T/host.nox -o host-$m; ./host-$m ./libplugin-$m.dylib | md5; codesign -v libplugin-$m.dylib && echo signed
-done
-otool -L libplugin-debug.dylib; nm -gU libplugin-debug.dylib; dyld_info -validate_only libplugin-debug.dylib 2>&1 | tail -3; nm -s __TEXT __text libfirst-debug.a 2>/dev/null | head -5; ar t libfirst-debug.a; ranlib libfirst-debug.a && echo ranlib; 
-echo "== leaks and threads"; cat > dl.c <<'X'
-#include <dlfcn.h>
+for m in debug safe fast small; do $NEW build --shared -O $m $T/plugin.nox -o libplugin-$m.dylib; $NEW build -O $m $T/host.nox -o host-$m; done
+cat > p.c <<'E'
 #include <stdio.h>
 #include <pthread.h>
+#include <stdatomic.h>
+static _Thread_local int seen = 5;
+static _Thread_local char page[9000];
+static int calls = 40;
+static atomic_int total;
+int plugin_run(unsigned long k, int (*says)(int)) { seen++; calls++; printf("plugin %lu: %d %d\n", k, seen, calls); fflush(stdout); return says(2 * seen); }
+static void *count(void *n) { page[8000 + (long)n] = 1; seen += (int)(long)n + 1 - page[8000 + (long)n]; atomic_fetch_add(&total, seen); return 0; }
+int plugin_threads(void) { pthread_t t[4]; for (long i = 0; i < 4; i++) pthread_create(&t[i], 0, count, (void *)i); for (int i = 0; i < 4; i++) pthread_join(t[i], 0); return atomic_load(&total); }
+int plugin_item(unsigned long i) { static const int a[3] = {7, 8, 9}; return a[i]; }
+E
+cc -O2 -dynamiclib p.c -o libplugin-c.dylib
+cat > h.c <<'E'
+#include <stdio.h>
+#include <pthread.h>
+#include <dlfcn.h>
+static int says(int n) { return n + 1000; }
 static int (*run)(unsigned long, int (*)(int));
-static int says(int n) { return n; }
-static void *th(void *p) { (void)p; run(2, says); return 0; }
-int main(int c, char **v) { (void)c; for (int i = 0; i < 50; i++) { void *h = dlopen(v[1], RTLD_NOW); if (!h) { puts(dlerror()); return 1; }
-  run = (int (*)(unsigned long, int (*)(int)))dlsym(h, "plugin_run"); run(0, says); pthread_t t; pthread_create(&t, 0, th, 0); pthread_join(t, 0); ((int (*)(void))dlsym(h, "plugin_threads"))(); if (dlclose(h)) return 2; }
-  puts("fifty times"); return 0; }
-X
-cc dl.c -o dl && for m in debug fast; do ./dl ./libplugin-$m.dylib | tail -2; done
-echo "== done"
+static void *apart(void *p) { (void)p; printf("apart: %d\n", run(2, says)); fflush(stdout); return 0; }
+int main(int c, char **v) { (void)c; for (int i = 0; i < 2; i++) {
+  void *h = dlopen(v[1], RTLD_NOW); if (!h) { puts(dlerror()); return 1; }
+  run = (int (*)(unsigned long, int (*)(int)))dlsym(h, "plugin_run"); printf("%d\n", run(0, says)); fflush(stdout); printf("%d\n", run(1, says)); fflush(stdout);
+  pthread_t t; pthread_create(&t, 0, apart, 0); pthread_join(t, 0);
+  printf("threads: %d\n", ((int (*)(void))dlsym(h, "plugin_threads"))()); fflush(stdout);
+  printf("item: %d\n", ((int (*)(unsigned long))dlsym(h, "plugin_item"))(2)); fflush(stdout);
+  printf("closed: %d\n", dlclose(h) == 0); fflush(stdout); }
+  return 0; }
+E
+cc -O2 h.c -o host-c
+many() { # HOST PLUGIN N: how often the second time isn't like the first
+  awk 'BEGIN{}' ; b=0; for i in $(seq $3); do ./$1 ./libplugin-$2.dylib > o.txt; n=$(wc -l < o.txt); head -$((n/2)) o.txt > o1; tail -$((n/2)) o.txt > o2; cmp -s o1 o2 || b=$((b+1)); done; echo "$1 $2: $b of $3 not unloaded"
+}
+for m in debug safe fast small; do many host-$m $m 150; done
+many host-c c 300; many host-c small 150; many host-small c 150
+echo "== with other work"
+for i in 1 2 3 4; do (while :; do :; done) & done; P=$(jobs -p)
+for m in debug small; do many host-$m $m 100; done; many host-c c 200
+kill $P
+echo "== what dyld says, a time it stayed"
+for i in $(seq 200); do DYLD_PRINT_APIS=1 DYLD_PRINT_LIBRARIES=1 ./host-small ./libplugin-small.dylib > o.txt 2> e.txt; if grep -q " 8 44 \|\[41, 42, 43, 44\]" o.txt; then cat e.txt | tail -60; break; fi; done
+echo "== a good one"; ./host-small ./libplugin-small.dylib > /dev/null; DYLD_PRINT_APIS=1 DYLD_PRINT_LIBRARIES=1 ./host-small ./libplugin-small.dylib 2>&1 >/dev/null | tail -40
