@@ -189,6 +189,7 @@ open document.
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
 | `opt_keep.nox` | what the optimizer made of each procedure, and its machine code, kept by unit in the cache's `optimized/` and found there by what they were made of (`Keep.find`); what a caller can tell of an optimized procedure, as a number (`Keep.tell`) |
 | `opt_units.nox` | whether a unit an earlier build kept is right in this optimized program, whose other procedures decide what became of its own (`round`) |
+| `coverage.nox` | the report of `--coverage`: what the program counted, and the procedures nothing calls |
 | `places.nox` | the places in the source that machine code names (`FILE.nox:LINE:COL`), told by the declaration they are in, and written again in a unit an earlier build kept when they are on other lines |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory, numbers changed in memory), the registers, the instructions |
 | `opt_late.nox` | where the frame of a procedure is made, if only some of its ways need one |
@@ -1884,9 +1885,25 @@ its own linker.
   need (`Gen.native_file`): its declarations sorted by kind and name,
   types after the types they hold, names as the units give them
   (`Native.renames`); so it is the same whatever was lowered or
-  replayed, and an edit rebuild doesn't change it. A build with
-  `--coverage` writes the C file whole, as one object
-  (`Native.c_whole`).
+  replayed, and an edit rebuild doesn't change it.
+- **`--coverage`.** The runs of a statement are counted in the eight bytes
+  before the text of its place, `FILE:LINE:0` (`places.RUNS`,
+  `Lower.count_run`), so all that copies places, keeps them or writes them
+  again when lines move has the counts too, and an edit rebuild with
+  `--coverage` is like any other. The bytes are 1 each as the program
+  starts: the text has no 0 byte before its end. A unit's places are
+  writable data then, with a row that says where they are, and
+  `nox_counts` is the table of the rows (`units.count_table`), which
+  std/start/runtime.nox reads as the program ends (`write_runs`). In an
+  optimized build a block that never runs reads all the places of its
+  procedure, so that a statement which the optimizer leaves out has a
+  place still (`Lower.keep_counted`). The report (`coverage.nox`) parses
+  the program's files for the procedures that weren't compiled as nothing
+  calls them: their statements never ran. It leaves out those that only
+  code for another system names, or that ran while compiling, which the
+  check knows (`Plan.pruned_in`, `check.ran_key`) and the program carries
+  as rows without runs (`coverage.rows`). A program that has something
+  left to C, or for WebAssembly, counts in C (`Gen.coverage_tables`).
 - **Units kept whole.** A build with a cache keeps each unit it laid
   out whose procedures are all kept (`reuse.Store.keep_unit`): its
   object, a graph of its procedures (`whole.written`), and for each name
@@ -2026,9 +2043,9 @@ its own linker.
   assembly is assembled here (`driver.without_c_file`), and the C
   compiler is only asked how it would link, with an empty file in the
   place of the C file's object. `NOX_LINK_REPORT=1` says when a C file
-  is compiled. `--coverage`, `--keep-c` and the sanitizers still have a
-  C file. The first build of a small program takes 94 ms instead of
-  176 ms this way (for Windows 75 ms instead of 147 ms).
+  is compiled. `--keep-c` and the sanitizers still have a C file. The
+  first build of a small program takes 94 ms instead of 176 ms this way
+  (for Windows 75 ms instead of 147 ms).
 - **Linking Windows programs itself.** An x86-64 Windows program in
   machine code (an executable or a test runner), built there or on
   another system with MinGW's gcc, is made of units and linked by nox

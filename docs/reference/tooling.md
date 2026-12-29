@@ -440,8 +440,11 @@ often each statement of the program's own files runs (the library's
 aren't counted) and print, per file, the share of lines with statements
 that ran and the lines that never did; `--coverage=FILE` also writes them
 in LCOV, which editors show beside the code (VS Code's Coverage Gutters,
-...). The program writes its counts when it ends, a panic included. It
-builds with the C backend and the C library.
+...). A procedure that nothing calls has never run, whether a test forgot
+it or no one needs it. Left out are procedures that only code for another
+system calls (`if builtin.target.os == .windows`), those that ran while
+compiling, and tests that `--filter` left out. The program writes its
+counts when it ends, a panic included.
 
 ```
 coverage:
