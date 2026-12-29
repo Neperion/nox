@@ -111,7 +111,7 @@ file, and the `.c` file on the command line, `nox run main.nox shapes.c`.
 // mathlib.nox
 c := import("c");
 
-extern nox_hypot := proc(a: f64, b: f64) -> f64 {
+extern math_hypot := proc(a: f64, b: f64) -> f64 {
     return import("std.nox").math.sqrt(a * a + b * b);
 };
 ```
@@ -121,9 +121,12 @@ nox build mathlib.nox --lib        a static library: libmathlib.a
 nox build mathlib.nox --shared     a shared one: .so, .dll or .dylib
 ```
 
-C then declares `double nox_hypot(double, double);` and links the
-library. The exported names must be C identifiers; their parameters
-can't be compile-time ones (a C caller has no compiler at hand).
+C then declares `double math_hypot(double, double);` and links the
+library (a static one on Linux with `-lm -lpthread` after it). The exported
+names must be C identifiers that don't start with `nox_` or `f_`; their
+parameters can't be compile-time ones (a C caller has no compiler at hand).
+Nothing else of the library can be seen from outside, so a program can have
+several libraries written in Nox.
 
 ## Layout
 

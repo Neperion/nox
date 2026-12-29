@@ -190,6 +190,7 @@ open document.
 | `opt_keep.nox` | what the optimizer made of each procedure, and its machine code, kept by unit in the cache's `optimized/` and found there by what they were made of (`Keep.find`); what a caller can tell of an optimized procedure, as a number (`Keep.tell`) |
 | `opt_units.nox` | whether a unit an earlier build kept is right in this optimized program, whose other procedures decide what became of its own (`round`) |
 | `coverage.nox` | the report of `--coverage`: what the program counted, and the procedures nothing calls |
+| `fuzzed.nox` | `nox test --fuzz` in machine code: a procedure made to tell which ways its code goes and what it compares |
 | `places.nox` | the places in the source that machine code names (`FILE.nox:LINE:COL`), told by the declaration they are in, and written again in a unit an earlier build kept when they are on other lines |
 | `opt_x64.nox`, `opt_regs.nox`, `x64_opt.nox` | optimized x86-64 code: the last shape (addresses with an index, operands read from memory, numbers changed in memory), the registers, the instructions |
 | `opt_late.nox` | where the frame of a procedure is made, if only some of its ways need one |
@@ -224,7 +225,8 @@ open document.
 | `in_place.nox` | the file of the program built before, taken for the one being linked, on Linux: the linker writes straight into it (`Place`) |
 | `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too, whose objects of the C library's are kept between builds (`gather_kept`) |
 | `link_pe.nox` | the linker of Windows programs on x86-64 (`program`): the COFF objects of the program, of MinGW's start-up code and of its libraries (import libraries among them) into one PE file, laid out as GNU ld lays it out, with its imports, base relocations, unwinding table, thread-local data, debug information and symbols |
-| `own_windows.nox` | what a Windows program that needs no C compiler is linked with instead of MinGW's start-up files and import libraries (`make`): one COFF object, with the table of which procedures the C runtime of Windows has (`KNOWN`) |
+| `library.nox` | a static library (`--lib`): the program's objects joined into one that keeps only the names given to others (`joined`), in an archive as `ar` writes it (`archive`, on macOS `bsd_archive`) |
+| `own_windows.nox` | what a Windows program or DLL that needs no C compiler is linked with instead of MinGW's start-up files and import libraries (`make`): one COFF object, with the table of which procedures the C runtime of Windows has (`KNOWN`), and for a DLL its export table and its entry point |
 | `own_macos.nox` | what a macOS program that needs no C compiler is linked with instead of what Apple's tools say (`libraries`): the system's libraries by the names `extern "NAME"` has for them (`SYSTEM`), and what the C library has (`KNOWN`) |
 | `link_macho.nox` | the linker of macOS programs on AArch64 (`program`): the Mach-O objects of the program's machine code, those of C files and the names other libraries have into one executable as Apple's linker lays it out, with its stubs, chained fixups, unwinding table, symbols and ad-hoc signature |
 | `macos_inputs.nox` | what a macOS program is linked with: the command of Apple's linker from `cc -###` (`plan`), and which of its libraries has each name, from the SDK's `.tbd` files or the library itself (`find`) |
@@ -1904,6 +1906,19 @@ its own linker.
   check knows (`Plan.pruned_in`, `check.ran_key`) and the program carries
   as rows without runs (`coverage.rows`). A program that has something
   left to C, or for WebAssembly, counts in C (`Gen.coverage_tables`).
+- **`nox test --fuzz`.** A procedure is changed as soon as it is lowered,
+  before the optimizer (`fuzzed.Trace`): each of the ways its code goes
+  counts itself in a byte of one table, and before integers are compared
+  both go to another. Which bytes are a procedure's is a number made of
+  what it is, so a procedure kept from an earlier build is right in any
+  other; two ways may share a byte, as in AFL. `main` tells
+  std/start/fuzz.nox where the tables are, which does for
+  `std.testing.fuzz` what prelude.c does in C (`NOX_FUZZ`): empties them
+  before a run, says after it whether something new was reached, and keeps
+  the input of a run that panics or crashes. The text comparisons of
+  `(*[]T).eq` are noted by the library itself (`nox_fuzz_same`). The
+  library's own files that the fuzzer runs on tell nothing
+  (`fuzzed.is_traced`).
 - **Units kept whole.** A build with a cache keeps each unit it laid
   out whose procedures are all kept (`reuse.Store.keep_unit`): its
   object, a graph of its procedures (`whole.written`), and for each name
@@ -1987,8 +2002,8 @@ its own linker.
   error and hands over what it lowered before; a build that fails ends
   the copies. `NOX_APART=n` makes n copies whatever the size (0: none).
 - **Linking with the C library itself.** A native build of a Linux
-  program with the C library (an executable or a test runner, no
-  `--lib`, sanitizers, fuzzer or linker script) links
+  program with the C library (an executable, a test runner or a shared
+  library, no sanitizers or linker script) links
   it with `link.nox` too (`driver.own_dynamic`). The C compiler
   compiles what the program leaves to C, if anything (kept by its hash
   as before), and says how it would link: `cc FLAGS -### c.o -o nox-program LIBS` prints
@@ -2028,8 +2043,8 @@ its own linker.
   written for its machine code: its edit rebuild takes 0.55 s instead
   of 0.71 s. `NOX_LINK=cc` links with the C compiler.
 - **No C file with the C library.** A program
-  linked with the C library (an executable or a test runner) has its
-  `main` in machine code (`driver.starts_itself`, `lower.main_glue`),
+  linked with the C library (an executable or a test runner; libraries:
+  see below) has its `main` in machine code (`driver.starts_itself`, `lower.main_glue`),
   and `lib/std/start/with_c.nox` has the rest of what `prelude.c` would
   bring: the crash handler, its stack for each thread, the guard pages
   of fibers, C's `stdio` written out at the end. `Gen.native_file`
@@ -2156,6 +2171,41 @@ its own linker.
   C compiler's are for the version of the machine that builds them.
   On an M1 of GitHub's the first build of a small program takes 0.04 s
   instead of 0.13 s.
+
+- **Libraries.** `--lib` and `--shared` make a library of the same machine
+  code (`driver.starts_itself`; `lib/std/start/library.nox` instead of
+  with_c.nox: a library has no `main`, handles no signals and gives its
+  threads no stack for crashes, which would be 64 KB of every thread of the
+  program that loads it). It is made of units, all in one place
+  (`ir.Module.library`, `whole`), so its procedures reach each other
+  directly, but it can be loaded anywhere. A program can have
+  several libraries, each with its own std: only the `extern` procedures
+  of the program are for others (`Built.exports`), not std's own
+  (`nox_...`). A static library is one object (`library.joined`): the
+  units' sections one after the other, the other names local, and on
+  ELF and COFF the names that only relocations use gone; its archive has an
+  index, as from `ar rcs`. The objects of C files are further members. A
+  shared one is linked by the linker of the system's programs:
+  - `link.nox` (`DynOptions.library`): no interpreter and no start, the
+    names given to others in `.dynsym`, a name that no library on the
+    command line has left to the program that loads this one, `DT_SONAME`
+    from `--cflag -Wl,-soname,NAME`. A procedure beside each thread-local
+    variable (`nox_tls_NAME`, `elf.ask_procedures`; `ir.Module.tls_asked`)
+    asks `__tls_get_addr` where the thread's is, and so does the code of C
+    files (`Linker.ask_words`). Reading its distance from the thread
+    pointer would be faster, but a thread that already runs has room for
+    some 2 KB of such variables, all libraries' together (with musl, none).
+  - `own_windows.nox` with `link_pe.nox` (`Options.library`): `.edata`, and an entry point
+    that sets up the C runtime's list for `atexit` and runs it when the DLL
+    is unloaded. A DLL with C files is linked by MinGW's gcc, with
+    `-static-libgcc`; GNU ld 2.42 lists the places of thread-local variables
+    among those that Windows corrects when it loads the file elsewhere, which
+    `link_pe.mend` takes back.
+  - `link_macho.nox` (`Options.library`): `MH_DYLIB`, the file's name as
+    `-o` has it in `LC_ID_DYLIB`, as Apple's `cc` does.
+
+  Building a small library again after an edit takes 12 ms on Linux instead
+  of 80, and 18 ms on an M1 instead of 148.
 
 - **Kernels.** A program for `x86_64-freestanding` or
   `aarch64-freestanding` is lowered as a Linux program without the C
