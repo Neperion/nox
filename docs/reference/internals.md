@@ -210,7 +210,7 @@ open document.
 | `elf32.nox` | the ELF relocatable object of such a program, for the linker of its linker script |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `copies.nox` | copies of the compiler (C's `fork`; Linux and macOS) for work that fills the same tables as it goes, which threads can't share: making and ending them, the pipes between them, and the numbers of the modules to do, which each takes from as it goes (`Work`) |
-| `windows.nox`, `twins_windows.nox`, `posix.nox` | what the compiler itself declares of Windows and of the C library (`extern`, C headers); only a compiler for such a system loads them, with `nowhere.nox` in their place on others, so that the one for Linux is a program without the C library |
+| `windows.nox`, `twins_windows.nox`, `posix.nox` | what the compiler itself declares of Windows and of the C library (`extern`); only a compiler for such a system loads them, with `nowhere.nox` in their place on others, so that the one for Linux is a program without the C library |
 | `checks_apart.nox` | the bodies of the program's own modules checked in such copies (`start`, `next`), when many need it, and what each found, told to the build as a record of an earlier check is (`tell`, `take`) |
 | `apart.nox` | a first native build's own modules lowered in such copies (`lower_apart`), in those that checked them if any did (`lower_mine`), each what no other has taken, for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
 | `parts.nox` | what those copies lower handed over module by module (`Teller`), and the build's process taking it as it comes: which procedures wait for a copy (`Coming`) |
@@ -224,6 +224,7 @@ open document.
 | `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too, whose objects of the C library's are kept between builds (`gather_kept`) |
 | `link_pe.nox` | the linker of Windows programs on x86-64 (`program`): the COFF objects of the program, of MinGW's start-up code and of its libraries (import libraries among them) into one PE file, laid out as GNU ld lays it out, with its imports, base relocations, unwinding table, thread-local data, debug information and symbols |
 | `own_windows.nox` | what a Windows program that needs no C compiler is linked with instead of MinGW's start-up files and import libraries (`make`): one COFF object, with the table of which procedures the C runtime of Windows has (`KNOWN`) |
+| `own_macos.nox` | what a macOS program that needs no C compiler is linked with instead of what Apple's tools say (`libraries`): the system's libraries by the names `extern "NAME"` has for them (`SYSTEM`), and what the C library has (`KNOWN`) |
 | `link_macho.nox` | the linker of macOS programs on AArch64 (`program`): the Mach-O objects of the program's machine code, those of C files and the names other libraries have into one executable as Apple's linker lays it out, with its stubs, chained fixups, unwinding table, symbols and ad-hoc signature |
 | `macos_inputs.nox` | what a macOS program is linked with: the command of Apple's linker from `cc -###` (`plan`), and which of its libraries has each name, from the SDK's `.tbd` files or the library itself (`find`) |
 | `macos_object.nox` | a Mach-O object of the C compiler's (`read`) as the machine code's own are: its sections, symbols, relocations and unwinding entries |
@@ -2098,7 +2099,7 @@ its own linker.
   0.22 s.
 
 - **Linking macOS programs itself.** A program for Apple's processors in
-  machine code is linked by nox too (`driver.own_macos`,
+  machine code is linked by nox too (`driver.macos_as_asked`,
   `link_macho.nox`), with the objects of its C files
   (`macos_object.read`: what C has, not Objective-C's or C++'s own); one
   with an option that `macos_inputs.plan` doesn't know, a static library
@@ -2122,6 +2123,20 @@ its own linker.
   instead (`Linker.apply`). `NOX_LINK=cc` still links with Apple's. On an
   M1 of GitHub's the compiler is built again after an edit in 0.12 s
   instead of 0.27 s (`-O safe` 0.12 s instead of 0.25 s).
+- **macOS programs without Apple's tools.** A program for Apple's processors
+  all in machine code, without C files, C headers, `-l` libraries,
+  `--cflag`s and global assembly, needs no C compiler, on a Mac or
+  elsewhere, and none is looked for. std declares what it uses of the C library
+  itself (`lib/std/os/darwin.nox`; `tests/lang/macos_headers.nox` compares
+  that with Apple's headers), and `own_macos.libraries` says which of the
+  system's libraries has each name, instead of the SDK's lists: std's
+  `extern` declarations are the C library's, `extern "NAME"` is from the
+  library `SYSTEM` has for that name, and a name without a library must be in
+  `KNOWN`. For one that isn't, a Mac's own library is asked (`dlsym`). A
+  name that isn't found leaves the link to the C compiler, and without
+  one an `extern "NAME"`'s library is believed. The program is for macOS
+  11 and later (`own_macos.FIRST`, or `MACOSX_DEPLOYMENT_TARGET`), where the
+  C compiler's are for the version of the machine that builds them.
 
 - **Kernels.** A program for `x86_64-freestanding` or
   `aarch64-freestanding` is lowered as a Linux program without the C

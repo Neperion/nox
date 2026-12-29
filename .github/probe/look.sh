@@ -49,6 +49,21 @@ for mode in ("debug","fast"):
 X
 export W; python3 t.py $OLD $NEW
 cd $R
+echo "== growth (check, NOX_CACHE=off)"
+( mkdir -p $W/gr; cd $W/gr; python3 $R/.github/probe/long.py; cat > t.py <<'X'
+import subprocess,time,sys,statistics as st,os
+e=dict(os.environ,NOX_CACHE="off")
+def t(b,f):
+    s=time.time(); r=subprocess.run([b,"check",f],env=e,capture_output=True); assert r.returncode==0,r.stderr[:300]; return (time.time()-s)*1000
+got={}
+for k in range(9):
+    for b in sys.argv[1:]:
+        for n in (1000,8000): got.setdefault((b,n),[]).append(t(b,"long%d.nox"%n))
+for b in sys.argv[1:]: print(b[-12:], *["%d: %.0f (%.0f..%.0f)"%(n,st.median(got[b,n]),min(got[b,n]),max(got[b,n])) for n in (1000,8000)])
+X
+python3 t.py $OLD $NEW )
+echo "== the seed, written here"
+bin/nox-new c compiler/nox.nox -O fast -o $W/seed.c && shasum -a 256 $W/seed.c
 echo "== the same bytes as on Linux?"
 for m in debug fast; do bash .github/probe/all.sh $R bin/nox-new $m $W/o-$m > $W/all-$m.txt 2>&1; grep -c FAIL $W/all-$m.txt; ( cd $W/o-$m; shasum -a 256 *.bin | sort -k2 ) > $W/sums-$m; sort -k2 .github/probe/sums-$m | diff - $W/sums-$m | grep -c '^[<>]'; wc -l < $W/sums-$m; done
 echo "== tests with no C compiler"
