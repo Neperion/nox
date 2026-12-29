@@ -209,6 +209,7 @@ open document.
 | `elf32.nox` | the ELF relocatable object of such a program, for the linker of its linker script |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
 | `copies.nox` | copies of the compiler (C's `fork`; Linux and macOS) for work that fills the same tables as it goes, which threads can't share: making and ending them, the pipes between them, and the numbers of the modules to do, which each takes from as it goes (`Work`) |
+| `windows.nox`, `twins_windows.nox`, `posix.nox` | what the compiler itself declares of Windows and of the C library (`extern`, C headers); only a compiler for such a system loads them, with `nowhere.nox` in their place on others, so that the one for Linux on x86-64 is a program without the C library |
 | `checks_apart.nox` | the bodies of the program's own modules checked in such copies (`start`, `next`), when many need it, and what each found, told to the build as a record of an earlier check is (`tell`, `take`) |
 | `apart.nox` | a first native build's own modules lowered in such copies (`lower_apart`), in those that checked them if any did (`lower_mine`), each what no other has taken, for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
 | `parts.nox` | what those copies lower handed over module by module (`Teller`), and the build's process taking it as it comes: which procedures wait for a copy (`Coming`) |
@@ -1558,6 +1559,10 @@ its own linker.
   name: T`, no value), built without C files, `-l` libraries or the
   sanitizers (`driver.links_libc`), is built with `builtin.target.libc`
   false (NOX_LIBC=1 keeps the C library, and `nox c` writes C for one).
+  The compiler is such a program itself (what it needs of C elsewhere is
+  in files it doesn't load there: `compiler/nowhere.nox`), so its release
+  runs on any x86-64 Linux. (The first compiler, built from a seed by the
+  C compiler, has the C library; `bin/nox`, which that one builds, hasn't.)
   Its C starts with `#define NOX_NO_LIBC 1` (`cgen_prog.nox`): the
   prelude then defines `memcpy` and its kin and `strlen` (weak symbols:
   gcc calls them; on x86-64 and AArch64 a short copy is two moves that
