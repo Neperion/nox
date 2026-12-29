@@ -973,7 +973,9 @@ its own linker.
 
   The names are told by the text alone, each file's by itself. A word is
   taken for the file's declaration of that name, whether or not a local
-  hides it, and `x.name`, where `x` is an import, for that module's.
+  hides it, and `x.name`, where `x` is an import, for that module's; that
+  `x` is that import counts by itself (`ALIAS`), as two that change places
+  leave the same named of the same modules.
   With `using m;`, a word that this file doesn't declare is `m`'s of that
   name, if it has one (`SHOWN`; which names it shows is a node of its own,
   `NAMES`). Where a text can't say which declaration is meant, all it may
