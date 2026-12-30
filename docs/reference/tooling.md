@@ -558,6 +558,9 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   way on four cores, and 14 s through C. `NOX_NATIVE_REPORT=1` prints
   how many procedures it made, and why any others are C; `NOX_TIME=1`
   how long each step of the build took.
+- **Windows without a console**: `--cflag -mwindows` makes a program with
+  windows of its own, in any mode and without a C compiler
+  ([A Windows program](../learn/windows.md)).
 - **The C compiler**: `--cc NAME`, else the first of `gcc`, `cc`, `clang`
   found on the `PATH` (a program that uses no C needs none on x86-64
   Linux, nor for WebAssembly). On Windows, when none is, nox looks in MSYS2's

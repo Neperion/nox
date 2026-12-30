@@ -84,6 +84,17 @@ p := Point{
 };
 ```
 
+A table of numbers keeps its rows and columns: a `[ ]` that holds only
+numbers and characters (or lists of them), with a trailing `,` and several
+to a line.
+
+```nox
+WEIGHTS := [
+     1,  4,  7,
+    10, 40, 70,
+];
+```
+
 Several `;`-separated statements on one line are accepted but are bad
 style (`nox fmt` warns): a block holds either one short statement or one
 statement per line. Indentation is 4 spaces, empty braces keep one space
@@ -813,7 +824,10 @@ matters in one case only:
   Several defers may share a label (`@failed defer a.free(x);` after each
   allocation): one `break @failed;` cancels every defer of that label met
   so far.
-  `return` and `break` are not allowed inside a defer.
+  `return`, `break` and `try` are not allowed inside a defer: handle a
+  result there (`if f().err => e: { ... }`, or `_ = f();` to drop it).
+  `break @failed;` goes on with the next statement, so it can't stand for a
+  value (`x? orelse break @failed` is an error).
 - Labeled blocks: `@name { ... break @name; ... }`.
 - `with` has two meanings. `with T: type { ... }` declares generics (see
   below). `with x := v, ... { ... }` opens a block whose variables live only
@@ -1369,7 +1383,8 @@ f-strings, which are known at compile time when everything in them is:
   What Nox can't express (`va_list`, `_Complex`, macros with casts or
   statements, ...) becomes a constant that is a compile error, with the
   reason, only if it is used. `va_list` stays out for good: Nox procedures
-  are never variadic, so a Nox program never has one to pass. `static`
+  are never variadic, so a Nox program never has one to pass. A pointer to a
+  procedure that takes one is `?[*mut]u8`, a plain address, so the struct it is in can be used. `static`
   and `inline` functions are left out, and so is anything else `static`
   but those numbers. A struct only declared is a `struct.opaque`, and C pointers to it (or to
   a typedef of it) are single pointers: `DIR *` is `?*mut DIR`. The
