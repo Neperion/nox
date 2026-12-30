@@ -696,6 +696,18 @@ static inline NOX_UNUSED float nox_sqrtf(float x) { __asm__("vsqrt.f32 %0, %1" :
 #define nox_sqrtf(x) __builtin_sqrtf(x)
 #endif
 
+/* builtin.fma, where the C compiler has an instruction for both sizes
+   (builtin.has_fma): nothing calls it elsewhere */
+#if defined(__FP_FAST_FMA) && defined(__FP_FAST_FMAF)
+#define NOX_FMA true
+#define nox_fma(x, y, z) __builtin_fma(x, y, z)
+#define nox_fmaf(x, y, z) __builtin_fmaf(x, y, z)
+#else
+#define NOX_FMA false
+#define nox_fma(x, y, z) (__builtin_trap(), (x) + (y) + (z))
+#define nox_fmaf(x, y, z) (__builtin_trap(), (x) + (y) + (z))
+#endif
+
 /* The prelude's own Linux system calls, for a program without the C
    library (the unwinder's memory, `abort`, `_Exit`, writing out; a
    program makes its own with std.os.linux.syscall): the number and six
