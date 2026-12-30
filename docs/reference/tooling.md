@@ -47,9 +47,10 @@ usual way: a branch on `builtin.target.os` that can't be taken isn't
 compiled, nor is a procedure that only such branches use (a Linux-only
 helper in a build for Windows), and a C header (`posix_poll :=
 import("poll.h");`) is imported only where it's used, so `check` on
-Windows doesn't need `poll.h`. `check --target` checks for another
-system. A procedure that nothing uses at all is still checked, and so
-is a method (the library calls some by name alone: `format` for `{x}`).
+Windows doesn't need `poll.h`. A `namespace { }` that only such a branch
+names is left out whole. `check --target` checks for another system. A
+procedure that nothing uses at all is still checked, and so is a method
+(the library calls some by name alone: `format` for `{x}`).
 `check` keeps what it found in the cache described below: the next one
 looks again only at the files that changed and those that use what
 changed in them, and says the same as a whole check. On the compiler
