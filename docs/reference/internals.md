@@ -124,7 +124,7 @@ open document.
 | `c_files.nox` | the C and assembly files of the command line: their objects from the cache, or compiled while the program itself is (`begin`, `finish`); what makes one be made again (`nearby`: a header that would be found first) |
 | `cache.nox` | the compiler's cache in the user's cache folder: preprocessed C headers, and the objects of the C that stays with `--backend native` (`driver.compiled_c`) and of the C files of the command line (`c_files.nox`), each with the files the C compiler read (`-MD`) and where it looked (`-v`), used only while those are unchanged; an entry is a file named by the hash of what made it, written whole, then renamed; using one sets its time (`used`). Once a day, or when builds have written an eighth of what the cache may hold (the size of the file `written` counts it), a thread beside the build (`trim`, `sweep`) removes those unused for five days and, if the rest is too much, those used longest ago; it ends 0.2 s after the build at the latest (`swept`), and the next build goes on |
 | `packs.nox` | the entries of the cache's `lowered/`, `optimized/` and `texts/`, hundreds for a build from nothing, in a few files: what a process keeps there goes into one new file, a pack, each entry after its name (`to_write`, `Job.write`), and an index says where each is (below) |
-| `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used (one of the library's also with the time it changed last, `settled`), the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
+| `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used and the time it changed last (`settled`), the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
 | `uptodate.nox` | skipping a build that would make what it made before, or a `nox check` that would say what it said: `find` names the build (command line, folder, compiler, target, variables) and looks at what its entry in `builds/` says it depended on; `keep` writes the entry once the build succeeds, with the program of `nox run` and `nox test` beside it |
 | **Checking** | |
 | `typed.nox` | the typed form: `Expr` (type, kind, known value, whether it is a place), `Stmt`, `Body`, `Local`, `Global` |
@@ -258,7 +258,7 @@ open document.
 | **Editors** | |
 | `names.nox` | name resolution from the syntax tree alone (`Analysis`): what each identifier refers to, its kind (a semantic token type) and members; works on code that doesn't check, and inside generics |
 | `ide.nox` | the editor queries on one version of a file: definition, references, hover, outline, completion, rename |
-| `texts.nox` | the text of a source file: the disk's, or what an editor shows of one that isn't saved |
+| `texts.nox` | the text of a source file: the disk's, or what an editor shows of one that isn't saved; and what the system says of a file, with the time that anything of it changed last (`stat`) |
 | `importers.nox` | which files of an editor's workspace use which, by the `import(` in their texts, and a few programs that have all of those asked about |
 | `lsp.nox` | `nox lsp`: the language server (JSON-RPC on standard input and output, one thread, diagnostics after a pause) |
 
@@ -1977,15 +1977,26 @@ its own linker.
   file may so be loaded while procedures are lowered: its top-level
   statements run before the first of its own is (`Checker.safety_of`).
   Whichever files are loaded, and when, the program is the same.
-- **The library's files told unchanged without reading them.** With a
-  record (the program's, or in its first build the one for all programs)
-  nothing has to be read of a library file to know that it is as it was:
-  its size and the time it changed last say so (`unchanged.all_same`), and
-  `uptodate.fresh` goes by the same. As with Git and Go, a time counts
-  only if it was 2 seconds old when the file was read
-  (`inputs.settled`): a later change could have the same, on a disk that
-  tells whole seconds. Else the file is read and its hash compared.
-  If all are as they were, those that would wait (above) become modules
+- **Files told unchanged without reading them.** Nothing has to be read
+  of a file to know that it is as an earlier build found it: its size and
+  the time it changed last say so (`cache.Seen.known`, `modules.are_same`).
+  Programs can set the time a file was written, as `cp -p` and unpacking an
+  archive do, so it is another one, which the system notes for every change
+  of a file and nobody can set (`texts.Known.changed`: `st_ctime` on Linux
+  and macOS, `ChangeTime` on Windows). Two files made at once can have the
+  same time, and one take the other's place with the folder it is in, so
+  the file's number goes into it. As with Git and Go, a time counts only if
+  it was 2 seconds old when the file was read (`inputs.settled`): a later
+  change could have the same. Else the file is read and its hash compared.
+  That is so for each of the program's own files where the system doesn't
+  tell this time (the compiler built with Linux's C library, FreeBSD, WASI,
+  Windows before version 1709 of Windows 10), or not to less than a second
+  (FAT, file systems made as images); the library's then go by the time they
+  were written.
+- **The library's files that nothing asks for.** With a record (the
+  program's, or in its first build the one for all programs), if all the
+  library's files are as they were (`unchanged.all_same`), those that would
+  wait (above) become modules
   that aren't read (`Module.waits`), in the order in which loading all of
   them would add them (`Program.place_imports`, from the imports that the
   record has), with what they show, their hashes and where their bodies are
@@ -1999,9 +2010,7 @@ its own linker.
   many weren't. `lib/builtin.nox`, which nearly every program needs, is
   read and parsed on a thread from the start (`Program.read_builtin`).
 
-- **The program's own files parsed when asked for.** Those are read by each
-  build, as someone may just have saved one, but reading a file and
-  hashing it takes a tenth of what parsing it does. A file that has the
+- **The program's own files parsed when asked for.** A file that has the
   text it had, and that the last check found nothing wrong in, waits like
   the library's (`Program.leave_unread`, `Module.of`): whatever looks at
   its tree, its text or its names has it parsed first (`Module.tree`,
@@ -2011,10 +2020,12 @@ its own linker.
   the record has the names each attaches to types
   (`may_wait.table`), and asking for `T.name` parses the files that attach
   it (`Decls.place_for`). A file waits only if it gives nothing else that
-  way (`may_wait.written`): no statement, `extern` or exported procedure,
-  C header or method in a `with` block, and all it attaches something to
-  must surely be a type, also after the edit (`Program.end_doubts`). A
-  build has threads parse those that wait meanwhile (`Program.come_ahead`).
+  way (`may_wait.written`): no statement, procedure exported to C or method
+  in a `with` block, and all it attaches something to must surely be a
+  type, also after the edit (`Decls.end_doubts`). A build has threads parse
+  those that wait meanwhile (`Program.come_ahead`). While a mistake stays in
+  another file they wait too: whether it is told hangs on what the program
+  names, which the record and the texts tell (`is_used.nox`, `Own.passed`).
 
 - **Attached declarations placed when named.** Of a file that comes from
   the cache, `T.name := ..` isn't attached to its type until something
