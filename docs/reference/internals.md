@@ -1253,6 +1253,9 @@ its own linker.
   next build begins with them as well: what it checks and lowers again is
   what changed since then, not since the last build. It writes its own once
   that is more, or another file or a declaration changed.
+  That is so only if a build with the same options kept its procedures with
+  those notes (`Plan.built_so`): a check's say nothing of any, so the first
+  build after `nox check` or in the editor's folder keeps all it makes.
 - **C procedures declared by hand.** One must agree with every header the
   program's own files import (`Checker.check_externs`), wherever that is.
   The record keeps those the bodies used (`Plan.externs`); when a file
