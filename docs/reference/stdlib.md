@@ -128,8 +128,9 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   any value, through its type), `equal(a, b)` (`==` with slices compared
   by contents), `bytes` (as wyhash hashes them: not the same across
   Nox versions), `mix`. `sha256(bytes)` (a `[32]u8`, the same on
-  every machine; `Sha256` to hash in pieces: `update`, `final`) and
-  `hex(digest)` (64 lowercase digits).
+  every machine; `Sha256` to hash in pieces: `update`, `final`; made with
+  the processor's SHA instructions where it has them) and `hex(digest)`
+  (64 lowercase digits).
 
 ## Text
 
@@ -733,7 +734,9 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `write_all`, `close`, `protocol()` (ALPN), `server_name()` (SNI, on a
   server), or `reader`/`writer` adapters. X25519 key exchange (a server
   asks again for it with a HelloRetryRequest), AES-GCM and
-  ChaCha20-Poly1305. Errors are a `tls.TlsError` (alerts, certificate
+  ChaCha20-Poly1305: AES first where the processor has instructions for
+  it, else ChaCha20, and a server takes ChaCha20 for a client that asks
+  for it first. Errors are a `tls.TlsError` (alerts, certificate
   failures, `.truncated` when the peer closes without `close_notify`). No
   TLS 1.2, no RSA server keys, no session resumption yet.
 - `crypto`: hashes, MACs, ciphers and signatures, all in Nox and
@@ -745,7 +748,13 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `timing_safe.equal`/`is_zero`/`select`. AEADs: `ChaCha20Poly1305`,
   `Aes128Gcm`, `Aes256Gcm` (`encrypt(cipher, plain, ad, nonce, key)`
   returns the 16-byte tag; `decrypt` checks it and fails with
-  `AuthenticationError`); AES is bitsliced (no AES-NI yet).
+  `AuthenticationError`). AES-GCM and SHA-256 use the processor's own
+  instructions where it has them (`cpu.has`: `.aes` with `.pclmul` or
+  `.pmull`, `.sha`, `.sha2`), found when the program runs: nothing to ask
+  for and no `--cpu`. Elsewhere, and in a freestanding program, code for
+  any processor makes the same bytes, AES bitsliced (no tables, so its
+  time says nothing about the key either) and about a hundred times as
+  slow.
   `x25519` (key exchange), `ed25519` (sign, verify), `rsa`
   (PKCS #1 v1.5 and PSS verification, 2048 to 4096 bits) and `ecdsa`
   (P-256, P-384: `verify`, and `PrivateKey.sign` with RFC 6979 nonces, in
