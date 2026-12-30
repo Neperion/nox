@@ -4,7 +4,8 @@
 This chapter is a guided tour of the parts most programs use; the [guide to
 the standard library](../reference/stdlib.md) covers the rest, and [the
 library, name by name](https://neperion.github.io/noxlang/std/index.html)
-every procedure and type. Three conventions hold throughout, and knowing them makes the rest predictable:
+every procedure and type, and [what to use for what](../learn/what-to-use.md)
+goes from the job to the part that does it. Three conventions hold throughout, and knowing them makes the rest predictable:
 
 - **Whatever allocates takes an `Allocator`** (chapter 9), at each call.
   Containers don't store one.
