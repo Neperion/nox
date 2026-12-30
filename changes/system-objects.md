@@ -14,7 +14,7 @@
   `#define INITGUID`: they need no library any more.
 - **`f((), x)` passes `()` as a type to a procedure of a `with` block**, as
   `f((i32, bool), x)` already did.
-- **Three compiler bugs are fixed**: a stack overflow after checking a
-  procedure whose return type a type function gives, a type named after the
-  type function that only returned it, and an f-string for `panic` in a
-  `proc.inline`, which failed in the C compiler with `--backend c`.
+- **Two compiler bugs are fixed**: a stack overflow after checking a
+  procedure whose return type a type function gives, and an f-string for
+  `panic` in a `proc.inline`, which failed in the C compiler with
+  `--backend c`.

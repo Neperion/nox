@@ -59,6 +59,14 @@ coordinate:
   another signals it.
 - `std.atomic.SpinLock`: a lock for very short critical sections.
 
+For many short pieces of work, `std.jobs` keeps the threads: a `Pool` has
+a worker per CPU, `pool.spawn(group mut&, f, (args...))` queues a job, and
+`pool.wait(group mut&)` returns when the group's jobs are done
+([the guide to the library](../reference/stdlib.md) has the rest). A
+program with a window can't wait: its jobs leave their results in a list
+behind a `Mutex`, which the window's thread looks at in each frame (ui's
+`examples/batch.nox`).
+
 Nox catches one race at compile time: a local handed to a thread as
 `*mut` belongs to that thread until `t.join()`, so reading it, writing
 it or handing it to a second thread before then is an error. A local
