@@ -1969,7 +1969,10 @@ its own linker.
   (`in_place.nox`): its pages and its blocks on the disk are there
   already, and clearing, copying and allocating 30 MB took a third of the
   time linking takes. The file has another name (`NAME.PID`) until all of
-  it is written. On Windows it is a new file in memory: to open the old
+  it is written. `nox run` and `nox test`, whose program may be about to be
+  started by another, go over the one before that, kept beside it as
+  `-program.spare` (`uptodate.spare`): the two change names at once
+  (`in_place.changed_places`). On Windows it is a new file in memory: to open the old
   one for reading has the virus protection look through all of it.
 - **What Windows does besides.** Its virus protection looks at a file just
   written when it is opened, for up to 20 ms, so the edited file is opened
