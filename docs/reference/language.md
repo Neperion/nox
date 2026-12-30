@@ -1907,6 +1907,15 @@ declared, so the file is the full list. The rest is ordinary Nox:
   known. `sqrt(-0.0)` is `-0.0`, below zero it's NaN. On a processor
   without the instruction it is the C toolchain's `sqrt`. `std.math.sqrt`
   is it.
+- `fma(x, y, z)`: `x * y + z` rounded once, of `f32`s, `f64`s or a `Vec` of
+  them, as one instruction, and `has_fma() -> bool`: whether the processors
+  this copy of the procedure is for have that instruction. Every AArch64
+  has, and x86-64 in a procedure that takes a proof of `.avx2` or more
+  ([Procedures for newer processors](#procedures-for-newer-processors)) or
+  with `--cpu x86-64-v3`. `if builtin.has_fma()` leaves nothing of the other
+  way in the program; `fma` where it is `false` stops the program.
+  `std.math.fma` and `std.math.vec.fma` are the instruction where there is
+  one and give the same bits elsewhere.
 - `assemble(text: str)` at the top level: global assembly, added to the
   program as written (gcc's syntax: AT&T on x86). Its procedures are
   declared with `extern` and called like C ones:
@@ -2320,6 +2329,12 @@ sum := proc(x: *[]f32) -> f32 {
   items differs, and with it the order a sum of floats is made in.
 - Loops over slices gain from it as `Vec`s do: in an optimized build such a
   procedure does twice as many turns at once.
+- `std.math.fma` and `std.math.vec.fma` are one instruction for `.avx2` and
+  `.avx512`. The common copy computes the same bits without it, some 50
+  times slower. Where a sum may differ in its last bits between processors,
+  `builtin.has_fma()` chooses: `math.vec.fma(a, b, t) if builtin.has_fma()
+  else a * b + t`. The compiler never makes an `fma` of a product and a sum
+  by itself.
 - Builds for Linux on x86-64 make levels so far, by Nox itself and through
   C. In others `best()` gives `.common`, so the program is right there too.
   Nox's own code has registers of 32 bytes for `.avx2` and `.avx512` both;
