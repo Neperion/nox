@@ -1,0 +1,471 @@
+// What the ways of a branch store in one place, stored once after them: part
+// of the optimizer (opt.nox), before the loops are looked at for vectors.
+//
+// `if a < b { out[i] = a } else { out[i] = b }` stores one of two values, and
+// `if a > most[i] { most[i] = a }` a new value or the one that is there: the
+// loop then has a choice (a phi) and a store that every turn does, which is
+// what a vector can do (opt_vector.nox).
+//
+// A way that stores nothing there stores what was there: what the block
+// before the branch stored, or, in a slot nothing else can see, what is read
+// from it. Elsewhere that would be wrong, since another thread may write there
+// meanwhile.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+
+export { store_after }
+
+Val := ir.Val;
+NONE := ir.NONE;
+
+// The most ways that meet, and blocks between the branch and there.
+WAYS: usize = 4;
+BLOCKS: usize = 8;
+// How many instructions an address is followed through.
+DEEP: u32 = 6;
+
+After := struct {
+    a: Allocator,
+    g: *mut Graph,
+    f: *mut ir.Func,
+    defs: *mut []?ir.Inst = std.mem.empty(?ir.Inst),    // what makes each value (null: a parameter or a phi)
+    home: *mut []u32 = std.mem.empty(u32),              // and the block it is made in (NONE: a parameter)
+    seen: *mut []bool = std.mem.empty(bool),            // the slots whose address goes anywhere but to a load or a store
+    looked: bool = false,
+    between: List(u32) = .{ },       // the blocks from the branch to where its ways meet
+};
+
+// Where a load or a store is: in slot `slot`, or from `base` on, at `index`
+// (NONE: none) and `off`.
+Place := struct { slot: u32 = NONE, base: Val = NONE, index: Val = NONE, off: i64 = 0, size: i64 = 0 };
+
+// Whether there were any.
+store_after := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    any := false;
+    s := After{ .a = a, .g = g, .f = g*.f };
+    this := s mut&;
+    for b: in g*.order.elems {
+        if g*.loops[ix(b*)]* == 0 {
+            continue;
+        }
+        for _ in 0..BLOCKS {
+            from := this.first(b*)? orelse break;
+            if !this*.looked {
+                try this.look();
+            }
+            if !(try this.once(b*, from)) {
+                break;
+            }
+            any = true;
+            this*.looked = false;            // (what makes each value is another one now)
+            if !g.next_loop() {
+                return any;
+            }
+        }
+    }
+    return any;
+};
+
+// What the ways that meet in block `b` start from, if one of them ends in a
+// store: a block of the same loop.
+After.first := proc(this: *Self, b: u32) -> ?ir.Inst {
+    g := this*.g;
+    preds := g*.preds.elems[ix(b)]*.elems;
+    d := g*.idom[ix(b)]*;
+    if preds.len < 2 or preds.len > WAYS or d == b or g*.inner[ix(b)]* != g*.inner[ix(d)]* {
+        return null;
+    }
+    for p: in preds {
+        if this.last(p*, b)? => k: {
+            return this*.f*.blocks.elems[ix(p*)]*.insts.elems[k]*;
+        }
+    }
+    return null;
+};
+
+// The store that is the last thing block `p` does with memory before it goes
+// to `b` and nowhere else.
+After.last := proc(this: *Self, p: u32, b: u32) -> ?usize {
+    blk := this*.f*.blocks.elems[ix(p)];
+    _ = blk*.term.jump orelse return null;
+    if this*.g*.idom[ix(b)]* == p {
+        return null;
+    }
+    list := blk*.insts.elems;
+    k := list.len;
+    while k > 0 {
+        k -= 1;
+        i := list[k];
+        if i*.op == .store {
+            return k if i*.flags == 0 and i*.c == NONE and i*.imm2 == 0 else null;
+        }
+        if !opt_graph.pure(i) {
+            return null;
+        }
+    }
+    return null;
+};
+
+// Stores once at the start of block `b` what ways that meet there end with
+// storing where `like` does; whether that could be done.
+After.once := proc(this: *mut Self, b: u32, like: ir.Inst) -> Result(AllocError, bool) {
+    f := this*.f;
+    g := this*.g;
+    preds := g*.preds.elems[ix(b)]*.elems;
+    ty := f.ty(like.b);
+    vals: [WAYS]Val = [NONE].repeat(WAYS);
+    at: [WAYS]usize = [0].repeat(WAYS);
+    lacks := false;
+    for p: in preds, v: in vals mut&, n: in at mut& {
+        if this.last(p*, b)? => k: {
+            i := f*.blocks.elems[ix(p*)]*.insts.elems[k];
+            if i*.imm == like.imm and f.ty(i*.b) == ty and this.same(i*.a, like.a, DEEP) {
+                v* = i*.b;
+                n* = k;
+                continue;
+            }
+        }
+        lacks = true;
+    }
+    d := g*.idom[ix(b)]*;
+    // (the address, where the ways start and where they meet)
+    if !this.brings(like.a, d, DEEP) {
+        return false;
+    }
+    had: ?usize = null;
+    old := NONE;
+    if lacks {
+        place := this.place(like.a, like.imm, i64.from(f.bytes(ty)));
+        if !(try this.find_between(b, d, preds, at&, vals&, place)) {
+            return false;
+        }
+        had = this.stored(b, d, like, ty, place);
+        if had? => k: {
+            old = f*.blocks.elems[ix(d)]*.insts.elems[k]*.b;
+        } else if place.slot == NONE or this*.seen[ix(place.slot)]* or !this.there(place, d) {
+            return false;
+        }
+    }
+    start := f*.blocks.elems[ix(d)];
+    if had? => k: {
+        for i: usize in k + 1..start*.insts.elems.len {
+            start*.insts.elems[i - 1]* = start*.insts.elems[i]*;
+        }
+        start*.insts mut&.truncate(start*.insts.elems.len - 1);
+    }
+    a := try this.bring(like.a, d);
+    if lacks and old == NONE {
+        old = try f.val(ty);
+        try start*.insts mut&.append(f*.a, .{ .op = .load, .dst = old, .a = a, .imm = like.imm });
+    }
+    ins := try f*.a.alloc(Val, preds.len);
+    one := true;
+    for v: in ins, p: in preds, x: in vals, k: in at {
+        v* = x if x != NONE else old;
+        one = one and v* == ins[0]*;
+        if x != NONE {
+            list := f*.blocks.elems[ix(p*)]*.insts mut&;
+            for i: usize in k + 1..list*.elems.len {
+                list*.elems[i - 1]* = list*.elems[i]*;
+            }
+            list.truncate(list*.elems.len - 1);
+        }
+    }
+    to := f*.blocks.elems[ix(b)];
+    v := ins[0]*;
+    if !one {
+        v = try f.val(ty);
+        try to*.phis mut&.append(f*.a, .{ .dst = v, .ins = ins });
+    }
+    insts: List(ir.Inst) = .{ };
+    store := like;
+    store.a = a;
+    store.b = v;
+    try insts mut&.append(f*.a, store);
+    try insts mut&.extend(f*.a, to*.insts.elems);
+    to*.insts = insts;
+    return true;
+};
+
+// Notes what makes each value, where, and which slots are seen.
+After.look := proc(this: *mut Self) -> Result(AllocError) {
+    f := this*.f;
+    n := f*.vals.elems.len;
+    this*.defs = try opt_graph.filled(?ir.Inst, this*.a, n, null);
+    this*.home = try opt_graph.filled(u32, this*.a, n, NONE);
+    this*.seen = try opt_graph.filled(bool, this*.a, f*.slots.elems.len, false);
+    for b: in f*.blocks.elems, k: u32 in 0.. {
+        for phi: in b*.phis.elems {
+            this*.home[ix(phi*.dst)]* = k;
+        }
+        for i: in b*.insts.elems {
+            if i*.dst != NONE {
+                this*.home[ix(i*.dst)]* = k;
+                if i*.dst2 == NONE {
+                    this*.defs[ix(i*.dst)]* = i*;
+                } else {
+                    this*.home[ix(i*.dst2)]* = k;
+                }
+            }
+        }
+    }
+    for each: in f*.assemblies.elems {
+        this*.seen[ix(each*.save)]* = true;
+    }
+    for b: in f*.blocks.elems {
+        for phi: in b*.phis.elems {
+            for v: in phi*.ins {
+                shown(this, v);
+            }
+        }
+        for i: in b*.insts.elems {
+            switch i*.op {
+                .load, .copy, .fill do { }
+                .store do { shown(this, i*.b mut&) }
+                .add do { shown(this, i*.b mut&) }          // (the first is followed: `slot_of`)
+                else { opt_graph.each_use(i, shown, this) }
+            }
+        }
+        if b*.term.ret => _ {
+            // (whoever has it reads it once this is done)
+        } else {
+            opt_graph.each_end_use(b, shown, this);
+        }
+    }
+    this*.looked = true;
+    return .ok;
+};
+
+shown := proc(this: *mut After, v: *mut Val) {
+    if v* == NONE {
+        return;
+    }
+    if this.slot_of(v*)? => k: {
+        this*.seen[ix(k)]* = true;
+    }
+};
+
+// The slot that address `v` is in, if that is known.
+After.slot_of := proc(this: *Self, v0: Val) -> ?u32 {
+    v := v0;
+    while v != NONE {
+        d := this*.defs[ix(v)]*? orelse return null;
+        if d.op == .slot {
+            return u32.truncate(u64.bitcast(d.imm));
+        }
+        if d.op != .add {
+            return null;
+        }
+        v = d.a;
+    }
+    return null;
+};
+
+After.place := proc(this: *Self, a: Val, imm: i64, size: i64) -> Place {
+    p := Place{ .base = a, .off = imm, .size = size };
+    while true {
+        d := this*.defs[ix(p.base)]*? orelse return p;
+        if d.op == .slot {
+            p.slot = u32.truncate(u64.bitcast(d.imm));
+            p.base = NONE;
+            return p;
+        }
+        if d.op != .add {
+            return p;
+        }
+        if (this*.defs[ix(d.b)]*? if d.b != NONE else null)? => c: and c.op == .iconst {
+            p.off += c.imm;
+        } else if p.index == NONE and d.b != NONE {
+            p.index = d.b;
+        } else {
+            return p;
+        }
+        p.base = d.a;
+    }
+};
+
+// Whether two places have nothing in common.
+After.apart := proc(this: *Self, p: Place, q: Place) -> bool {
+    if p.slot != q.slot {
+        // (what is in a slot nothing else sees is only reached by its name)
+        return (p.slot == NONE or !this*.seen[ix(p.slot)]* or q.slot != NONE) and (q.slot == NONE or !this*.seen[ix(q.slot)]* or p.slot != NONE);
+    }
+    if p.base != q.base or p.index != q.index and !(p.index != NONE and q.index != NONE and this.same(p.index, q.index, DEEP)) {
+        return false;
+    }
+    return p.off + p.size <= q.off or q.off + q.size <= p.off;
+};
+
+// Whether `v` and `w` are the same number, made in the same way.
+After.same := proc(this: *Self, v: Val, w: Val, deep: u32) -> bool {
+    if v == w {
+        return true;
+    }
+    if v == NONE or w == NONE or deep == 0 or this*.f.ty(v) != this*.f.ty(w) {
+        return false;
+    }
+    x := this*.defs[ix(v)]*? orelse return false;
+    y := this*.defs[ix(w)]*? orelse return false;
+    return x.op == y.op and moves(x.op) and x.imm == y.imm and x.imm2 == y.imm2 and x.flags == y.flags and x.c == NONE and y.c == NONE and this.same(x.a, y.a, deep - 1) and this.same(x.b, y.b, deep - 1);
+};
+
+// What an address may be made of anew.
+moves := proc(op: ir.Op) -> bool {
+    switch op {
+        .add, .sub, .mul, .shl, .sext, .zext, .trunc, .iconst, .slot, .sym, .mov do { return true }
+        else { return false }
+    }
+};
+
+// Whether `v` is there at the end of block `d`, or can be made there.
+After.brings := proc(this: *Self, v: Val, d: u32, deep: u32) -> bool {
+    if v == NONE or this*.home[ix(v)]* == NONE or this*.g.dominates(this*.home[ix(v)]*, d) {
+        return true;
+    }
+    if deep == 0 {
+        return false;
+    }
+    i := this*.defs[ix(v)]*? orelse return false;
+    return moves(i.op) and i.c == NONE and this.brings(i.a, d, deep - 1) and this.brings(i.b, d, deep - 1);
+};
+
+// `v` at the end of block `d` (`brings`).
+After.bring := proc(this: *mut Self, v: Val, d: u32) -> Result(AllocError, Val) {
+    if v == NONE or this*.home[ix(v)]* == NONE or this*.g.dominates(this*.home[ix(v)]*, d) {
+        return v;
+    }
+    f := this*.f;
+    i := this*.defs[ix(v)]*? orelse std.unreachable();
+    i.a = try this.bring(i.a, d);
+    i.b = try this.bring(i.b, d);
+    i.dst = try f.val(f.ty(v));
+    try f*.blocks.elems[ix(d)]*.insts mut&.append(f*.a, i);
+    return i.dst;
+};
+
+// Finds the blocks between `d` and `b`. Whether what is at `place` when the
+// ways start is still there when they meet, but for the stores that end them
+// (number `at` of each block before `b` with one of `vals`).
+After.find_between := proc(this: *mut Self, b: u32, d: u32, preds: *[]u32, at: *[]usize, vals: *[]Val, place: Place) -> Result(AllocError, bool) {
+    g := this*.g;
+    f := this*.f;
+    list := this*.between mut&;
+    list.truncate(0);
+    for p: in preds {
+        if p* != d and !list*.elems.has(p*) {
+            try list.append(this*.a, p*);
+        }
+    }
+    k: usize = 0;
+    while k < list*.elems.len {
+        x := list*.elems[k]*;
+        if x == b or list*.elems.len > BLOCKS {
+            return false;
+        }
+        for p: in g*.preds.elems[ix(x)]*.elems {
+            if p* != d and !list*.elems.has(p*) {
+                try list.append(this*.a, p*);
+            }
+        }
+        ours := usize.max;
+        for p: in preds, v: in vals, n: in at {
+            if p* == x and v* != NONE {
+                ours = n*;
+            }
+        }
+        for i: in f*.blocks.elems[ix(x)]*.insts.elems, n: usize in 0.. {
+            if n != ours and !this.leaves(i, place) {
+                return false;
+            }
+        }
+        k += 1;
+    }
+    return true;
+};
+
+// Whether instruction `i` changes nothing at `place`, and lets no other
+// thread look in between.
+After.leaves := proc(this: *Self, i: *ir.Inst, place: Place) -> bool {
+    if opt_graph.pure(i) or i*.op == .load and i*.flags == 0 or i*.op == .line {
+        return true;
+    }
+    if i*.op == .store and i*.flags == 0 and i*.c == NONE {
+        return this.apart(this.place(i*.a, i*.imm, i64.from(this*.f.bytes(this*.f.ty(i*.b)))), place);
+    }
+    return false;
+};
+
+// Which instruction of block `d` stores where `like` does before the ways
+// start, if nothing reads it before they meet: it needn't then.
+After.stored := proc(this: *Self, b: u32, d: u32, like: ir.Inst, ty: ir.Ty, place: Place) -> ?usize {
+    f := this*.f;
+    // (all that starts there has to come to where the ways meet)
+    pair: [2]u32 = undefined;
+    for x: in this*.between.elems {
+        for to: in opt_graph.targets(f*.blocks.elems[ix(x*)]*.term, pair mut&) {
+            if !this*.between.elems.has(to*) and to* != b {
+                return null;
+            }
+        }
+        for i: in f*.blocks.elems[ix(x*)]*.insts.elems {
+            if i*.op == .load and !this.elsewhere(i, place) {
+                return null;
+            }
+        }
+    }
+    for to: in opt_graph.targets(f*.blocks.elems[ix(d)]*.term, pair mut&) {
+        if !this*.between.elems.has(to*) and to* != b {
+            return null;
+        }
+    }
+    list := f*.blocks.elems[ix(d)]*.insts.elems;
+    k := list.len;
+    while k > 0 {
+        k -= 1;
+        i := list[k];
+        if i*.op == .store and i*.flags == 0 and i*.c == NONE and i*.imm2 == 0 and i*.imm == like.imm and f.ty(i*.b) == ty and this.same(i*.a, like.a, DEEP) {
+            return k;
+        }
+        if !this.leaves(i, place) or i*.op == .load and !this.elsewhere(i, place) {
+            return null;
+        }
+    }
+    return null;
+};
+
+// Whether what instruction `i` loads is somewhere else.
+After.elsewhere := proc(this: *Self, i: *ir.Inst, place: Place) -> bool {
+    return i*.c == NONE and i*.flags == 0 and this.apart(this.place(i*.a, i*.imm, i64.from(this*.f.bytes(this*.f.ty(i*.dst)))), place);
+};
+
+// Whether a place in a slot is in it whichever way is taken: always the same
+// one, or another slot, no larger behind it, is read or written there before.
+After.there := proc(this: *Self, place: Place, d: u32) -> bool {
+    f := this*.f;
+    g := this*.g;
+    left := i64.bitcast(f*.slots.elems[ix(place.slot)]*.size) - place.off - place.size;
+    if place.index == NONE {
+        return place.off >= 0 and left >= 0;
+    }
+    x := d;
+    for _ in 0..WAYS {
+        for i: in f*.blocks.elems[ix(x)]*.insts.elems {
+            if i*.op != .load and i*.op != .store or i*.c != NONE {
+                continue;
+            }
+            q := this.place(i*.a, i*.imm, i64.from(f.bytes(f.ty(i*.dst if i*.op == .load else i*.b))));
+            if q.slot != NONE and q.index != NONE and this.same(q.index, place.index, DEEP) and place.off >= q.off and left >= i64.bitcast(f*.slots.elems[ix(q.slot)]*.size) - q.off - q.size {
+                return true;
+            }
+        }
+        if g*.inner[ix(x)]* == x or g*.idom[ix(x)]* == x {
+            break;
+        }
+        x = g*.idom[ix(x)]*;
+    }
+    return false;
+};

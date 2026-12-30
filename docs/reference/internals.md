@@ -192,6 +192,7 @@ open document.
 | `opt_unswitch.nox` | what a loop asks each turn though the answer stays the same, or changes only once: asked before it, with a loop for either answer |
 | `opt_outer.nox` | loops that have loops in them, several turns at once on vectors |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
+| `opt_after.nox` | what the ways of an `if` store in one place, stored once after them |
 | `opt_weave.nox` | vectors put together from the numbers of others (`shuffle`, a block turned around, bytes of a picture in another order), and stores side by side of such numbers: the fewest instructions that move them all at once |
 | `opt_terms.nox` | products of vectors of 32-bit integers that fit in 16 bits, and sums of them, two products in one instruction; the other products as what the processor has (x86-64) |
 | `opt_masks.nox` | whether anything in a vector's mask holds, or all of it, asked of the vectors at once (x86-64) |
@@ -1531,8 +1532,11 @@ its own linker.
   the rest, if there is any. In a procedure for a newer processor (see
   "Levels" below) it does two such vectors of the smallest items a turn
   (`Vectors.times`), and what is left goes through a loop with one.
-  Such a loop may choose between values
-  (`and`, `or` and `else if` become one mask), add up what it reads or
+  Before that, what the ways of an `if` store in one place is stored once
+  after them (`opt_after.nox`): a way that stores nothing there stores what
+  was there, if no other thread can see it, as in a `Vec` or a local array.
+  So such a loop may choose between values
+  (`and`, `or` and `else if` become one mask). It may add up what it reads or
   look for the largest, and have items of several sizes: it does as many
   turns at once as its smallest items fit in a vector. What it works out
   of them takes as few bytes as the largest number it can be needs, or
