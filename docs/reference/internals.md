@@ -135,7 +135,7 @@ open document.
 | `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |
 | `after_call.nox` | what a procedure's body tells its callers about memory, read from the syntax: what it frees, what the pointer it returns is into, which fields it changes, whether it reads what a `*mut` parameter points to before it writes it; part of the declaration's key (`pieces.nox`), so an edit of it checks the callers again |
 | `after_undefined.nox` | uses of what was made undefined (`list mut&.drop(a);`), followed through a checked body in the order it runs: fields, what pointers lead to, `defer`s, loops; and of pointers to the value of an optional or a union set to null or another variant since |
-| `used_at.nox` | the notes that say which instance of a generic procedure an error is in and where the program uses it (`in largest(T = *str), used at sort.nox:20:23`), from the uses each instance keeps (`Checker.used_here`) |
+| `used_at.nox` | the notes that say which instance of a generic procedure an error is in and where the program uses it (`in largest(T = *str), used at sort.nox:20:23`), from the uses each instance keeps (`Checker.used_here`), and those the last check's record has |
 | `check_flow.nox` | lifetimes: addresses of locals that must not outlive them (stored, returned, kept by a thread), seen through one call; pointers into containers that a call may move |
 | `cformat.nox` | printf and scanf calls checked against their format string |
 | `fstring.nox` | f-string format specifiers, and formatting values known at compile time |
@@ -161,7 +161,7 @@ open document.
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what all it names says, `reach.nox`, and what the library's modules it sees show, `interfaces`); the units such a program is made of, kept whole (`Store.keep_unit`), and the parts of `whole.nox`'s graph: what a procedure is (`who_of`, `who_is`) and what it asked of the build (`scan_step`, `ask`) |
 | `pieces.nox` | a module's text by its declarations: which of them the others see (`look`), and a key of each made of its own text and that of those it names (`Look.pieces`), by which a build finds what an edit of the file left as it was |
 | `reach.nox` | what each declaration of the program's own modules says and names, in whichever file (`Reader`, by the text alone; kept in the check record by module), followed from one to the next (`follow`, `Graph.solve`): the keys of the declarations and of the modules by which a later build finds what an edit can't have changed |
-| `made.nox` | the instances of generic procedures a check made, kept in its record: after an edit of such a procedure's body the next check makes and checks those again, not what calls it (`changed`) |
+| `made.nox` | the instances of generic procedures a check made, kept in its record: after an edit of such a procedure's body the next check makes and checks those again, not what calls it (`changed`); and where each is used (`Users`), for what is told of one |
 | `looks.nox` | what a declaration or a procedure asked of how types are laid out, kept with what was made of it, and the answers of this build (`Answers`); in a check, for which declarations each question was asked (`by_declaration`) |
 | `surroundings.nox` | what the machine code kept in `lowered/` was made with besides the program's own modules (the library's files, C headers, what was looked for): a list that builds only add to, kept machine code under its number (`agree`) |
 | `forms.nox` | the intermediate form of a procedure as bytes, for the cache's `lowered/` and `optimized/` (`write`, `read`): it names symbols and the places of failed checks by the order it first names them (`Refs`), so the same form is the same bytes in every build, and has the same hash (`Kept`) |
@@ -969,8 +969,8 @@ its own linker.
   (`Plan.worth_it`: at an eighth), so that a program that never was
   without one, or was edited in many places since, isn't checked whole
   each time: what was said is put down to the body it was said of
-  (`check.Span`; of an instance of a generic procedure, to the bodies
-  that use it), and only those are checked again. So is a body that
+  (`check.Span`), or to the instance of a generic procedure (`made.nox`
+  `Made.bad`), and only those are checked again. So is a body that
   imports a file nothing else does (`Span.loads`): skipped, it would
   leave that file out of the program. The text of such a file, and of what
   it imports, must be as it was, but not of the program's others, unless
@@ -1185,8 +1185,9 @@ its own linker.
   build takes that as it takes an earlier build's record
   (`Plan.take_found`), so it skips those bodies too, and checks the
   others itself: an error or a warning is found and shown where a check
-  without copies would. A copy whose answer can't be used (it said
-  something of an instance, or of more than one body can account for)
+  without copies would. (So it does an instance that a copy said
+  something of: `made.said_apart`.) A copy whose answer can't be used (it
+  said more than its bodies and instances can account for)
   says nothing, and its modules are checked in the build's process; so are
   those of one that met a file only a body imports, and that file. After
   a check whose lints warned there are no copies, as the lints then read
@@ -1262,12 +1263,21 @@ its own linker.
   its generic procedure is declared. Those whose procedure has another body,
   or that asked of types what has another answer now, are made and checked
   again by themselves (`diagnose.made_again`). If one of them has a mistake
-  or a warning, who uses it must be told, and all is checked (`Options.every`).
-  A body with guards (`require`), which every call asks, counts for the
-  callers as before, and so does one the build ran while compiling. An edit
+  or a warning, who uses it must be told, though the bodies that do weren't
+  checked: the record also has where each instance is used, by which body
+  or other instance (`made.Use`, 0.2 MB of the compiler's 8 MB), and
+  `used_at.nox` goes on from there where this check knows no more. Of the
+  instances with one message at one place, that is told which the program
+  uses first, as in a check of everything. Only where the record doesn't
+  know the way, or the mistake is a `compile_error`, all is checked
+  (`Options.every`). A body with guards (`require`), which every call asks,
+  counts for the callers as before, and so does one the build ran while
+  compiling. An edit
   of `List.append`, of which the compiler has 574 instances, takes 0.16 s to
   check (0.56 s when all its callers were checked again) and 0.6 s to
-  build (1.7 s).
+  build (1.7 s); a mistake in it is told in 0.14 s (3.5 s when all was
+  checked for that). A mistake that changes what the body tells its callers
+  about memory (`after_call.nox`) has those checked again too: 0.7 s.
 - **Notes left as they are.** What the check and the lowering keep of a
   large program is megabytes, nearly all of it the same after an edit, and
   to make and write it again took a third of a check's time. So if only
