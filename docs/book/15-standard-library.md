@@ -31,7 +31,7 @@ test_collections := proc() -> Result(Error) {
 
     words: List(*str) = .{ };
     defer words mut&.drop(a);
-    with it := "the cat sat on the mat"&.tokenize(" "&) while it mut&.next()? => w: {
+    with it := "the cat sat on the mat"&.tokenize() while it mut&.next()? => w: {
         try words mut&.append(a, w);
     }
     try expect(words.elems.len == 6);
@@ -158,7 +158,8 @@ b.txt holds beta
 `fs.File` gives finer control: `File.open`, `File.create`, `read`,
 `write_all`, `seek_to`, `size`, and `writer(s, buffer)`/`reader(s, buffer)`
 for buffered access (the tour shows them). `fs.walk(s, a, root)` visits a
-whole tree. `std.path` takes paths apart and puts them together, without
+whole tree, `fs.make_dirs` makes a folder with those above it, and
+`fs.copy_file` and `fs.copy_tree` copy. `std.path` takes paths apart and puts them together, without
 touching the disk: `join`, `basename`, `parent`, `extension`, `stem`,
 `is_absolute`.
 
