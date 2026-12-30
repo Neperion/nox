@@ -1,11 +1,14 @@
 # What a Nox library promises
 
 `std` and the libraries of the Nox project (media, gpu, ui and those that
-follow) hold themselves to the same twelve points, so that knowing one
+follow) hold themselves to the same seventeen points, so that knowing one
 helps with the next. A library of your own can use the same list, and the
 [same checks](#the-checks).
 
-## The twelve points
+## The seventeen points
+
+One rule of the language stands above them: syntax never calls a procedure
+the reader can't see. A library doesn't ask for syntax that would.
 
 1. **Bad input is an error, never a crash.** Files, network data, fonts and
    markup come from strangers. Every reader has a fuzz test
@@ -38,6 +41,18 @@ helps with the next. A library of your own can use the same list, and the
 11. **Versions are tagged**, and the changelog names what breaks.
 12. **Speed and limits are public**: timings against the usual C library,
     and a list of what is missing.
+13. **The common jobs are covered.** A helper that two programs write is
+    moved into `std`, or into the library it belongs to.
+14. **There is one place for each job.** No library repeats what `std` or
+    another one does, and nothing has two names.
+15. **Names are found by guessing.** A word means the same everywhere, and
+    a name brought from another language gets an error that says Nox's own.
+16. **Its design is studied before its first release.** One page
+    (`docs/design.md`) names the designs it learned from, the mistakes it
+    avoids, and the tests and timings that show it.
+17. **The better way is as easy as the common one.** Where a system or a
+    processor does a job better, the same call uses it, and still works
+    where it is missing. Tests run both ways and compare.
 
 ## The checks
 
