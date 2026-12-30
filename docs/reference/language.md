@@ -1369,7 +1369,8 @@ f-strings, which are known at compile time when everything in them is:
   What Nox can't express (`va_list`, `_Complex`, macros with casts or
   statements, ...) becomes a constant that is a compile error, with the
   reason, only if it is used. `va_list` stays out for good: Nox procedures
-  are never variadic, so a Nox program never has one to pass. `static`
+  are never variadic, so a Nox program never has one to pass. A pointer to a
+  procedure that takes one is `?[*mut]u8`, a plain address, so the struct it is in can be used. `static`
   and `inline` functions are left out, and so is anything else `static`
   but those numbers. A struct only declared is a `struct.opaque`, and C pointers to it (or to
   a typedef of it) are single pointers: `DIR *` is `?*mut DIR`. The
