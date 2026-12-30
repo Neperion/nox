@@ -1999,6 +1999,23 @@ its own linker.
   many weren't. `lib/builtin.nox`, which nearly every program needs, is
   read and parsed on a thread from the start (`Program.read_builtin`).
 
+- **The program's own files parsed when asked for.** Those are read by each
+  build, as someone may just have saved one, but reading a file and
+  hashing it takes a tenth of what parsing it does. A file that has the
+  text it had, and that the last check found nothing wrong in, waits like
+  the library's (`Program.leave_unread`, `Module.of`): whatever looks at
+  its tree, its text or its names has it parsed first (`Module.tree`,
+  `source`, `scope`), so nothing else has to know that it waits. After a
+  small edit of the compiler that leaves 160 of its 184 files alone. What
+  a file gives to code that doesn't name it must be known without it, so
+  the record has the names each attaches to types
+  (`may_wait.table`), and asking for `T.name` parses the files that attach
+  it (`Decls.place_for`). A file waits only if it gives nothing else that
+  way (`may_wait.written`): no statement, `extern` or exported procedure,
+  C header or method in a `with` block, and all it attaches something to
+  must surely be a type, also after the edit (`Program.end_doubts`). A
+  build has threads parse those that wait meanwhile (`Program.come_ahead`).
+
 - **Attached declarations placed when named.** Of a file that comes from
   the cache, `T.name := ..` isn't attached to its type until something
   asks for one named so (`Decls.place_named`; `Decls.waiting` has them by
