@@ -26,8 +26,10 @@ modules := import("modules.nox");
 target := import("target.nox");
 packages := import("packages.nox");
 inputs := import("inputs.nox");
+driver := import("driver.nox");
 cache := import("cache.nox");
 memory := import("memory.nox");
+texts := import("texts.nox");
 unchanged := import("unchanged.nox");
 
 export {
@@ -107,6 +109,7 @@ Ide := struct {
     builtins: ?*[]BuiltinDecl = null,
     checked: ?*mut Compiled = null,
     unkept: ?*mut inputs.Record = null,      // what `checked` read, while its record isn't written (keep)
+    used: ?*inputs.Record = null,            // and that, as long as it lives (outdated)
     ahead: ?*mut modules.Ahead = null,       // what the check's other threads read (compiled)
     laters: List(*mut A.Lazy) = .{ },        // and what it parsed later
 };
@@ -144,6 +147,25 @@ Ide.drop := proc(this: *mut Self) {
     this*.unkept = null;
 };
 
+// How much memory `drop` frees, in bytes.
+Ide.size := proc(this: *Self) -> usize {
+    size: usize = 0;
+    if this*.ahead? => ahead: {
+        size += ahead*.shelf mut&.size();
+    }
+    for lazy: in this*.laters.elems {
+        size += lazy**.arena&.capacity() + lazy**.lists&.capacity();
+    }
+    return size;
+};
+
+// Whether the check left a record, so that the same again is quick.
+Ide.has_record := proc(this: *Self) -> bool {
+    found := this*.checked? orelse return false;
+    plan := found*.plan? orelse return false;
+    return plan*.wrote != null;
+};
+
 // ------------------------------------------------------------ positions
 
 // The 1-based code point column of a 0-based UTF-16 column of a line.
@@ -176,7 +198,7 @@ Ide.source_lines := proc(this: *mut Self, file: *str) -> Result(AllocError, *[]*
         return lines;
     }
     text: *str = ""&;
-    switch std.fs.read_file(std.Stream.blocking(), this*.a, file) {
+    switch texts.read(this*.a, file) {
         .ok => t: do { text = try lossy(this*.a, t) }
         .err => e: do {
             if e.alloc => failure: {
@@ -216,7 +238,7 @@ Ide.builtin_decls := proc(this: *mut Self) -> Result(AllocError, *[]BuiltinDecl)
     out: List(BuiltinDecl) = .{ };
     path := as_text(try std.path.join(a, [this*.an*.lib, "builtin.nox"&]&[..]));
     text: *str = ""&;
-    switch std.fs.read_file(std.Stream.blocking(), a, path) {
+    switch texts.read(a, path) {
         .ok => t: do { text = try lossy(a, t) }
         .err => e: do {
             if e.alloc => failure: {
@@ -292,16 +314,19 @@ Compiled := struct {
     plan: ?*mut unchanged.Plan = null,    // what it goes by, and writes for the next one (Ide.keep)
     home: ?*mut modules.Module = null,
     skipped: diagnose.Skips = .{ },                 // what it didn't check (Ide.notes_on)
+    parses: bool = true,                  // it has no syntax error
 };
 
 static native: ?target.Found = null;
 
-// The target of this machine and its C compiler, asked once.
+// The target of this machine, as `nox check` has it, and its C compiler,
+// asked once.
 native_target := proc() -> Result(AllocError, target.Found) {
     if native? => known: {
         return known;
     }
     found := try target.find(std.heap.allocator, null, null);
+    found.target.libc = driver.links_libc(.{ .command = "check"& }, found.target.name);
     native = found;
     return found;
 };
@@ -359,6 +384,7 @@ Ide.compiled := proc(this: *mut Self) -> Result(AllocError, *mut Compiled) {
     cache.map_nothing();
     // (what a check reads, for the next one to tell what changed)
     try inputs.start(a);
+    this*.used = inputs.current();
     defer inputs.stop();
     switch diagnose.check_text(a, o, this*.path, this*.source) {
         .ok => found: do {
@@ -368,6 +394,7 @@ Ide.compiled := proc(this: *mut Self) -> Result(AllocError, *mut Compiled) {
                 this*.unkept = inputs.current() if found.plan != null else null;
             }
             out*.skipped = found.skipped;
+            out*.parses = found.parses;
             out*.errors = found.errors;
             out*.warnings = found.warnings;
             out*.checker = found.checker;
@@ -400,6 +427,61 @@ Ide.keep := proc(this: *mut Self) -> Result(AllocError) {
     inputs.resume(r);
     defer inputs.stop();
     return found*.plan?.keep(found*.program?, found*.checker?, found*.errors.len > 0);
+};
+
+// Whether a file that the check or the analysis read is another now, or
+// gone, or one that it looked for is there: then what is known of this text
+// no longer holds. The library's files aren't looked at. `seen`: the hashes
+// of those read for other documents; `header`: a C header changed (which
+// one a check read, only the cache knows).
+Ide.outdated := proc(this: *Self, a: Allocator, seen: *mut std.HashMap(*[]u8, ?u64), header: bool) -> Result(AllocError, bool) {
+    if this*.analysed and !try this*.an.holds_still() {
+        return true;
+    }
+    r := this*.used? orelse return false;
+    if header and r*.headers.count > 0 {
+        return true;
+    }
+    s := std.Stream.blocking();
+    with it := r*.files&.iterator() while it mut&.next()? => e: {
+        path := e.key*;
+        if e.value*.modified != 0 or modules.in_lib(try lossy(a, path)) != null or path.eq(this*.path) {
+            continue;
+        }
+        text: ?u64 = null;
+        if seen.get(path)? => known: {
+            text = known;
+        } else {
+            if texts.read(a, path).ok => bytes: {
+                text = std.hash.bytes(bytes);
+            }
+            try seen.put(a, try a.dupe(path), text);     // (the document's own may be gone by the next)
+        }
+        if text == null or text? != e.value*.hash {
+            return true;
+        }
+    }
+    with it := r*.looked&.iterator() while it mut&.next()? => e: {
+        if std.fs.exists(s, e.key*) != e.value* {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Whether the check or the analysis read the file at `path`, and with
+// another text than `text`.
+Ide.read_otherwise := proc(this: *Self, path: *str, text: *str) -> bool {
+    if this*.analysed {
+        for k: in this*.an*.kept.elems {
+            if k**.path.eq(path) and !k**.text.eq(text) {
+                return true;
+            }
+        }
+    }
+    r := this*.used? orelse return false;
+    known := r*.files&.get(path)? orelse return false;
+    return known.hash != std.hash.bytes(text) and !path.eq(this*.path);
 };
 
 // The checker's notes of this file, for a name on `line` (from 1): a body
@@ -439,6 +521,9 @@ made_per_instance := proc(found: *Compiled, line: u32) -> bool {
         }
     }
     s := here? orelse return false;
+    if s.kind == .@"export" or s.kind == .@"using" {
+        return false;
+    }
     decl := s.kind.decl orelse return true;
     value := decl.value()? orelse return false;
     lit := value.kind.proc_lit orelse return false;

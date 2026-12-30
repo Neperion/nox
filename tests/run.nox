@@ -8,6 +8,7 @@
 //                                                     code generator (default: --backend c)
 //   bin/nox run tests/run.nox -- -j 1                 one case at a time (default: one per CPU)
 //   bin/nox run tests/run.nox -- --times              say at the end which cases took longest
+//   bin/nox run tests/run.nox -- --part 1/2           half of it (2/2: the other), for two machines
 //
 // (`sh bootstrap/build.sh` first makes bin/nox; on Windows `bootstrap\build.cmd`.)
 //
@@ -20,8 +21,9 @@
 //
 // Names use `/` on every system (`tests/std/thread`), and so may the filter.
 // Cases run side by side (`-j`), half of the processors starting with those
-// of the whole repository, the longest first (`takes_long`); the report
-// comes in the order below all the same.
+// of the whole repository, the longest first (`in_pieces`), which at the end
+// are done by all of them (`join_in`); the report comes in the order below
+// all the same.
 //
 // The compiler tested is bin/nox, the Nox compiler built from compiler/nox.nox;
 // it is built again first when compiler/ or lib/ changed since it was
@@ -173,6 +175,29 @@ Config := struct {
     no_cc: bool,                // no C compiler on the PATH: the cases that need one are skipped
     panic_code: i32,            // the exit code of a panic (grammar/backend.json)
     host: *str,                 // `nox version`'s target: x86_64-linux, ...
+    part: Part,                 // --part: what this run does of the whole
+};
+
+// The `number`th of `of` parts of the suite, which together do all of it
+// (each on a machine of its own: .github/workflows/ci.yml).
+Part := struct { number: usize = 1, of: usize = 1 };
+
+// Whether the `k`th case (or piece of one, Case.takes) belongs to it.
+Part.has := proc(this: Self, k: usize) -> bool {
+    return k % this.of == this.number - 1;
+};
+
+// `2/3`, or null when it isn't one.
+Part.parse := proc(text: *str) -> ?Self {
+    slash := text.index_of_scalar('/')? orelse return null;
+    part := Self{
+        .number = usize.parse(text.part(0, slash)).ok orelse return null,
+        .of = usize.parse(text.part(slash + 1, text.len)).ok orelse return null,
+    };
+    if part.number == 0 or part.number > part.of {
+        return null;
+    }
+    return part;
 };
 
 static config: Config = undefined;
@@ -218,6 +243,49 @@ Case := struct {
     env: ?*[]EnvVar = null,          // for each `nox` it runs, unless that has its own
     apart: bool = false,             // what it builds again is built in copies of the compiler (Case.copies)
     twins: bool = false,             // ... or in twins of it (compiler/twins.nox)
+    pieces: ?*mut std.atomic.Value(u32) = null,     // how many of the case's pieces are taken (Case.takes)
+    seen: usize = 0,                 // how many this worker came to
+    piece: u32 = 0,                  // ... of those that belong to this run (`--part`)
+    taken: ?u32 = null,              // the one it has taken, if it isn't there yet
+};
+
+// Whether to do the next piece of a case that is made of independent ones.
+// A worker that has no case left runs through such a case too (`join_in`), and
+// each piece is done by one of them: a case of ten minutes isn't left alone
+// at the end.
+Case.takes := proc(this: *mut Self) -> bool {
+    pieces := this*.pieces? orelse return true;
+    this*.seen += 1;
+    if !config.part.has(this*.seen - 1) {
+        return false;
+    }
+    k := this*.piece;
+    this*.piece += 1;
+    if this*.taken == null {
+        this*.taken = pieces.fetch_add(1, .acq_rel);
+    }
+    if this*.taken? != k {
+        return false;
+    }
+    this*.taken = null;
+    return true;
+};
+
+// Such a case whose pieces are procedures of their own.
+Case.each := proc(this: *mut Self, checks: *[]*proc(this: *mut Self)) {
+    for check: in checks {
+        if this.takes() {
+            check**(this);
+        }
+    }
+};
+
+Case.each_so := proc(this: *mut Self, checks: *[]*proc(this: *mut Self, optimized: bool), optimized: bool) {
+    for check: in checks {
+        if this.takes() {
+            check**(this, optimized);
+        }
+    }
 };
 
 Case.fail := proc(this: *mut Self, message: Format) {
@@ -598,23 +666,9 @@ Case.check_program := proc(this: *mut Self, file: *str, src: *str, want_output: 
         }
         // `// also: ARGS` at the top: the tests run again with those arguments
         for extra: in header_tags(a, src, "also"&) {
-            more := words_of(a, extra*);
-            instrumented := false;
-            for m: in more {
-                if m*.starts_with("--fuzz"&) or m*.starts_with("--coverage"&) {
-                    instrumented = true;
-                }
-            }
             again := this.args();
             _ = again mut&.add("test"&).add(file).extend(linked.elems);
-            _ = mode_args(again mut&, src);
-            if !config.backend.eq("c"&) and instrumented {
-                if config.no_cc {
-                    continue;
-                }
-                _ = again mut&.add("--backend"&).add("c"&);       // (they instrument the C)
-            }
-            r2 := this.nox(again mut&.extend(more));
+            r2 := this.nox(mode_args(again mut&, src).extend(words_of(a, extra*)));
             if r2.code != 0 {
                 this.fail(f"with {extra*}:\n{r2.out}{r2.err}");
             }
@@ -684,6 +738,7 @@ list_text := proc(a: Allocator, items: *[]*str) -> *str {
 // columns are single spaces.
 stack_shape := proc(a: Allocator, text: *str) -> *str {
     out := Buf{ .a = a };
+    before: usize = 0;                       // where the line above begins
     with lines := lines_of(text) while lines mut&.next()? => raw: {
         line := raw;
         // `calls into C (...):`, to the last `):` of the line
@@ -716,7 +771,15 @@ stack_shape := proc(a: Allocator, text: *str) -> *str {
             k = end;
         }
         // runs of spaces are one, none at the ends
-        out mut&.add(collapse_spaces(a, shaped&.text()));
+        text_now := collapse_spaces(a, shaped&.text());
+        if text_now.starts_with("N on_windows_crash "&) {
+            // Windows alone calls a procedure of the start (no test here
+            // gives C another): without it, nor the line above it
+            out.bytes.elems = out.bytes.elems[..before];
+            continue;
+        }
+        before = out.bytes.elems.len;
+        out mut&.add(text_now);
         out mut&.add("\n"&);
     }
     if out.bytes.elems.len == 0 {
@@ -1809,6 +1872,9 @@ Case.target_check := proc(this: *mut Self, target: *str, runner: *str, lacks: *[
         return;
     }
     for mode: in ["safe"&, "fast"&, "small"&, "debug"&] {
+        if !this.takes() {
+            continue;
+        }
         args := this.args();
         r = this.nox(args mut&.add("build"&).add("examples/hello.nox"&).add("--target"&).add(target).add("-O"&).add(mode).add("-o"&).add(this.join(tmp, mode)), [EnvVar{ .name = "NOX_NATIVE_REPORT"&, .value = "1"& }]&[..]);
         if r.code != 0 or !all_machine_code(r&.both(a)) {
@@ -1822,6 +1888,9 @@ Case.target_check := proc(this: *mut Self, target: *str, runner: *str, lacks: *[
         _ = list_files(this*.s, a, dir, ".nox"&, false, files mut&);
         sort_paths(files.elems);
         for rel: in files.elems {
+            if !this.takes() {
+                continue;
+            }
             src := this.read(rel*)? orelse continue;
             needs := Buf{ .a = a };
             for n: in header_tags(a, src, "needs"&) {
@@ -1940,6 +2009,121 @@ Case.backend_check := proc(this: *mut Self) {
             }
         }
     }
+};
+
+// `nox stack`, `nox size` and `nox audit` of a program after each of a few
+// edits: what earlier ones kept tells the same as nothing kept, and a
+// report asked for again is told again. Two procedures share a name, one
+// with a large frame and much code, the other small: each has its own
+// numbers. Two make the same f-string: it is told of where the first by
+// name and line is, whichever was written first. `nox stack` needs no C
+// compiler for the targets Nox writes machine code for.
+Case.reports_check := proc(this: *mut Self) {
+    a := this*.a;
+    s := this*.s;
+    tmp := this.temp_dir();
+    main := this.join(tmp, "main.nox"&);
+    shapes := this.join(tmp, "shapes.nox"&);
+    _ = fs.write_file(s, shapes, "std := import(\"std.nox\");\nusing std.prelude;\n\nexport { area, twice, say }\n\narea := proc.noinline(n: usize) -> usize { return n * 3; };\ntwice := proc.noinline(n: usize) -> usize { return area(n) * 2; };\nsay := proc.noinline(n: usize) { println(f\"n is {n}\"); };\n"&);
+    body := Buf{ .a = a };
+    for k: usize in 2..60 {
+        body mut&.add(f"    total = total * {k} ^ (n + {k * 7});\n".allocate(a).ok orelse ""&);
+    }
+    // what each edit makes of the program: a larger frame, another
+    // procedure behind the pointer, a mistake, and what it was
+    Edit := struct { frame: usize = 500, step: *str = "area"&, value: *str = "n"&, wrong: bool = false };
+    edits := [Edit{ }, Edit{ .frame = 900 }, Edit{ .step = "shapes.twice"&, .value = "n + 1"& }, Edit{ .value = "missing"&, .wrong = true }, Edit{ }];
+    kept := [EnvVar{ .name = "NOX_CACHE_DIR"&, .value = this.join(tmp, "kept"&) }, EnvVar{ .name = "NOX_TIME"&, .value = "1"& }];
+    for edit: in edits&, n: usize in 0.. {
+        text := f"std := import(\"std.nox\");\nusing std.prelude;\nshapes := import(\"shapes.nox\");\n\n// ({n})\narea := proc.noinline(n: usize) -> usize \{\n    room: [{edit*.frame}]u64 = [n].repeat({edit*.frame});\n    total := room[n % {edit*.frame}];\n{body&.text()}    return usize.truncate(total) + room[(n * 7) % {edit*.frame}];\n\};\n\nstatic step: *proc(n: usize) -> usize = {edit*.step}&;\n\nsay := proc.noinline(n: usize) \{ println(f\"n is \{n\}\"); \};\n\nmain := proc() \{\n    n := std.os.args().len;\n    shapes.say(n);\n    say(n);\n    println(f\"\{shapes.area(n)\} \{step*({edit*.value})\} \{area(n)\}\");\n\};\n".allocate(a);
+        _ = fs.write_file(s, main, text.ok orelse ""&);
+        reports: List(*[]*str) = .{ };
+        _ = reports mut&.append(a, ["stack"&, main, "--all"&]&[..]);
+        _ = reports mut&.append(a, ["stack"&, main, "-O"&, "safe"&, "--all"&]&[..]);
+        _ = reports mut&.append(a, ["audit"&, main]&[..]);
+        if linux {
+            _ = reports mut&.append(a, ["size"&, main, "--all"&]&[..]);
+            _ = reports mut&.append(a, ["size"&, main, "-O"&, "small"&, "--all"&]&[..]);
+        }
+        for words: in reports.elems, k: usize in 0.. {
+            what := f"nox {words*[0]*}, report {k} after edit {n}".allocate(a).ok orelse ""&;
+            first := this.args();
+            told := this.nox(first mut&.extend(words*), kept&[..]);
+            alone := this.args();
+            whole := this.nox(alone mut&.extend(words*), [EnvVar{ .name = "NOX_CACHE"&, .value = "off"& }]&[..]);
+            if told.code != whole.code or !told.out.eq(whole.out) or (told.code == 0) == edit*.wrong {
+                this.fail(f"{what}: exit {told.code} and {whole.code}\n{told.out}{told.err}with nothing kept:\n{whole.out}{whole.err}");
+                return;
+            }
+            if edit*.wrong {
+                if !told.err.contains("'missing'"&) {
+                    this.fail(f"{what}: {told.err}");
+                }
+                continue;
+            }
+            more := this.args();
+            again := this.nox(more mut&.extend(words*), kept&[..]);
+            if again.code != 0 or !again.out.eq(told.out) or !again.err.contains("time: up to date"&) {
+                this.fail(f"{what}, asked for again: exit {again.code}\n{again.out}{again.err}");
+                return;
+            }
+            if words*[0]*.eq("audit"&) {
+                continue;
+            }
+            with lines := lines_of(told.out) while lines mut&.next()? => line: {
+                if line.contains("an f-string"&) and line.contains("shapes.nox:"&) {
+                    this.fail(f"{what}: the f-string of main.nox too is told of at\n{line}");
+                    return;
+                }
+            }
+            // (`nox size`: the bytes first; `nox stack`: the frame second)
+            column := 1 if words*[0]*.eq("stack"&) else 0;
+            large := told_of(told.out, column, "area"&, "main.nox:"&);
+            small := told_of(told.out, column, "area"&, "shapes.nox:"&);
+            least := edit*.frame * 8 if column == 1 else 200;
+            if large == null or small == null or large? < least or small? > 160 {
+                this.fail(f"{what}: `area` of main.nox and of shapes.nox have {large} and {small}\n{told.out}");
+                return;
+            }
+        }
+    }
+    if config.backend.eq("c"&) {
+        return;
+    }
+    none := this.join(tmp, "none"&);
+    _ = fs.make_dir(s, none);
+    alone := [EnvVar{ .name = "PATH"&, .value = none }, EnvVar{ .name = "NOX_CACHE_DIR"&, .value = this.join(tmp, "alone"&) }];
+    for name: in ["x86_64-linux"&, "x86_64-windows"&, "aarch64-linux"&, "aarch64-macos"&] {
+        for mode: in ["debug"&, "safe"&] {
+            args := this.args();
+            r := this.nox(args mut&.extend(["stack"&, main, "--target"&, name, "-O"&, mode, "--all"&]&[..]), alone&[..]);
+            large := told_of(r.out, 1, "area"&, "main.nox:"&);
+            if r.code != 0 or r.err.len > 0 or large == null or large? < 500 * 8 {
+                this.fail(f"nox stack for {name}, -O {mode}, without a C compiler: exit {r.code}\n{r.out}{r.err}");
+                return;
+            }
+        }
+    }
+};
+
+// The number in column `column` of the last line of a report with procedure
+// `name`, declared in a file whose name and line begin with `file`.
+told_of := proc(report: *str, column: usize, name: *str, file: *str) -> ?usize {
+    found: ?usize = null;
+    with lines := lines_of(report) while lines mut&.next()? => line: {
+        words: [4]*str = [""&].repeat(4);
+        n: usize = 0;
+        with parts := line.split(" "&) while parts mut&.next()? => word: {
+            if word.len > 0 and n < 4 {
+                words[n] = word;
+                n += 1;
+            }
+        }
+        if n > column + 2 and words[column + 1].eq(name) and words[column + 2].contains(file) {
+            found = usize.parse(words[column]).ok;
+        }
+    }
+    return found;
 };
 
 // `nox size` reads the program's ELF file (not on Windows: PE; macOS: Mach-O) and names
@@ -2850,13 +3034,14 @@ Case.testing_tools_check := proc(this: *mut Self) {
 };
 
 COVERED_MAIN: *str = "std := import(\"std.nox\");\nusing std.prelude;\nshapes := import(\"shapes.nox\");\n\ntest_area := proc() -> Result(Error) {\n    try std.testing.expect_equal(12, shapes.area(3, 4));\n    b := shapes.Box{ .w = 2 };\n    try std.testing.expect_equal(4, b&.grown(2));\n    shapes.settle();\n    return .ok;\n};\n\ntest_other := proc() {\n    only_other();\n};\n\nonly_other := proc() {\n    println(\"other\");\n};\n\nmain := proc(argv: *[]*[]u8) {\n    println(f\"{shapes.area(argv.len, 5)}\");\n    if argv.len > 5 {\n        std.os.exit(3);\n    }\n    std.panic(\"at the end\");\n};\n"&;
-COVERED_SHAPES: *str = "builtin := import(\"builtin\");\nmore := import(\"more.nox\");\nexport { area, settle, Box, volume, of }\n\n// (made while compiling)\nstatic sizes: [count(2)]u8 = undefined;\n\ncount := proc(n: usize) -> usize {\n    return n * 4;\n};\n\narea := proc(w: usize, h: usize) -> usize {\n    if w > 100 {\n        return 0;\n    }\n    sum: usize = 0;\n    for _ in 0..h {\n        sum += w;\n    }\n    return sum;\n};\n\n// nothing calls it, nor what only it calls\nvolume := proc(w: usize, h: usize, d: usize) -> usize {\n    if d == 0 and\n        h == 0 {\n        return 0;\n    }\n    return more.deep(area(w, h), d);\n};\n\n// called, with nothing to count\nsettle := proc() {\n    if builtin.target.os == .wasi {\n        for_others();\n    }\n};\n\nfor_others := proc() {\n    more.others(sizes&);\n};\n\nBox := struct { w: usize };\n\nBox.grown := proc(b: *Self, n: usize) -> usize {\n    return b*.w * n;\n};\n\nBox.shrunk := proc(b: *Self, n: usize) -> usize {\n    return b*.w / n;\n};\n\nof := proc(T: type) -> type {\n    return struct { item: T };\n};\n"&;
+COVERED_SHAPES: *str = "builtin := import(\"builtin\");\nmore := import(\"more.nox\");\nexport { area, settle, Box, volume, of }\n\n// (made while compiling)\nstatic sizes: [count(2)]u8 = undefined;\n\ncount := proc(n: usize) -> usize {\n    return n * 4;\n};\n\narea := proc(w: usize, h: usize) -> usize {\n    if w > 100 {\n        return 0;\n    }\n    sum: usize = 0;\n    for _ in 0..h {\n        sum += w;\n    }\n    return sum;\n};\n\n// nothing calls it, nor what only it calls\nvolume := proc(w: usize, h: usize, d: usize) -> usize {\n    if d == 0 and\n        h == 0 {\n        return 0;\n    }\n    return more.deep(area(w, h), d);\n};\n\n// called, with nothing to count\nsettle := proc() {\n    if builtin.target.os == .wasi {\n        for_others();\n    }\n};\n\nfor_others := proc() {\n    more.others(sizes&);\n};\n\nBox := struct { w: usize };\n\nBox.grown := proc(b: *Self, n: usize) -> usize {\n    return b*.w * n;\n};\n\nBox.bits := proc(b: *Self, n: usize) -> usize {\n    return b*.w / n;\n};\n\nof := proc(T: type) -> type {\n    return struct { item: T };\n};\n"&;
 COVERED_MORE: *str = "export { deep, others }\n\ndeep := proc(a: usize, d: usize) -> usize { return a * d; };\n\nothers := proc(s: *[]u8) {\n    _ = s;\n};\n"&;
 
 // `--coverage` says which lines of the program's own files run and how
 // often: in machine code or C, optimized or not, of a build after an edit,
 // and of a program that ends with a panic. Procedures that nothing calls
-// never run; tests that weren't asked for, and code for other systems or
+// never run (`Box.bits`, though the library's code for other systems has a
+// `T.bits`); tests that weren't asked for, and code for other systems or
 // for the compiler's run of it, are left out.
 Case.coverage_check := proc(this: *mut Self) {
     a := this*.a;
@@ -3557,22 +3742,27 @@ Case.uptodate_check := proc(this: *mut Self) {
 // Programs built again after an edit, compared with the same built from
 // nothing: in parts, each a case of its own, as together they take minutes.
 Case.after_edit_check := proc(this: *mut Self) {
-    this.checked_again();
-    this.wrong_again();
-    this.externs_again();
-    this.headers_again();
-    this.values_again();
-    this.built_after_check();
-    this.places_again();
-    this.closures_again();
-    this.lints_again();
-    this.linted_in_part();
-    this.kernels_again();
-    this.wgsl_again();
-    this.types_again();
-    this.statements_again();
-    this.imports_again();
-    this.libc_again();
+    this.each([
+        Self.checked_again&,
+        Self.wrong_again&,
+        Self.half_typed&,
+        Self.externs_again&,
+        Self.headers_again&,
+        Self.files_apart&,
+        Self.values_again&,
+        Self.built_after_check&,
+        Self.places_again&,
+        Self.closures_again&,
+        Self.lints_again&,
+        Self.linted_in_part&,
+        Self.kernels_again&,
+        Self.wgsl_again&,
+        Self.types_again&,
+        Self.statements_again&,
+        Self.imports_again&,
+        Self.renamed_again&,
+        Self.libc_again&,
+    ]&[..]);
 };
 
 Case.after_edits_check := proc(this: *mut Self, optimized: bool) {
@@ -3580,17 +3770,23 @@ Case.after_edits_check := proc(this: *mut Self, optimized: bool) {
         this.skip("machine code only"&);
         return;
     }
-    this.edited_again(optimized);
-    this.procedures_again(optimized);
-    this.given_again(optimized);
-    this.names_again(optimized);
-    this.methods_again(optimized);
-    this.attached_again(optimized);
-    this.tables_again(optimized);
-    this.fields_again(optimized);
+    this.each_so([
+        Self.edited_again&,
+        Self.procedures_again&,
+        Self.given_again&,
+        Self.names_again&,
+        Self.methods_again&,
+        Self.attached_again&,
+        Self.tables_again&,
+        Self.fields_again&,
+        Self.exchanged_again&,
+        Self.states_again&,
+    ]&[..], optimized);
     if !optimized {
-        this.first_again();
-        this.for_macos_again();
+        this.each([
+            Self.first_again&,
+            Self.for_macos_again&,
+        ]&[..]);
     }
 };
 
@@ -3600,20 +3796,32 @@ Case.after_edit_native_check := proc(this: *mut Self) {
         this.skip("machine code only"&);
         return;
     }
-    this.pages_again("debug"&);
-    this.pages_again("small"&);
-    this.pages_again("safe"&, "wasm32-wasi"&);
-    this.marks_again();
-    this.stacks_again();
-    this.stacks_in_large();
-    this.kinds_again();
-    this.moved_again();
-    this.placed_again();
-    this.places_moved();
-    this.described_once();
-    this.read_later();
-    this.taken_again("safe"&);
-    this.taken_again("fast"&);
+    if this.takes() {
+        this.pages_again("debug"&);
+    }
+    if this.takes() {
+        this.pages_again("small"&);
+    }
+    if this.takes() {
+        this.pages_again("safe"&, "wasm32-wasi"&);
+    }
+    this.each([
+        Self.marks_again&,
+        Self.stacks_again&,
+        Self.stacks_in_large&,
+        Self.kinds_again&,
+        Self.moved_again&,
+        Self.placed_again&,
+        Self.places_moved&,
+        Self.described_once&,
+        Self.read_later&,
+    ]&[..]);
+    if this.takes() {
+        this.taken_again("safe"&);
+    }
+    if this.takes() {
+        this.taken_again("fast"&);
+    }
 };
 
 // In copies of the compiler (checks_apart.nox, apart.nox), which so small
@@ -3626,21 +3834,28 @@ Case.after_edit_apart_check := proc(this: *mut Self, twins: bool) {
     }
     this*.apart = true;
     this*.twins = twins;
-    this.all_used();
-    this.kept_apart();
-    this.checked_again();
-    this.wrong_again();
-    this.externs_again();
-    this.lints_again();
-    this.edited_again(false);
-    this.procedures_again(false);
-    this.given_again(false);
+    this.each([
+        Self.all_used&,
+        Self.kept_apart&,
+        Self.checked_again&,
+        Self.wrong_again&,
+        Self.half_typed&,
+        Self.externs_again&,
+        Self.lints_again&,
+    ]&[..]);
+    this.each_so([
+        Self.edited_again&,
+        Self.procedures_again&,
+        Self.given_again&,
+    ]&[..], false);
     if !twins {
-        this.names_again(false);
-        this.methods_again(false);
-        this.attached_again(false);
-        this.tables_again(false);
-        this.fields_again(false);
+        this.each_so([
+            Self.names_again&,
+            Self.methods_again&,
+            Self.attached_again&,
+            Self.tables_again&,
+            Self.fields_again&,
+        ]&[..], false);
     }
 };
 
@@ -4025,6 +4240,109 @@ Case.checks_same := proc(this: *mut Self, main: *str, kept: *str, fresh: *str, k
         return null;
     }
     return report;
+};
+
+// The first check of a file as a program of its own, after one of a program
+// it is a file of: what that found holds for this one too
+// (unchanged.nox Plan.holder), and it says what a check from nothing says.
+Case.files_apart := proc(this: *mut Self) {
+    s := this*.s;
+    tmp := this.temp_dir();
+    _ = fs.make_dir(s, this.join(tmp, "parts"&));
+    names := ["main.nox"&, "lists.nox"&, "shapes.nox"&, "parts/deep.nox"&, "alone.nox"&];
+    texts := [
+        "std := import(\"std.nox\");\nusing std.prelude;\nlists := import(\"lists.nox\");\ndeep := import(\"parts/deep.nox\");\nexport { memory, main }\n\nmemory := proc() -> i64 {\n    return lists.total();\n};\n\nmain := proc() {\n    println(f\"{memory()} {deep.two()}\");\n};\n"&,
+        "std := import(\"std.nox\");\nshapes := import(\"shapes.nox\");\nexport { total, start }\n\nstart := proc() -> i64 {\n    return 1;\n};\n\ntotal := proc() -> i64 {\n    all := [shapes.Box{ .w = 2 }, shapes.Box{ .w = 3 }];\n    sum: i64 = std.math.max(start(), 0);\n    for b: in all& {\n        sum += b.area();\n    }\n    return sum;\n};\n"&,
+        "std := import(\"std.nox\");\nexport { Box }\n\nBox := struct { w: i64, h: i64 = 1 };\n\nBox.area := proc(this: *Self) -> i64 {\n    return std.math.max(this*.w * this*.h, 0);\n};\n"&,
+        "std := import(\"std.nox\");\nshapes := import(\"../shapes.nox\");\nexport { two }\n\ntwo := proc() -> i64 {\n    b := shapes.Box{ .w = std.math.max(2, 1) };\n    return b&.area();\n};\n"&,
+        "std := import(\"std.nox\");\nshapes := import(\"shapes.nox\");\nusing std.prelude;\n\nmain := proc() {\n    println(f\"{shapes.Box{ .w = 2 }.w}\");\n};\n"&,
+    ];
+    // (`skips`: of how many files the bodies aren't checked, of the record's)
+    Step := struct { check: usize, typed: *str = ""&, edit: usize = 0, old: *str = ""&, new: *str = ""&, says: *str = ": ok"&, skips: *str = ""& };
+    steps := [
+        Step{ .check = 0, .skips = "0 of 0"& },
+        Step{ .check = 1, .skips = "2 of 4"& },
+        Step{ .check = 1, .typed = "./parts/../lists.nox"&, .skips = "2 of 4"& },
+        Step{ .check = 3, .skips = "2 of 4"& },
+        Step{ .check = 4 },
+        Step{ .check = 2, .edit = 2, .old = "this*.h, 0"&, .new = "this*.h, 1"&, .skips = "0 of 4"& },
+        Step{ .check = 3, .edit = 2, .old = "w: i64"&, .new = "wide: i64"&, .says = "shapes.nox:7:30: error:"& },
+        Step{ .check = 1, .edit = 1, .old = "return sum;"&, .new = "return summ;"&, .says = "lists.nox:15:12: error: use of undeclared identifier 'summ'"& },
+        Step{ .check = 0, .edit = 1, .old = "return sum;"&, .new = "return summ;"&, .says = "lists.nox:15:12: error: use of undeclared identifier 'summ'"& },
+        Step{ .check = 1 },
+        // (the library has a word `memory`, but only what it names of the
+        // root module counts)
+        Step{ .check = 0 },
+        Step{ .check = 0, .edit = 0, .old = "memory := proc() -> i64 {"&, .new = "memory := proc() -> i64 {\n    _ = lists.start();"&, .skips = "3 of 4"& },
+    ];
+    for st: in steps&, k: usize in 0.. {
+        for name: in names, text: in texts, i: usize in 0.. {
+            now := text;
+            if i == st*.edit and st*.old.len > 0 {
+                now = replace(this*.a, text, st*.old, st*.new);
+            }
+            _ = fs.write_file(s, this.join(tmp, name), now);
+        }
+        path := f"{tmp}/{st*.typed if st*.typed.len > 0 else names[st*.check]}".allocate(this*.a).ok orelse return;
+        report := this.checks_same(path, this.join(tmp, "cache"&), this.join(tmp, "fresh"&), k, st*.says)? orelse return;
+        if st*.skips.len > 0 and !report.contains(f"weren't checked: {st*.skips}".allocate(this*.a).ok orelse ""&) {
+            this.fail(f"step {k}, {names[st*.check]}: expected {st*.skips} files not to be checked\n{report}");
+            return;
+        }
+    }
+};
+
+// A declaration whose first line is typed again: until it parses it is what
+// it was at the last check without a mistake, so that nothing is said of
+// what uses it (compiler/last_text.nox).
+Case.half_typed := proc(this: *mut Self) {
+    s := this*.s;
+    a := this*.a;
+    tmp := this.temp_dir();
+    names := ["main.nox"&, "shapes.nox"&, "more.nox"&];
+    texts := [
+        "std := import(\"std.nox\");\nusing std.prelude;\nshapes := import(\"shapes.nox\");\nmore := import(\"more.nox\");\n\nSIDES: i64 = 4;\n\nscaled := proc(n: i64) -> i64 {\n    return n * SIDES;\n};\n\nmain := proc() {\n    s := shapes.Box{ .w = 3, .h = scaled(2) };\n    println(f\"{s&.area()} {shapes.twice(SIDES)} {shapes.FOUR} {more.two()}\");\n};\n"&,
+        "export { Box, twice, FOUR }\n\nBox := struct { w: i64, h: i64 };\n\nBox.area := proc(this: *Self) -> i64 {\n    return this*.w * this*.h;\n};\n\ntwice := proc(n: i64) -> i64 {\n    a := n;\n    b := n;\n    sum := a + b;\n    return sum;\n};\n\nFOUR: i64 = TWO + 2;\n\nTWO: i64 = 2;\n"&,
+        "shapes := import(\"shapes.nox\");\nexport { two }\n\ntwo := proc() -> i64 {\n    return 2;\n};\n"&,
+    ];
+    Edit := struct { file: usize, old: *str, new: *str, says: *str, errors: usize = 1, also: *str = ""&, cache: *str = "cache"& };
+    edits := [
+        // (with no check before it, a file shorter without the mistake)
+        Edit{ .file = 1, .old = "twice := proc"&, .new = "times = 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 + 11;\n\ntwice := proc"&, .says = "shapes.nox:9:7: error: expected a declaration at this level"&, .cache = "other"& },
+        Edit{ .file = 0, .old = ""&, .new = ""&, .says = "main.nox: ok"&, .errors = 0 },
+        Edit{ .file = 0, .old = "SIDES: i64 = 4;"&, .new = "SIDES i64 = 4;"&, .says = "6:7: error: expected ';' after statement"& },
+        Edit{ .file = 0, .old = "SIDES: i64 = 4;"&, .new = "SID"&, .says = "6:4: error: expected ';' after statement"& },
+        Edit{ .file = 0, .old = "SIDES: i64 = 4;"&, .new = "SIDES :="&, .says = "6:8: error: expected a value after '='"& },
+        Edit{ .file = 0, .old = "SIDES: i64 = 4;"&, .new = "SIDES = 4;"&, .says = "6:7: error: expected a declaration at this level"& },
+        Edit{ .file = 0, .old = "scaled := proc(n: i64) -> i64 {"&, .new = "sc"&, .says = "8:3: error: expected ';' after statement"& },
+        Edit{ .file = 0, .old = "scaled := proc(n: i64) -> i64 {"&, .new = "scaled := proc(n"&, .says = "main.nox:8:"& },
+        Edit{ .file = 0, .old = "scaled := proc(n: i64) -> i64 {"&, .new = ""&, .says = "main.nox:"& },
+        Edit{ .file = 1, .old = "h: i64 };"&, .new = "h"&, .says = "shapes.nox:3:"& },
+        Edit{ .file = 1, .old = "Box := struct { w: i64, h: i64 };"&, .new = "Bo"&, .says = "shapes.nox:3:3: error: expected ';' after statement"& },
+        Edit{ .file = 1, .old = "Box.area := proc(this: *Self) -> i64 {"&, .new = "Box.ar"&, .says = "shapes.nox:5:"& },
+        Edit{ .file = 1, .old = "export { Box, twice, FOUR }"&, .new = "export { Box"&, .says = "shapes.nox:1:"& },
+        Edit{ .file = 1, .old = "twice := proc(n: i64)"&, .new = "twice := (n: i64)"&, .says = "shapes.nox:9:"& },
+        Edit{ .file = 1, .old = "export { Box, twice, FOUR }\n\nBox := struct { w: i64, h: i64 };"&, .new = "export\n{ Box, twice, FOUR }\n\nBo"&, .says = "shapes.nox:4:3: error: expected ';' after statement"& },
+        // (one that is gone from where nothing is half typed is gone)
+        Edit{ .file = 1, .old = "Box.area := proc(this: *Self) -> i64 {\n    return this*.w * this*.h;\n};\n\ntwice := proc"&, .new = "twice := pro"&, .says = "has no method or field 'area'"&, .errors = 2 },
+        // (one that another file has now, and one that names what is gone)
+        Edit{ .file = 1, .old = "Box.area := proc(this: *Self) -> i64 {"&, .new = "Box.ar"&, .also = "\nshapes.Box.area := proc(this: *Self) -> i64 {\n    return this*.w;\n};\n"&, .says = "shapes.nox:5:"& },
+        Edit{ .file = 1, .old = "FOUR: i64 = TWO + 2;\n\nTWO: i64 = 2;"&, .new = "FOU"&, .says = "shapes.nox:16:"& },
+    ];
+    main := f"{tmp}/./main.nox".allocate(a).ok orelse return;      // (its path as it is typed)
+    for e: in edits&, k: usize in 0.. {
+        env := [EnvVar{ .name = "NOX_CACHE_DIR"&, .value = this.join(tmp, e*.cache) }, this.copies(true)];
+        for name: in names&, i: usize in 0.. {
+            _ = fs.write_file(s, this.join(tmp, name*), replace(a, texts[i], e*.old, e*.new) if i == e*.file else f"{texts[i]}{e*.also if i == 2 else ""&}".allocate(a).ok orelse ""&);
+        }
+        args := this.args();
+        r := this.nox(args mut&.add("check"&).add(main), env&[..]);
+        said := f"{r.out}{r.err}".allocate(a).ok orelse ""&;
+        if said.count(" error: "&) != e*.errors or !said.contains(e*.says) {
+            this.fail(f"edit {k}: expected {e*.errors} errors and: {e*.says}\n{said}");
+            return;
+        }
+    }
 };
 
 // A C procedure declared by hand in a file that isn't checked again, and
@@ -4563,9 +4881,13 @@ Case.builds_same := proc(this: *mut Self, tmp: *str, mode: *str, k: usize) -> ?[
     }
     wrote: [2]*str = [""&, ""&];
     reports: [2]*str = [""&, ""&];
-    fresh := this.join(tmp, "fresh"&);
+    cache := this.join(tmp, "cache"&);
+    fresh := this.join(tmp, "from-nothing"&);
     for program: in built&, i: usize in 0.. {
-        env := [EnvVar{ .name = "NOX_CACHE_DIR"&, .value = fresh if i == 1 else this.join(tmp, "cache"&) }, EnvVar{ .name = "NOX_REUSE_REPORT"&, .value = "1"& }, EnvVar{ .name = "NOX_NATIVE_THREADS"&, .value = "1"& if i == 1 else "4"& }, this.copies(i == 0)];
+        if i == 1 {
+            this.lend_objects(cache, fresh);
+        }
+        env := [EnvVar{ .name = "NOX_CACHE_DIR"&, .value = fresh if i == 1 else cache }, EnvVar{ .name = "NOX_REUSE_REPORT"&, .value = "1"& }, EnvVar{ .name = "NOX_NATIVE_THREADS"&, .value = "1"& if i == 1 else "4"& }, this.copies(i == 0)];
         args := this.args();
         r := this.nox(args mut&.extend(["build"&, this.join(tmp, "main.nox"&), "-O"&, mode, "-o"&, program*]&[..]), env&[..]);
         if r.code != 0 {
@@ -4576,7 +4898,7 @@ Case.builds_same := proc(this: *mut Self, tmp: *str, mode: *str, k: usize) -> ?[
         ran := this.command([program*]&[..], null, tmp);
         wrote[i] = f"exit {ran.code}\n{ran.out}{ran.err}".allocate(a).ok orelse ""&;
     }
-    _ = fs.delete_tree(s, a, fresh);
+    this.only_objects(fresh);
     if !wrote[0].eq(wrote[1]) {
         this.fail(f"edit {k}, -O {mode}: built again, it writes\n{wrote[0]}\nbut built from nothing\n{wrote[1]}");
         return null;
@@ -4590,6 +4912,49 @@ Case.builds_same := proc(this: *mut Self, tmp: *str, mode: *str, k: usize) -> ?[
         }
     }
     return reports;
+};
+
+// What a build keeps that Nox didn't make: the C compiler's objects, each
+// under a name that is a digest of its C and of the command, and what the
+// compiler says of itself.
+MADE_BY_CC := ["c-objects"&, "c-compilers"&];
+
+// Gives the cache `to` of a build from nothing the objects that `from` has:
+// what Nox makes is made from nothing, and where that is the same C as
+// before, it isn't compiled again (nine tenths of such a build's time).
+Case.lend_objects := proc(this: *mut Self, from: *str, to: *str) {
+    for kind: in MADE_BY_CC& {
+        files: List(*str) = .{ };
+        _ = list_files_at(this*.s, this*.a, this.join(from, kind*), files mut&);
+        if files.elems.len > 0 {
+            _ = fs.make_dir(this*.s, to);
+            _ = fs.make_dir(this*.s, this.join(to, kind*));
+        }
+        for file: in files.elems {
+            copy := this.join(this.join(to, kind*), (*str).from(std.path.basename(file*)));
+            if !fs.exists(this*.s, copy) {
+                _ = fs.write_file(this*.s, copy, fs.read_file(this*.s, this*.a, file*).ok orelse continue);
+            }
+        }
+    }
+};
+
+// Deletes all else of the cache `dir`.
+Case.only_objects := proc(this: *mut Self, dir: *str) {
+    names: List(*str) = .{ };
+    if fs.Dir.open(this*.s, dir).ok => d: {
+        while d mut&.next(this*.s).ok? => entry: {
+            _ = names mut&.append(this*.a, f"{entry.name#s}".allocate(this*.a).ok orelse continue);
+        }
+        d mut&.close(this*.s);
+    }
+    for name: in names.elems {
+        if is_one_of(name*, MADE_BY_CC&[..]) {
+            continue;
+        }
+        _ = fs.delete_tree(this*.s, this*.a, this.join(dir, name*));
+        _ = fs.delete_file(this*.s, this.join(dir, name*));
+    }
 };
 
 // Whether a program is all machine code linked by the compiler (x86-64
@@ -4639,6 +5004,150 @@ Case.imports_again := proc(this: *mut Self) {
         }
         if e*.says.eq("main.nox: ok"&) and this.builds_same(tmp, "debug"&, k) == null {
             return;
+        }
+    }
+};
+
+// Imports that change places, and ones called otherwise or gone, where the
+// same is named of the same modules as before: `ones.two() - more.two()`
+// isn't what it was if `ones` is what `more` was.
+Case.renamed_again := proc(this: *mut Self) {
+    s := this*.s;
+    a := this*.a;
+    tmp := this.temp_dir();
+    main := this.join(tmp, "main.nox"&);
+    between := this.join(tmp, "between.nox"&);
+    _ = fs.write_file(s, this.join(tmp, "ones.nox"&), "export { two }\ntwo := proc() -> i64 { return 2; };\n"&);
+    _ = fs.write_file(s, this.join(tmp, "tens.nox"&), "export { two }\ntwo := proc() -> i64 { return 20; };\n"&);
+    program := "std := import(\"std.nox\");\nusing std.prelude;\nbetween := import(\"between.nox\");\none := import(\"ones.nox\");\nten := import(\"tens.nox\");\n\nmain := proc() {\n    m := between.Made{ };\n    println(f\"{between.less()} {between.ALL} {m.n} {between.one.two()} {one.two() - 3 * ten.two()}\");\n};\n"&;
+    module := "builtin := import(\"builtin\");\nlib := import(\"std.nox\");\nstd := import(\"std.nox\");\none := import(\"ones.nox\");\nten := import(\"tens.nox\");\nalso := import(\"ones.nox\");\nexport { ALL, Made, less, one }\n\nALL := one.two() * 100 + ten.two();\n\nMade := struct { n: i64 = one.two() };\n\nless := proc() -> i64 {\n    n := one.two() * 10 - ten.two() + also.two();\n    if builtin.mode == .debug {\n        return lib.math.max(n, std.math.min(n, 1000));\n    }\n    return n;\n};\n"&;
+    swapped := replace(a, replace(a, module, "one := import(\"ones"&, "ten := import(\"ones"&), "ten := import(\"tens"&, "one := import(\"tens"&);
+    Edit := struct { main: *str, module: *str, says: *str = "main.nox: ok"& };
+    edits := [
+        Edit{ .main = program, .module = module },
+        Edit{ .main = program, .module = swapped },
+        Edit{ .main = replace(a, replace(a, program, "one := import(\"ones"&, "one := import(\"tens"&), "ten := import(\"tens"&, "ten := import(\"ones"&), .module = swapped },
+        Edit{ .main = program, .module = module },
+        Edit{ .main = program, .module = replace(a, module, "builtin := import"&, "built := import"&), .says = "between.nox:15:8: error: use of undeclared identifier 'builtin'"& },
+        Edit{ .main = program, .module = replace(a, module, "lib := import(\"std.nox\");"&, ""&), .says = "between.nox:16:16: error: use of undeclared identifier 'lib'"& },
+        Edit{ .main = program, .module = replace(a, module, "also := import(\"ones.nox\");"&, ""&), .says = "between.nox:14:39: error: use of undeclared identifier 'also'"& },
+        Edit{ .main = program, .module = replace(a, module, "lib := import(\"std.nox\");"&, "lib := import(\"ones.nox\");"&), .says = "between.nox:16:19: error: 'math' is not"& },
+    ];
+    for e: in edits&, k: usize in 0.. {
+        _ = fs.write_file(s, main, e*.main);
+        _ = fs.write_file(s, between, e*.module);
+        _ = this.checks_same(main, this.join(tmp, "cache"&), this.join(tmp, "fresh"&), k, e*.says)? orelse return;
+        if !e*.says.eq("main.nox: ok"&) {
+            continue;
+        }
+        for mode: in ["debug"&, "safe"&, "fast"&] {
+            if (config.backend.eq("native"&) or mode.eq("debug"&)) and this.builds_same(tmp, mode, k) == null {
+                return;
+            }
+        }
+    }
+};
+
+// A small program changed step by step: at each one `nox check` says what
+// it says from nothing, `says` in it, and a program without a mistake is
+// built and does what one built from nothing does.
+Text := struct { file: *str, text: *str };
+Step := struct { texts: *[]Text, says: *str = "main.nox: ok"&, fails: bool = false };
+
+Case.steps_same := proc(this: *mut Self, steps: *[]Step, mode: *str) {
+    tmp := this.temp_dir();
+    main := this.join(tmp, "main.nox"&);
+    for step: in steps, k: usize in 0.. {
+        for t: in step*.texts {
+            _ = fs.write_file(this*.s, this.join(tmp, t*.file), t*.text);
+        }
+        if this.checks_same(main, this.join(tmp, "cache"&), this.join(tmp, "fresh"&), k, step*.says) == null {
+            return;
+        }
+        if !step*.fails and this.builds_same(tmp, mode, k) == null {
+            return;
+        }
+    }
+};
+
+// What an earlier check found must not be taken for what a later one would:
+// of a file that only a procedure's body imports, of a name that was a type
+// and is a procedure, of a warning that two copies of a generic procedure
+// give and one of them told, of the stack a call needs, which can shrink, and
+// of a file imported by itself, which can lose its `export`.
+Case.states_again := proc(this: *mut Self, optimized: bool) {
+    late := "export { more }\n\nmore := proc(n: usize) -> usize {\n    return n * 2;\n};\n"&;
+    using_late := "used := import(\"used.nox\");\n\nmain := proc() {\n    std := import(\"std.nox\");\n    list: [3]i64 = [1, 2, 3];\n    std.println(f\"{list[used.at(1)]}\");\n};\n"&;
+    wrong := "late.nox:4:12: error: cannot convert string literal to 'usize'"&;
+    loaded := [
+        Step{ .texts = [Text{ .file = "main.nox"&, .text = using_late }, Text{ .file = "used.nox"&, .text = "export { at }\n\nat := proc.noinline(n: usize) -> usize {\n    late := import(\"late.nox\");\n    return late.more(n);\n};\n"& }, Text{ .file = "late.nox"&, .text = late }]& },
+        Step{ .texts = [Text{ .file = "late.nox"&, .text = "export { more }\n\nmore := proc(n: usize) -> usize {\n    return \"x\";\n};\n"& }]&, .says = wrong, .fails = true },
+        Step{ .texts = []&, .says = wrong, .fails = true },
+        Step{ .texts = [Text{ .file = "late.nox"&, .text = late }]& },
+    ];
+
+    kinds := "std := import(\"std.nox\");\nusing std.prelude;\nkinds := import(\"kinds.nox\");\nuses := import(\"uses.nox\");\n\nmain := proc() {\n    println(f\"{uses.many()} {kinds.first()}\");\n};\n"&;
+    uses_of := "std := import(\"std.nox\");\nusing std.prelude;\nkinds := import(\"kinds.nox\");\nexport { many }\n\nmany := proc() -> usize {\n    list: List(kinds.TYPE) = .{ };\n    _ = list mut&.append(std.heap.allocator, .{ });\n    return list.elems.len + usize.from(kinds.PROC(3));\n};\n"&;
+    uses_it := replace(this*.a, replace(this*.a, uses_of, "TYPE"&, "Thing"&), "PROC"&, "pick"&);
+    kind := "export { Thing, pick, first }\n\nThing := struct { a: u8 = 1 };\npick := proc.noinline(n: u8) -> u8 { return n; };\nfirst := proc() -> u8 { return pick(1); };\n"&;
+    turned := [
+        Step{ .texts = [Text{ .file = "main.nox"&, .text = kinds }, Text{ .file = "uses.nox"&, .text = uses_it }, Text{ .file = "kinds.nox"&, .text = kind }]& },
+        Step{ .texts = [Text{ .file = "uses.nox"&, .text = replace(this*.a, replace(this*.a, uses_of, "TYPE"&, "pick"&), "PROC"&, "Thing"&) }, Text{ .file = "kinds.nox"&, .text = "export { Thing, pick, first }\n\nOther := struct { a: u8 = 1 };\nThing := proc.noinline(n: u8) -> u8 { return n; };\npick := Other;\nfirst := proc() -> u8 { return Thing(1); };\n"& }]& },
+        Step{ .texts = [Text{ .file = "uses.nox"&, .text = uses_it }, Text{ .file = "kinds.nox"&, .text = "export { Thing, pick, first }\n\nThing := 7;\npick := import(\"kinds.nox\");\nfirst := proc() -> u8 { return 3; };\n"& }]&, .says = "error: 'T' takes a type, not the number 7"&, .fails = true },
+        Step{ .texts = [Text{ .file = "kinds.nox"&, .text = kind }]& },
+    ];
+
+    told := [
+        Step{ .texts = [Text{ .file = "main.nox"&, .text = "std := import(\"std.nox\");\nlib := import(\"lib.nox\");\nmore := import(\"more.nox\");\n\nmain := proc() {\n    std.println(f\"{lib.same(i32, 4)} {more.eight()}\");\n};\n"& }, Text{ .file = "more.nox"&, .text = "lib := import(\"lib.nox\");\nexport { eight }\n\neight := proc() -> i64 {\n    return lib.same(i64, 8);\n};\n"& }, Text{ .file = "lib.nox"&, .text = "export { same }\n\nsame := proc(T: type, n: T) -> T {\n    return n;\n    return n;\n};\n"& }]&, .says = "lib.nox:5:5: warning: unreachable code"& },
+        Step{ .texts = [Text{ .file = "main.nox"&, .text = "std := import(\"std.nox\");\nlib := import(\"lib.nox\");\nmore := import(\"more.nox\");\n\nmain := proc() {\n    std.println(f\"{lib.some(i32, 4)} {more.eight()}\");\n};\n"& }]&, .says = "lib.nox:5:5: warning: unreachable code"&, .fails = true },
+    ];
+
+    needing := "export { blink }\n\nfill := proc.noinline(buffer: *mut []u8) {\n    buffer[buffer.len / 2]* = 7;\n};\n\nblink := proc() -> u32 {\n    buffer: [SIZE]u8 = undefined;\n    fill(buffer mut&);\n    return buffer[1];\n};\n"&;
+    needed := [
+        Step{ .texts = [Text{ .file = "main.nox"&, .text = "std := import(\"std.nox\");\nbuiltin := import(\"builtin\");\ntasks := import(\"tasks.nox\");\n\nstatic stack: [builtin.stack_need(tasks.blink&)]u8 = undefined;\n\nmain := proc() {\n    std.println(f\"{tasks.blink() * 0} {stack.len}\");\n};\n"& }, Text{ .file = "tasks.nox"&, .text = replace(this*.a, needing, "SIZE"&, "2000"&) }]& },
+        Step{ .texts = [Text{ .file = "tasks.nox"&, .text = replace(this*.a, needing, "SIZE"&, "300"&) }]& },
+        Step{ .texts = [Text{ .file = "tasks.nox"&, .text = replace(this*.a, needing, "SIZE"&, "3000"&) }]& },
+    ];
+    adding := [
+        Step{ .texts = [Text{ .file = "main.nox"&, .text = "std := import(\"std.nox\");\nimport(\"more.nox\");\n\nmain := proc() {\n    std.println(\"done\");\n};\n"& }, Text{ .file = "more.nox"&, .text = "x := 3;\nexport { }\n"& }]& },
+        Step{ .texts = [Text{ .file = "more.nox"&, .text = "x := 3;\n"& }]&, .says = "error: 'more.nox' has no `export"&, .fails = true },
+        Step{ .texts = [Text{ .file = "more.nox"&, .text = "x := 4;\nexport { }\n"& }]& },
+    ];
+    mode := "fast"& if optimized else "debug"&;
+    for steps: in [loaded&[..], turned&[..], told&[..], needed&[..], adding&[..]] {
+        this.steps_same(steps, mode);
+    }
+};
+
+// Two of one name in a file, told apart by the namespace, the type or the
+// procedure they are in, that change places there: what names them in other
+// files still means the same one (compiler/lower.nox Native.tell_apart).
+Case.exchanged_again := proc(this: *mut Self, optimized: bool) {
+    s := this*.s;
+    a := this*.a;
+    tmp := this.temp_dir();
+    space := "NAME := namespace {\n    static hits: i64 = N00;\n    MARK: i64 = N1;\n    LIST: [2]i64 = .{ N, N2 };\n    Item := struct { n: i64 = N };\n    Item.sum := proc.noinline(this: *Self) -> i64 {\n        return this*.n + N000;\n    };\n    calc := proc.noinline(n: i64) -> i64 {\n        return n * N0;\n    };\n    next := proc.noinline() -> i64 {\n        static hits: i64 = N;\n        hits += N;\n        return hits;\n    };\n};\n\n"&;
+    kind := "NAME := struct { n: i64 = N };\n\nNAME.SIZE: i64 = N7;\n\nNAME.make := proc.noinline(n: i64) -> i64 {\n    return n - N;\n};\n\n"&;
+    near := replace(a, replace(a, space, "NAME"&, "near"&), "N"&, "2"&);
+    far := replace(a, replace(a, space, "NAME"&, "far"&), "N"&, "5"&);
+    left := replace(a, replace(a, kind, "NAME"&, "Left"&), "N"&, "3"&);
+    right := replace(a, replace(a, kind, "NAME"&, "Right"&), "N"&, "4"&);
+    _ = fs.write_file(s, this.join(tmp, "main.nox"&), "std := import(\"std.nox\");\nusing std.prelude;\nuses := import(\"uses.nox\");\nmore := import(\"more.nox\");\n\nmain := proc() {\n    println(f\"{uses.space(0)} {more.space(0)} {uses.kind(0)} {more.kind(0)}\");\n};\n"&);
+    for file: in ["uses.nox"&, "more.nox"&], from: in ["near"&, "far"&], of: in ["Left"&, "Right"&] {
+        _ = fs.write_file(s, this.join(tmp, file), f"spaces := import(\"spaces.nox\");\nexport \{ space, kind }\n\nspace := proc.noinline(n: i64) -> i64 \{\n    item := spaces.{from}.Item\{ };\n    _ = spaces.{from}.next();\n    return spaces.{from}.hits + spaces.{from}.MARK + spaces.{from}.LIST[usize.from(n)] + item&.sum() + spaces.{from}.calc(3) + spaces.{from}.next() * 10_000;\n};\n\nkind := proc.noinline(n: i64) -> i64 \{\n    return spaces.{of}.SIZE * 100 + spaces.{of}.make(n) + spaces.{of}\{ }.n * 10_000;\n};\n".allocate(a).ok orelse ""&);
+    }
+    modes: *[]*str = ["safe"&, "fast"&]& if optimized else ["debug"&]&;
+    for mode: in modes {
+        for order: in [[near, far, left, right], [far, near, left, right], [far, near, right, left], [near, far, right, left], [left, near, right, far]]&, k: usize in 0.. {
+            _ = fs.write_file(s, this.join(tmp, "spaces.nox"&), ["export { near, far, Left, Right }\n\n"&, order*[0], order*[1], order*[2], order*[3]]&[..].concat(a).ok orelse ""&);
+            if this.checks_same(this.join(tmp, "main.nox"&), this.join(tmp, "cache"&), this.join(tmp, "fresh"&), k, "main.nox: ok"&) == null or this.builds_same(tmp, mode*, k) == null {
+                return;
+            }
+            ran := this.command([this.join(tmp, "again/program"&)]&[..], null, tmp);
+            if !ran.out.eq("62285 155711 33697 44696\n"&) {
+                this.fail(f"order {k}, -O {mode*}: it writes {ran.out}{ran.err}");
+                return;
+            }
         }
     }
 };
@@ -7099,21 +7608,27 @@ copy_tree := proc(s: Stream, a: Allocator, from: *str, to: *str) -> Result(Error
 // of declarations nothing names. What looked at all the others for each of
 // them took 60 times as long for a program eight times as long: here it
 // may take 25 times (about 8 is right, and other programs run meanwhile).
+// `nox stack` of a chain of procedures, each giving the next an f-string of
+// its own and those it was given, took 90 times as long.
 Case.steady_growth := proc(this: *mut Self) {
     s := this*.s;
     tmp := this.temp_dir();
     sizes: [2]usize = [1_000, 8_000];
-    files: [2]*str = undefined;
-    for n: in sizes, file: in files mut& {
+    long: [2]*str = undefined;
+    chains: [2]*str = undefined;
+    for n: in sizes, file: in long mut&, chain: in chains mut& {
         file* = this.join(tmp, f"long{n}.nox".allocate(this*.a).ok orelse ""&);
         _ = fs.write_file(s, file*, this.long_program(n));
+        chain* = this.join(tmp, f"chain{n}.nox".allocate(this*.a).ok orelse ""&);
+        _ = fs.write_file(s, chain*, this.chain_program(n / 10));
     }
     env := [EnvVar{ .name = "NOX_CACHE"&, .value = "off"& }];
     said: [2]*str = [""&, ""&];
-    for way: in ["check"&, "debug"&, "safe"&] {
+    for way: in ["check"&, "debug"&, "safe"&, "stack"&] {
         if config.backend.eq("c"&) and !way.eq("check"&) {
             continue;                        // (that is the C compiler's time)
         }
+        files := chains if way.eq("stack"&) else long;
         most := u64.from(12) if way.eq("check"&) else 25;
         // (the least of up to five times: one may have been taken while
         // other programs kept the machine busy)
@@ -7122,7 +7637,8 @@ Case.steady_growth := proc(this: *mut Self) {
             for file: in files, k: usize in 0.. {
                 exe := this.join(tmp, "program.exe"&);
                 args := this.args();
-                words := ["check"&, file]&[..] if way.eq("check"&) else ["build"&, file, "-O"&, way, "-o"&, exe]&[..];
+                builds := way.eq("debug"&) or way.eq("safe"&);
+                words := ["build"&, file, "-O"&, way, "-o"&, exe]&[..] if builds else [way, file]&[..];
                 timer := std.time.Timer.start(s);
                 r := this.nox(args mut&.extend(words), env&[..]);
                 took[k] = std.math.min(took[k], timer&.read(s) / 1_000_000);
@@ -7130,7 +7646,7 @@ Case.steady_growth := proc(this: *mut Self) {
                     this.fail(f"{way}:\n{r.err}");
                     return;
                 }
-                if !way.eq("check"&) {
+                if builds {
                     out := this.command([exe]&[..]).out;
                     if way.eq("debug"&) {
                         said[k] = out;
@@ -7144,9 +7660,20 @@ Case.steady_growth := proc(this: *mut Self) {
             }
         }
         if took[1] > most * took[0] {
-            this.fail(f"{way}: {took[0]} ms for {sizes[0]} statements of each kind, {took[1]} ms for {sizes[1]}");
+            this.fail(f"{way}: {took[0]} ms for {files[0]}, {took[1]} ms for {files[1]}, eight times as long");
         }
     }
+};
+
+// `n` procedures, each calling the next.
+Case.chain_program := proc(this: *mut Self, n: usize) -> *str {
+    out := Buf{ .a = this*.a };
+    out mut&.add("std := import(\"std.nox\");\nusing std.prelude;\nsay := proc.noinline(x: usize, text: Format) { println(f\"{x}: {text}\"); };\n"&);
+    for k: usize in 0..n {
+        out mut&.print(f"p{k} := proc.noinline(x: usize, more: Format) \{ say(x, f\"{k} \{x} \{more}\"); if x > {k} \{ p{k + 1}(x, f\"{k}<\{more}>\"); \} \};\n");
+    }
+    out mut&.print(f"p{n} := proc(x: usize, more: Format) \{ say(x, more); \};\nmain := proc() \{ p0(3, f\"start\"); \};\n");
+    return out&.text();
 };
 
 // A program with `n` of each.
@@ -7220,7 +7747,7 @@ whole_names := [
     "aarch64-linux, with -O safe and the calls of macOS (through QEMU)"&,
     "the C compiler's messages in the user's language (compiler/ccrun.nox)"&,
     "the same program from the same files"&,
-    "a program eight times as long takes about eight times as long (check, debug and -O safe)"&,
+    "a program eight times as long takes about eight times as long (check, debug, -O safe, nox stack)"&,
     "programs with the C library, made without compiling C (lib/std/start/with_c.nox)"&,
     "aarch64-macos programs linked here (compiler/link_macho.nox)"&,
     "objects of the command line's C files kept (compiler/c_files.nox)"&,
@@ -7248,6 +7775,7 @@ whole_names := [
     "programs built without a C compiler (compiler/own_windows.nox, compiler/target.nox)"&,
     "nox test --coverage, nox run --coverage (compiler/coverage.nox)"&,
     "libraries made without a C compiler (compiler/library.nox, lib/std/start/library.nox)"&,
+    "nox stack, size and audit of a program that changes (compiler/stack_tells.nox, uptodate.nox)"&,
     "examples/gpu (WebGPU through wgpu-native, with NOX_WGPU)"&,
 ];
 
@@ -7315,6 +7843,7 @@ Case.run_whole := proc(this: *mut Self, which: usize) {
         56 do { this.alone_check() }
         57 do { this.coverage_check() }
         58 do { this.libraries_check() }
+        59 do { this.reports_check() }
         else { this.gpu_check() }
     }
 };
@@ -7327,10 +7856,15 @@ Slot := struct {
     name: *str,
     job: Job,
     done: bool = false,
-    fails: *[]*str = no_words&,
+    fails: List(*str) = .{ },
     skipped: ?*str = null,
-    arena: ?*mut std.heap.ArenaAllocator = null,
+    arenas: List(*mut std.heap.ArenaAllocator) = .{ },      // what `fails` is in
+    started: i64 = 0,
     took: i64 = 0,               // nanoseconds
+    // a case made of pieces (Case.takes) may have several workers
+    workers: usize = 0,
+    pieces: std.atomic.Value(u32) = .{ .raw = 0 },
+    all_taken: bool = false,
 };
 
 // What the workers share.
@@ -7345,10 +7879,11 @@ Shared := struct {
     docs: *str,                 // where the doc blocks are written
 };
 
-// The cases that take most of a minute or more, for some system: these go
-// first, so that none is left alone at the end (`--times` says which do).
-takes_long := proc(name: *str) -> bool {
-    for start: in ["aarch64-linux"&, "wasm32-wasi"&, "x86_64-windows (through wine)"&, "programs built again after an edit"&] {
+// The cases that are made of pieces (Case.takes), as they take minutes, for
+// some system: these go first, and each part of the suite does some of
+// their pieces (`--times` says which cases took longest).
+in_pieces := proc(name: *str) -> bool {
+    for start: in ["aarch64-linux ("&, "aarch64-linux, with"&, "wasm32-wasi ("&, "x86_64-windows (through wine)"&, "programs built again after an edit"&] {
         if name.starts_with(start) {
             return true;
         }
@@ -7369,14 +7904,45 @@ worker := proc(shared: *mut Shared, first: usize) {
             run_case(shared, shared*.order[list][k]*);
         }
     }
+    join_in(shared);
 };
 
-run_case := proc(shared: *mut Shared, i: usize) {
+// Takes part in the cases that still run and are made of pieces (Case.takes),
+// until all pieces are taken.
+join_in := proc(shared: *mut Shared) {
+    for i: in shared*.order[1] {
+        slot := shared*.slots[i*];
+        if !in_pieces(slot*.name) {
+            continue;
+        }
+        shared*.lock mut&.lock();
+        while !slot*.done and slot*.workers == 0 {
+            shared*.changed mut&.wait(shared*.lock mut&);       // (a worker has it, and is about to begin)
+        }
+        open := !slot*.all_taken;
+        if open {
+            slot*.workers += 1;
+        }
+        shared*.lock mut&.unlock();
+        if open {
+            run_case(shared, i*, true);
+        }
+    }
+};
+
+// `helps`: another worker runs it already (and counted this one).
+run_case := proc(shared: *mut Shared, i: usize, helps: bool = false) {
     slot := shared*.slots[i];
     arena := std.heap.allocator.create(std.heap.ArenaAllocator).ok orelse panic("out of memory");
     arena* = std.heap.ArenaAllocator.new(std.heap.allocator);
-    c := Case{ .a = arena.allocator(), .s = Stream.blocking() };
-    start := c.s.now(.monotonic);
+    c := Case{ .a = arena.allocator(), .s = Stream.blocking(), .pieces = slot*.pieces mut& };
+    if !helps {
+        shared*.lock mut&.lock();
+        slot*.workers = 1;
+        slot*.started = c.s.now(.monotonic);
+        shared*.changed mut&.broadcast();
+        shared*.lock mut&.unlock();
+    }
     switch slot*.job {
         .doc => d: do {
             file := f"{shared*.docs}/doc_{i}.nox".allocate(c.a).ok orelse panic("out of memory");
@@ -7393,12 +7959,19 @@ run_case := proc(shared: *mut Shared, i: usize) {
         _ = fs.delete_tree(c.s, std.heap.allocator, dir*);
     }
     shared*.lock mut&.lock();
-    slot*.fails = c.fails.elems;
-    slot*.skipped = c.skipped;
-    slot*.arena = arena;
-    slot*.took = c.s.now(.monotonic) - start;
-    slot*.done = true;
-    shared*.changed mut&.broadcast();
+    a := std.heap.allocator;
+    _ = slot*.arenas mut&.append(a, arena);
+    _ = slot*.fails mut&.extend(a, c.fails.elems);
+    if c.skipped != null {
+        slot*.skipped = c.skipped;
+    }
+    slot*.all_taken = true;             // (this worker came to the end)
+    slot*.workers -= 1;
+    if slot*.workers == 0 {
+        slot*.took = c.s.now(.monotonic) - slot*.started;
+        slot*.done = true;
+        shared*.changed mut&.broadcast();
+    }
     shared*.lock mut&.unlock();
 };
 
@@ -7446,9 +8019,10 @@ Options := struct {
     backend: ?*str = null,
     jobs: ?usize = null,
     times: bool = false,
+    part: Part = .{ },
 };
 
-usage := "usage: nox run tests/run.nox -- [-h] [--compiler CMD] [--timeout SECONDS] [--backend {c,native}] [-j N] [--times] [pattern]"&;
+usage := "usage: nox run tests/run.nox -- [-h] [--compiler CMD] [--timeout SECONDS] [--backend {c,native}] [-j N] [--part K/N] [--times] [pattern]"&;
 
 help := [
     "Runs the Nox test suite."&,
@@ -7464,6 +8038,7 @@ help := [
     "                       the code generator for programs built for this computer (default: c, which every target has,"&,
     "                       though the compiler builds debug programs natively on x86-64 Linux)"&,
     "  -j N, --jobs N       cases run side by side (default: one per CPU; 1: one after the other)"&,
+    "  --part K/N           only the Kth of N parts of the suite (1/2 and 2/2 are all of it)"&,
     "  --times              say at the end which cases took longest"&,
 ];
 
@@ -7486,7 +8061,7 @@ parse_options := proc(args: *[]*str) -> Options {
             name = "-j"&;
             value = arg.part(2, arg.len);
         }
-        takes := is_one_of(name, ["--compiler"&, "--timeout"&, "--backend"&, "-j"&, "--jobs"&]&[..]);
+        takes := is_one_of(name, ["--compiler"&, "--timeout"&, "--backend"&, "-j"&, "--jobs"&, "--part"&]&[..]);
         if takes and value == null {
             if i >= args.len {
                 eprintln(f"{usage}\nrun.nox: error: argument {name}: expected one argument");
@@ -7525,6 +8100,13 @@ parse_options := proc(args: *[]*str) -> Options {
                 os.exit(2);
             }
             o.jobs = parsed.ok;
+        } else if name.eq("--part"&) {
+            parsed := Part.parse(value?);
+            if parsed == null {
+                eprintln(f"{usage}\nrun.nox: error: argument --part: expected K/N with K from 1 to N: '{value?}'");
+                os.exit(2);
+            }
+            o.part = parsed?;
         } else if arg.starts_with("-"&) and arg.len > 1 {
             eprintln(f"{usage}\nrun.nox: error: unrecognized arguments: {arg}");
             os.exit(2);
@@ -7694,6 +8276,7 @@ main := proc() -> Result(Error) {
         .no_cc = no_cc,
         .panic_code = panic_exit_code(s, a),
         .host = ""&,
+        .part = o.part,
     };
     version := try process.run(s, a, try list_with(a, compiler, "version"&), .{ });
     config.host = last_word(lossy(a, version.stdout));
@@ -7729,13 +8312,29 @@ main := proc() -> Result(Error) {
         }
     }
 
+    // a part does its share of the cases, and of the pieces of those made of some
+    if o.part.of > 1 {
+        all := slots;
+        slots = .{ };
+        k: usize = 0;
+        for slot: in all.elems {
+            whole := in_pieces(slot*.name);
+            if whole or o.part.has(k) {
+                try slots mut&.append(a, slot*);
+            }
+            if !whole {
+                k += 1;
+            }
+        }
+    }
+
     // run them side by side, report them in order
     shared := try a.create(Shared);              // (the workers hold it)
     lists: [2]List(usize) = [.{ }, .{ }];
     for long: in [true, false] {
         for slot: in slots.elems, i: usize in 0.. {
             if slot*.job == .whole {
-                if takes_long(slot*.name) == long {
+                if in_pieces(slot*.name) == long {
                     try lists[1] mut&.append(a, i);
                 }
             } else if long {
@@ -7755,7 +8354,7 @@ main := proc() -> Result(Error) {
         count = 1;
     }
     workers: List(thread.Thread) = .{ };
-    for i: in 0..std.math.min(count, slots.elems.len) {
+    for i: in 0..count {
         try workers mut&.append(a, try thread.Thread.spawn(a, worker, (shared, i % 2)));
     }
     passed: usize = 0;
@@ -7767,13 +8366,13 @@ main := proc() -> Result(Error) {
             shared*.changed mut&.wait(shared*.lock mut&);
         }
         shared*.lock mut&.unlock();
-        if needs_c(slot*.fails) {
+        if needs_c(slot*.fails.elems) {
             skipped += 1;
             println(f"SKIP {slot*.name} (needs a C compiler)");
-        } else if slot*.fails.len == 0 and slot*.skipped != null {
+        } else if slot*.fails.elems.len == 0 and slot*.skipped != null {
             skipped += 1;
             println(f"SKIP {slot*.name} ({slot*.skipped?})");
-        } else if slot*.fails.len == 0 {
+        } else if slot*.fails.elems.len == 0 {
             passed += 1;
             println(f"PASS {slot*.name}");
         } else {
@@ -7781,9 +8380,9 @@ main := proc() -> Result(Error) {
             println(f"FAIL {slot*.name}");
         }
         std.io.flush();
-        if slot*.fails.len == 0 {
-            if slot*.arena? => arena: {
-                arena.drop();
+        if slot*.fails.elems.len == 0 {
+            for arena: in slot*.arenas.elems {
+                arena*.drop();
             }
         }
     }
@@ -7793,7 +8392,7 @@ main := proc() -> Result(Error) {
     for failure: in failed.elems {
         slot := failure*;
         println(f"\nFAIL {slot*.name}");
-        for message: in slot*.fails {
+        for message: in slot*.fails.elems {
             with lines := lines_of(message*) while lines mut&.next()? => line: {
                 println(f"    {line}");
             }
