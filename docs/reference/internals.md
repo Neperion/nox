@@ -1586,6 +1586,10 @@ its own linker.
   A `Vec` of 16 bytes is one value from the start (`Lower.by_vectors`),
   and a local that holds one stays in a vector register, though its
   numbers are read, or written one by one (`opt_slots.nox`, `Wide`).
+  A slot also says which 16 bytes of it are a `Vec` by its type
+  (`ir.Slot.vectors`): where a struct of them is only copied and passed,
+  before the calls are replaced by what they do, nothing else tells that
+  its bytes are to move as vectors (`Split.typed_vectors`).
   Its operators, comparisons and conversions are instructions on all of it
   where the processor has them (`Lower.vec_binary`, `vec_compare`,
   `vec_whole`); what it hasn't is written item by item, as a loop if there
