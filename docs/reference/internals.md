@@ -216,7 +216,7 @@ open document.
 | `t32_text.nox` | an assembler of the text of inline assembly in such procedures (ARMv7-M's instructions, or ARMv6-M's, without the FPU's); what it doesn't know leaves the procedure to the C compiler |
 | `elf32.nox` | the ELF relocatable object of such a program, for the linker of its linker script |
 | `elf.nox` | the ELF relocatable object: `.text`, the data (`.rodata`, `.data`, `.bss`...), symbols, relocations; as a file (`write`; a unit's object, `file_of`) or as the linker here reads one (`object`) |
-| `copies.nox` | copies of the compiler (C's `fork`; Linux and macOS) for work that fills the same tables as it goes, which threads can't share: making and ending them, the pipes between them, and the numbers of the modules to do, which each takes from as it goes (`Work`) |
+| `copies.nox` | copies of the compiler (C's `fork`; Linux and macOS) for work that fills the same tables as it goes, which threads can't share: making and ending them, the pipes between them, and the numbers of the modules to do, which each takes from as it goes (`Work`); how many there are after an edit (`after_edit`) and when they leave a core to the compiler's own process (`give_way`) |
 | `windows.nox`, `twins_windows.nox`, `posix.nox` | what the compiler itself declares of Windows and of the C library (`extern`); only a compiler for such a system loads them, with `nowhere.nox` in their place on others, so that the one for Linux is a program without the C library |
 | `checks_apart.nox` | the bodies of the program's own modules checked in such copies (`start`, `next`), when many need it, and what each found, told to the build as a record of an earlier check is (`tell`, `take`) |
 | `apart.nox` | a first native build's own modules lowered in such copies (`lower_apart`), in those that checked them if any did (`lower_mine`), each what no other has taken, for the build to replay; and what it made written to the cache in another copy while it links (`keep`) |
@@ -1170,7 +1170,12 @@ its own linker.
   these are less than a third of their text, there are none. What
   each module declares and names (`pieces.read_text`), which every process
   needs for its keys, is worked out just before, on all cores
-  (`reuse.read_texts`), so that the copies have it. The copies take
+  (`reuse.read_texts`), so that the copies have it. No thread of the
+  compiler runs when it makes them (the lints' and the parser's are waited
+  for): as long as one does, each page the compiler writes to for the first
+  time after a `fork` has to be told to every core. After an edit there is
+  one copy less, as the compiler itself, which takes what an earlier build
+  kept, has as much to do as they have. The copies take
   the modules one by one, `main`'s and then the largest first, from a pipe with their
   numbers that all of them read. When none is left, each says through a
   pipe of its own what a build's record says of the modules it checked
@@ -2090,6 +2095,9 @@ its own linker.
   which the cache notes for the next build. A procedure no
   copy kept is lowered in the build's process, and the program is the
   same as one built without copies (and as an edit rebuild of it).
+  The build's process has the most to do on one core, so on Linux the
+  copies take a lower priority once they lower (`copies.give_way`): it
+  gets a core whenever it needs one, not less than half of one.
   A copy can't tell which procedures the program reaches, which only
   lowering it all finds, so it lowers some the build won't use: the build
   goes on to compile the C and link while the last copies end, and takes
