@@ -168,7 +168,7 @@ main := proc() -> Result(Error) {
     _ = objc.send(isize, board, "clearContents", ());
     kind := objc.string("public.utf8-plain-text"&);
     copied := objc.send(bool, board, "setString:forType:", (objc.string("from Nox"&), kind));
-    println("copied" if copied else "not copied");
+    if copied { println("copied") }
     return .ok;
 };
 ```
