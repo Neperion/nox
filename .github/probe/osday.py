@@ -6,7 +6,7 @@ S=json.load(open(HERE+'/spec.json'))[P]; OS={'win32':'x86_64-windows','darwin':'
 W=WORK+'/'+P; shutil.rmtree(W,ignore_errors=True); os.makedirs(W)
 for d in ([P] if P=='nox' else ['media','gpu','ui']): shutil.copytree(BASE+'/'+d,W+'/'+d,ignore=shutil.ignore_patterns('.git','nox-*','bin','site','devlog','*.png','*.wav','*.mp3','.github'))
 D=W+'/'+P; os.makedirs(D+'/o'); os.makedirs(D+'/bin',exist_ok=True)
-if P=='nox': shutil.copy(B,D+'/bin/nox'+X); B=D+'/bin/nox'+X
+N0=BASE+'/nox/bin'; os.makedirs(N0,exist_ok=True); shutil.copy(B,(D+'/bin' if P=='nox' else N0)+'/nox'+X); B=(D+'/bin' if P=='nox' else N0)+'/nox'+X
 ENV=dict(os.environ,NOX_CACHE_DIR=W+'/c',NOX_REUSE_REPORT='1',NOX_CACHE_SIZE='1500'); R=random.Random(seed); progs,tests=S['programs'],S['tests']
 def cmd(c,p):
     o='o/'+p.replace('/','_'); return {'check':['check',p],'debug':['build',p,'-o',o+'.d'+X],'safe':['build',p,'-O','safe','-o',o+'.s'+X],'fast':['build',p,'-O','fast','-o',o+'.f'+X],'run':['run',p,'--','version'],'test':['test',p]}[c]
