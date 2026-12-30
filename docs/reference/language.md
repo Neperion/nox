@@ -312,6 +312,9 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
 - Plain `=` never declares: `x = 1` on an undeclared `x` is an error.
 - `Type.member := value` attaches a declaration to a type (methods,
   associated constants and nested types). `Self` refers to that type.
+  In a procedure that goes for the types it declares itself and for the
+  builtin ones (below): what is attached to another type is there for the
+  whole program, so it is written at the top level of a file.
 - **Builtin names**: the builtin types (`i32`, `f64`, `bool`, `str`,
   `type`, `int`, `namespace`, and every `i` or `u` followed by digits:
   `u3` is a type, `u200` and `u07` are not but are reserved too), `Self`
@@ -958,7 +961,8 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   or dereferencing is written out. A method taking `*Self` is called as
   `x&.method()`, one taking `*mut Self` as `x mut&.method()`, and one
   taking `Self` through a pointer `p` as `p*.method()`. Otherwise the
-  receiver converts like any argument (`*mut T` to `*T`, `T` to `?T`). A
+  receiver converts like any argument (`*mut T` to `*T`, `T` to `?T`, the
+  address of an array to a slice: `names&.join(a, ", "&)`). A
   declaration whose first parameter doesn't take the receiver
   (`Point.new := proc(x: f32, y: f32) -> Self`) is called on the type,
   `Point.new(1.0, 2.0)`; `p.new(2.0)` is an error.
