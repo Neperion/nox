@@ -70,6 +70,9 @@ On Windows, install [MSYS2](https://www.msys2.org/), run
 `bootstrap/README.md` explains the seeds, and how other systems get a first
 compiler.
 
+[A Windows program, from setup to release](docs/learn/windows.md) goes on
+from there to a window of your own.
+
 `bin/nox install` then installs that compiler for your user
 (`%LOCALAPPDATA%\Programs\Nox` on Windows, `~/.local/share/nox`
 elsewhere), and puts it on your `PATH`, so your projects and editor use it
