@@ -312,6 +312,9 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
 - Plain `=` never declares: `x = 1` on an undeclared `x` is an error.
 - `Type.member := value` attaches a declaration to a type (methods,
   associated constants and nested types). `Self` refers to that type.
+  In a procedure that goes for the types it declares itself and for the
+  builtin ones (below): what is attached to another type is there for the
+  whole program, so it is written at the top level of a file.
 - **Builtin names**: the builtin types (`i32`, `f64`, `bool`, `str`,
   `type`, `int`, `namespace`, and every `i` or `u` followed by digits:
   `u3` is a type, `u200` and `u07` are not but are reserved too), `Self`
@@ -1405,7 +1408,9 @@ f-strings, which are known at compile time when everything in them is:
 `main := proc()`, `proc() -> Result(E)` or `proc(argv: *[]*[]u8)` (the
 arguments as bytes: a program can be given any). When `main`
 returns an `err`, it is printed (not on a chip, whose program would then
-hold the code that formats it) and the exit code is 1. `nox test` runs
+hold the code that formats it) and the exit code is 1. A `main` that
+returns a number, `proc() -> i32` or `proc() -> Result(E, i32)`, gives
+the exit code itself. `nox test` runs
 every top-level procedure whose name starts with `test` (and takes no
 parameters); `--filter TEXT` runs only those whose name contains TEXT. A
 test fails when it returns an `err`, or when it leaves allocations of

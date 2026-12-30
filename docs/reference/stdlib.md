@@ -563,7 +563,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   returns when all of the group's jobs are done, running queued jobs
   meanwhile (so jobs can spawn jobs and wait for them);
   `pool.each(count, grain, f, args)` cuts `0..count` into parts of `grain`
-  items, `f(start, end, args)`, and waits for them. `each` takes no memory
+  items, `f(start, end, args)`, and waits for them (`args` is one
+  parameter: a slice, a struct, a tuple). `each` takes no memory
   and hands out a part in a few nanoseconds; the allocator holds the
   arguments of each job spawned and must be safe across threads. A worker
   with nothing to do looks for more for some 50 microseconds before it
@@ -708,7 +709,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
 
 ## The web and cryptography
 
-- `http`: HTTP/1.1. `Uri.parse`, `percent_encode`/`percent_decode`;
+- `http`: HTTP/1.1. `Uri.parse`, `resolve_url(a, base, link)` (where a
+  relative link or redirect leads), `percent_encode`/`percent_decode`;
   `Request` and `Response` heads parsed in place; `BodyReader` (length,
   chunked or until close) and `ChunkedWriter`; `date` (IMF-fixdate);
   `status.reason`. `http.Client` opens exchanges (`open(a, method, url,
