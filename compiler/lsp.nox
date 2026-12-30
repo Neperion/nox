@@ -31,7 +31,10 @@ win := import("windows.nox" if builtin.target.os == .windows else "nowhere.nox")
 parser := import("parser.nox");
 fmt := import("fmt.nox");
 names := import("names.nox");
+importers := import("importers.nox");
+modules := import("modules.nox");
 memory := import("memory.nox");
+texts := import("texts.nox");
 ide_mod := import("ide.nox");
 target := import("target.nox");
 json := std.json;
@@ -47,9 +50,16 @@ Value := json.Value;
 utf16_len := names.utf16_len;
 
 // Nanoseconds of quiet typing before a document is checked: what the last
-// check took, since no request is answered during one, but between these.
+// check after an edit took, since no request is answered during one, but
+// between these.
 SHORTEST_DELAY: i64 = 50_000_000;
 LONGEST_DELAY: i64 = 400_000_000;
+
+// And after such a check, before the other open documents that use what was
+// typed are: they aren't what one looks at. Longer while it doesn't parse,
+// which may change much for a moment.
+OTHERS_DELAY: i64 = 500_000_000;
+OTHERS_LATER: i64 = 2_000_000_000;
 
 TOKEN_TYPES: [13]*str = [
     "namespace"&,
@@ -1004,7 +1014,25 @@ Document := struct {
     queries: ?*mut Ide = null,
     due: ?i64 = null,                       // when to check it (monotonic nanoseconds)
     checked: bool = false,                  // its diagnostics are published
+    edited: bool = false,                   // it isn't the text it was opened with
+    again: bool = false,                    // only a file it uses is another (Server.look_again)
+    used: i64 = 0,                          // when it was checked or asked about last
+    lean: bool = false,                     // its memory was given back once (Server.make_room)
 };
+
+// How much memory it has, in bytes.
+Document.size := proc(this: *Self) -> usize {
+    q := this*.queries? orelse return 0;
+    return this*.arena*&.capacity() + q.size();
+};
+
+// Above this, what the check of a document holds is given back at once if
+// it left a record: with that, the same takes a tenth of the time, and of
+// the memory.
+LARGE: usize = 128 << 20;
+
+// And what all the open documents may hold together, in bytes.
+HELD: usize = 1 << 30;
 
 // The queries on the document.
 Document.ide := proc(this: *mut Self) -> Result(AllocError, *mut Ide) {
@@ -1034,6 +1062,9 @@ Server := struct {
     c: Allocator,                           // what lives as long as the server
     docs: List(*mut Document) = .{ },
     visited: List(*mut Document) = .{ },    // the files that aren't open the request at hand looked at (closed)
+    looked: std.HashMap(*str, *mut Looked) = .{ },      // and what it read of files, by path
+    listed: std.HashMap(*str, *mut Listed) = .{ },      // the names declared in each file of the workspace, once asked for
+    searches: u32 = 0,                      // how often they were
     roots: List(*str) = .{ },
     input: List(u8) = .{ },
     ended: bool = false,                    // stdin is closed
@@ -1042,6 +1073,11 @@ Server := struct {
     colors: List(Colors) = .{ },            // of the open documents
     last_colors: u32 = 0,                   // the last name given to some
     spare: ?*mut std.heap.ArenaAllocator = null,    // a document's memory, for the next version
+    saved: bool = false,                    // a file on disk may have changed (look_again)
+    header: bool = false,                   // a C header has
+    others: ?i64 = null,                    // when to look at the documents that use one that was edited
+    watches: bool = false,                  // the editor tells of files that change, once asked to
+    recolors: bool = false,                 // it asks for the colors again when told to
 };
 
 // The colors an editor was given last of an open document, and the name
@@ -1057,6 +1093,8 @@ serve := proc() -> Result(AllocError, u8) {
         _ = win._setmode(0, 0x8000);            // _O_BINARY: `Content-Length` counts bytes
         _ = win._setmode(1, 0x8000);
     }
+    // (as the documents have, so that a file is one under both)
+    modules.keep_paths_whole();
     server := Server{ .c = std.heap.allocator };
     while server.running {
         if (try server mut&.take())? => body: {
@@ -1066,18 +1104,26 @@ serve := proc() -> Result(AllocError, u8) {
                 d*.forget();
             }
             server.visited mut&.truncate(0);
+            server.looked = .{ };
             arena mut&.drop();
             server.c.free(body);
+            try server mut&.make_room();
             try server mut&.sweep();
             continue;
         }
         if server.ended {
             break;
         }
+        if server.saved or server.others != null and server.others? <= now() {
+            try server mut&.look_again();
+        }
         if server&.next_due()? => wait: {
             if wait <= 0 or !input_ready(wait) {
-                try server mut&.check_due();
-                continue;
+                try server mut&.check_next();
+                try server mut&.make_room();
+                if !input_ready(0) {
+                    continue;
+                }
             }
         }
         try server mut&.fill();
@@ -1153,6 +1199,16 @@ Server.notify := proc(this: *mut Self, a: Allocator, method: *str, params: *str)
     return this.send(a, as_text(j.out.elems));
 };
 
+// Asks something of the editor whose answer says nothing.
+Server.ask := proc(this: *mut Self, a: Allocator, method: *str, params: *str) -> Result(AllocError) {
+    j := Json{ .a = a };
+    try j mut&.field_str("id"&, method);
+    try j mut&.field_str("method"&, method);
+    try j mut&.key("params"&);
+    try j mut&.raw(params);
+    return this.send(a, as_text(j.out.elems));
+};
+
 // Whether stdin has something to read within `ns` nanoseconds.
 input_ready := proc(ns: i64) -> bool {
     ms := c.int.truncate(std.math.min(ns / 1_000_000 + 1, 60_000));
@@ -1187,7 +1243,7 @@ now := proc() -> i64 {
 
 // Nanoseconds until the next document check is due.
 Server.next_due := proc(this: *Self) -> ?i64 {
-    first: ?i64 = null;
+    first := this*.others;
     for d: in this*.docs.elems {
         if d**.due? => when: and (first == null or when < first?) {
             first = when;
@@ -1234,9 +1290,9 @@ Server.handle := proc(this: *mut Self, a: Allocator, body: *[]u8) -> Result(Allo
 
 Server.dispatch := proc(this: *mut Self, a: Allocator, method: *str, params: ?Value) -> Result(AllocError, Reply) {
     if method.eq("initialize"&) { return try this.on_initialize(a, params) }
-    if method.eq("initialized"&) or method.eq("workspace/didChangeConfiguration"&) or method.eq("workspace/didChangeWatchedFiles"&) {
-        return .none;
-    }
+    if method.eq("initialized"&) { return try this.on_initialized(a) }
+    if method.eq("workspace/didChangeConfiguration"&) { return .none }
+    if method.eq("workspace/didChangeWatchedFiles"&) { return try this.on_files_changed(params) }
     if method.eq("shutdown"&) { return .{ .result = "null"& } }
     if method.eq("exit"&) {
         this*.running = false;
@@ -1281,6 +1337,9 @@ Server.on_initialize := proc(this: *mut Self, a: Allocator, params: ?Value) -> R
             try this*.roots mut&.append(this*.c, try uri_to_path(this*.c, uri));
         }
     }
+    editor := member(member(params, "capabilities"&), "workspace"&);
+    this*.watches = says_yes(member(member(editor, "didChangeWatchedFiles"&), "dynamicRegistration"&));
+    this*.recolors = says_yes(member(member(editor, "semanticTokens"&), "refreshSupport"&));
     j := Json{ .a = a };
     try j mut&.open('{');
     try j mut&.key("capabilities"&);
@@ -1336,6 +1395,34 @@ Server.on_initialize := proc(this: *mut Self, a: Allocator, params: ?Value) -> R
     return Reply{ .result = as_text(j.out.elems) };
 };
 
+says_yes := proc(v: ?Value) -> bool {
+    given := v? orelse return false;
+    return given == .bool and given.bool;
+};
+
+// Asks an editor that can to tell of files that change on disk.
+Server.on_initialized := proc(this: *mut Self, a: Allocator) -> Result(AllocError, Reply) {
+    if this*.watches {
+        try this.ask(a, "client/registerCapability"&, "{\"registrations\":[{\"id\":\"files\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/*.nox\"},{\"globPattern\":\"**/*.h\"}]}}]}"&);
+    }
+    return .none;
+};
+
+// Files changed on disk, by any program.
+Server.on_files_changed := proc(this: *mut Self, params: ?Value) -> Result(AllocError, Reply) {
+    this*.saved = true;
+    for d: in this*.docs.elems {
+        try tell(d*);
+    }
+    if member(params, "changes"&)? => changes: and changes.array => list: {
+        for one: in list {
+            uri := text_of(one*.get("uri"&))? orelse continue;
+            this*.header = this*.header or !uri.ends_with(".nox"&);
+        }
+    }
+    return .none;
+};
+
 // ---- documents
 
 Server.find := proc(this: *Self, uri: *str) -> ?usize {
@@ -1377,8 +1464,18 @@ Server.drop_document := proc(this: *mut Self, d: *mut Document) {
     this*.c.destroy(arena);
 };
 
+// Lets the files that import the document see its text, if it isn't the one
+// on the disk.
+tell := proc(d: *Document) -> Result(AllocError) {
+    arena := std.heap.ArenaAllocator.new(memory.allocator);
+    defer arena mut&.drop();
+    saved := std.fs.read_file(std.Stream.blocking(), arena mut&.allocator(), d*.path).ok orelse return texts.shows(d*.path, d*.text);
+    return texts.shows(d*.path, d*.text if !saved.eq(d*.text) else null);
+};
+
 // Puts a document in place of the one with its URI.
 Server.replace := proc(this: *mut Self, d: *mut Document) -> Result(AllocError) {
+    try tell(d);
     if this.find(d*.uri)? => k: {
         old := this*.docs.elems[k]*;
         this*.docs.elems[k]* = d;
@@ -1395,6 +1492,9 @@ Server.on_did_open := proc(this: *mut Self, a: Allocator, params: ?Value) -> Res
     d := try this.document(uri, text_of(member(td, "text"&))? orelse ""&, int_of(member(td, "version"&))? orelse 0);
     d*.due = now();
     try this.replace(d);
+    if texts.shown(d*.path) {
+        this*.others = now();               // (opened with a text that isn't saved)
+    }
     return .none;
 };
 
@@ -1419,7 +1519,9 @@ Server.on_did_change := proc(this: *mut Self, a: Allocator, params: ?Value) -> R
         }
     }
     d := try this.document(uri, text, int_of(member(td, "version"&))? orelse old*.version + 1);
+    d*.edited = true;
     d*.due = now() + std.math.clamp(this*.check_time, SHORTEST_DELAY, LONGEST_DELAY);
+    this*.others = null;
     try this.replace(d);
     return .none;
 };
@@ -1431,7 +1533,9 @@ Server.on_did_save := proc(this: *mut Self, params: ?Value) -> Result(AllocError
         if !d*.checked {
             d*.due = now();
         }
+        try tell(d);
     }
+    this*.saved = true;
     return .none;
 };
 
@@ -1440,6 +1544,8 @@ Server.on_did_close := proc(this: *mut Self, a: Allocator, params: ?Value) -> Re
     if this.find(uri)? => k: {
         d := this*.docs.elems[k]*;
         _ = this*.docs mut&.remove(k);
+        this*.saved = this*.saved or d*.edited or texts.shown(d*.path);      // (what wasn't saved is gone)
+        try texts.shows(d*.path, null);
         this.drop_document(d);
         for c: in this*.colors.elems {
             if c*.uri.eq(uri) and c*.data.len > 0 {
@@ -1474,22 +1580,119 @@ Server.sweep := proc(this: *Self) -> Result(AllocError) {
     return .ok;
 };
 
-// Checks the documents whose check is due, publishing their diagnostics.
-Server.check_due := proc(this: *mut Self) -> Result(AllocError) {
-    t := now();
+// A file changed on disk, or an open document: what is known of the open
+// documents that use it is thrown away, and they are checked again.
+Server.look_again := proc(this: *mut Self) -> Result(AllocError) {
+    arena := std.heap.ArenaAllocator.new(this*.c);
+    defer arena mut&.drop();
+    a := arena mut&.allocator();
+    seen: std.HashMap(*[]u8, ?u64) = .{ };
+    for k: in 0..this*.docs.elems.len {
+        old := this*.docs.elems[k]*;
+        q := old*.queries? orelse continue;
+        other := false;
+        for d: in this*.docs.elems {
+            other = other or q.read_otherwise(d**.path, d**.text);
+        }
+        if other or this*.saved and try q.outdated(a, seen mut&, this*.header) {
+            d := try this.anew(old);
+            d*.again = old*.again or old*.due == null;
+            d*.due = old*.due? orelse now();
+            d*.checked = false;
+            try this.replace(d);
+        }
+    }
+    this*.saved = false;
+    this*.header = false;
+    this*.others = null;
+    return .ok;
+};
+
+// The document as it is, with nothing known of its text.
+Server.anew := proc(this: *mut Self, old: *mut Document) -> Result(AllocError, *mut Document) {
+    d := try this.document(old*.uri, old*.text, old*.version);
+    d*.due = old*.due;
+    d*.checked = old*.checked;
+    d*.edited = old*.edited;
+    d*.again = old*.again;
+    d*.used = old*.used;
+    return d;
+};
+
+// Gives back what is known of open documents if that is too much memory:
+// it is found again when the editor asks for it. (The first check of a
+// program as large as this compiler holds some 600 MB, and each file that
+// is open is a program of its own.)
+Server.make_room := proc(this: *mut Self) -> Result(AllocError) {
+    held: usize = 0;
+    last: i64 = 0;
     for d: in this*.docs.elems {
-        if d**.due? => when: and when <= t {
-            d**.due = null;
-            if !d**.checked {
-                started := now();
-                arena := std.heap.ArenaAllocator.new(this*.c);
-                try this.publish(arena mut&.allocator(), d*);
-                arena mut&.drop();
-                this*.check_time = now() - started;
-                d**.checked = true;
-                try (try d*.unread()).keep();
+        held += d**&.size();
+        last = std.math.max(last, d**.used);
+    }
+    for k: in 0..this*.docs.elems.len {
+        old := this*.docs.elems[k]*;
+        if old*.queries? => q: and old*.checked and !old*.lean and old.size() > LARGE and q.has_record() {
+            held -= old.size();
+            try this.make_lean(old);
+        }
+    }
+    while held > HELD {
+        oldest: ?*mut Document = null;
+        for d: in this*.docs.elems {
+            if d**.queries != null and d**.checked and !(d**.lean and d**.used == last) and (oldest == null or d**.used < oldest?*.used) {
+                oldest = d*;
             }
         }
+        old := oldest? orelse break;
+        held -= old.size();
+        try this.make_lean(old);
+    }
+    return .ok;
+};
+
+Server.make_lean := proc(this: *mut Self, old: *mut Document) -> Result(AllocError) {
+    d := try this.anew(old);
+    d*.lean = true;
+    return this.replace(d);
+};
+
+// Checks a document whose check is due, publishing its diagnostics: one, as
+// the editor may have asked something meanwhile. One that was edited goes
+// before those that only use a file that changed.
+Server.check_next := proc(this: *mut Self) -> Result(AllocError) {
+    t := now();
+    next: ?*mut Document = null;
+    left: usize = 0;                        // (how many others only use a file that changed)
+    for d: in this*.docs.elems {
+        when := d**.due? orelse continue;
+        left += usize.from(d**.again);
+        if when <= t and (next == null or next?*.again and !d**.again) {
+            next = d*;
+        }
+    }
+    d := next? orelse return .ok;
+    d*.due = null;
+    d*.used = now();
+    arena := std.heap.ArenaAllocator.new(this*.c);
+    defer arena mut&.drop();
+    a := arena mut&.allocator();
+    if !d*.checked {
+        started := now();
+        try this.publish(a, d);
+        if d*.edited and !d*.again {
+            this*.check_time = now() - started;     // (that of a file just opened takes longer than those after it)
+        }
+        d*.checked = true;
+        q := try d.unread();
+        if d*.edited and !d*.again and this*.docs.elems.len > 1 {
+            this*.others = now() + (OTHERS_DELAY if (try q.compiled())*.parses else OTHERS_LATER);
+        }
+        try q.keep();
+    }
+    // the names a file has from others may be of other kinds now
+    if d*.again and left == 1 and this*.recolors {
+        try this.ask(a, "workspace/semanticTokens/refresh"&, "null"&);
     }
     return .ok;
 };
@@ -1525,11 +1728,13 @@ Server.publish := proc(this: *mut Self, a: Allocator, doc: *mut Document) -> Res
         }
         if k > idx {
             end = col + utf16_len(text.part(idx, k));
-        } else if idx < text.len {
+        } else if idx < text.len and text[idx]* != ' ' {
             end = col + 1;
         } else {
-            col = 0;                        // at the end of a line: the whole line
-            end = utf16_len(text);
+            // at the end of a line: its last word, or character
+            before := trim_end(text.part(0, idx));
+            col = utf16_len(text.part(0, word_before(before)? orelse before.len - usize.from(before.len > 0)));
+            end = utf16_len(before);
         }
         message: List(u8) = .{ };
         try message mut&.extend(a, e*.message);
@@ -1555,6 +1760,7 @@ Server.publish := proc(this: *mut Self, a: Allocator, doc: *mut Document) -> Res
 Server.doc := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, ?*mut Document) {
     uri := text_of(member(member(params, "textDocument"&), "uri"&))? orelse return null;
     if this.find(uri)? => k: {
+        this*.docs.elems[k]**.used = now();
         return this*.docs.elems[k]*;
     }
     path := try uri_to_path(a, uri);
@@ -1587,6 +1793,55 @@ Server.read_file := proc(this: *mut Self, a: Allocator, path: *str) -> Result(Al
             return ""&;
         }
     }
+};
+
+// What a request that looks at whole files has read of one.
+Looked := struct {
+    text: *str,
+    lines: *[]*str,
+    tree: ?*[]A.Node = null,
+    procs: ?*[]ProcDecl = null,             // the procedures declared in it, also in one another
+};
+
+// The file at `path`, read once for the request whose memory `a` is.
+Server.look := proc(this: *mut Self, a: Allocator, path: *str) -> Result(AllocError, *mut Looked) {
+    if this*.looked&.get(path)? => known: {
+        return known;
+    }
+    text := try this.read_file(a, path);
+    l := try a.create(Looked);
+    l* = .{ .text = text, .lines = try names.split_lines(a, text) };
+    try this*.looked mut&.put(a, try a.dupe_str(path), l);
+    return l;
+};
+
+Looked.procedures := proc(this: *mut Self, a: Allocator) -> Result(AllocError, *[]ProcDecl) {
+    if this*.procs? => known: {
+        return known;
+    }
+    if this*.tree == null {
+        this*.tree = try tree_of(a, this*.text);
+    }
+    found: List(A.Node) = .{ };
+    try collect(a, this*.tree?, "decl"&, found mut&);
+    out: List(ProcDecl) = .{ };
+    for n: in found.elems {
+        d := n*.kind.decl orelse continue;
+        if decl_proc(d) != null {
+            try out mut&.append(a, .{ .decl = d, .pos = n*.pos });
+        }
+    }
+    this*.procs = out.elems;
+    return out.elems;
+};
+
+Server.is_open := proc(this: *Self, path: *str) -> bool {
+    for d: in this*.docs.elems {
+        if same_file(d**.path, path) {
+            return true;
+        }
+    }
+    return false;
 };
 
 // The queries on a file, open or not.
@@ -2156,32 +2411,120 @@ fuzzy := proc(query: *str, name: *str) -> bool {
     return i == query.len;
 };
 
+// The names declared in a file of the workspace, found once for its text: an
+// editor asks at each key what has these letters.
+Listed := struct {
+    arena: std.heap.ArenaAllocator,
+    text: *str,                             // (gone once they are found)
+    hash: u64,                              // its
+    asked: u32 = 0,                         // by which search it was last
+    names: *[]Name = std.mem.empty(Name),
+    found: bool = false,
+};
+
+Name := struct { title: *str, container: *str, kind: i64, line: u32, col: u32, len: u32 };
+
+Listed.drop := proc(this: *mut Self) {
+    this*.arena mut&.drop();
+    memory.allocator.destroy(this);
+};
+
+// Finds them, on any thread.
+Listed.find := proc(this: *mut Self) -> Result(AllocError) {
+    scratch := std.heap.ArenaAllocator.new(memory.allocator);
+    defer scratch mut&.drop();
+    a := scratch mut&.allocator();
+    keep := this*.arena mut&.allocator();
+    found: List(Declared) = .{ };
+    try declarations(a, try tree_of(a, this*.text), ""&, found mut&);
+    out := try keep.alloc(Name, found.elems.len);
+    lines := try names.split_lines(a, this*.text);
+    for d: in found.elems, to: in out {
+        np := decl_name_pos(d*.decl, d*.pos);
+        to* = .{
+            .title = try keep.dupe_str(try decl_title(a, d*.decl)),
+            .container = try keep.dupe_str(d*.container),
+            .kind = d*.kind,
+            .line = np.0 - 1,
+            .col = column(lines, np.0, np.1),
+            .len = utf16_len(np.2),
+        };
+    }
+    this*.names = out;
+    this*.found = true;
+    return .ok;
+};
+
+// The names in each of `paths` (null: there was no memory for them).
+Server.list := proc(this: *mut Self, a: Allocator, paths: *[]*str) -> Result(AllocError, *[]*mut Listed) {
+    this*.searches += 1;
+    out := try a.alloc(*mut Listed, paths.len);
+    group := std.jobs.Group{ };
+    pool := ide_mod.pool();
+    failed: ?AllocError = null;
+    for path: in paths, to: in out {
+        text := try this.read_file(a, path*);
+        hash := std.hash.bytes(text);
+        known := this*.listed&.get(path*);
+        if known? => l: and l*.hash == hash and l*.found {
+            l*.asked = this*.searches;
+            to* = l;
+            continue;
+        }
+        l := try memory.allocator.create(Listed);
+        l* = .{ .arena = std.heap.ArenaAllocator.new(memory.allocator), .text = text, .hash = hash, .asked = this*.searches };
+        if known? => old: {
+            _ = this*.listed mut&.remove(path*);
+            old.drop();
+        }
+        try this*.listed mut&.put(this*.c, try l*.arena mut&.allocator().dupe_str(path*), l);
+        to* = l;
+        if pool? => threads: and threads.spawn(group mut&, Listed.find, (l,)) == .ok {
+            continue;
+        }
+        if l.find().err => e: {
+            failed = e;
+            break;
+        }
+    }
+    if pool? => threads: {
+        threads.wait(group mut&);
+    }
+    if failed? => e: {
+        return e;
+    }
+    // (files that are gone)
+    gone: List(*str) = .{ };
+    with it := this*.listed&.iterator() while it mut&.next()? => e: {
+        if e.value**.asked != this*.searches {
+            try gone mut&.append(a, e.key*);
+        }
+    }
+    for path: in gone.elems {
+        old := this*.listed&.get(path*)?;
+        _ = this*.listed mut&.remove(path*);
+        old.drop();
+    }
+    return out;
+};
+
 Server.on_workspace_symbol := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
     query := text_of(member(params, "query"&))? orelse ""&;
     j := Json{ .a = a };
     try j mut&.open('[');
     count: usize = 0;
-    for path: in try this.workspace_files(a) {
-        text := try this.read_file(a, path*);
-        found: List(Declared) = .{ };
-        try declarations(a, try tree_of(a, text), ""&, found mut&);
-        lines: ?*[]*str = null;
-        for d: in found.elems {
-            title := try decl_title(a, d*.decl);
-            if !fuzzy(query, title) {
+    paths := try this.workspace_files(a);
+    for file: in try this.list(a, paths), path: in paths {
+        for d: in file**.names {
+            if !fuzzy(query, d*.title) {
                 continue;
             }
-            if lines == null {
-                lines = try names.split_lines(a, text);
-            }
-            np := decl_name_pos(d*.decl, d*.pos);
-            c16 := column(lines?, np.0, np.1);
             try j mut&.open('{');
-            try j mut&.field_str("name"&, title);
+            try j mut&.field_str("name"&, d*.title);
             try j mut&.field_int("kind"&, d*.kind);
             try j mut&.field_str("containerName"&, d*.container if d*.container.len > 0 else as_text(std.path.basename(path*)));
             try j mut&.key("location"&);
-            try j mut&.location(Loc{ .file = path*, .line = np.0 - 1, .col = c16, .len = utf16_len(np.2) });
+            try j mut&.location(Loc{ .file = path*, .line = d*.line, .col = d*.col, .len = d*.len });
             try j mut&.close('}');
             count += 1;
             if count >= 500 {
@@ -2212,17 +2555,10 @@ ProcDecl := struct { decl: *A.Decl, pos: A.Pos };
 
 // The procedure declaration whose name is on 1-based `line` of `path`.
 Server.proc_at := proc(this: *mut Self, a: Allocator, path: *str, line: u32, name: ?*str) -> Result(AllocError, ?ProcDecl) {
-    tree := try tree_of(a, try this.read_file(a, path));
-    found: List(A.Node) = .{ };
-    try collect(a, tree, "decl"&, found mut&);
-    for n: in found.elems {
-        d := n*.kind.decl orelse continue;
-        if decl_proc(d) == null {
-            continue;
-        }
-        np := decl_name_pos(d, n*.pos);
+    for p: in try (try this.look(a, path)).procedures(a) {
+        np := decl_name_pos(p*.decl, p*.pos);
         if np.0 == line and (name == null or np.2.eq(name?)) {
-            return ProcDecl{ .decl = d, .pos = n*.pos };
+            return p*;
         }
     }
     return null;
@@ -2232,7 +2568,7 @@ Server.proc_at := proc(this: *mut Self, a: Allocator, path: *str, line: u32, nam
 Server.proc_end := proc(this: *mut Self, a: Allocator, path: *str, p: ProcDecl) -> Result(AllocError, (u32, u32)) {
     lit := decl_proc(p.decl)? orelse return (p.pos.line - 1, 0);
     body := lit*.braces? orelse return (p.pos.line - 1, 0);
-    lines := try names.split_lines(a, try this.read_file(a, path));
+    lines := (try this.look(a, path))*.lines;
     end := body*.end;
     if end.line == 0 or end.line > lines.len {
         return (p.pos.line - 1, 0);
@@ -2242,7 +2578,7 @@ Server.proc_end := proc(this: *mut Self, a: Allocator, path: *str, p: ProcDecl) 
 };
 
 Server.hierarchy_item := proc(this: *mut Self, j: *mut Json, a: Allocator, path: *str, p: ProcDecl) -> Result(AllocError) {
-    lines := try names.split_lines(a, try this.read_file(a, path));
+    lines := (try this.look(a, path))*.lines;
     np := decl_name_pos(p.decl, p.pos);
     c16 := column(lines, np.0, np.1);
     end := try this.proc_end(a, path, p);
@@ -2281,12 +2617,12 @@ Server.on_prepare_call_hierarchy := proc(this: *mut Self, a: Allocator, params: 
 // the call's name is.
 CallSite := struct { callee: Loc, line: u32, col: u32, len: u32 };
 
-// The calls in the body of `p` (in `path`), as resolved.
-Server.calls_in := proc(this: *mut Self, a: Allocator, path: *str, p: ProcDecl) -> Result(AllocError, *[]CallSite) {
+// The calls in the body of `p`, of the file that `q` is the queries on, as
+// resolved: all, or those of `named` (then `q` may only know of these).
+calls_in := proc(a: Allocator, q: *mut Ide, p: ProcDecl, named: ?*str = null) -> Result(AllocError, *[]CallSite) {
     out: List(CallSite) = .{ };
     lit := decl_proc(p.decl)? orelse return out.elems;
     body := lit.body()? orelse return out.elems;
-    q := try this.ide_for(a, path);
     calls: List(A.Node) = .{ };
     try collect(a, body*.stmts, "call"&, calls mut&);
     for n: in calls.elems {
@@ -2306,8 +2642,11 @@ Server.calls_in := proc(this: *mut Self, a: Allocator, path: *str, p: ProcDecl) 
         } else {
             continue;
         }
+        if named? => one: and !name.eq(one) {
+            continue;
+        }
         c16 := column(q*.lines, line, col);
-        loc := (try q.definition(line - 1, c16))? orelse continue;
+        loc := (try (q.called_at(line - 1, c16) if named != null else q.definition(line - 1, c16)))? orelse continue;
         try out mut&.append(a, .{ .callee = loc, .line = line - 1, .col = c16, .len = utf16_len(name) });
     }
     return out.elems;
@@ -2325,7 +2664,7 @@ Server.on_outgoing_calls := proc(this: *mut Self, a: Allocator, params: ?Value) 
     // grouped by callee, in the order first called
     keys: List(Loc) = .{ };
     groups: List(List(CallSite)) = .{ };
-    for call: in try this.calls_in(a, data.0, p) {
+    for call: in try calls_in(a, try this.ide_for(a, data.0), p) {
         found: ?usize = null;
         for k: in keys.elems, i: usize in 0.. {
             if k*.line == call*.callee.line and same_file(k*.file, call*.callee.file) {
@@ -2375,72 +2714,116 @@ calls_name := proc(text: *str, name: *str) -> bool {
 Server.on_incoming_calls := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
     data := item_data(params);
     path := data.0;
-    line := data.1;
     name := data.2;
     if name.len == 0 {
         return .{ .result = "[]"& };
     }
-    // the files that may call it, its own first
-    files: List(*str) = .{ };
-    for f: in try this.workspace_files(a) {
-        if calls_name(try this.read_file(a, f*), name) {
-            if same_file(f*, path) {
-                try files mut&.insert(a, 0, f*);
+    // the files that may call it: those with such a call that use its file,
+    // in some way
+    paths := try this.workspace_files(a);
+    given := try a.alloc(*str, paths.len);
+    for text: in given, k: usize in 0.. {
+        text* = (try this.look(a, paths[k]*))*.text;
+    }
+    files := try importers.Importers.new(a, paths, given);
+    wanted := try files mut&.reaching(path);
+    for want: in wanted, k: usize in 0.. {
+        want* = want* and k < files.given and calls_name(as_text(files.files.elems[k]*.text?), name);
+    }
+    said := try a.alloc(*str, files.given);         // the callers in each
+    std.mem.set(said, ""&);
+    deadline := now() + 20_000_000_000;
+    missing: List(u32) = .{ };                      // files that a program didn't have after all
+    for program: in try files mut&.programs(wanted) {
+        root := files.files.elems[program*.root]*.path;
+        // (one that is open is checked already)
+        whole := try (this.ide_for(a, root) if program*.files.len == 1 and this.is_open(root) else this.calling(a, root, name));
+        for k: in program*.files {
+            if now() > deadline {
+                break;
+            }
+            file := files.files.elems[k*];
+            if k* == program*.root {
+                said[k*]* = try this.callers_in(a, whole, file*.path, data);
+            } else if (try whole.part(as_text(file*.text?), file*.path))? => q: {
+                said[k*]* = try this.callers_in(a, q, file*.path, data);
             } else {
-                try files mut&.append(a, f*);
+                try missing mut&.append(a, k*);
             }
         }
     }
-    deadline := now() + 20_000_000_000;
-    j := Json{ .a = a };
-    try j mut&.open('[');
-    for f: in files.elems[..std.math.min(files.elems.len, 60)] {
+    for k: in missing.elems {
         if now() > deadline {
             break;
         }
-        text := try this.read_file(a, f*);
-        lines := try names.split_lines(a, text);
-        procs: List(A.Node) = .{ };
-        try collect(a, try tree_of(a, text), "decl"&, procs mut&);
-        for n: in procs.elems {
-            d := n*.kind.decl orelse continue;
-            lit := decl_proc(d)? orelse continue;
-            if !lit.has_body() {
-                continue;
+        file := files.files.elems[k*]*.path;
+        said[k*]* = try this.callers_in(a, try this.calling(a, file, name), file, data);
+    }
+    // its own file first
+    j := Json{ .a = a };
+    try j mut&.open('[');
+    for own: in [true, false] {
+        for one: in said, k: usize in 0.. {
+            if one*.len > 0 and same_file(files.files.elems[k]*.path, path) == own {
+                try j mut&.before();
+                try j mut&.raw(one*);
+                j.comma = true;
             }
-            p := ProcDecl{ .decl = d, .pos = n*.pos };
-            end := try this.proc_end(a, f*, p);
-            first := n*.pos.line - 1;
-            if first >= lines.len {
-                continue;
-            }
-            body := try join_lines(a, lines[first..std.math.min(usize.from(end.0) + 1, lines.len)]);
-            if !calls_name(body, name) {
-                continue;
-            }
-            ranges: List(CallSite) = .{ };
-            for call: in try this.calls_in(a, f*, p) {
-                if call*.callee.line + 1 == line and same_file(call*.callee.file, path) {
-                    try ranges mut&.append(a, call*);
-                }
-            }
-            if ranges.elems.len == 0 {
-                continue;
-            }
-            try j mut&.open('{');
-            try j mut&.key("from"&);
-            try this.hierarchy_item(j mut&, a, f*, p);
-            try j mut&.key("fromRanges"&);
-            try j mut&.open('[');
-            for call: in ranges.elems {
-                try j mut&.range(call*.line, call*.col, call*.line, call*.col + call*.len);
-            }
-            try j mut&.close(']');
-            try j mut&.close('}');
         }
     }
     try j mut&.close(']');
     return Reply{ .result = as_text(j.out.elems) };
+};
+
+// The queries on what the calls of `name` call in the file at `path`, and
+// in the others of its program (Ide.part): only for this request.
+Server.calling := proc(this: *mut Self, a: Allocator, path: *str, name: *str) -> Result(AllocError, *mut Ide) {
+    d := try this.closed(a, path);
+    q := try Ide.calling(a, d*.text, path, name);
+    d*.queries = q;
+    return q;
+};
+
+// The procedures of the file at `path` that call that of `data`
+// (item_data), as a call hierarchy has them, with a `,` between them.
+Server.callers_in := proc(this: *mut Self, a: Allocator, q: *mut Ide, path: *str, data: (*str, u32, *str)) -> Result(AllocError, *str) {
+    j := Json{ .a = a };
+    file := try this.look(a, path);
+    lines := file*.lines;
+    for p: in try file.procedures(a) {
+        if !decl_proc(p*.decl)?.has_body() {
+            continue;
+        }
+        end := try this.proc_end(a, path, p*);
+        first := p*.pos.line - 1;
+        if first >= lines.len {
+            continue;
+        }
+        body := try join_lines(a, lines[first..std.math.min(usize.from(end.0) + 1, lines.len)]);
+        if !calls_name(body, data.2) {
+            continue;
+        }
+        ranges: List(CallSite) = .{ };
+        for call: in try calls_in(a, q, p*, data.2) {
+            if call*.callee.line + 1 == data.1 and same_file(call*.callee.file, data.0) {
+                try ranges mut&.append(a, call*);
+            }
+        }
+        if ranges.elems.len == 0 {
+            continue;
+        }
+        try j mut&.open('{');
+        try j mut&.key("from"&);
+        try this.hierarchy_item(j mut&, a, path, p*);
+        try j mut&.key("fromRanges"&);
+        try j mut&.open('[');
+        for call: in ranges.elems {
+            try j mut&.range(call*.line, call*.col, call*.line, call*.col + call*.len);
+        }
+        try j mut&.close(']');
+        try j mut&.close('}');
+    }
+    return as_text(j.out.elems);
 };
 
 // ---- Run / Test code lenses
