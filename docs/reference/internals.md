@@ -191,6 +191,7 @@ open document.
 | `opt_unswitch.nox` | what a loop asks each turn though the answer stays the same, or changes only once: asked before it, with a loop for either answer |
 | `opt_outer.nox` | loops that have loops in them, several turns at once on vectors |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
+| `opt_masks.nox` | whether anything in a vector's mask holds, or all of it, asked of the vectors at once (x86-64) |
 | `opt_choose.nox` | branches that only choose a value as that choice, without a jump; two branches that ask whether a number is in a range as one |
 | `opt_chains.nox` | many tests of one number, one after another, as a jump table |
 | `opt_unread.nox`, `opt_tails.nox` | writes to locals that nothing reads left out, copies cut down to what is read of them, a local copied into another as that one; with `-O small`, blocks that end alike made to share their end |
@@ -1580,6 +1581,14 @@ its own linker.
   A `Vec` of 16 bytes is one value from the start (`Lower.by_vectors`),
   and a local that holds one stays in a vector register, though its
   numbers are read, or written one by one (`opt_slots.nox`, `Wide`).
+  Its operators, comparisons and conversions are instructions on all of it
+  where the processor has them (`Lower.vec_binary`, `vec_compare`,
+  `vec_whole`); what it hasn't is written item by item, as a loop if there
+  are eight or more, which may be put on vectors like any other
+  (`Lower.lanes`). A mask has a byte for each item, so `any` and `all` read
+  it as a few numbers of 8 bytes. On x86-64 `opt_masks.nox` finds those
+  questions and asks the vectors that the mask was made of: one instruction
+  gives the highest bit of each byte (`ir.Op.signs`).
   Three or more small numbers of a local that lie in 4 or 8 bytes, like a
   colour's, are one number where the local is copied far more often than
   one of them is read or written (`Split.together`).
