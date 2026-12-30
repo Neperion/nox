@@ -71,6 +71,9 @@ typedef struct { uint8_t *ptr; size_t len; } nox_str;
    into a `Buffer` of lib/builtin/format.nox, and the values it formats
    (`env`, on the stack of the code that built it). */
 typedef struct { void (*run)(const void *env, void *b); const void *env; } nox_format;
+/* a wide vector as the bytes that calls hand over (levels.nox) */
+typedef struct { char b[32]; } __attribute__((aligned(16))) nox_mem32;
+typedef struct { char b[64]; } __attribute__((aligned(16))) nox_mem64;
 
 /* extern declarations bind to the plain C symbol name, whatever the
    platform's label prefix is (e.g. '_' on some targets). */
