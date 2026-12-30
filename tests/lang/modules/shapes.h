@@ -116,4 +116,18 @@ int tagged_type(const struct tagged *t);
 /* arguments go in as written, without added parentheses */
 #define SHAPES_TWICE(x) x * 2
 #define SHAPES_UNGROUPED SHAPES_TWICE(1 + 1)
+
+/* a macro's parameter with the name of a Nox type (Python.h's `str`) */
+#define SHAPES_ADD_ONE(str) ((str) + 1)
+
+/* a table of procedures, one of them with a va_list Nox can't pass
+   (jni.h's JNINativeInterface_): the others can still be called */
+#include <stdarg.h>
+typedef va_list shape_arguments;
+struct shape_table {
+    int (*first)(int x);
+    int (*with_arguments)(int x, shape_arguments arguments);
+    int (*last)(int x);
+};
+const struct shape_table *shape_procedures(void);
 #endif
