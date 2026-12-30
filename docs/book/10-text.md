@@ -22,12 +22,12 @@ using std.testing;
 
 test_slices_of_text := proc() -> Result(Error) {
     line := "  key = value  "&;
-    trimmed := line.trim(" "&);                  // a part of `line`, not a copy
+    trimmed := line.trim();                      // a part of `line`, not a copy
     try expect(trimmed.eq("key = value"&));
     try expect(trimmed.starts_with("key"&) and trimmed.ends_with("value"&));
     eq := trimmed.index_of_scalar('=')?;
-    key := trimmed.part(0, eq).trim(" "&);       // text; `trimmed[..eq]` is bytes
-    value := trimmed.part(eq + 1, trimmed.len).trim(" "&);
+    key := trimmed.part(0, eq).trim();           // text; `trimmed[..eq]` is bytes
+    value := trimmed.part(eq + 1, trimmed.len).trim();
     try expect(key.eq("key"&) and value.eq("value"&));
     try expect("a,b,,c"&.count(","&) == 3 and "banana"&.index_of("na"&)? == 2);
     return .ok;
@@ -35,7 +35,7 @@ test_slices_of_text := proc() -> Result(Error) {
 
 test_split := proc() -> Result(Error) {
     words := 0;
-    with it := "the quick  brown fox"&.tokenize(" "&) while it mut&.next()? => w: {
+    with it := "the quick  brown fox"&.tokenize() while it mut&.next()? => w: {
         try expect(w.len > 0);
         words += 1;
     }
@@ -49,7 +49,30 @@ test_split := proc() -> Result(Error) {
 
 None of these allocate: `trim` and `part` give parts of the original
 text, and `split`/`tokenize` are iterators that hand out parts one at a
-time. The result is only valid while the original text is.
+time (`lines()` too). The result is only valid while the original text is.
+
+What makes a new text, or a list, takes an allocator: `text.replace(a, from,
+to)`, `parts.join(a, ", "&)`, and `collect(a)` for all the parts at once:
+
+```nox
+std := import("std.nox");
+using std.prelude;
+using std.testing;
+
+test_new_text := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    names := try "ada, grace, alan"&.split(", "&).collect(a);
+    defer a.free(names);
+    try expect(names.len == 3 and names.has("grace"&));
+    again := try names.join(a, " & "&);
+    defer a.free(again);
+    try expect_equal_strings("ada & grace & alan"&, again);
+    slashes := try "src\\main.nox"&.replace(a, "\\"&, "/"&);
+    defer a.free(slashes);
+    try expect_equal_strings("src/main.nox"&, slashes);
+    return .ok;
+};
+```
 
 `text.part(a, b)` is the text between two byte positions; both must fall
 between characters (in `debug` and `safe` builds, one that cuts a
