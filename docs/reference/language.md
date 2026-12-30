@@ -1933,7 +1933,9 @@ declared, so the file is the full list. The rest is ordinary Nox:
     register with an input, so the text may write it before it reads
     them.
   - `changes` is a literal of the other registers the text changes,
-    `.{ .rcx = true, .r11 = true }`. By default the text may read and
+    `.{ .rcx = true, .r11 = true }`. A `ymm` or `zmm` register is listed
+    by the name of its low part, `xmm16` to `xmm31` included, which only
+    AVX-512 has and no operand can be in. By default the text may read and
     write any memory, and the compiler keeps nothing in registers across
     it that it would need from memory; `.memory = false` says it touches
     none, which lets the compiler keep values in registers around it.
@@ -1951,9 +1953,9 @@ declared, so the file is the full list. The rest is ordinary Nox:
   WebAssembly. In machine code (`--backend native`, x86-64) the compiler's
   own assembler writes the text into the procedure: the general
   instructions, a kernel's (`in`, `out`, `cli`, `rdmsr`, `lgdt`, moves of
-  control registers...) and SSE2's; text with others, with data, or that
-  takes the address of its own labels leaves its procedure to the C
-  compiler. Rust's `asm!` and Zig's `asm` do the same with their own
+  control registers...), SSE2's and those of AVX, AVX2, FMA, F16C and
+  AVX-512 (F, BW, DQ and VL); text with others, with data, or that takes
+  the address of its own labels leaves its procedure to the C compiler. Rust's `asm!` and Zig's `asm` do the same with their own
   syntax: this one names registers by struct fields. std's Linux system
   calls are written with it (`std.os.linux.syscall(n, (a, b))`, the text
   of each CPU).
