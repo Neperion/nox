@@ -132,6 +132,7 @@ open document.
 | `check_expr.nox` | expressions: names, operators and folding, members, indexing, slices, addresses, literals, `orelse`, f-strings |
 | `check_call.nox` | calls of procedures, methods, builtins (`Checker.intrinsic`), C functions and generic procedures, and their instances |
 | `check_convert.nox` | implicit conversions, each written out as a `convert` node, and their errors |
+| `same_name.nox` | the notes for two types that a message writes the same way (`'*Image' to '*Image'`): the files that declare them, and the package that is in the program twice (`Program.taken_twice`) |
 | `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |
 | `after_call.nox` | what a procedure's body tells its callers about memory, read from the syntax: what it frees, what the pointer it returns is into, which fields it changes, whether it reads what a `*mut` parameter points to before it writes it; part of the declaration's key (`pieces.nox`), so an edit of it checks the callers again |
 | `after_undefined.nox` | uses of what was made undefined (`list mut&.drop(a);`), followed through a checked body in the order it runs: fields, what pointers lead to, `defer`s, loops; and of pointers to the value of an optional or a union set to null or another variant since |
@@ -148,6 +149,7 @@ open document.
 | `cgen_expr.nox` | expressions: checked arithmetic, conversions, calls, builtins (`Gen.intrinsic`), f-strings, `try` and `orelse`; what needs statements is a GNU statement expression `({ ... })` |
 | `cgen_stmt.nox` | statements: blocks, loops and `switch` as C blocks; `break` and `continue` run the `defer`s they leave, then jump; those a `return` leaves are at the procedure's end (`write_exits`) |
 | `entries.nox` | tables of procedures (interfaces) whose entries nothing reads: which fields are entries, what reads one, and the procedures held back until something does (`Gen.hold`, `Gen.entry_read`), for both back ends |
+| `levels.nox` | procedures that take a proof from `std.cpu`: the level of a type `On(...)`, what they call compiled again for it (`Gen.at_level`), and wide vectors handed over in memory, whatever each side is compiled for (`Gen.carrier`) |
 | `cgen_units.nox` | the C as several files that compile side by side (`Gen.units`): what goes in which, what each declares, the small file of edited procedures, the tables of places |
 | `crew.nox` | many jobs alike shared out between the cores (`side_by_side`), for `cgen_units.nox` |
 | `deep.nox` | whether the stack has room for one level more of what a program nests (`has_room`): asked by what calls itself for each level, the parser, the checker, the formatter, the editor's names and the C readers |
@@ -185,7 +187,7 @@ open document.
 | `opt_limits.nox` | the limits that every turn of a loop leaves its variables within |
 | `opt_bytes.nox` | copies, fills and comparisons of a few bytes, a number known here, as loads and stores instead of a call |
 | `opt_checks.nox`, `opt_copy.nox` | the checks of a loop done once before it, and a copy of the loop without them; the blocks of a loop copied, for that and for `opt_unroll.nox` |
-| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox`, `opt_wasm.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address; what WebAssembly has of its own |
+| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_halves.nox`, `opt_win.nox`, `opt_wasm.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; two values of 16 bytes as one of 32 for AVX2; what Windows passes by the address of a copy as that address; what WebAssembly has of its own |
 | `opt_unswitch.nox` | what a loop asks each turn though the answer stays the same, or changes only once: asked before it, with a loop for either answer |
 | `opt_outer.nox` | loops that have loops in them, several turns at once on vectors |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
@@ -1392,6 +1394,14 @@ its own linker.
   assembly on each CPU that has one (C's `sqrt` would set `errno` through
   the C library), and the checker folds it with `ctfloat`'s exact
   `Float.sqrt`.
+  `builtin.fma` is `fma`, or the vector kind of the same name, and its
+  third operand is what is added: on x86-64 the one of `vfmadd132`, `213`
+  and `231` that writes over the operand whose register the result has
+  (`Gen.fused`), on AArch64 `fmadd` and `fmla`; in C `__builtin_fma`, item
+  by item for a `Vec`, which GCC and Clang put on vectors.
+  `builtin.has_fma` is known when a procedure is lowered, and a branch on
+  it is only a jump (`Lower.jump_if`), so the way not taken is never looked
+  at.
 - **Optimized builds.** `-O safe`, `-O fast` and `-O small` keep every
   procedure's intermediate form until the last
   is lowered (`Native.make_later`), then optimize them together, each
@@ -1500,7 +1510,10 @@ its own linker.
   them has a name in the intermediate form, `ir.VecOp`, and each
   processor's instructions for it), as many as are sure to come before
   any of its ways out, a failed bounds check too; the loop as it was does
-  the rest, if there is any. Such a loop may choose between values
+  the rest, if there is any. In a procedure for a newer processor (see
+  "Levels" below) it does two such vectors of the smallest items a turn
+  (`Vectors.times`), and what is left goes through a loop with one.
+  Such a loop may choose between values
   (`and`, `or` and `else if` become one mask), add up what it reads or
   look for the largest, and have items of several sizes: it does as many
   turns at once as its smallest items fit in a vector. What it works out
@@ -1639,6 +1652,26 @@ its own linker.
   What making a procedure's machine code takes in memory the next one on
   that thread uses again (`make_some`), so the compiler builds itself in
   1.5 GB.
+- **Levels.** A procedure for a newer processor (`levels.nox`) is a second
+  copy, lowered from the same checked body, whose `ir.Func.level` says what
+  its code may use; one of a higher level is never put into one of a lower.
+  Lowering and the optimizer work on vectors of 16 bytes as in all others,
+  because AVX2 does nearly everything in each half of its registers as SSE2
+  does in all of one; a loop does two or four of its vectors a turn. Only in
+  the end `opt_halves.nox` makes one value of 32 bytes (`ir.Ty.v256`) of two
+  that are made alike: it starts from loads and stores side by side, goes on
+  to what these read and what reads them, through loops too, and keeps what
+  saves more instructions than it takes to put halves together and take them
+  apart. For AVX-512 it then does the same with two of 32 bytes, for one of
+  64 (`ir.Ty.v512`). What isn't the same in each half has steps of its own:
+  numbers made larger, or two vectors made one of smaller numbers. On 64
+  bytes a compare gives a mask, a bit for each number, made a vector again
+  at once: what follows knows only those. The instructions of such a
+  procedure are all written as AVX has them (`Asm.vex`): one written as SSE2
+  has it makes some processors wait after one of 32 bytes. For the same
+  reason a procedure that used those clears their upper halves before it
+  returns or calls (`vzeroupper`, `Gen.upper`). A debug build has the
+  copies and none of the rest.
 - **Optimized builds after an edit.** An optimized program is made of
   units, and a build takes those an edit leaves as they were whole, as a
   debug build does (below). What becomes of an optimized procedure also
@@ -1786,7 +1819,9 @@ its own linker.
   unwinder walks the stack, and the prelude gives it what it asks the C
   library for (`_dl_find_object` of glibc 2.35 on and the older
   `dl_iterate_phdr`, both from the program's own ELF header,
-  `__ehdr_start`; `malloc`, `free`, `abort`).
+  `__ehdr_start`; `malloc`, `free`, `abort`). On macOS a C build finds
+  where a procedure starts by its symbol, so `-O small` keeps the symbols
+  of a program that uses `builtin.call_stack`.
   `lib/std/os/linux_process.nox` keeps the process's state: the
   arguments, environment and auxiliary vector from the stack `_start`
   is given, the thread-local data (the program's `PT_TLS` segment copied

@@ -560,6 +560,10 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   one of its kind can, for a program that is fast on a new one and still
   runs on an old one: `if cpu.has(.avx2) { sum_avx2(x) } else { sum(x) }`.
   The faster way is written with inline assembly (`builtin.assemble`).
+  For ordinary code there are levels, `.common`, `.avx2` and `.avx512`: a
+  procedure with a parameter of type `cpu.On(.avx2)` is compiled for that
+  one, and `best()`, `on(level)`, `common` and `all()` give the proofs it
+  takes ([Procedures for newer processors](language.md#procedures-for-newer-processors)).
   `Feature` has x86-64's (`.sse4_2`, `.popcnt`, `.aes`, `.sha`, `.avx`,
   `.avx2`, `.fma`, `.f16c`, `.bmi2`, `.avx512f`...) and AArch64's (`.aes`,
   `.pmull`, `.sha2`, `.crc32`, `.lse`, `.fp16`, `.dotprod`, `.sve`...); all
@@ -573,7 +577,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   returns when all of the group's jobs are done, running queued jobs
   meanwhile (so jobs can spawn jobs and wait for them);
   `pool.each(count, grain, f, args)` cuts `0..count` into parts of `grain`
-  items, `f(start, end, args)`, and waits for them. `each` takes no memory
+  items, `f(start, end, args)`, and waits for them (`args` is one
+  parameter: a slice, a struct, a tuple). `each` takes no memory
   and hands out a part in a few nanoseconds; the allocator holds the
   arguments of each job spawned and must be safe across threads. A worker
   with nothing to do looks for more for some 50 microseconds before it
@@ -614,7 +619,7 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `pow`, `fabs`, `floor`, `ceil`, `trunc` (towards zero), `fract`
   (`x - floor(x)`), `round` (halves away from zero), `round_even` (halves
   to even, C's `rint`), `hypot`, `fma(x, y, z)` (`x * y + z`, rounded
-  once): Nox code ported from musl 1.2.6 (an `f32` is computed in `f64`
+  once; the processor's instruction where `builtin.has_fma()`): Nox code ported from musl 1.2.6 (an `f32` is computed in `f64`
   and rounded once) (`lib/std/math/`, its licence in `LICENSE-musl`
   there), which gives musl's results bit for bit on every processor, about
   as fast as glibc's (in a kernel they are the GPU's own, which are less

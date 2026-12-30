@@ -71,6 +71,9 @@ typedef struct { uint8_t *ptr; size_t len; } nox_str;
    into a `Buffer` of lib/builtin/format.nox, and the values it formats
    (`env`, on the stack of the code that built it). */
 typedef struct { void (*run)(const void *env, void *b); const void *env; } nox_format;
+/* a wide vector as the bytes that calls hand over (levels.nox) */
+typedef struct { char b[32]; } __attribute__((aligned(16))) nox_mem32;
+typedef struct { char b[64]; } __attribute__((aligned(16))) nox_mem64;
 
 /* extern declarations bind to the plain C symbol name, whatever the
    platform's label prefix is (e.g. '_' on some targets). */
@@ -699,6 +702,18 @@ static inline NOX_UNUSED float nox_sqrtf(float x) { __asm__("vsqrt.f32 %0, %1" :
 #else
 #define nox_sqrt(x) __builtin_sqrt(x)
 #define nox_sqrtf(x) __builtin_sqrtf(x)
+#endif
+
+/* builtin.fma, where the C compiler has an instruction for both sizes
+   (builtin.has_fma): nothing calls it elsewhere */
+#if defined(__FP_FAST_FMA) && defined(__FP_FAST_FMAF)
+#define NOX_FMA true
+#define nox_fma(x, y, z) __builtin_fma(x, y, z)
+#define nox_fmaf(x, y, z) __builtin_fmaf(x, y, z)
+#else
+#define NOX_FMA false
+#define nox_fma(x, y, z) (__builtin_trap(), (x) + (y) + (z))
+#define nox_fmaf(x, y, z) (__builtin_trap(), (x) + (y) + (z))
 #endif
 
 /* The prelude's own Linux system calls, for a program without the C

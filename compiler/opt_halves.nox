@@ -1,0 +1,1378 @@
+// Vectors of 32 bytes, in procedures for processors with AVX2, and of 64
+// where they have AVX-512 (levels.nox).
+//
+// Everything before this knows vectors of 16 bytes only: a `Vec` of 32 is
+// two of them (lower.nox), and the turn of a loop put on vectors is done
+// twice (opt_vector.nox). But almost each instruction of AVX2 does in both
+// halves of a register of 32 bytes what SSE2's does in one of 16. So two
+// instructions that do the same, one on the lower halves and one on the
+// upper ones, are one here.
+//
+// Two values are such halves (a pair) if what makes them does the same and
+// nothing says otherwise: loads and stores of 16 bytes one after the other
+// start it (Wide.start), and from there it goes on to what they are made of
+// and what is made of them (Wide.go_on). What a pair reads that is no pair
+// itself is put together (`join`), and what others read of it is taken out
+// (`half`); pairs that belong together are kept if they save more than
+// that (Wide.weigh). Vectors of 64 bytes are made of those of 32 the same
+// way, once these are there.
+//
+// Some of it isn't the same in each 16 bytes as it is in all of 32. Numbers
+// made larger (`low` and `high` of one vector) go to two vectors, which are
+// one here (`wide`, Wide.grown) and need no putting together. And of two
+// vectors made one of smaller numbers (`pack_s`...) come first those of the
+// lower half of each: so where the two were next to each other in memory
+// (Wide.in_order), the instruction puts them in that order after it.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+opt_values := import("opt_values.nox");
+
+export { join }
+
+Val := ir.Val;
+NONE := ir.NONE;
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+// Where a value is made: instruction `k` of block `b`, or its phi `k`.
+Def := struct { b: u32 = NONE, k: u32 = 0, phi: bool = false };
+
+// Two instructions that are one: which two of block `b` (`lo` the one on
+// the lower halves), what they make (`dst` once it is one, if they are no
+// stores), and the pairs it belongs with (`of`: one of those, itself for
+// the one that stands for all).
+// `packed`: what the first reads makes the lower half, not half of each.
+Pair := struct { b: u32, lo: u32, hi: u32, phi: bool, dst: Val = NONE, of: u32, dropped: bool = false, packed: bool = false };
+
+// Two values put together that are no pair: `dst`, from where both are.
+Joined := struct { lo: Val, hi: Val, dst: Val, b: u32 = NONE, done: bool = false };
+
+Wide := struct {
+    a: Allocator,
+    g: *mut Graph,
+    f: *mut ir.Func,
+    // what the halves are, how many bytes they have, and what two are
+    half: ir.Ty,
+    room: i64,
+    one: ir.Ty,
+    insts: *mut []?*mut ir.Inst,         // the instruction that makes each value, if that is no phi
+    defs: *mut []Def,                    // where each value is made
+    pair_of: *mut []u32,                 // the pair each is a half of
+    stores: std.HashMap((u32, u32), u32) = .{ },     // and each store (its block and place there)
+    elsewhere: *mut []bool,              // what a call, an address or the end of a block reads
+    pairs: List(Pair) = .{ },
+    todo: List(u32) = .{ },              // the pairs whose neighbors weren't looked at
+    // the instructions that read each value: `readers[start[v]..start[v + 1]]`
+    start: *mut []u32,
+    readers: *mut []Def,
+    joins: List(Joined) = .{ },
+    joined: std.HashMap((Val, Val), u32) = .{ },
+    waits: std.HashMap(Val, List(u32)) = .{ },       // the joins that read each value
+    // while a block is written (Wide.write)
+    unit: *mut []u32 = std.mem.empty(u32),           // the pair each of its instructions is in
+    state: *mut []u8 = std.mem.empty(u8),            // of each instruction: BEING, then WRITTEN
+    here: u32 = NONE,
+    out: List(ir.Inst) = .{ },
+    new: List(New) = .{ },
+    failed: u32 = NONE,                  // a pair that can't be one instruction after all
+};
+
+// The instructions or the phis of block `b` from now on.
+New := struct { b: u32, insts: List(ir.Inst) = .{ }, phis: ?List(ir.Phi) = null };
+BEING: u8 = 1;
+WRITTEN: u8 = 2;
+
+// Joins what can be in `g`'s procedure; whether there was anything. With
+// AVX-512 what was joined is joined again, to vectors of 64 bytes.
+join := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError, bool) {
+    any := try join_all(a, m, g, .v128, .v256);
+    if any {
+        if g*.f*.level > 1 {
+            _ = try join_all(a, m, g, .v256, .v512);
+        }
+        try settle(a, m, g);
+        try take_out_later(a, g);
+    }
+    return any;
+};
+
+// Has the halves of a vector that a loop makes, and only what comes after it
+// reads, taken out there.
+take_out_later := proc(a: Allocator, g: *mut Graph) -> Result(AllocError) {
+    f := g*.f;
+    read_in := try filled(u32, a, f*.vals.elems.len, NONE);          // the block that reads each, or SEVERAL
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        opt_graph.each_end_use(blk, is_read_anywhere, read_in);
+        for phi: in blk*.phis.elems {
+            for v: in phi*.ins {
+                if v* != NONE {
+                    read_in[ix(v*)]* = SEVERAL;
+                }
+            }
+        }
+    }
+    // (backwards: what reads a half comes before what makes it)
+    first := try filled(List(ir.Inst), a, f*.blocks.elems.len, .{ });       // for each block, the last first
+    for n: usize in 0..g*.order.elems.len by -1 {
+        b := g*.order.elems[n]*;
+        insts := f*.blocks.elems[ix(b)]*.insts.elems;
+        moved := false;
+        for k: usize in 0..insts.len by -1 {
+            i := insts[k];
+            at := b;
+            if i*.dst != NONE and is_part(i, i*.imm2) {
+                to := read_in[ix(i*.dst)]*;
+                if to != NONE and to != SEVERAL and g*.loops[ix(to)]* < g*.loops[ix(b)]* {
+                    try first[ix(to)]* mut&.append(a, i*);
+                    i*.op = .line;
+                    at = to;
+                    moved = true;
+                }
+            }
+            c := Reads{ .all = read_in, .b = at };
+            opt_graph.each_use(i, is_read_in, c mut&);
+        }
+        if moved {
+            left: List(ir.Inst) = .{ };
+            for i: in insts {
+                if i*.op != .line or i*.dst == NONE {
+                    try left mut&.append(a, i*);
+                }
+            }
+            f*.blocks.elems[ix(b)]*.insts = left;
+        }
+    }
+    for some: in first, b: usize in 0.. {
+        if some*.elems.len > 0 {
+            insts := f*.blocks.elems[b]*.insts mut&;
+            all: List(ir.Inst) = .{ };
+            for k: usize in 0..some*.elems.len by -1 {
+                try all mut&.append(a, some*.elems[k]*);
+            }
+            try all mut&.extend(a, insts*.elems);
+            insts* = all;
+        }
+    }
+    return .ok;
+};
+
+SEVERAL: u32 = NONE - 1;
+
+Reads := struct { all: *mut []u32, b: u32 };
+
+is_read_in := proc(c: *mut Reads, v: *mut Val) {
+    at := c*.all[ix(v*)];
+    at* = c*.b if at* == NONE or at* == c*.b else SEVERAL;
+};
+
+is_read_anywhere := proc(all: *mut []u32, v: *mut Val) {
+    all[ix(v*)]* = SEVERAL;
+};
+
+// Has numbers made twice as large twice made larger at once, and which are
+// below 0 found by a shift where a compare gives no vector.
+settle := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError) {
+    f := g*.f;
+    defs := try filled(?*mut ir.Inst, a, f*.vals.elems.len, null);
+    any := false;
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.dst == NONE {
+                continue;
+            }
+            defs[ix(i*.dst)]* = i;
+            if i*.op != .vec {
+                continue;
+            }
+            op := ir.vec_op(i);
+            if op == .gt and f.ty(i*.dst) == .v512 and ir.vec_size(i) > 1 and is_zeros(i*.a, defs) {
+                i*.a = i*.b;
+                i*.b = NONE;
+                i*.imm = ir.vec_code(.sar, ir.vec_size(i));
+                i*.imm2 = i64.from(ir.vec_size(i)) * 8 - 1;
+                any = true;
+                continue;
+            }
+            if op != .wide and op != .wide_s {
+                continue;
+            }
+            d := defs[ix(i*.a)]*? orelse continue;
+            if d*.op != .vec {
+                continue;
+            }
+            size := ir.vec_size(d);
+            other := ir.vec_op(d);
+            times: i64 = 1;
+            if other == .low and f.ty(d*.dst) == .v128 {
+                from := grown_from(d*, defs)? orelse continue;
+                other = .wide_s if from.signed else .wide;
+            } else if other == .wide or other == .wide_s {
+                times = d*.imm2;
+            } else {
+                continue;
+            }
+            // (one without a sign has none when it is larger)
+            if other == op or other == .wide {
+                i*.a = d*.a;
+                i*.imm = ir.vec_code(other, size);
+                i*.imm2 += times;
+                any = true;
+            }
+        }
+    }
+    if any {
+        try opt_values.drop_dead(a, m, g);
+    }
+    return .ok;
+};
+
+// What the numbers are that `i`, a `low` or `high`, makes twice as large, and
+// whether they have a sign.
+Grown := struct { from: Val, size: u32, signed: bool };
+
+grown_from := proc(i: ir.Inst, defs: *[]?*mut ir.Inst) -> ?Grown {
+    if i.op != .vec or i.b == NONE or ir.vec_op(i&) != .low and ir.vec_op(i&) != .high {
+        return null;
+    }
+    size := ir.vec_size(i&);
+    if size > 4 {
+        return null;
+    }
+    d := defs[ix(i.b)]*? orelse return null;
+    if d*.op == .splat {
+        return Grown{ .from = i.a, .size = size, .signed = false } if is_zeros(i.b, defs) else null;
+    }
+    if d*.op != .vec or ir.vec_size(d) != size {
+        return null;
+    }
+    // (all ones above a number below 0, or above all ones)
+    op := ir.vec_op(d);
+    if op == .gt and d*.b == i.a and is_zeros(d*.a, defs) {
+        return Grown{ .from = i.a, .size = size, .signed = true };
+    }
+    if i.a == i.b and (op == .eq or op == .gt) {
+        return Grown{ .from = i.a, .size = size, .signed = true };
+    }
+    return null;
+};
+
+// Whether `v` is a vector of zeros.
+is_zeros := proc(v: Val, defs: *[]?*mut ir.Inst) -> bool {
+    d := defs[ix(v)]*? orelse return false;
+    if d*.op != .splat {
+        return false;
+    }
+    n := defs[ix(d*.a)]*? orelse return false;
+    return n*.op == .iconst and n*.imm == 0;
+};
+
+join_all := proc(a: Allocator, m: *ir.Module, g: *mut Graph, half: ir.Ty, one: ir.Ty) -> Result(AllocError, bool) {
+    f := g*.f;
+    n: usize = 0;
+    for t: in f*.vals.elems {
+        n += usize.from(t* == half);
+    }
+    if n < 2 {
+        return false;
+    }
+    w := Wide{
+        .a = a,
+        .g = g,
+        .f = f,
+        .half = half,
+        .room = i64.from(ir.ty_size(half, 8)),
+        .one = one,
+        .insts = try filled(?*mut ir.Inst, a, f*.vals.elems.len, null),
+        .defs = try filled(Def, a, f*.vals.elems.len, .{ }),
+        .pair_of = try filled(u32, a, f*.vals.elems.len, NONE),
+        .elsewhere = try filled(bool, a, f*.vals.elems.len, false),
+        .start = try filled(u32, a, f*.vals.elems.len + 1, 0),
+        .readers = std.mem.empty(Def),
+    };
+    this := w mut&;
+    try this.look();
+    try this.begin();
+    if w.pairs.elems.len == 0 {
+        return false;
+    }
+    try this.weigh();
+    while true {
+        if !this.any() {
+            return false;
+        }
+        this*.failed = NONE;
+        if try this.rewrite(false) {
+            break;
+        }
+        this.drop(this*.failed);
+    }
+    _ = try this.rewrite(true);
+    try opt_values.drop_dead(a, m, g);
+    return true;
+};
+
+// Notes where each value is made, and what reads it.
+Wide.look := proc(this: *mut Self) -> Result(AllocError) {
+    f := this*.f;
+    for b: in this*.g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        opt_graph.each_end_use(blk, is_read, this*.elsewhere);
+        for phi: in blk*.phis.elems, k: u32 in 0.. {
+            this*.defs[ix(phi*.dst)]* = .{ .b = b*, .k = k, .phi = true };
+            for v: in phi*.ins {
+                if v* != NONE {
+                    this*.start[ix(v*) + 1]* += 1;
+                }
+            }
+        }
+        for i: in blk*.insts.elems, k: u32 in 0.. {
+            if i*.dst != NONE {
+                this*.defs[ix(i*.dst)]* = .{ .b = b*, .k = k };
+                this*.insts[ix(i*.dst)]* = i;
+            }
+            for v: in read_by(i) {
+                if v != NONE {
+                    this*.start[ix(v) + 1]* += 1;
+                }
+            }
+            if i*.call != null {
+                opt_graph.each_use(i, is_read, this*.elsewhere);
+            } else if i*.c != NONE and i*.op != .vec {
+                this*.elsewhere[ix(i*.c)]* = true;
+            }
+        }
+    }
+    sum: u32 = 0;
+    for s: in this*.start {
+        sum += s*;
+        s* = sum;
+    }
+    this*.readers = try filled(Def, this*.a, usize.from(sum), .{ });
+    next := try this*.a.dupe(this*.start);
+    for b: in this*.g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for phi: in blk*.phis.elems, k: u32 in 0.. {
+            for v: in phi*.ins {
+                if v* != NONE {
+                    this*.readers[ix(next[ix(v*)]*)]* = .{ .b = b*, .k = k, .phi = true };
+                    next[ix(v*)]* += 1;
+                }
+            }
+        }
+        for i: in blk*.insts.elems, k: u32 in 0.. {
+            for v: in read_by(i) {
+                if v != NONE {
+                    this*.readers[ix(next[ix(v)]*)]* = .{ .b = b*, .k = k };
+                    next[ix(v)]* += 1;
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+Wide.inst := proc(this: *Self, d: Def) -> *mut ir.Inst {
+    return this*.f*.blocks.elems[ix(d.b)]*.insts.elems[ix(d.k)];
+};
+
+Wide.is_half := proc(this: *Self, v: Val) -> bool {
+    return v != NONE and this*.f.ty(v) == this*.half;
+};
+
+// Whether `i` reads or writes half as many bytes as one is to have, all at
+// once and plainly.
+Wide.is_access := proc(this: *Self, i: *ir.Inst) -> bool {
+    if i*.flags & ~ir.INDEXED != 0 or i*.op != .load and i*.op != .store {
+        return false;
+    }
+    return this.is_half(i*.dst if i*.op == .load else i*.b);
+};
+
+// ------------------------------------------------------------ pairs
+
+// The pairs that loads and stores of bytes next to each other make, and
+// all that follow from those. The stores first: which values belong
+// together is plainest where they end up. Of loads, those nearest to each
+// other in the code.
+Wide.begin := proc(this: *mut Self) -> Result(AllocError) {
+    f := this*.f;
+    for op: ir.Op in [.store, .load] {
+        for b: in this*.g*.order.elems {
+            insts := f*.blocks.elems[ix(b*)]*.insts.elems;
+            for i: in insts, k: u32 in 0.. {
+                if i*.op != op or !this.is_access(i) or this.taken(b*, k) {
+                    continue;
+                }
+                last := std.math.min(insts.len, ix(k) + FAR);
+                for j: in insts[ix(k) + 1..last], n: u32 in k + 1.. {
+                    if j*.op != op or !this.is_access(j) or this.taken(b*, n) or !same_place(i, j) {
+                        continue;
+                    }
+                    if j*.imm == i*.imm + this*.room {
+                        if try this.pair(.{ .b = b*, .k = k }, .{ .b = b*, .k = n }) {
+                            break;
+                        }
+                    } else if j*.imm == i*.imm - this*.room {
+                        if try this.pair(.{ .b = b*, .k = n }, .{ .b = b*, .k = k }) {
+                            break;
+                        }
+                    }
+                }
+                try this.go_on();
+            }
+        }
+    }
+    return .ok;
+};
+
+FAR: usize = 256;                // how far apart in the code two accesses may be
+
+// Whether instruction `k` of block `b` is in a pair.
+Wide.taken := proc(this: *Self, b: u32, k: u32) -> bool {
+    i := this*.f*.blocks.elems[ix(b)]*.insts.elems[ix(k)];
+    if i*.dst != NONE {
+        return this*.pair_of[ix(i*.dst)]* != NONE;
+    }
+    return this*.stores&.get((b, k)) != null;
+};
+
+// Whether two accesses are the same but for the offset.
+same_place := proc(i: *ir.Inst, j: *ir.Inst) -> bool {
+    return i*.a == j*.a and i*.c == j*.c and i*.imm2 == j*.imm2;
+};
+
+// Whether an access of `j`, which writes unless `reads`, must stay on the
+// side of access `i` it is on.
+in_the_way := proc(f: *ir.Func, i: *ir.Inst, j: *ir.Inst, room: i64) -> bool {
+    if opt_graph.pure(j) or j*.op == .line or j*.op == .load and i*.op == .load and j*.flags & (ir.ATOMIC | ir.VOLATILE) == 0 {
+        return false;
+    }
+    if (j*.op == .load or j*.op == .store) and j*.flags & (ir.ATOMIC | ir.VOLATILE) == 0 and same_place(i, j) {
+        n := i64.from(f.bytes(f.ty(j*.dst if j*.op == .load else j*.b)));
+        return j*.imm < i*.imm + room and i*.imm < j*.imm + n;
+    }
+    return true;
+};
+
+// Makes the instructions `lo` and `hi` one, if they do the same.
+Wide.pair := proc(this: *mut Self, lo: Def, hi: Def) -> Result(AllocError, bool) {
+    f := this*.f;
+    if lo.b != hi.b or lo.phi != hi.phi or lo.k == hi.k {
+        return false;
+    }
+    if lo.phi {
+        phis := f*.blocks.elems[ix(lo.b)]*.phis.elems;
+        return this.note(lo, hi, phis[ix(lo.k)]*.dst, phis[ix(hi.k)]*.dst);
+    }
+    i := this.inst(lo);
+    j := this.inst(hi);
+    if i*.op != j*.op or i*.imm2 != j*.imm2 or i*.flags != j*.flags {
+        return false;
+    }
+    switch i*.op {
+        .load, .store do {
+            if !this.is_access(i) or !this.is_access(j) or !same_place(i, j) or j*.imm != i*.imm + this*.room {
+                return false;
+            }
+            // the one that moves to the other: the later of two loads up,
+            // the earlier of two stores down
+            first := std.math.min(lo.k, hi.k);
+            last := std.math.max(lo.k, hi.k);
+            moves := i if (lo.k == last) == (i*.op == .load) else j;
+            insts := f*.blocks.elems[ix(lo.b)]*.insts.elems;
+            for between: in insts[ix(first) + 1..ix(last)] {
+                if in_the_way(f, moves, between, this*.room) {
+                    return false;
+                }
+            }
+        }
+        .vec do {
+            op := ir.vec_op(i);
+            if (op == .low or op == .high) and (this.vanishes(i*.dst) or this.vanishes(j*.dst)) {
+                return false;
+            }
+            if i*.imm != j*.imm or !in_halves(ir.vec_op(i), ir.vec_size(i)) or (i*.b == NONE) != (j*.b == NONE) or (i*.c == NONE) != (j*.c == NONE) {
+                return false;
+            }
+        }
+        .mov do {
+            if !this.is_half(i*.dst) or !this.is_half(i*.a) or !this.is_half(j*.a) {
+                return false;
+            }
+        }
+        else { return false }
+    }
+    if this.needs(i, lo.b, j*.dst, 0) or this.needs(j, lo.b, i*.dst, 0) {
+        return false;
+    }
+    return this.note(lo, hi, i*.dst, j*.dst);
+};
+
+// Whether `i` in block `b` is made of `v`, a few steps back at most: a sum of
+// four isn't two sums at once. (What this misses, Wide.rewrite finds.)
+Wide.needs := proc(this: *Self, i: *ir.Inst, b: u32, v: Val, deep: u32) -> bool {
+    if v == NONE or deep > 4 {
+        return false;
+    }
+    for x: in read_by(i) {
+        if x == v {
+            return true;
+        }
+        if this.is_half(x) and this*.defs[ix(x)]*.b == b and !this*.defs[ix(x)]*.phi and this.needs(this.inst(this*.defs[ix(x)]*), b, v, deep + 1) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The values `i` reads that may be halves (of a `vec` with three, all three;
+// what else has a third reads it as something else).
+read_by := proc(i: *ir.Inst) -> [3]Val {
+    return [i*.a, i*.b, i*.c if i*.op == .vec else NONE];
+};
+
+// Whether AVX2 and AVX-512 do `op` in each 16 bytes as SSE2 does.
+in_halves := proc(op: ir.VecOp, size: u32) -> bool {
+    switch op {
+        .pair, .join, .half, .across, .fext, .ftrunc do { return false }
+        .s2f, .f2s do { return size == 4 }
+        else { return true }
+    }
+};
+
+Wide.note := proc(this: *mut Self, lo: Def, hi: Def, x: Val, y: Val) -> Result(AllocError, bool) {
+    n := u32.truncate(this*.pairs.elems.len);
+    if x != NONE {
+        if this*.pair_of[ix(x)]* != NONE or this*.pair_of[ix(y)]* != NONE or !this.is_half(x) or !this.is_half(y) {
+            return false;
+        }
+        this*.pair_of[ix(x)]* = n;
+        this*.pair_of[ix(y)]* = n;
+    } else {
+        try this*.stores mut&.put(this*.a, (lo.b, lo.k), n);
+        try this*.stores mut&.put(this*.a, (hi.b, hi.k), n);
+    }
+    packed := !lo.phi and this.in_order(this.inst(lo), this.inst(hi));
+    try this*.pairs mut&.append(this*.a, .{ .b = lo.b, .lo = lo.k, .hi = hi.k, .phi = lo.phi, .of = n, .packed = packed });
+    try this*.todo mut&.append(this*.a, n);
+    return true;
+};
+
+// The values pair `p` makes, the lower first (NONE: it stores).
+Wide.makes := proc(this: *Self, p: *Pair) -> (Val, Val) {
+    blk := this*.f*.blocks.elems[ix(p*.b)];
+    if p*.phi {
+        return (blk*.phis.elems[ix(p*.lo)]*.dst, blk*.phis.elems[ix(p*.hi)]*.dst);
+    }
+    return (blk*.insts.elems[ix(p*.lo)]*.dst, blk*.insts.elems[ix(p*.hi)]*.dst);
+};
+
+// Whether `x` and `y` are the halves of one value (and which pair's).
+Wide.halves := proc(this: *Self, x: Val, y: Val) -> ?u32 {
+    p := this*.pair_of[ix(x)]*;
+    if x == y or p == NONE or p != this*.pair_of[ix(y)]* or this*.pairs.elems[ix(p)]*.dropped {
+        return null;
+    }
+    two := this.makes(this*.pairs.elems[ix(p)]);
+    return p if two.0 == x else null;
+};
+
+// What the pairs not looked at yet read and are read by: pairs too, where
+// they can be.
+Wide.go_on := proc(this: *mut Self) -> Result(AllocError) {
+    f := this*.f;
+    while this*.todo mut&.pop()? => n: {
+        p := this*.pairs.elems[ix(n)]*;
+        blk := f*.blocks.elems[ix(p.b)];
+        if p.phi {
+            x := blk*.phis.elems[ix(p.lo)]*.ins;
+            y := blk*.phis.elems[ix(p.hi)]*.ins;
+            for v: in x, w: in y {
+                try this.follow(v*, w*);
+            }
+        } else {
+            all := this.read_two(p&);
+            for two: in all.list[..all.n] {
+                try this.follow(two.0, two.1);
+            }
+        }
+        (x:, y:) = this.makes(p&);
+        if x == NONE {
+            continue;
+        }
+        // those that read the lower one, each with the first there is that
+        // reads the upper one the same way
+        for r: in this*.readers[ix(this*.start[ix(x)]*)..ix(this*.start[ix(x) + 1]*)] {
+            for s: in this*.readers[ix(this*.start[ix(y)]*)..ix(this*.start[ix(y) + 1]*)] {
+                if this.reads_alike(r*, s*, x, y) and try this.pair(r*, s*) {
+                    break;
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// The values `x` and `y`, which a pair reads: a pair, if they can be.
+Wide.follow := proc(this: *mut Self, x: Val, y: Val) -> Result(AllocError) {
+    if x == y or !this.is_half(x) or !this.is_half(y) or this*.pair_of[ix(x)]* != NONE or this*.pair_of[ix(y)]* != NONE {
+        return .ok;
+    }
+    d := this*.defs[ix(x)]*;
+    e := this*.defs[ix(y)]*;
+    if d.b != NONE and e.b != NONE {
+        _ = try this.pair(d, e);
+    }
+    return .ok;
+};
+
+// The two numbers of values each that `i` and `j` make one vector of smaller
+// numbers are next to each other in memory, as is what they make: then the
+// first instruction's are to be the lower half.
+Wide.in_order := proc(this: *Self, i: *ir.Inst, j: *ir.Inst) -> bool {
+    if i*.op != .vec {
+        return false;
+    }
+    op := ir.vec_op(i);
+    if op != .pack_s and op != .pack_u and op != .evens or i*.a == i*.b {
+        return false;
+    }
+    if i*.imm2 != 0 {
+        return true;                         // (made so before)
+    }
+    x := this.origin(i*.a, 0)? orelse return false;
+    y := this.origin(i*.b, 0)? orelse return false;
+    z := this.origin(j*.a, 0)? orelse return false;
+    return same_place(x, y) and same_place(y, z) and x*.imm < y*.imm and y*.imm < z*.imm;
+};
+
+// The first load that `v` is made from.
+Wide.origin := proc(this: *Self, v: Val, deep: u32) -> ?*ir.Inst {
+    if v == NONE or deep > 12 {
+        return null;
+    }
+    i := this*.insts[ix(v)]*? orelse return null;
+    if i*.op == .load {
+        return i if ir.is_vector(this*.f.ty(v)) else null;
+    }
+    if i*.op != .vec and i*.op != .mov {
+        return null;
+    }
+    return this.origin(i*.a, deep + 1)? orelse this.origin(i*.b, deep + 1);
+};
+
+// Whether `x` and `y` are one vector's numbers made larger, the low ones and
+// the high ones, and which.
+Wide.grown := proc(this: *Self, x: Val, y: Val) -> ?Grown {
+    // (of 16 bytes: of more, `low` is of the low half of each 16)
+    if x == NONE or y == NONE or x == y or this*.f.ty(x) != .v128 {
+        return null;
+    }
+    i := this*.insts[ix(x)]*? orelse return null;
+    j := this*.insts[ix(y)]*? orelse return null;
+    if i*.op != .vec or j*.op != .vec or ir.vec_op(i) != .low or ir.vec_op(j) != .high or i*.a != j*.a or i*.b != j*.b or ir.vec_size(i) != ir.vec_size(j) {
+        return null;
+    }
+    return grown_from(i*, this*.insts);
+};
+
+// Whether nothing is left that reads `v`, a `low` or `high`, once the pairs
+// that do read what it is made of (Wide.grown).
+Wide.vanishes := proc(this: *Self, v: Val) -> bool {
+    if this*.elsewhere[ix(v)]* {
+        return false;
+    }
+    for r: in this*.readers[ix(this*.start[ix(v)]*)..ix(this*.start[ix(v) + 1]*)] {
+        if r*.phi {
+            return false;
+        }
+        if this.pair_at(r*.b, r*.k)? => p: {
+            all := this.read_two(p);
+            for two: in all.list[..all.n] {
+                if (two.0 == v or two.1 == v) and this.grown(two.0, two.1) == null {
+                    return false;
+                }
+            }
+            continue;
+        }
+        i := this.inst(r*);
+        if i*.op != .vec or ir.vec_op(i) != .low and ir.vec_op(i) != .high or !this.vanishes(i*.dst) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Whether what else `r` and `s` read, besides `x` and `y`, may be one
+// value's halves too: then they are to be a pair.
+Wide.reads_alike := proc(this: *Self, r: Def, s: Def, x: Val, y: Val) -> bool {
+    if r.b != s.b or r.phi != s.phi or r.k == s.k {
+        return false;
+    }
+    if r.phi {
+        phis := this*.f*.blocks.elems[ix(r.b)]*.phis.elems;
+        for v: in phis[ix(r.k)]*.ins, w: in phis[ix(s.k)]*.ins {
+            if (v* == x) != (w* == y) {
+                return false;
+            }
+        }
+        return true;
+    }
+    i := this.inst(r);
+    j := this.inst(s);
+    if i*.op == .store or (i*.a == x) != (j*.a == y) or (i*.b == x) != (j*.b == y) or (i*.c == x) != (j*.c == y) {
+        return false;                    // (stores: only those next to each other, Wide.begin)
+    }
+    for v: in [i*.a, i*.b, i*.c], w: in [j*.a, j*.b, j*.c] {
+        if (v == NONE) != (w == NONE) {
+            return false;
+        }
+        if v == NONE or v == w or v == x or this.halves(v, w) != null {
+            continue;
+        }
+        if !this.is_half(v) or !this.is_half(w) {
+            return false;
+        }
+        p := this*.pair_of[ix(v)]*;
+        if p != NONE or this*.pair_of[ix(w)]* != NONE {
+            return false;
+        }
+        d := this*.defs[ix(v)]*;
+        e := this*.defs[ix(w)]*;
+        if d.b != e.b or d.phi != e.phi or !d.phi and d.b != NONE and this.inst(d)*.op != this.inst(e)*.op {
+            return false;
+        }
+    }
+    return true;
+};
+
+// ------------------------------------------------------------ worth it
+
+Wide.root := proc(this: *Self, p0: u32) -> u32 {
+    p := p0;
+    while this*.pairs.elems[ix(p)]*.of != p {
+        p = this*.pairs.elems[ix(p)]*.of;
+    }
+    return p;
+};
+
+// How much more often than once block `b` runs: 8 times for each loop.
+Wide.often := proc(this: *Self, b: u32) -> f32 {
+    x: f32 = 1;
+    for _ in 0..std.math.min(this*.g*.loops[ix(b)]*, 6) {
+        x *= 8;
+    }
+    return x;
+};
+
+// Drops the pairs that take more to put together and take apart than they
+// save, those that belong together at once.
+Wide.weigh := proc(this: *mut Self) -> Result(AllocError) {
+    pairs := this*.pairs.elems;
+    for p: in pairs, n: u32 in 0.. {
+        for two: in try this.operands(p) {
+            if this.halves(two*.0, two*.1)? => q: {
+                x := this.root(n);
+                y := this.root(q);
+                pairs[ix(std.math.max(x, y))]*.of = std.math.min(x, y);
+            }
+        }
+    }
+    saves := try filled(f32, this*.a, pairs.len, 0);
+    seen: std.HashSet((Val, Val)) = .{ };
+    for p: in pairs, n: u32 in 0.. {
+        r := saves[ix(this.root(n))];
+        if !p*.phi and !p*.packed {
+            r* += this.often(p*.b);
+        }
+        for two: in try this.operands(p) {
+            if this.halves(two*.0, two*.1) == null and try seen mut&.insert(this*.a, two*) {
+                d := this.later(two*.0, two*.1);
+                one := two*.0 == two*.1 and d.b != NONE and !d.phi and this.inst(d)*.op == .splat;
+                if this.grown(two*.0, two*.1) != null {
+                    // (one instruction instead of two)
+                    r* += this.often(d.b) if this.vanishes(two*.0) and this.vanishes(two*.1) else 0;
+                } else if !one {
+                    r* -= this.often(d.b if d.b != NONE else 0);
+                }
+            }
+        }
+        (x:, y:) = this.makes(p);
+        if x != NONE {
+            if this.read_apart(x) {
+                r* -= 0.25 * this.often(p*.b);
+            }
+            if this.read_apart(y) {
+                r* -= this.often(p*.b);
+            }
+        }
+    }
+    for p: in pairs, n: u32 in 0.. {
+        p*.dropped = saves[ix(this.root(n))]* <= 0;
+    }
+    return .ok;
+};
+
+// The values pair `p` reads, two by two, without addresses.
+Wide.operands := proc(this: *Self, p: *Pair) -> Result(AllocError, *[](Val, Val)) {
+    if p*.phi {
+        blk := this*.f*.blocks.elems[ix(p*.b)];
+        out: List((Val, Val)) = .{ };
+        for x: in blk*.phis.elems[ix(p*.lo)]*.ins, y: in blk*.phis.elems[ix(p*.hi)]*.ins {
+            try out mut&.append(this*.a, (x*, y*));
+        }
+        return out.elems;
+    }
+    all := this.read_two(p);
+    return this*.a.dupe(all.list&[..all.n]);
+};
+
+// The same of one that is no phi's.
+Two := struct { list: [3](Val, Val) = [(NONE, NONE)].repeat(3), n: usize = 0 };
+
+Wide.read_two := proc(this: *Self, p: *Pair) -> Two {
+    insts := this*.f*.blocks.elems[ix(p*.b)]*.insts.elems;
+    i := insts[ix(p*.lo)];
+    j := insts[ix(p*.hi)];
+    if p*.packed {
+        return .{ .list = [(i*.a, i*.b), (j*.a, j*.b), (NONE, NONE)], .n = 2 };
+    }
+    out: Two = .{ };
+    if i*.op != .load and i*.op != .store {
+        out.list[0] = (i*.a, j*.a);
+        out.n = 1;
+    }
+    // (the third of a load or store is part of the address)
+    for two: in [(i*.b, j*.b), (i*.c, j*.c)], third: in [false, true] {
+        if two.0 != NONE and (!third or i*.op == .vec) {
+            out.list[out.n] = two;
+            out.n += 1;
+        }
+    }
+    return out;
+};
+
+// Where the later of two values is made: both are there before what reads
+// them, so one's place comes after the other's.
+Wide.later := proc(this: *Self, x: Val, y: Val) -> Def {
+    d := this*.defs[ix(x)]*;
+    e := this*.defs[ix(y)]*;
+    if d.b == NONE or e.b == NONE {
+        return e if d.b == NONE else d;
+    }
+    if d.b != e.b {
+        return d if this*.g*.depth[ix(d.b)]* > this*.g*.depth[ix(e.b)]* else e;
+    }
+    if d.phi != e.phi {
+        return e if d.phi else d;
+    }
+    return d if d.k > e.k else e;
+};
+
+// Whether something reads `v`, half of a pair, that isn't in the same place
+// of a pair itself.
+Wide.read_apart := proc(this: *Self, v: Val) -> bool {
+    f := this*.f;
+    if this*.elsewhere[ix(v)]* {
+        return true;
+    }
+    for r: in this*.readers[ix(this*.start[ix(v)]*)..ix(this*.start[ix(v) + 1]*)] {
+        blk := f*.blocks.elems[ix(r*.b)];
+        if r*.phi {
+            dst := blk*.phis.elems[ix(r*.k)]*.dst;
+            q := this*.pair_of[ix(dst)]*;
+            if q == NONE or this*.pairs.elems[ix(q)]*.dropped {
+                return true;
+            }
+            p := this*.pairs.elems[ix(q)];
+            for x: in blk*.phis.elems[ix(p*.lo)]*.ins, y: in blk*.phis.elems[ix(p*.hi)]*.ins {
+                if (x* == v or y* == v) and this.halves(x*, y*) == null {
+                    return true;
+                }
+            }
+            continue;
+        }
+        p := this.pair_at(r*.b, r*.k)? orelse return true;
+        if this.is_grown(this.inst(r*)) {
+            return true;
+        }
+        all := this.read_two(p);
+        for two: in all.list[..all.n] {
+            if (two.0 == v or two.1 == v) and this.halves(two.0, two.1) == null and this.across(two.0, two.1) == null {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+// Whether `i` is a `low` that a pair reads with the `high` beside it: what
+// both are made of is made larger for it, whatever else becomes of `i`.
+Wide.is_grown := proc(this: *Self, i: *ir.Inst) -> bool {
+    if i*.op != .vec or ir.vec_op(i) != .low {
+        return false;
+    }
+    v := i*.dst;
+    for r: in this*.readers[ix(this*.start[ix(v)]*)..ix(this*.start[ix(v) + 1]*)] {
+        if r*.phi {
+            p := this*.pair_of[ix(this*.f*.blocks.elems[ix(r*.b)]*.phis.elems[ix(r*.k)]*.dst)]*;
+            if p == NONE or this*.pairs.elems[ix(p)]*.dropped {
+                continue;
+            }
+            blk := this*.f*.blocks.elems[ix(r*.b)];
+            q := this*.pairs.elems[ix(p)];
+            for x: in blk*.phis.elems[ix(q*.lo)]*.ins, y: in blk*.phis.elems[ix(q*.hi)]*.ins {
+                if x* == v and this.grown(x*, y*) != null {
+                    return true;
+                }
+            }
+            continue;
+        }
+        p := this.pair_at(r*.b, r*.k)? orelse continue;
+        all := this.read_two(p);
+        for two: in all.list[..all.n] {
+            if two.0 == v and this.grown(two.0, two.1) != null {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+// Whether `x` and `y`, no halves of one value, are each a half of some pair:
+// which two, and which half of the first and of the second (2 bits).
+Across := struct { p: u32, q: u32, which: i64 };
+
+Wide.across := proc(this: *Self, x: Val, y: Val) -> ?Across {
+    p := this*.pair_of[ix(x)]*;
+    q := this*.pair_of[ix(y)]*;
+    if p == NONE or q == NONE or this*.pairs.elems[ix(p)]*.dropped or this*.pairs.elems[ix(q)]*.dropped {
+        return null;
+    }
+    high := i64.from(this.makes(this*.pairs.elems[ix(p)]).1 == x);
+    return Across{ .p = p, .q = q, .which = high | i64.from(this.makes(this*.pairs.elems[ix(q)]).1 == y) << 1 };
+};
+
+// The pair that instruction `k` of block `b` is in, unless it was dropped.
+Wide.pair_at := proc(this: *Self, b: u32, k: u32) -> ?*mut Pair {
+    i := this*.f*.blocks.elems[ix(b)]*.insts.elems[ix(k)];
+    if i*.dst != NONE {
+        q := this*.pair_of[ix(i*.dst)]*;
+        if q == NONE or this*.pairs.elems[ix(q)]*.dropped {
+            return null;
+        }
+        return this*.pairs.elems[ix(q)];
+    }
+    p := this*.pairs.elems[ix(this*.stores&.get((b, k))? orelse return null)];
+    return null if p*.dropped else p;
+};
+
+is_read := proc(all: *mut []bool, v: *mut Val) {
+    all[ix(v*)]* = true;
+};
+
+Wide.any := proc(this: *Self) -> bool {
+    for p: in this*.pairs.elems {
+        if !p*.dropped {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Drops pair `n` and those that belong with it.
+Wide.drop := proc(this: *mut Self, n: u32) {
+    r := this.root(n);
+    for p: in this*.pairs.elems, k: u32 in 0.. {
+        p*.dropped = p*.dropped or this.root(k) == r;
+    }
+};
+
+// ------------------------------------------------------------ one instruction
+
+// Writes the blocks with a pair in them, or one's operands, again, each two
+// instructions as one (`really`; else only tries whether there is an order
+// that has all made before it is read: false if not).
+Wide.rewrite := proc(this: *mut Self, really: bool) -> Result(AllocError, bool) {
+    f := this*.f;
+    this*.joins = .{ };
+    this*.joined = .{ };
+    this*.waits = .{ };
+    for p: in this*.pairs.elems {
+        if p*.dropped {
+            continue;
+        }
+        if really {
+            (x:, _:) = this.makes(p);
+            p*.dst = NONE if x == NONE else try f.val(this*.one);
+        }
+        for two: in try this.operands(p) {
+            if this.halves(two*.0, two*.1) == null {
+                try this.put_together(two*.0, two*.1, really);
+            }
+        }
+    }
+    for b: in this*.g*.order.elems {
+        if !try this.write(b*, really) {
+            return false;
+        }
+    }
+    if really {
+        for b: in this*.g*.order.elems {
+            try this.write_phis(b*);
+        }
+        // (only now: all of the above looks at the blocks as they were)
+        for new: in this*.new.elems {
+            blk := f*.blocks.elems[ix(new*.b)];
+            if new*.phis? => phis: {
+                blk*.phis = phis;
+            } else {
+                blk*.insts = new*.insts;
+            }
+        }
+    }
+    return true;
+};
+
+// Has `x` and `y` put together where the later of them is made.
+Wide.put_together := proc(this: *mut Self, x: Val, y: Val, really: bool) -> Result(AllocError) {
+    a := this*.a;
+    known := try this*.joined mut&.get_or_put(a, (x, y));
+    if known.found_existing {
+        return .ok;
+    }
+    n := u32.truncate(this*.joins.elems.len);
+    known.value* = n;
+    d := this.later(x, y);
+    try this*.joins mut&.append(a, .{ .lo = x, .hi = y, .dst = try this*.f.val(this.twice(x)) if really else NONE, .b = d.b if d.b != NONE else this*.g*.order.elems[0]* });
+    for v: in [x, y] {
+        list := try this*.waits mut&.get_or_put(a, v);
+        if !list.found_existing {
+            list.value* = .{ };
+        }
+        try list.value.append(a, n);
+        if x == y {
+            break;
+        }
+    }
+    return .ok;
+};
+
+// What two values as `x` is are: `one`, or, for what `wide` makes one of, what
+// they are themselves.
+Wide.twice := proc(this: *Self, x: Val) -> ir.Ty {
+    return this*.one if this.is_half(x) else this*.half;
+};
+
+// The value whose halves are `x` and `y`.
+Wide.both := proc(this: *Self, x: Val, y: Val) -> Val {
+    if this.halves(x, y)? => p: {
+        return this*.pairs.elems[ix(p)]*.dst;
+    }
+    return this*.joins.elems[ix(this*.joined&.get((x, y))?)]*.dst;
+};
+
+Wide.write := proc(this: *mut Self, b: u32, really: bool) -> Result(AllocError, bool) {
+    a := this*.a;
+    blk := this*.f*.blocks.elems[ix(b)];
+    insts := blk*.insts.elems;
+    this*.here = b;
+    this*.out = .{ };
+    this*.unit = try filled(u32, a, insts.len, NONE);
+    this*.state = try filled(u8, a, insts.len, 0);
+    any := false;
+    for p: in this*.pairs.elems, n: u32 in 0.. {
+        if p*.b == b and !p*.dropped {
+            any = true;
+            if !p*.phi {
+                this*.unit[ix(p*.lo)]* = n;
+                this*.unit[ix(p*.hi)]* = n;
+            }
+        }
+    }
+    for j: in this*.joins.elems {
+        any = any or j*.b == b;
+    }
+    if !any {
+        return true;
+    }
+    // what the phis make is there
+    for p: in this*.pairs.elems {
+        if p*.b == b and p*.phi and !p*.dropped {
+            try this.take_apart(p, really);
+        }
+    }
+    for phi: in blk*.phis.elems {
+        try this.has_made(phi*.dst, really);
+    }
+    if b == this*.g*.order.elems[0]* {
+        for j: in this*.joins.elems, n: u32 in 0.. {
+            if this*.defs[ix(j*.lo)]*.b == NONE and this*.defs[ix(j*.hi)]*.b == NONE {
+                try this.write_join(n, really);
+            }
+        }
+    }
+    for i: in insts, k: u32 in 0.. {
+        p := this*.unit[ix(k)]*;
+        if p != NONE and i*.op != .load {
+            // (a pair where the second of its instructions is, unless
+            // something asks for it before)
+            q := this*.pairs.elems[ix(p)];
+            if k < std.math.max(q*.lo, q*.hi) {
+                continue;
+            }
+        }
+        if !try this.write_one(k, really) {
+            return false;
+        }
+    }
+    if really {
+        try this*.new mut&.append(a, .{ .b = b, .insts = this*.out });
+    }
+    return true;
+};
+
+// Writes instruction `k` of the block, or the pair it is in, after what it
+// reads. False: that can't be.
+Wide.write_one := proc(this: *mut Self, k: u32, really: bool) -> Result(AllocError, bool) {
+    insts := this*.f*.blocks.elems[ix(this*.here)]*.insts.elems;
+    if this*.state[ix(k)]* == WRITTEN {
+        return true;
+    }
+    n := this*.unit[ix(k)]*;
+    if this*.state[ix(k)]* == BEING {
+        return this.blame(n);
+    }
+    if n == NONE {
+        this*.state[ix(k)]* = BEING;
+        i := insts[ix(k)];
+        s := Needs{ .w = this, .really = really };
+        opt_graph.each_use(i, is_there, s mut&);
+        if s.failure? => e: {
+            return e;
+        }
+        if !s.fine {
+            return false;
+        }
+        if really {
+            try this*.out mut&.append(this*.a, i*);
+        }
+        this*.state[ix(k)]* = WRITTEN;
+        if i*.dst != NONE {
+            try this.has_made(i*.dst, really);
+        }
+        return true;
+    }
+    p := this*.pairs.elems[ix(n)];
+    for j: in [p*.lo, p*.hi] {
+        this*.state[ix(j)]* = BEING;
+    }
+    for j: in [p*.lo, p*.hi] {
+        i := insts[ix(j)];
+        for v: in [i*.a, i*.b, i*.c] {
+            if v != NONE and !(try this.there(v, n, really)) {
+                return false;
+            }
+        }
+    }
+    if really {
+        i := insts[ix(p*.lo)]*;
+        j := insts[ix(p*.hi)]*;
+        i.dst = p*.dst;
+        if p*.packed {
+            i.a = this.both(i.a, i.b);
+            i.b = this.both(j.a, j.b);
+            i.imm2 = 1;
+        } else {
+            if i.op != .load and i.op != .store {
+                i.a = this.both(i.a, j.a);
+            }
+            if i.b != NONE {
+                i.b = this.both(i.b, j.b);
+            }
+            if i.c != NONE and i.op == .vec {
+                i.c = this.both(i.c, j.c);
+            }
+        }
+        try this*.out mut&.append(this*.a, i);
+    }
+    for j: in [p*.lo, p*.hi] {
+        this*.state[ix(j)]* = WRITTEN;
+    }
+    if insts[ix(p*.lo)]*.dst != NONE {
+        try this.take_apart(p, really);
+        for j: in [p*.lo, p*.hi] {
+            try this.has_made(insts[ix(j)]*.dst, really);
+        }
+    }
+    return true;
+};
+
+Needs := struct { w: *mut Wide, really: bool, fine: bool = true, failure: ?AllocError = null };
+
+is_there := proc(s: *mut Needs, v: *mut Val) {
+    if !s*.fine or s*.failure != null {
+        return;
+    }
+    switch s*.w.there(v*, NONE, s*.really) {
+        .ok => fine: do { s*.fine = fine }
+        .err => e: do { s*.failure = e }
+    }
+};
+
+// Has `v`, if this block makes it, written: a pair now if it is one's (for
+// pair `n`, if it isn't NONE). A load, or what isn't in a pair, is where it
+// was, unless it only computes.
+Wide.there := proc(this: *mut Self, v: Val, n: u32, really: bool) -> Result(AllocError, bool) {
+    if ix(v) >= this*.defs.len {
+        return true;
+    }
+    d := this*.defs[ix(v)]*;
+    if d.b != this*.here or d.phi or this*.state[ix(d.k)]* == WRITTEN {
+        return true;
+    }
+    if !opt_graph.pure(this.inst(d)) {
+        q := this*.unit[ix(d.k)]*;
+        return this.blame(q if q != NONE else n);
+    }
+    return this.write_one(d.k, really);
+};
+
+// False, because of pair `n` (NONE: of any in the block).
+Wide.blame := proc(this: *mut Self, n: u32) -> bool {
+    this*.failed = n;
+    for p: in this*.pairs.elems, k: u32 in 0.. {
+        if this*.failed == NONE and !p*.dropped and p*.b == this*.here {
+            this*.failed = k;
+        }
+    }
+    return false;
+};
+
+// `v` is there: so may what it is put together for be.
+Wide.has_made := proc(this: *mut Self, v: Val, really: bool) -> Result(AllocError) {
+    list := this*.waits&.get(v)? orelse return .ok;
+    for n: in list.elems {
+        j := this*.joins.elems[ix(n*)];
+        if j*.b == this*.here and !j*.done and this.is_made(j*.lo) and this.is_made(j*.hi) {
+            try this.write_join(n*, really);
+        }
+    }
+    return .ok;
+};
+
+// Whether `v`, made in this block or before it, is there now.
+Wide.is_made := proc(this: *Self, v: Val) -> bool {
+    d := this*.defs[ix(v)]*;
+    return d.b != this*.here or d.phi or this*.state[ix(d.k)]* == WRITTEN;
+};
+
+Wide.write_join := proc(this: *mut Self, n: u32, really: bool) -> Result(AllocError) {
+    j := this*.joins.elems[ix(n)];
+    j*.done = true;
+    if !really {
+        return .ok;
+    }
+    d := this*.defs[ix(j*.lo)]*;
+    if j*.lo == j*.hi and d.b != NONE and !d.phi and d.b == this*.here and this.inst(d)*.op == .splat {
+        i := this.inst(d)*;
+        i.dst = j*.dst;
+        return this*.out mut&.append(this*.a, i);
+    }
+    if this.grown(j*.lo, j*.hi)? => from: {
+        return this*.out mut&.append(this*.a, .{ .op = .vec, .dst = j*.dst, .a = from.from, .imm = ir.vec_code(.wide_s if from.signed else .wide, from.size), .imm2 = 1 });
+    }
+    size := ir.ty_size(this*.f.ty(j*.lo), 8);
+    if this.across(j*.lo, j*.hi)? => two: {
+        pairs := this*.pairs.elems;
+        return this*.out mut&.append(this*.a, .{ .op = .vec, .dst = j*.dst, .a = pairs[ix(two.p)]*.dst, .b = pairs[ix(two.q)]*.dst, .imm = ir.vec_code(.across, size), .imm2 = two.which });
+    }
+    // (what an earlier round took apart)
+    x := this*.insts[ix(j*.lo)]*;
+    y := this*.insts[ix(j*.hi)]*;
+    if x? => lo: and y? => hi: and is_part(lo, 0) and is_part(hi, 1) and lo*.a == hi*.a {
+        return this*.out mut&.append(this*.a, .{ .op = .mov, .dst = j*.dst, .a = lo*.a });
+    }
+    if this.next_to(j*.lo, j*.hi) {
+        i := x?*;
+        i.dst = j*.dst;
+        return this*.out mut&.append(this*.a, i);
+    }
+    return this*.out mut&.append(this*.a, .{ .op = .vec, .dst = j*.dst, .a = j*.lo, .b = j*.hi, .imm = ir.vec_code(.join, size) });
+};
+
+// Whether `x` and `y` are loaded from next to each other, and could be at
+// once where the later of them is.
+Wide.next_to := proc(this: *Self, x: Val, y: Val) -> bool {
+    d := this*.defs[ix(x)]*;
+    e := this*.defs[ix(y)]*;
+    if d.b == NONE or d.b != e.b or d.phi or e.phi or d.k == e.k {
+        return false;
+    }
+    i := this.inst(d);
+    j := this.inst(e);
+    f := this*.f;
+    room := i64.from(ir.ty_size(f.ty(x), 8));
+    if i*.op != .load or j*.op != .load or (i*.flags | j*.flags) & ~ir.INDEXED != 0 or !same_place(i, j) or j*.imm != i*.imm + room {
+        return false;
+    }
+    first := i if d.k < e.k else j;
+    insts := f*.blocks.elems[ix(d.b)]*.insts.elems;
+    for between: in insts[ix(std.math.min(d.k, e.k)) + 1..ix(std.math.max(d.k, e.k))] {
+        if in_the_way(f, first, between, room) {
+            return false;
+        }
+    }
+    return true;
+};
+
+is_part := proc(i: *ir.Inst, n: i64) -> bool {
+    return i*.op == .vec and ir.vec_op(i) == .half and i*.imm2 == n;
+};
+
+// The halves of what `p` makes, for those that read one.
+Wide.take_apart := proc(this: *mut Self, p: *mut Pair, really: bool) -> Result(AllocError) {
+    (x:, y:) = this.makes(p);
+    for v: in [x, y], n: i64 in 0.. {
+        if really and this.read_apart(v) {
+            try this*.out mut&.append(this*.a, .{ .op = .vec, .dst = v, .a = p*.dst, .imm = ir.vec_code(.half, u32.truncate(u64.bitcast(this*.room))), .imm2 = n });
+        }
+    }
+    return .ok;
+};
+
+// The phis of pairs in block `b`, each two as one.
+Wide.write_phis := proc(this: *mut Self, b: u32) -> Result(AllocError) {
+    blk := this*.f*.blocks.elems[ix(b)];
+    gone := try filled(bool, this*.a, blk*.phis.elems.len, false);
+    new: List(ir.Phi) = .{ };
+    for p: in this*.pairs.elems {
+        if p*.b != b or !p*.phi or p*.dropped {
+            continue;
+        }
+        x := blk*.phis.elems[ix(p*.lo)]*;
+        y := blk*.phis.elems[ix(p*.hi)]*;
+        ins := try this*.a.alloc(Val, x.ins.len);
+        for v: in ins, k: usize in 0.. {
+            v* = this.both(x.ins[k]*, y.ins[k]*);
+        }
+        x.dst = p*.dst;
+        x.ins = ins;
+        try new mut&.append(this*.a, x);
+        gone[ix(p*.lo)]* = true;
+        gone[ix(p*.hi)]* = true;
+    }
+    if new.elems.len == 0 {
+        return .ok;
+    }
+    for phi: in blk*.phis.elems, k: usize in 0.. {
+        if !gone[k]* {
+            try new mut&.append(this*.a, phi*);
+        }
+    }
+    return this*.new mut&.append(this*.a, .{ .b = b, .phis = new });
+};

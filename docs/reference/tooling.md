@@ -552,7 +552,9 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   so after an edit only that procedure is optimized again, and those it
   could be inlined into: the compiler is then built in 1.1 s. On x86-64,
   arithmetic on several numbers at once is SSE2's, as every such
-  processor has it: for AVX, `--cpu x86-64-v3` (or `native`), through C.
+  processor has it: for AVX2 there are procedures that take a proof from
+  `std.cpu` (on Linux; [Procedures for newer processors](language.md#procedures-for-newer-processors)),
+  or `--cpu x86-64-v3` (or `native`) for all of the program, through C.
   The machine code is made on every core once the procedures are
   lowered. A debug build of the compiler (80,000 lines) takes 2.7 s this
   way on four cores, and 14 s through C. `NOX_NATIVE_REPORT=1` prints
@@ -1021,7 +1023,10 @@ before. Each dependency is one of:
 `deps` is in that package. A folder of the same name next to the
 importing file makes that an error (rename one), so a path never means
 two things. A package's own files import each other by path, and its
-own `build.nox`, if it has one, names its packages. For a native
+own `build.nox`, if it has one, names its packages. When two `build.nox`
+files take one package from different places, the program has it twice,
+and the types of one copy aren't those of the other: where the two meet,
+the error says which `build.nox` takes which. For a native
 library, `.include` (folders for `import("x.h")` and C files, `-I`),
 `.lib` (folders of its libraries, `-L`, and the run-time search path on
 Linux and macOS) and `.link` (libraries to link, `-l`) take a string or

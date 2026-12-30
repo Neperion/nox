@@ -1405,7 +1405,9 @@ f-strings, which are known at compile time when everything in them is:
 `main := proc()`, `proc() -> Result(E)` or `proc(argv: *[]*[]u8)` (the
 arguments as bytes: a program can be given any). When `main`
 returns an `err`, it is printed (not on a chip, whose program would then
-hold the code that formats it) and the exit code is 1. `nox test` runs
+hold the code that formats it) and the exit code is 1. A `main` that
+returns a number, `proc() -> i32` or `proc() -> Result(E, i32)`, gives
+the exit code itself. `nox test` runs
 every top-level procedure whose name starts with `test` (and takes no
 parameters); `--filter TEXT` runs only those whose name contains TEXT. A
 test fails when it returns an `err`, or when it leaves allocations of
@@ -1907,6 +1909,15 @@ declared, so the file is the full list. The rest is ordinary Nox:
   known. `sqrt(-0.0)` is `-0.0`, below zero it's NaN. On a processor
   without the instruction it is the C toolchain's `sqrt`. `std.math.sqrt`
   is it.
+- `fma(x, y, z)`: `x * y + z` rounded once, of `f32`s, `f64`s or a `Vec` of
+  them, as one instruction, and `has_fma() -> bool`: whether the processors
+  this copy of the procedure is for have that instruction. Every AArch64
+  has, and x86-64 in a procedure that takes a proof of `.avx2` or more
+  ([Procedures for newer processors](#procedures-for-newer-processors)) or
+  with `--cpu x86-64-v3`. `if builtin.has_fma()` leaves nothing of the other
+  way in the program; `fma` where it is `false` stops the program.
+  `std.math.fma` and `std.math.vec.fma` are the instruction where there is
+  one and give the same bits elsewhere.
 - `assemble(text: str)` at the top level: global assembly, added to the
   program as written (gcc's syntax: AT&T on x86). Its procedures are
   declared with `extern` and called like C ones:
@@ -2112,7 +2123,7 @@ A value converts to another type implicitly only when no value is lost.
 | `*(*mut T)` | `*(*T)` | the outer pointer isn't `mut` (one level only) |
 | `(a, b)` tuple | `[2]T` | each element converts |
 | `?*mut T` | `?*T` | always, as for the pointers themselves |
-| `G(..., *mut T, ...)` | `G(..., *T, ...)` | two instances of one generic type (`Result(E, *mut T)` to `Result(E, *T)`, a user's `Pair(*mut A, B)` to `Pair(*A, B)`) whose only difference is pointers held by value losing `mut`, in fields, payloads, optionals, tuples and arrays: the same bits, nothing is called. Never when the type changes behind a `*mut` (`List(*mut T)` keeps its items behind `*mut []T`: a `List(*T)` copy could store a read-only pointer there that the original reads as mutable) |
+| `G(..., *mut T, ...)` | `G(..., *T, ...)` | two instances of one generic type (`Result(E, *mut T)` to `Result(E, *T)`, a user's `Pair(*mut A, B)` to `Pair(*A, B)`) whose only difference is pointers held by value losing `mut`, in fields, payloads, optionals, tuples and arrays: the same bits, nothing is called. A parameter that no field shows counts too: a `Length(.feet)` is no `Length(.metres)`. Never when the type changes behind a `*mut` (`List(*mut T)` keeps its items behind `*mut []T`: a `List(*T)` copy could store a read-only pointer there that the original reads as mutable) |
 | `str` (a literal, `T.name`, a compile-time f-string, `text*`) | `Format` | always: a `Format` that writes the string. Never a `*str` itself: `text*` |
 | a string literal (or a `str` known at compile time) | `c.str` | it has no 0 byte inside; it is then stored with a 0 after it |
 | `Ended(T, s)` | `[*]T` | always (the items, without the promise of an end) |
@@ -2274,6 +2285,63 @@ comparisons, reductions, printing, conversions and `store` see N items.
   `V.child`, `V.kind == .vector`; `.sum()`, `.min()`, `.max()`. An array
   literal converts implicitly. Constants may be vectors; arithmetic on
   them happens at run time.
+
+#### Procedures for newer processors
+
+A program runs on every processor of its kind, so its code uses only what
+all of them have: vectors of 16 bytes on x86-64. A procedure that takes a
+proof from `std.cpu` is compiled for the processors that it proves:
+
+```nox
+cpu := std.cpu;
+
+with L: compl cpu.Level {
+    sum_on := proc(_on: cpu.On(L), x: *[]f32) -> f32 {
+        V := Vec(cpu.On(L).lanes(f32), f32);        // 4, 8 or 16 items
+        total := V.splat(0);
+        i: usize = 0;
+        while i + V.len <= x.len {
+            total += V.from(x[i..i + V.len]);
+            i += V.len;
+        }
+        rest: f32 = 0;
+        for v: in x[i..] { rest += v* }
+        return total.sum() + rest;
+    };
+}
+
+sum := proc(x: *[]f32) -> f32 {
+    switch cpu.best() {
+        .common => on: do { return sum_on(on, x) }
+        .avx2 => on: do { return sum_on(on, x) }
+        .avx512 => on: do { return sum_on(on, x) }
+    }
+};
+```
+
+- `cpu.best()` asks the processor, once, and gives the proof of the highest
+  level it has. `cpu.on(.avx2)` gives one level's or null, `cpu.common` is
+  there always, and `cpu.all()` has every one there is, for tests.
+- Only `std.cpu` makes a proof: `cpu.On(.avx2){ }` written elsewhere is an
+  error, and a proof of one level isn't one of another. So such a procedure
+  never runs where it can't. The proof takes no room.
+- What the procedure calls by name, and what that calls, is compiled for
+  the level too: a second copy, if the rest of the program calls it as well.
+  A call through a pointer goes to the procedure the pointer was taken of.
+- The level changes how fast the code is, not what it computes: a `Vec` of
+  as many items gives the same bits. With `lanes`, though, the number of
+  items differs, and with it the order a sum of floats is made in.
+- Loops over slices gain from it as `Vec`s do: in an optimized build such a
+  procedure does twice as many turns at once for `.avx2`, and four times as
+  many for `.avx512`.
+- `std.math.fma` and `std.math.vec.fma` are one instruction for `.avx2` and
+  `.avx512`. The common copy computes the same bits without it, some 50
+  times slower. Where a sum may differ in its last bits between processors,
+  `builtin.has_fma()` chooses: `math.vec.fma(a, b, t) if builtin.has_fma()
+  else a * b + t`. The compiler never makes an `fma` of a product and a sum
+  by itself.
+- Builds for Linux on x86-64 make levels so far, by Nox itself and through
+  C. In others `best()` gives `.common`, so the program is right there too.
 
 ### Sentinels and niche types
 
