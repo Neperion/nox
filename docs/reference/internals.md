@@ -1394,14 +1394,19 @@ its own linker.
   assembly on each CPU that has one (C's `sqrt` would set `errno` through
   the C library), and the checker folds it with `ctfloat`'s exact
   `Float.sqrt`.
+  `builtin.floor`, `ceil`, `trunc` and `round_even` are `fround`, whose
+  `imm` says which way (`ir.ROUND_*`), or the vector kind of the same name
+  (there `imm2`): `vroundss` and `vroundps` and, for 64 bytes,
+  `vrndscaleps`, AArch64's `frintm`, `frintp`, `frintz` and `frintn`,
+  WebAssembly's `f32.floor` and so on.
   `builtin.fma` is `fma`, or the vector kind of the same name, and its
   third operand is what is added: on x86-64 the one of `vfmadd132`, `213`
   and `231` that writes over the operand whose register the result has
   (`Gen.fused`), on AArch64 `fmadd` and `fmla`; in C `__builtin_fma`, item
   by item for a `Vec`, which GCC and Clang put on vectors.
-  `builtin.has_fma` is known when a procedure is lowered, and a branch on
-  it is only a jump (`Lower.jump_if`), so the way not taken is never looked
-  at.
+  `builtin.has_fma` and `has_rounding` are known when a procedure is
+  lowered, and a branch on them is only a jump (`Lower.jump_if`), so the
+  way not taken is never looked at.
 - **Optimized builds.** `-O safe`, `-O fast` and `-O small` keep every
   procedure's intermediate form until the last
   is lowered (`Native.make_later`), then optimize them together, each

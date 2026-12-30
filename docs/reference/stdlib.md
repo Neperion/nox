@@ -615,8 +615,9 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `pow`, `fabs`, `floor`, `ceil`, `trunc` (towards zero), `fract`
   (`x - floor(x)`), `round` (halves away from zero), `round_even` (halves
   to even, C's `rint`), `hypot`, `fma(x, y, z)` (`x * y + z`, rounded
-  once; the processor's instruction where `builtin.has_fma()`): Nox code ported from musl 1.2.6 (an `f32` is computed in `f64`
-  and rounded once) (`lib/std/math/`, its licence in `LICENSE-musl`
+  once). `fma` and those that round are the processor's instruction where
+  `builtin.has_fma()` and `builtin.has_rounding()`. The rest is Nox code
+  ported from musl 1.2.6 (an `f32` is computed in `f64` and rounded once) (`lib/std/math/`, its licence in `LICENSE-musl`
   there), which gives musl's results bit for bit on every processor, about
   as fast as glibc's (in a kernel they are the GPU's own, which are less
   exact); `copysign(x, y)`, `is_nan`, `lerp(a, b, t)`, `step(edge, x)`,

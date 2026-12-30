@@ -696,6 +696,30 @@ static inline NOX_UNUSED float nox_sqrtf(float x) { __asm__("vsqrt.f32 %0, %1" :
 #define nox_sqrtf(x) __builtin_sqrtf(x)
 #endif
 
+/* builtin.floor and the like, where the C compiler has an instruction for
+   them (builtin.has_rounding): nothing calls them elsewhere */
+#if defined(__SSE4_1__) || defined(__aarch64__) || defined(__wasm__)
+#define NOX_ROUNDS true
+#define nox_floor(x) __builtin_floor(x)
+#define nox_floorf(x) __builtin_floorf(x)
+#define nox_ceil(x) __builtin_ceil(x)
+#define nox_ceilf(x) __builtin_ceilf(x)
+#define nox_trunc(x) __builtin_trunc(x)
+#define nox_truncf(x) __builtin_truncf(x)
+#define nox_rint(x) __builtin_rint(x)
+#define nox_rintf(x) __builtin_rintf(x)
+#else
+#define NOX_ROUNDS false
+#define nox_floor(x) (__builtin_trap(), (x))
+#define nox_floorf(x) (__builtin_trap(), (x))
+#define nox_ceil(x) (__builtin_trap(), (x))
+#define nox_ceilf(x) (__builtin_trap(), (x))
+#define nox_trunc(x) (__builtin_trap(), (x))
+#define nox_truncf(x) (__builtin_trap(), (x))
+#define nox_rint(x) (__builtin_trap(), (x))
+#define nox_rintf(x) (__builtin_trap(), (x))
+#endif
+
 /* builtin.fma, where the C compiler has an instruction for both sizes
    (builtin.has_fma): nothing calls it elsewhere */
 #if defined(__FP_FAST_FMA) && defined(__FP_FAST_FMAF)

@@ -1909,6 +1909,13 @@ declared, so the file is the full list. The rest is ordinary Nox:
   known. `sqrt(-0.0)` is `-0.0`, below zero it's NaN. On a processor
   without the instruction it is the C toolchain's `sqrt`. `std.math.sqrt`
   is it.
+- `floor(x)`, `ceil(x)`, `trunc(x)`, `round_even(x)`: an `f32`, an `f64` or
+  each item of a `Vec` of them made whole, as one instruction, and
+  `has_rounding() -> bool`: whether the processors this copy of the
+  procedure is for have it. Every AArch64 and WebAssembly has, and x86-64
+  where it has `fma` (below), which is asked and used in the same way.
+  `std.math.floor` and the others are the instruction where there is one
+  and give the same bits elsewhere.
 - `fma(x, y, z)`: `x * y + z` rounded once, of `f32`s, `f64`s or a `Vec` of
   them, as one instruction, and `has_fma() -> bool`: whether the processors
   this copy of the procedure is for have that instruction. Every AArch64
@@ -2338,6 +2345,8 @@ sum := proc(x: *[]f32) -> f32 {
   `builtin.has_fma()` chooses: `math.vec.fma(a, b, t) if builtin.has_fma()
   else a * b + t`. The compiler never makes an `fma` of a product and a sum
   by itself.
+- `std.math.floor`, `ceil`, `trunc`, `round` and `round_even`, and those of
+  `std.math.vec`, are an instruction there too, and the same bits elsewhere.
 - Builds for Linux on x86-64 make levels so far, by Nox itself and through
   C. In others `best()` gives `.common`, so the program is right there too.
 
