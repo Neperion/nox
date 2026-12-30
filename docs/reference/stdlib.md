@@ -658,6 +658,13 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `inverse` (null when there is none); `Quat(T)` (x, y, z, w):
   `identity`, `from_axis_angle`, `mul`, `conjugate`, `normalize`,
   `rotate`, `slerp`, `to_mat4`.
+  `math.Complex(T)`: complex numbers of `f32` or `f64`, two floats side by
+  side as in C and NumPy (`re`, `im`, both 0 by default): `polar(size,
+  angle)`, `add`, `sub`, `mul`, `div`, `scale(k)`, `conjugate`, `abs`,
+  `abs_squared`, `angle`, `exp`, `sqrt` (the root whose real part isn't
+  below 0), and `z&.fmt()` for f-strings (`3.0-4.0i`). `abs`, `div`,
+  `sqrt` and `exp` are right for the largest and smallest numbers too,
+  also where a square on the way wouldn't fit.
   `math.big.BigInt`: integers of any size (64-bit limbs and a sign).
   Every operation returns a new value from an allocator, which you
   `drop(a)`: `from(a, n)`, `parse(a, text, base)` (base 0 reads a
@@ -825,6 +832,48 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   values and defaults.
 - `require` (from `lib/builtin.nox`): compile-time guards, see Guards in
   the [language reference](language.md) (the predicates they use are `T.is` and `T.has`).
+
+## Objects of the system
+
+Windows and macOS offer much of what they do as objects, not as C
+functions. These two call their methods by name; every call is written
+out, so nothing is retained, released or looped over behind the program.
+
+- `com`: COM and WinRT objects (Windows), by the interfaces that Windows'
+  C headers describe (`#define INITGUID` in the header you import gives the
+  ids). `start()` (`start_winrt()` for WinRT's classes) and `stop()`, once
+  per thread. `create(T, class&, id&)` makes an object, `query(object, T,
+  id&)` gives another of its interfaces, `release(object)` gives one back
+  (nothing for null). `call(object, "Method", (a, b))` calls a method that
+  answers an HRESULT and returns a `Result(Error)`; `get` returns whatever
+  the method gives (a count, a handle, an HRESULT that says more than
+  failure). The object isn't among the arguments. They convert as in a
+  call: numbers that fit, a `Guid` or a header's `GUID`, `com.none` for
+  NULL. A method the interface doesn't have, a wrong number of arguments
+  (at most 12) and a wrong type are compile errors. `guid("...")` is an id written
+  as the documentation does, worked out while compiling. `factory(T,
+  "Windows.Globalization.Language"&, id&)` is what stands for a WinRT
+  class; `hstring(text)` makes WinRT's text (`drop()`), and `text(h, a)`
+  copies one into a `*mut str`. `Error` holds the HRESULT (`code`):
+  `e&.fmt()` is `0x80004002`, `e.describe()` a few words. It is in `std.Error`.
+- `objc`: Objective-C objects (macOS). `load("AppKit")` opens a framework,
+  `class("NSWindow")` is a class (`find_class` gives null where there is
+  none), and `send(R, object, "sel:with:", (a, b))` sends a message that
+  gives an `R` back (`()` for nothing). Objective-C's headers aren't read:
+  the types are the call's own, a wrong number of arguments (at most 12) is a compile
+  error, and in debug and safe builds a type that isn't the method's stops
+  the program with both types. An `Object` is never nil (nil for an `R` of
+  `Object` stops the program), a `?Object` can be; `objc.none` is nil among
+  the arguments. `string(text)` makes an NSString, `text(s, a)` copies one
+  into a `*mut str`. `retain`, `release`, `autorelease`, and `pool()`
+  (`drop()` it), as in Objective-C. `new_class(parent, "Name")`,
+  `add_method(class, "name:", f&)`, `add_protocol` and `register` make a
+  class whose methods are `proc.callconv(.C)(self: objc.Object, name:
+  objc.Selector, ...)`; `attach(object, data)` and `attached(T, object)`
+  keep an address on an object. `block(data, f&)` is a block, for methods
+  that call back: `f` takes the block first, and `b*.data(T)` is `data`.
+  An Objective-C exception ends the program. A method with a variable
+  number of arguments (`stringWithFormat:`) can't be sent more than those it names.
 
 ## Pages and windows
 
