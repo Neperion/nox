@@ -145,8 +145,10 @@ top-level procedure named `test...` that takes no parameters:
 
 `std.testing` has `expect`, `expect_equal`, `expect_equal_slices`,
 `expect_equal_strings`, `expect_error`, the testing allocator, and
-`is_test()`, true in a test build. To test out-of-memory paths, wrap the
-testing allocator in a `std.heap.FailingAllocator`.
+`is_test()`, true in a test build. `std.testing.run_out_of_memory(work)`
+runs a procedure that takes an allocator again and again, each time with
+memory for one allocation more, until there is enough: whichever one
+fails, it must return an error that says so, and free what it had taken.
 
 `std.testing.fuzz(target, options)` tests a procedure that takes bytes on
 many inputs: `nox test` runs it on its seeds and on the inputs kept in

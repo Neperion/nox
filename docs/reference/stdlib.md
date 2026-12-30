@@ -560,8 +560,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   and each freed block those that freed it, so a leak shows where it was
   allocated and a double free where it was freed before and allocated,
   `.traces = false` turns that off) and
-  `FailingAllocator.new(child, n)` (fails after `n` allocations, for
-  testing). Call `.allocator()` on a pointer to them (`fba mut&.allocator()`).
+  `FailingAllocator.new(child, n)` (fails after `n` allocations;
+  `testing.run_out_of_memory` tries every `n`). Call `.allocator()` on a pointer to them (`fba mut&.allocator()`).
 
 ## Threads and time
 
@@ -733,20 +733,24 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   an archive in a `fs.File` (`ArchiveFile`: `iterator()`, `extract(s, a,
   e)` reads that member from the file, `drop()`; the file stays yours to
   close); `format_of(bytes)` tells them apart; `unpack(s, a, bytes, dir,
-  .{ .strip = N })` writes one out into `dir`, dropping N leading folders.
+  .{ .strip = N })` writes one out into `dir`, dropping N leading folders,
+  at most `.max_size` bytes in all (4 GiB; more is `.too_large`).
   It refuses absolute paths and `..` (`.unsafe_path`) and writes links as
   copies of their target. Errors: `archive.Error` (`.archive` with a
   `Problem`: `.truncated`, `.corrupt`, `.unsupported`, `.checksum`,
-  `.unsafe_path`; `.compress`, `.os`, `.alloc`; `describe()`).
+  `.unsafe_path`, `.too_large`; `.compress`, `.os`, `.alloc`;
+  `describe()`).
 - `compress`: DEFLATE decompression and the formats around it:
   `flate` (raw DEFLATE, RFC 1951), `zlib` (RFC 1950, an Adler-32 check)
   and `gzip` (RFC 1952, a CRC-32 check; members one after the other read
-  as one). Each has `decompress(a, bytes)` (everything in memory) and a
+  as one). Each has `decompress(a, bytes, .{ .max_size = N })` (everything
+  in memory, at most N bytes: 1 GiB unless you say so, since a small file
+  can hold a huge one) and a
   `Decompressor`: `d.init(input)` over a `*mut io.Reader`, then
   `d.read(dest)`, or `d.reader(buffer)` to read it as an `io.Reader` (when
   that fails with `.failed = .input_output`, `d.err` says why). Errors:
   `flate.Error` (`.corrupt` with a `flate.Corrupt` saying how, `.truncated`,
-  `.checksum`, `.read`, `.alloc`; small, so `std.Error` holds it), shared by the three. `Adler32` and `Crc32` compute
+  `.checksum`, `.too_large`, `.read`, `.alloc`; small, so `std.Error` holds it), shared by the three. `Adler32` and `Crc32` compute
   the checksums in pieces (`update`, `value`). No compressor yet.
 
 ## The web and cryptography
@@ -759,7 +763,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   options)`, then `response()` and `body()`) over plain TCP or TLS,
   honours `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` (CONNECT tunnels), and
   `fetch(a, url, options)` does a whole request in one call, following
-  redirects. Errors are an `http.HttpError`.
+  redirects (one to another site doesn't take your `Authorization` and
+  `Cookie` headers along). Errors are an `http.HttpError`.
 - `tls`: TLS 1.3, both sides, over any `io.Reader`/`io.Writer` pair
   (usually a socket). `tls.Connection.connect(a, input, output, options)`
   runs a client's handshake and checks the server's chain against
@@ -807,7 +812,11 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   unfreed; it sits on a `DebugAllocator`, so double frees panic), `expect`, `expect_equal`, `expect_equal_slices`,
   `expect_equal_strings` (bytes; shown quoted when they are UTF-8),
   `expect_near(expected, actual, within)` (floats),
-  `expect_error`, `fail()` (`x := f()? orelse return fail();`),
+  `expect_error`, `run_out_of_memory(work)` (runs `work`, a `proc(a:
+  Allocator) -> Result(Error)`, with memory for no allocation, for one, for
+  two, until there is enough: each time it must say that memory ran out, or
+  do without, and free what it took), `fail()` (`x := f()? orelse return
+  fail();`),
   `skip(reason)` (`return skip("needs a network"&);` counts the test as
   skipped), `Failure` (the `test` variant of `std.Error`), `is_test`
   (true in programs built by `nox test`), and `fuzz(target, options)`,
