@@ -812,7 +812,10 @@ matters in one case only:
   Several defers may share a label (`@failed defer a.free(x);` after each
   allocation): one `break @failed;` cancels every defer of that label met
   so far.
-  `return` and `break` are not allowed inside a defer.
+  `return`, `break` and `try` are not allowed inside a defer: handle a
+  result there (`if f().err => e: { ... }`, or `_ = f();` to drop it).
+  `break @failed;` goes on with the next statement, so it can't stand for a
+  value (`x? orelse break @failed` is an error).
 - Labeled blocks: `@name { ... break @name; ... }`.
 - `with` has two meanings. `with T: type { ... }` declares generics (see
   below). `with x := v, ... { ... }` opens a block whose variables live only
