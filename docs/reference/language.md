@@ -225,8 +225,10 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   same compile error. Through a pointer, `p* = undefined;` does the same
   to what `p` points to, and when a procedure's body does it to a
   parameter among its own statements (not inside a branch), each call
-  leaves the variable passed as `x mut&` undefined. That is what every
-  `drop` ends with:
+  leaves the variable passed as `x mut&` undefined, unless the body then
+  gives it a whole new value, `p* = value;`, also among its own statements
+  and with no `return` or `try` in between that may skip it. Every `drop`
+  ends with `this* = undefined;`:
 
   ```nox
   list mut&.drop(a);
@@ -268,7 +270,7 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   Handing a variable to a procedure as `x mut&` may be how it gets a
   value, so that is an error only when the procedure's body reads what the
   pointer points to before it writes any of it (read from the body, up to
-  four calls deep), or ends by making it undefined again (a second
+  four calls deep), or leaves it undefined again (a second
   `drop`). The same goes for a variable that never had a value
   (`list: List(i32); try list mut&.append(a, 1);`).
 
@@ -312,6 +314,9 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
 - Plain `=` never declares: `x = 1` on an undeclared `x` is an error.
 - `Type.member := value` attaches a declaration to a type (methods,
   associated constants and nested types). `Self` refers to that type.
+  In a procedure that goes for the types it declares itself and for the
+  builtin ones (below): what is attached to another type is there for the
+  whole program, so it is written at the top level of a file.
 - **Builtin names**: the builtin types (`i32`, `f64`, `bool`, `str`,
   `type`, `int`, `namespace`, and every `i` or `u` followed by digits:
   `u3` is a type, `u200` and `u07` are not but are reserved too), `Self`
@@ -958,7 +963,8 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   or dereferencing is written out. A method taking `*Self` is called as
   `x&.method()`, one taking `*mut Self` as `x mut&.method()`, and one
   taking `Self` through a pointer `p` as `p*.method()`. Otherwise the
-  receiver converts like any argument (`*mut T` to `*T`, `T` to `?T`). A
+  receiver converts like any argument (`*mut T` to `*T`, `T` to `?T`, the
+  address of an array to a slice: `names&.join(a, ", "&)`). A
   declaration whose first parameter doesn't take the receiver
   (`Point.new := proc(x: f32, y: f32) -> Self`) is called on the type,
   `Point.new(1.0, 2.0)`; `p.new(2.0)` is an error.
@@ -1368,6 +1374,7 @@ f-strings, which are known at compile time when everything in them is:
   | `enum` constants | `c.int` constants; the enum type is `c.int` |
   | `#define N (4 * 16)`, `#define S "x"` | constants (integers, floats, C strings), computed as C computes them on the target. A string is a `c.str` (`S: c.str = "x";`), its 0 in its type: it passes to a `const char *` as it is, and `S.items()` is its text. Numbers: `(-7 % 3)` is -1, `(0u - 1)` 4294967295, `((unsigned char)300)` 44, function-like macros expanded (`VK_MAKE_API_VERSION(0, 1, 1, 0)`) |
   | `static const` numbers | typed constants: `static const WGPUBufferUsage WGPUBufferUsage_Storage = 0x80;` is `WGPUBufferUsage_Storage: WGPUBufferUsage = 128;` |
+  | `const` structs and arrays of numbers, `static` or not | constants with their value, when every field and item is given: `const GUID IID_IUnknown = { 0, 0, 0, { 0xc0, ... } };` (what Windows' `DEFINE_GUID` writes after `#define INITGUID`) needs no library. Any other is its `extern` declaration, or left out if `static` |
   | `char`, `signed char`, `unsigned char` | `u8`, `i8`, `u8` (as Zig) |
   | `T *`, `const T *`, `void *` | `?[*mut]T`, `?[*]T`, `?[*mut]u8` (C's pointers can be null and point to arrays; `c.void(p)` makes any pointer a `void *`: `[*mut]u8`, or `[*]u8` from a read-only one; back is `(*mut T).from(v)`) |
   | `T (*)(A)` | `?*proc(A) -> T` |
@@ -1389,7 +1396,7 @@ f-strings, which are known at compile time when everything in them is:
   are never variadic, so a Nox program never has one to pass. A pointer to a
   procedure that takes one is `?[*mut]u8`, a plain address, so the struct it is in can be used. `static`
   and `inline` functions are left out, and so is anything else `static`
-  but those numbers. A struct only declared is a `struct.opaque`, and C pointers to it (or to
+  but those numbers, structs and arrays. A struct only declared is a `struct.opaque`, and C pointers to it (or to
   a typedef of it) are single pointers: `DIR *` is `?*mut DIR`. The
   translation is cached; `nox` checks every struct's layout against the C
   compiler's when the C code is compiled.
@@ -1405,7 +1412,9 @@ f-strings, which are known at compile time when everything in them is:
 `main := proc()`, `proc() -> Result(E)` or `proc(argv: *[]*[]u8)` (the
 arguments as bytes: a program can be given any). When `main`
 returns an `err`, it is printed (not on a chip, whose program would then
-hold the code that formats it) and the exit code is 1. `nox test` runs
+hold the code that formats it) and the exit code is 1. A `main` that
+returns a number, `proc() -> i32` or `proc() -> Result(E, i32)`, gives
+the exit code itself. `nox test` runs
 every top-level procedure whose name starts with `test` (and takes no
 parameters); `--filter TEXT` runs only those whose name contains TEXT. A
 test fails when it returns an `err`, or when it leaves allocations of

@@ -87,6 +87,7 @@ any system.
 ## Using it
 
 ```
+nox init  hello               start a program in a new folder
 nox run   file.nox            compile and run (program arguments after --)
 nox build file.nox -o app     build an executable (-O debug|safe|fast|small)
 nox test  file.nox            run its test procedures
@@ -105,6 +106,9 @@ nox c     file.nox -o out.c   write it as C
 - [The guided tour](https://neperion.github.io/noxlang/tour/index.html): short lessons
   with exercises, in the browser.
 - [Nox by example](docs/learn/tour.md): the whole language in small programs.
+- [What to use for what](docs/learn/what-to-use.md): which part of the library
+  does which job, and when to use threads, an event loop or the graphics card.
+  If an AI model writes your Nox, have it read this page first.
 - [Language reference](docs/reference/language.md),
   [standard library](docs/reference/stdlib.md),
   [tools](docs/reference/tooling.md),

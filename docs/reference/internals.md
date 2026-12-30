@@ -132,6 +132,7 @@ open document.
 | `check_expr.nox` | expressions: names, operators and folding, members, indexing, slices, addresses, literals, `orelse`, f-strings |
 | `check_call.nox` | calls of procedures, methods, builtins (`Checker.intrinsic`), C functions and generic procedures, and their instances |
 | `check_convert.nox` | implicit conversions, each written out as a `convert` node, and their errors |
+| `same_name.nox` | the notes for two types that a message writes the same way (`'*Image' to '*Image'`): the files that declare them, and the package that is in the program twice (`Program.taken_twice`) |
 | `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |
 | `after_call.nox` | what a procedure's body tells its callers about memory, read from the syntax: what it frees, what the pointer it returns is into, which fields it changes, whether it reads what a `*mut` parameter points to before it writes it; part of the declaration's key (`pieces.nox`), so an edit of it checks the callers again |
 | `after_undefined.nox` | uses of what was made undefined (`list mut&.drop(a);`), followed through a checked body in the order it runs: fields, what pointers lead to, `defer`s, loops; and of pointers to the value of an optional or a union set to null or another variant since |
@@ -167,6 +168,7 @@ open document.
 | `forms.nox` | the intermediate form of a procedure as bytes, for the cache's `lowered/` and `optimized/` (`write`, `read`): it names symbols and the places of failed checks by the order it first names them (`Refs`), so the same form is the same bytes in every build, and has the same hash (`Kept`) |
 | `whole.nox` | the graph kept with each unit of machine code (`written`, `open`): its procedures, which others each names and what else each asks of the build, so that a later build walks numbers instead of replaying procedures (`lower.Native.visit`), and takes the unit as it is |
 | `unchanged.nox` | what a check (`nox check`'s, a native build's, the language server's) found of each of the program's own modules, kept in the cache's `checked/` (`Plan.make`, `Plan.save`): its key, whether its bodies' check and its lint said anything, whether it uses C, the imports met, the files read, where the bodies of its procedures and of the library's are; the next check of that program parses a file of the same text lazily (`Plan.lazily`), doesn't lint one that found nothing (`Plan.lint_known`), nor check the bodies of a module whose key is the same (`Plan.decide`), its declarations (`Plan.settled`), or the bodies of an edited one that the edit left as they were (`Plan.hold`) |
+| `crashed.nox` | what happens when the compiler itself panics or crashes: it says that this is its own mistake, and has the program's next build start from nothing (`watch`, `on_panic`, `word`) |
 | `outline.nox` | where the bodies of a library file's procedures are, told by its lines before it is lexed, for a build that no record tells (`bodies`) |
 | `lint_kept.nox` | what the lint found of a file, by its declarations, so that after an edit it reads only what the edit changed: what its top level names, and of each procedure that nothing was said of its text's hash, the names it reads and where its body is (`write`, `find`) |
 | `kept_data.nox` | the data of a program's globals, kept in the cache's `checked/` for the next build of the same program (`open`, `Data.save`), which takes that of a global whose value can't have changed instead of working it out (`lower.Native.kept_global`) |
@@ -944,6 +946,16 @@ its own linker.
   (`code_alone`), which only a relocation that differs would need: the
   procedure is then lowered again (`still_fits`). Its cache is a quarter
   smaller for it.
+- **After a mistake of the compiler.** What was kept can have led to it, and
+  would lead to it again at every build. So when the compiler panics or
+  crashes (a bad memory access, a stack overflow), it writes
+  `NAME-crashed` into `checked/` for the program it was at
+  (`crashed.nox`), and what that file holds is part of the names of the
+  program's records and machine code from then on (`crashed.word`): the
+  next build starts from nothing, and those after it use what that one
+  keeps. The message says that it is the compiler's mistake and where to
+  report it. `NOX_STOP=panic`, `access` or `overflow` stops the compiler
+  that way once it has read what was kept, for the tests.
 - **Checked only when changed.** Such a build, `nox check` and the
   language server keep, in the cache's
   `checked/`, what the check found of each of the program's own
@@ -1786,7 +1798,9 @@ its own linker.
   unwinder walks the stack, and the prelude gives it what it asks the C
   library for (`_dl_find_object` of glibc 2.35 on and the older
   `dl_iterate_phdr`, both from the program's own ELF header,
-  `__ehdr_start`; `malloc`, `free`, `abort`).
+  `__ehdr_start`; `malloc`, `free`, `abort`). On macOS a C build finds
+  where a procedure starts by its symbol, so `-O small` keeps the symbols
+  of a program that uses `builtin.call_stack`.
   `lib/std/os/linux_process.nox` keeps the process's state: the
   arguments, environment and auxiliary vector from the stack `_start`
   is given, the thread-local data (the program's `PT_TLS` segment copied
