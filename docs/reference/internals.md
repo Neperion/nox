@@ -1088,7 +1088,16 @@ its own linker.
   `by_declaration`), with each kept procedure, with each unit. The next
   build takes them only if it answers the same; it needn't ask if no
   field of any struct says something else (`Reach.fields`), nor about what
-  is attached to types if none of that does (`Reach.methods`). The record's
+  is attached to types if none of that does (`Reach.methods`). If one does,
+  most answers are still the last build's: the record has each by the type
+  it is about, with the program's types that type depends on, those in a
+  value of it and those that what made one of them looked into
+  (`looks.Rests`, `Answers.rest_on`), and only those that depend on an edited
+  one are asked again (`reach.changed_types`, `Plan.settle_rests`; all are
+  after an edit of the library). For a field more in a struct that hundreds
+  of procedures use, a rebuild of the compiler spent 0.1 of its 0.5 s asking
+  them all. What is kept in place of being asked again, the data of
+  a literal, say, notes what it was made of itself (`reuse.made_of`). The record's
   are answered last (`Plan.save`): by then the copies that checked the
   program (below) have told their answers with what they lowered. What a
   declaration was made of, a constant's value, a type function's
@@ -2044,10 +2053,15 @@ its own linker.
   with those it can tell (`Store.guessing`) and changes them to what the
   build wrote in `lowered/keys-…` before it hands over the first module
   (`Store.take_keys`). After an edit that many modules depend on, though,
-  most of what these reach in others and in the library is kept. So if
-  there was a build before, a copy lowers only its modules' own procedures
-  until it knows the keys, then the rest (`Apart.later`) but for what it
-  finds there (`Native.is_kept`), which the build finds as well. A copy lowers every
+  most of what these reach in others and in the library is kept, and so are
+  many of the modules' own. So if
+  there was a build before, a copy lowers only what can't be kept
+  until it knows the keys: its modules' own procedures whose text, what that
+  names or what they asked of types changed, as far as it can tell
+  (`Store.may_have`). Then it lowers the rest (`Apart.later`, `Apart.off`)
+  but for what it finds there (`Native.is_kept`), which the build finds as
+  well, without waiting for the module (`Coming.holds`). With a field added to
+  `check.Checker` the copies lower 334 procedures so, not 1,102. A copy lowers every
   procedure its modules declare that isn't generic or run while compiling,
   and what those reach (the library's procedures, generics' instances,
   procedures inside others), but the procedures declared in the others'

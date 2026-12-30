@@ -6,3 +6,10 @@
   procedure with something in it that the compiler doesn't support yet,
   that place is told now, not that the value "must be known while
   compiling".
+- **Rebuilds after a new field in a struct that much of the program uses are
+  faster**, for the compiler itself by up to a fifth: how types are laid
+  out is asked again only for those that hold the edited one, and copies of
+  the compiler make only the procedures that changed.
+- **Fixed: the address of an empty list after an edit.** When a struct's
+  alignment changed, a kept `[]&` of a list of them stayed where it was, at
+  an address that the type isn't aligned to.
