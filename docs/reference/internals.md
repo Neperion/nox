@@ -1619,7 +1619,11 @@ its own linker.
   knows what numbers were widened from 16 bits (`Terms.range`) and writes
   each sum of their products with constants, or with each other, from its
   terms, if that takes fewer instructions than as it is written
-  (`Terms.weigh`).
+  (`Terms.weigh`). Products of bytes and of `i64`s are put together there
+  too, from those of 16 and of 32 bits. In safe builds a product also says
+  what is lost of it: all of each is made, and one check asks whether
+  anything is above the low half of one of them
+  (`Lower.vec_checked_product`).
   A `Vec` that is put together from numbers of others, by `shuffle` or one
   by one, is found in the finished procedure by where each of its bytes
   comes from (`opt_weave.nox`): the same is done for stores side by side of
