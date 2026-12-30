@@ -8,6 +8,15 @@ them at length.
 
 ## The list
 
+- **No hidden procedure calls.** Syntax never calls a procedure the reader
+  can't see: a procedure of the program or of a library runs where a call
+  is written, and nowhere else. That is why operators can't be given a
+  meaning, `for` doesn't call a type's `next`, nothing is freed or copied
+  by a method at the end of a block, `f"{x}"` doesn't look for a `format`,
+  `try` and conversions never call a `from`, and a default has to be known
+  while compiling. One thing isn't written at the place: a check that
+  fails (an index out of bounds, an overflow) ends in the program's panic
+  handler. `tests/lang/no_hidden_calls.nox` holds the language to it.
 - No variadic procedures. `print` / `println` take one value; formatting
   belongs to f-strings.
 - Procedures run at compile time wherever a constant is needed, without a

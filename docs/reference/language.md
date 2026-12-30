@@ -742,7 +742,7 @@ matters in one case only:
   optional's absence is passed on with `x? orelse return null`.
 - **Literals**: `T{ a, b }` / `T{ .a = 1 }` / `.{ ... }` (type from context),
   arrays `[1, 2]`, tuples `(1, "x")`. Missing struct fields take their
-  default; a missing field without a default is an error (as in Zig).
+  default (known while compiling, see Procedures); a missing field without a default is an error (as in Zig).
   `.{ .n = 1, .s = "x"& }` without context makes an anonymous struct.
 - `[x].repeat(n)` and `a.cat(b)` build arrays (and strings) of a length
   known at compile time. The items are evaluated once, then copied:
@@ -761,7 +761,9 @@ matters in one case only:
 - `while cond { }`. `break` and `continue` target the innermost loop, or a
   label: `@outer while ... { break @outer; }`.
 - `for x: in items, i: in 0.. { }` iterates several sequences in lockstep and
-  stops at the shortest. Arrays yield values, `arr mut&` and slices yield
+  stops at the shortest. It never calls a procedure, so what has a `next`
+  is gone over with `while`: `with it := text.tokenize() while it
+  mut&.next()? => word: { }`. Arrays yield values, `arr mut&` and slices yield
   pointers, ranges yield integers (`usize` unless typed: `for i: u8 in 0..10`).
   A typed capture over an array literal types its items (`for n: usize in
   [0, 2, 100]`); over anything else it must be the items' own type.
@@ -926,6 +928,14 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
 ```
 
 - Parameters may have default values. `proc(...) { }` returns nothing.
+- **A default is known while compiling**, a parameter's and a field's: the
+  value itself, or what a procedure gives that the compiler runs, as for a
+  constant (`empty: *[]u8 = std.mem.empty(u8)`, `root: f64 =
+  std.math.sqrt(2.0)`). Leaving a default out shows nothing, so nothing
+  may happen there: one that would call a procedure in the running program
+  (`id: u32 = next_id()`), or read a `static`, is an error where it is
+  written. The address of a `static` is fine, and so is
+  `builtin.caller_location()`, which is known for each call.
 - Every number type has its operators as methods (`lib/builtin.nox`),
   named as in `T.supports`: `add`, `sub`, `mul`, `div`, `rem`, `neg`,
   `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shl`, `shr` (by a `u32`),
@@ -1017,8 +1027,8 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   or `f_`. In a `namespace { }` it is an error, and so are two of one name
   in a program: C has one of each. `nox build --lib` (a static library) or `--shared` (`.so`,
   `.dll`, `.dylib`) builds a file's exported procedures without a `main`;
-  its globals are set up when the library is loaded. Other code can name
-  only those procedures, so one program can have several Nox libraries.
+  no code runs when the library is loaded. Other code can name only those
+  procedures, so one program can have several Nox libraries.
 - **WebAssembly without WASI** (`--target wasm32-freestanding`, a module
   for a page or any other host): `extern "env" f: proc(...) -> R;`
   imports `f` from the host's module `env` (the string names the import's

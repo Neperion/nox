@@ -256,9 +256,11 @@ test_context := proc() -> Result(Error) {
 
 ## The caller's location
 
-A default value is evaluated at the call, which makes
-`builtin.caller_location()` useful as one: it gives `"file:line:col"` of
-the place that called the procedure. That's how `std.assert` and
+A default value has to be known while compiling, since a call that leaves
+it out doesn't show it: `id: u32 = next_id()` is an error, not a call that
+runs behind your back. One thing is known for each call, and that makes
+`builtin.caller_location()` useful as a default: it gives
+`"file:line:col"` of the place that called the procedure. That's how `std.assert` and
 `std.panic` report where *your* code failed rather than where they are:
 
 ```nox
