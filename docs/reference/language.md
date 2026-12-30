@@ -312,6 +312,9 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
 - Plain `=` never declares: `x = 1` on an undeclared `x` is an error.
 - `Type.member := value` attaches a declaration to a type (methods,
   associated constants and nested types). `Self` refers to that type.
+  In a procedure that goes for the types it declares itself and for the
+  builtin ones (below): what is attached to another type is there for the
+  whole program, so it is written at the top level of a file.
 - **Builtin names**: the builtin types (`i32`, `f64`, `bool`, `str`,
   `type`, `int`, `namespace`, and every `i` or `u` followed by digits:
   `u3` is a type, `u200` and `u07` are not but are reserved too), `Self`
