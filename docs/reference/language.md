@@ -214,8 +214,10 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   same compile error. Through a pointer, `p* = undefined;` does the same
   to what `p` points to, and when a procedure's body does it to a
   parameter among its own statements (not inside a branch), each call
-  leaves the variable passed as `x mut&` undefined. That is what every
-  `drop` ends with:
+  leaves the variable passed as `x mut&` undefined, unless the body then
+  gives it a whole new value, `p* = value;`, also among its own statements
+  and with no `return` or `try` in between that may skip it. Every `drop`
+  ends with `this* = undefined;`:
 
   ```nox
   list mut&.drop(a);
@@ -257,7 +259,7 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   Handing a variable to a procedure as `x mut&` may be how it gets a
   value, so that is an error only when the procedure's body reads what the
   pointer points to before it writes any of it (read from the body, up to
-  four calls deep), or ends by making it undefined again (a second
+  four calls deep), or leaves it undefined again (a second
   `drop`). The same goes for a variable that never had a value
   (`list: List(i32); try list mut&.append(a, 1);`).
 
