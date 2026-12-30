@@ -123,7 +123,7 @@ open document.
 | `ccrun.nox` | runs the C compiler for untranslated messages (`LC_ALL=C`), where the compiler reads what it says, and several side by side (`Jobs`) |
 | `c_files.nox` | the C and assembly files of the command line: their objects from the cache, or compiled while the program itself is (`begin`, `finish`); what makes one be made again (`nearby`: a header that would be found first) |
 | `cache.nox` | the compiler's cache in the user's cache folder: preprocessed C headers, and the objects of the C that stays with `--backend native` (`driver.compiled_c`) and of the C files of the command line (`c_files.nox`), each with the files the C compiler read (`-MD`) and where it looked (`-v`), used only while those are unchanged; an entry is a file named by the hash of what made it, written whole, then renamed; using one sets its time (`used`). Once a day, or when builds have written an eighth of what the cache may hold (the size of the file `written` counts it), a thread beside the build (`trim`, `sweep`) removes those unused for five days and, if the rest is too much, those used longest ago; it ends 0.2 s after the build at the latest (`swept`), and the next build goes on |
-| `packs.nox` | the entries of the cache's `lowered/` and `optimized/`, hundreds for a build from nothing, in a few files: what a process keeps there goes into one new file, a pack, each entry after its name (`to_write`, `Job.write`), and an index says where each is (below) |
+| `packs.nox` | the entries of the cache's `lowered/`, `optimized/` and `texts/`, hundreds for a build from nothing, in a few files: what a process keeps there goes into one new file, a pack, each entry after its name (`to_write`, `Job.write`), and an index says where each is (below) |
 | `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used (one of the library's also with the time it changed last, `settled`), the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
 | `uptodate.nox` | skipping a build that would make what it made before, or a `nox check` that would say what it said: `find` names the build (command line, folder, compiler, target, variables) and looks at what its entry in `builds/` says it depended on; `keep` writes the entry once the build succeeds, with the program of `nox run` and `nox test` beside it |
 | **Checking** | |
@@ -242,7 +242,7 @@ open document.
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
 | `repair.nox` | a file with syntax errors: what doesn't parse set aside, the rest checked as usual |
-| `last_text.nox` | the text of each of the program's files as the last check without an error read it, and from it the declarations of a file that don't parse now |
+| `last_text.nox` | the text of each of the program's files as the last check without an error read it (those of a first check in one pack, an edited file's in `checked/`), and from it the declarations of a file that don't parse now |
 | `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
 | `is_used.nox` | whether the program uses a procedure with a mistake, told by the words of its texts and the names an earlier check found in pruned branches (`all_used`), when most bodies weren't checked (`diagnose.sure_of_errors`) |
 | `purple.nox` | the warnings for code taking a `Stream`: calls that block the thread (followed into the library, bodies checked quietly with `Checker.quiet_body`), locks held across a wait, `Stream.blocking()`; run by `diagnose.nox` on the bodies the checker kept |
@@ -808,7 +808,10 @@ its own linker.
   procedure and making it in memory of its own, while the next 250
   are lowered; they are placed when those are handed out in turn
   (`Native.take_back`), and the last batch is made by every core at
-  once (`Native.flush`, `Native.make_later`). The object then gets each
+  once (`Native.flush`, `Native.make_later`). A batch of a few, and any
+  while copies of the compiler take every core (below), is made by the
+  lowering thread itself: a new thread would only wait for a core. The
+  object then gets each
   procedure's code in the order they were written (`Native.place`), the
   same bytes whatever the threads did when, and however many there are:
   with one, the code waits all the same, and the threads read the
@@ -1186,11 +1189,14 @@ its own linker.
   is parsed by the twin that checks it. Once the compiler knows what there
   is to check, it writes that to `checked/decided-…`, which spares each
   twin finding it out too, and says so with a hash of the files it loaded
-  (`twins.Word`).
+  (`twins.Word`). Twins that go on to lower need to know what each file
+  names, too, which takes reading all their texts: the compiler does that
+  while they check, and writes it to `checked/notes-…`
+  (`checks_apart.tell_notes`).
   A twin that loaded other texts (a file was saved in between) ends, and
   so does one that is told nothing, as after a syntax error: what it would
   have checked is checked in the compiler's own process. Pipes and the
-  table of claims are inherited handles, and a twin inherits no others;
+  memory they share are inherited handles, and a twin inherits no others;
   their numbers are in its environment (`NOX_TWIN`). `NOX_APART=nt` makes
   n twins on Linux too, which the tests compare with copies. There is one
   for each core but one, as each does the loading again. A first build
@@ -2043,17 +2049,25 @@ its own linker.
   claimed before it, in a table that they share (`copies.Claims`). It
   writes no C and doesn't trim the cache.
   A copy that has lowered a module hands over all it lowered since the
-  one before (`parts.Teller`): it writes that to a file
-  (`Store.write_new`) and says so through a pipe. The build doesn't wait
+  one before (`parts.Teller`): it puts that (`Store.write_new`) in memory
+  that it shares with the build's process, which reads it right there
+  (`copies.Room`; in files of `lowered/`, if there is no such memory or it
+  is full), and says so through a pipe. On Windows, with a file for each
+  module, the virus protection looked at each when it was closed and when
+  it was opened, 0.4 s of 2.8 for the compiler itself. The build doesn't wait
   for all of them. It starts with `main`, and a procedure of a module
   still to come, or that a copy claimed and hasn't handed over, waits
   (`parts.Coming.holds`) while others are replayed, and so does, until
   the last copy ends, what only the build has come to so far (start-up
   code, what a global's value names); only when nothing
   else is left does the build wait for the next module
-  (`Coming.next`). The module with `main` is the first the copies take. The units don't depend on the order their procedures
-  are met in; an optimized program does, so there the build waits right
-  where it needs a procedure, in the order it always has. A procedure no
+  (`Coming.next`). The module with `main` is the first the copies take.
+  Units don't depend on the order their procedures are met in. A program
+  that isn't made of them does: there the build waits right where it needs
+  a procedure, in the order it always has. If a program turns out not to be
+  (a procedure is left to C) once some came in another order
+  (`Coming.mixed_up`), it is made again in order (`driver.compile_once`),
+  which the cache notes for the next build. A procedure no
   copy kept is lowered in the build's process, and the program is the
   same as one built without copies (and as an edit rebuild of it).
   A copy can't tell which procedures the program reaches, which only
