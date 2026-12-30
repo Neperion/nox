@@ -961,7 +961,8 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   or dereferencing is written out. A method taking `*Self` is called as
   `x&.method()`, one taking `*mut Self` as `x mut&.method()`, and one
   taking `Self` through a pointer `p` as `p*.method()`. Otherwise the
-  receiver converts like any argument (`*mut T` to `*T`, `T` to `?T`). A
+  receiver converts like any argument (`*mut T` to `*T`, `T` to `?T`, the
+  address of an array to a slice: `names&.join(a, ", "&)`). A
   declaration whose first parameter doesn't take the receiver
   (`Point.new := proc(x: f32, y: f32) -> Self`) is called on the type,
   `Point.new(1.0, 2.0)`; `p.new(2.0)` is an error.
