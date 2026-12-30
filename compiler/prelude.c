@@ -732,6 +732,22 @@ static inline NOX_UNUSED float nox_sqrtf(float x) { __asm__("vsqrt.f32 %0, %1" :
 #define nox_fmaf(x, y, z) (__builtin_trap(), (x) + (y) + (z))
 #endif
 
+/* The same for a procedure for AVX2 on Windows, which C compiles as those for
+   every processor (compiler/levels.nox): in functions of their own */
+#if defined(_WIN64) && defined(__x86_64__)
+#define NOX_LEVEL static NOX_UNUSED __attribute__((target("avx2,fma"), noinline))
+NOX_LEVEL double nox_level_fma(double x, double y, double z) { return __builtin_fma(x, y, z); }
+NOX_LEVEL float nox_level_fmaf(float x, float y, float z) { return __builtin_fmaf(x, y, z); }
+NOX_LEVEL double nox_level_floor(double x) { return __builtin_floor(x); }
+NOX_LEVEL float nox_level_floorf(float x) { return __builtin_floorf(x); }
+NOX_LEVEL double nox_level_ceil(double x) { return __builtin_ceil(x); }
+NOX_LEVEL float nox_level_ceilf(float x) { return __builtin_ceilf(x); }
+NOX_LEVEL double nox_level_trunc(double x) { return __builtin_trunc(x); }
+NOX_LEVEL float nox_level_truncf(float x) { return __builtin_truncf(x); }
+NOX_LEVEL double nox_level_rint(double x) { return __builtin_rint(x); }
+NOX_LEVEL float nox_level_rintf(float x) { return __builtin_rintf(x); }
+#endif
+
 /* The prelude's own Linux system calls, for a program without the C
    library (the unwinder's memory, `abort`, `_Exit`, writing out; a
    program makes its own with std.os.linux.syscall): the number and six

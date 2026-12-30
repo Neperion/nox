@@ -1716,7 +1716,11 @@ its own linker.
   has it makes some processors wait after one of 32 bytes. For the same
   reason a procedure that used those clears their upper halves before it
   returns or calls (`vzeroupper`, `Gen.upper`). A debug build has the
-  copies and none of the rest.
+  copies and none of the rest. On Windows calls keep `xmm6` to `xmm15`, but
+  nothing above their 16 bytes, so a longer vector that lives on over a call
+  is in memory meanwhile (`Regs.loses`), as one of 16 bytes on AArch64. In C
+  a level's procedure has a `target` attribute, except for Windows
+  (`levels.in_c`).
 - **Optimized builds after an edit.** An optimized program is made of
   units, and a build takes those an edit leaves as they were whole, as a
   debug build does (below). What becomes of an optimized procedure also
