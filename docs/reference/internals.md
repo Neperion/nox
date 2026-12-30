@@ -192,7 +192,7 @@ open document.
 | `opt_chains.nox` | many tests of one number, one after another, as a jump table |
 | `opt_unread.nox`, `opt_tails.nox` | writes to locals that nothing reads left out, copies cut down to what is read of them, a local copied into another as that one; with `-O small`, blocks that end alike made to share their end |
 | `opt_inline.nox`, `opt_program.nox` | calls replaced by the body of what they call; the program's procedures in order, callees first, on every core |
-| `opt_keep.nox` | what the optimizer made of each procedure, and its machine code, kept by unit in the cache's `optimized/` and found there by what they were made of (`Keep.find`); what a caller can tell of an optimized procedure, as a number (`Keep.tell`) |
+| `opt_keep.nox` | what the optimizer made of each procedure, and its machine code, kept by unit in the cache's `optimized/` and found there by what they were made of (`Keep.find`); what a caller can tell of an optimized procedure, as a number (`Keep.tell`); what one procedure became taken for others of the same build that are the same but for names (`Keep.share`) |
 | `opt_units.nox` | whether a unit an earlier build kept is right in this optimized program, whose other procedures decide what became of its own (`round`) |
 | `coverage.nox` | the report of `--coverage`: what the program counted, and the procedures nothing calls |
 | `fuzzed.nox` | `nox test --fuzz` in machine code: a procedure made to tell which ways its code goes and what it compares |
@@ -1574,6 +1574,12 @@ its own linker.
   its form with it (`ir.Func.kept`), and how often it calls each other
   one: its form is read only if the optimizer has to make it again
   (`reuse.read_kept`).
+  What finds an earlier build's work finds this build's as well: a third of
+  a program's procedures are the same as another but for the names in them
+  (`List(A).append` and `List(B).append`, where `A` and `B` are pointers),
+  and have the same key. So the first is optimized and becomes machine
+  code, and the others take that with their own names (`Program.alike`,
+  `Keep.share`). Each still is a procedure of its own in the program.
   The optimizer compares the places of failed checks, and literals, so in
   an optimized program the same place and the same literal is there once
   (`Native.place_once`, `Native.literal_once`), in whatever order the
