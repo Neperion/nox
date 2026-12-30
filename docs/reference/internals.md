@@ -907,7 +907,7 @@ its own linker.
   default (`[]&`) is another body's node. The check of such a default is
   not asked again (`reuse.unheard`): all it changes is which instances
   there are, and one it calls (`mem.empty(T)`) is made when the step
-  that names it comes (`Step.later`). Each kept procedure keeps its
+  that names it comes (`reuse.named_by`). Each kept procedure keeps its
   machine code too, once made (`keep_code`: the code, its relocations
   against the procedure's own symbols and places, its lines, its
   variables' locations and its unwind information), and a build that
