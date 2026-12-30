@@ -31,6 +31,8 @@ win := import("windows.nox" if builtin.target.os == .windows else "nowhere.nox")
 parser := import("parser.nox");
 fmt := import("fmt.nox");
 names := import("names.nox");
+importers := import("importers.nox");
+modules := import("modules.nox");
 memory := import("memory.nox");
 texts := import("texts.nox");
 ide_mod := import("ide.nox");
@@ -1060,6 +1062,9 @@ Server := struct {
     c: Allocator,                           // what lives as long as the server
     docs: List(*mut Document) = .{ },
     visited: List(*mut Document) = .{ },    // the files that aren't open the request at hand looked at (closed)
+    looked: std.HashMap(*str, *mut Looked) = .{ },      // and what it read of files, by path
+    listed: std.HashMap(*str, *mut Listed) = .{ },      // the names declared in each file of the workspace, once asked for
+    searches: u32 = 0,                      // how often they were
     roots: List(*str) = .{ },
     input: List(u8) = .{ },
     ended: bool = false,                    // stdin is closed
@@ -1088,6 +1093,8 @@ serve := proc() -> Result(AllocError, u8) {
         _ = win._setmode(0, 0x8000);            // _O_BINARY: `Content-Length` counts bytes
         _ = win._setmode(1, 0x8000);
     }
+    // (as the documents have, so that a file is one under both)
+    modules.keep_paths_whole();
     server := Server{ .c = std.heap.allocator };
     while server.running {
         if (try server mut&.take())? => body: {
@@ -1097,6 +1104,7 @@ serve := proc() -> Result(AllocError, u8) {
                 d*.forget();
             }
             server.visited mut&.truncate(0);
+            server.looked = .{ };
             arena mut&.drop();
             server.c.free(body);
             try server mut&.make_room();
@@ -1787,6 +1795,55 @@ Server.read_file := proc(this: *mut Self, a: Allocator, path: *str) -> Result(Al
     }
 };
 
+// What a request that looks at whole files has read of one.
+Looked := struct {
+    text: *str,
+    lines: *[]*str,
+    tree: ?*[]A.Node = null,
+    procs: ?*[]ProcDecl = null,             // the procedures declared in it, also in one another
+};
+
+// The file at `path`, read once for the request whose memory `a` is.
+Server.look := proc(this: *mut Self, a: Allocator, path: *str) -> Result(AllocError, *mut Looked) {
+    if this*.looked&.get(path)? => known: {
+        return known;
+    }
+    text := try this.read_file(a, path);
+    l := try a.create(Looked);
+    l* = .{ .text = text, .lines = try names.split_lines(a, text) };
+    try this*.looked mut&.put(a, try a.dupe_str(path), l);
+    return l;
+};
+
+Looked.procedures := proc(this: *mut Self, a: Allocator) -> Result(AllocError, *[]ProcDecl) {
+    if this*.procs? => known: {
+        return known;
+    }
+    if this*.tree == null {
+        this*.tree = try tree_of(a, this*.text);
+    }
+    found: List(A.Node) = .{ };
+    try collect(a, this*.tree?, "decl"&, found mut&);
+    out: List(ProcDecl) = .{ };
+    for n: in found.elems {
+        d := n*.kind.decl orelse continue;
+        if decl_proc(d) != null {
+            try out mut&.append(a, .{ .decl = d, .pos = n*.pos });
+        }
+    }
+    this*.procs = out.elems;
+    return out.elems;
+};
+
+Server.is_open := proc(this: *Self, path: *str) -> bool {
+    for d: in this*.docs.elems {
+        if same_file(d**.path, path) {
+            return true;
+        }
+    }
+    return false;
+};
+
 // The queries on a file, open or not.
 Server.ide_for := proc(this: *mut Self, a: Allocator, path: *str) -> Result(AllocError, *mut Ide) {
     for d: in this*.docs.elems {
@@ -2354,32 +2411,120 @@ fuzzy := proc(query: *str, name: *str) -> bool {
     return i == query.len;
 };
 
+// The names declared in a file of the workspace, found once for its text: an
+// editor asks at each key what has these letters.
+Listed := struct {
+    arena: std.heap.ArenaAllocator,
+    text: *str,                             // (gone once they are found)
+    hash: u64,                              // its
+    asked: u32 = 0,                         // by which search it was last
+    names: *[]Name = std.mem.empty(Name),
+    found: bool = false,
+};
+
+Name := struct { title: *str, container: *str, kind: i64, line: u32, col: u32, len: u32 };
+
+Listed.drop := proc(this: *mut Self) {
+    this*.arena mut&.drop();
+    memory.allocator.destroy(this);
+};
+
+// Finds them, on any thread.
+Listed.find := proc(this: *mut Self) -> Result(AllocError) {
+    scratch := std.heap.ArenaAllocator.new(memory.allocator);
+    defer scratch mut&.drop();
+    a := scratch mut&.allocator();
+    keep := this*.arena mut&.allocator();
+    found: List(Declared) = .{ };
+    try declarations(a, try tree_of(a, this*.text), ""&, found mut&);
+    out := try keep.alloc(Name, found.elems.len);
+    lines := try names.split_lines(a, this*.text);
+    for d: in found.elems, to: in out {
+        np := decl_name_pos(d*.decl, d*.pos);
+        to* = .{
+            .title = try keep.dupe_str(try decl_title(a, d*.decl)),
+            .container = try keep.dupe_str(d*.container),
+            .kind = d*.kind,
+            .line = np.0 - 1,
+            .col = column(lines, np.0, np.1),
+            .len = utf16_len(np.2),
+        };
+    }
+    this*.names = out;
+    this*.found = true;
+    return .ok;
+};
+
+// The names in each of `paths` (null: there was no memory for them).
+Server.list := proc(this: *mut Self, a: Allocator, paths: *[]*str) -> Result(AllocError, *[]*mut Listed) {
+    this*.searches += 1;
+    out := try a.alloc(*mut Listed, paths.len);
+    group := std.jobs.Group{ };
+    pool := ide_mod.pool();
+    failed: ?AllocError = null;
+    for path: in paths, to: in out {
+        text := try this.read_file(a, path*);
+        hash := std.hash.bytes(text);
+        known := this*.listed&.get(path*);
+        if known? => l: and l*.hash == hash and l*.found {
+            l*.asked = this*.searches;
+            to* = l;
+            continue;
+        }
+        l := try memory.allocator.create(Listed);
+        l* = .{ .arena = std.heap.ArenaAllocator.new(memory.allocator), .text = text, .hash = hash, .asked = this*.searches };
+        if known? => old: {
+            _ = this*.listed mut&.remove(path*);
+            old.drop();
+        }
+        try this*.listed mut&.put(this*.c, try l*.arena mut&.allocator().dupe_str(path*), l);
+        to* = l;
+        if pool? => threads: and threads.spawn(group mut&, Listed.find, (l,)) == .ok {
+            continue;
+        }
+        if l.find().err => e: {
+            failed = e;
+            break;
+        }
+    }
+    if pool? => threads: {
+        threads.wait(group mut&);
+    }
+    if failed? => e: {
+        return e;
+    }
+    // (files that are gone)
+    gone: List(*str) = .{ };
+    with it := this*.listed&.iterator() while it mut&.next()? => e: {
+        if e.value**.asked != this*.searches {
+            try gone mut&.append(a, e.key*);
+        }
+    }
+    for path: in gone.elems {
+        old := this*.listed&.get(path*)?;
+        _ = this*.listed mut&.remove(path*);
+        old.drop();
+    }
+    return out;
+};
+
 Server.on_workspace_symbol := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
     query := text_of(member(params, "query"&))? orelse ""&;
     j := Json{ .a = a };
     try j mut&.open('[');
     count: usize = 0;
-    for path: in try this.workspace_files(a) {
-        text := try this.read_file(a, path*);
-        found: List(Declared) = .{ };
-        try declarations(a, try tree_of(a, text), ""&, found mut&);
-        lines: ?*[]*str = null;
-        for d: in found.elems {
-            title := try decl_title(a, d*.decl);
-            if !fuzzy(query, title) {
+    paths := try this.workspace_files(a);
+    for file: in try this.list(a, paths), path: in paths {
+        for d: in file**.names {
+            if !fuzzy(query, d*.title) {
                 continue;
             }
-            if lines == null {
-                lines = try names.split_lines(a, text);
-            }
-            np := decl_name_pos(d*.decl, d*.pos);
-            c16 := column(lines?, np.0, np.1);
             try j mut&.open('{');
-            try j mut&.field_str("name"&, title);
+            try j mut&.field_str("name"&, d*.title);
             try j mut&.field_int("kind"&, d*.kind);
             try j mut&.field_str("containerName"&, d*.container if d*.container.len > 0 else as_text(std.path.basename(path*)));
             try j mut&.key("location"&);
-            try j mut&.location(Loc{ .file = path*, .line = np.0 - 1, .col = c16, .len = utf16_len(np.2) });
+            try j mut&.location(Loc{ .file = path*, .line = d*.line, .col = d*.col, .len = d*.len });
             try j mut&.close('}');
             count += 1;
             if count >= 500 {
@@ -2410,17 +2555,10 @@ ProcDecl := struct { decl: *A.Decl, pos: A.Pos };
 
 // The procedure declaration whose name is on 1-based `line` of `path`.
 Server.proc_at := proc(this: *mut Self, a: Allocator, path: *str, line: u32, name: ?*str) -> Result(AllocError, ?ProcDecl) {
-    tree := try tree_of(a, try this.read_file(a, path));
-    found: List(A.Node) = .{ };
-    try collect(a, tree, "decl"&, found mut&);
-    for n: in found.elems {
-        d := n*.kind.decl orelse continue;
-        if decl_proc(d) == null {
-            continue;
-        }
-        np := decl_name_pos(d, n*.pos);
+    for p: in try (try this.look(a, path)).procedures(a) {
+        np := decl_name_pos(p*.decl, p*.pos);
         if np.0 == line and (name == null or np.2.eq(name?)) {
-            return ProcDecl{ .decl = d, .pos = n*.pos };
+            return p*;
         }
     }
     return null;
@@ -2430,7 +2568,7 @@ Server.proc_at := proc(this: *mut Self, a: Allocator, path: *str, line: u32, nam
 Server.proc_end := proc(this: *mut Self, a: Allocator, path: *str, p: ProcDecl) -> Result(AllocError, (u32, u32)) {
     lit := decl_proc(p.decl)? orelse return (p.pos.line - 1, 0);
     body := lit*.braces? orelse return (p.pos.line - 1, 0);
-    lines := try names.split_lines(a, try this.read_file(a, path));
+    lines := (try this.look(a, path))*.lines;
     end := body*.end;
     if end.line == 0 or end.line > lines.len {
         return (p.pos.line - 1, 0);
@@ -2440,7 +2578,7 @@ Server.proc_end := proc(this: *mut Self, a: Allocator, path: *str, p: ProcDecl) 
 };
 
 Server.hierarchy_item := proc(this: *mut Self, j: *mut Json, a: Allocator, path: *str, p: ProcDecl) -> Result(AllocError) {
-    lines := try names.split_lines(a, try this.read_file(a, path));
+    lines := (try this.look(a, path))*.lines;
     np := decl_name_pos(p.decl, p.pos);
     c16 := column(lines, np.0, np.1);
     end := try this.proc_end(a, path, p);
@@ -2479,12 +2617,12 @@ Server.on_prepare_call_hierarchy := proc(this: *mut Self, a: Allocator, params: 
 // the call's name is.
 CallSite := struct { callee: Loc, line: u32, col: u32, len: u32 };
 
-// The calls in the body of `p` (in `path`), as resolved.
-Server.calls_in := proc(this: *mut Self, a: Allocator, path: *str, p: ProcDecl) -> Result(AllocError, *[]CallSite) {
+// The calls in the body of `p`, of the file that `q` is the queries on, as
+// resolved: all, or those of `named` (then `q` may only know of these).
+calls_in := proc(a: Allocator, q: *mut Ide, p: ProcDecl, named: ?*str = null) -> Result(AllocError, *[]CallSite) {
     out: List(CallSite) = .{ };
     lit := decl_proc(p.decl)? orelse return out.elems;
     body := lit.body()? orelse return out.elems;
-    q := try this.ide_for(a, path);
     calls: List(A.Node) = .{ };
     try collect(a, body*.stmts, "call"&, calls mut&);
     for n: in calls.elems {
@@ -2504,8 +2642,11 @@ Server.calls_in := proc(this: *mut Self, a: Allocator, path: *str, p: ProcDecl) 
         } else {
             continue;
         }
+        if named? => one: and !name.eq(one) {
+            continue;
+        }
         c16 := column(q*.lines, line, col);
-        loc := (try q.definition(line - 1, c16))? orelse continue;
+        loc := (try (q.called_at(line - 1, c16) if named != null else q.definition(line - 1, c16)))? orelse continue;
         try out mut&.append(a, .{ .callee = loc, .line = line - 1, .col = c16, .len = utf16_len(name) });
     }
     return out.elems;
@@ -2523,7 +2664,7 @@ Server.on_outgoing_calls := proc(this: *mut Self, a: Allocator, params: ?Value) 
     // grouped by callee, in the order first called
     keys: List(Loc) = .{ };
     groups: List(List(CallSite)) = .{ };
-    for call: in try this.calls_in(a, data.0, p) {
+    for call: in try calls_in(a, try this.ide_for(a, data.0), p) {
         found: ?usize = null;
         for k: in keys.elems, i: usize in 0.. {
             if k*.line == call*.callee.line and same_file(k*.file, call*.callee.file) {
@@ -2573,72 +2714,116 @@ calls_name := proc(text: *str, name: *str) -> bool {
 Server.on_incoming_calls := proc(this: *mut Self, a: Allocator, params: ?Value) -> Result(AllocError, Reply) {
     data := item_data(params);
     path := data.0;
-    line := data.1;
     name := data.2;
     if name.len == 0 {
         return .{ .result = "[]"& };
     }
-    // the files that may call it, its own first
-    files: List(*str) = .{ };
-    for f: in try this.workspace_files(a) {
-        if calls_name(try this.read_file(a, f*), name) {
-            if same_file(f*, path) {
-                try files mut&.insert(a, 0, f*);
+    // the files that may call it: those with such a call that use its file,
+    // in some way
+    paths := try this.workspace_files(a);
+    given := try a.alloc(*str, paths.len);
+    for text: in given, k: usize in 0.. {
+        text* = (try this.look(a, paths[k]*))*.text;
+    }
+    files := try importers.Importers.new(a, paths, given);
+    wanted := try files mut&.reaching(path);
+    for want: in wanted, k: usize in 0.. {
+        want* = want* and k < files.given and calls_name(as_text(files.files.elems[k]*.text?), name);
+    }
+    said := try a.alloc(*str, files.given);         // the callers in each
+    std.mem.set(said, ""&);
+    deadline := now() + 20_000_000_000;
+    missing: List(u32) = .{ };                      // files that a program didn't have after all
+    for program: in try files mut&.programs(wanted) {
+        root := files.files.elems[program*.root]*.path;
+        // (one that is open is checked already)
+        whole := try (this.ide_for(a, root) if program*.files.len == 1 and this.is_open(root) else this.calling(a, root, name));
+        for k: in program*.files {
+            if now() > deadline {
+                break;
+            }
+            file := files.files.elems[k*];
+            if k* == program*.root {
+                said[k*]* = try this.callers_in(a, whole, file*.path, data);
+            } else if (try whole.part(as_text(file*.text?), file*.path))? => q: {
+                said[k*]* = try this.callers_in(a, q, file*.path, data);
             } else {
-                try files mut&.append(a, f*);
+                try missing mut&.append(a, k*);
             }
         }
     }
-    deadline := now() + 20_000_000_000;
-    j := Json{ .a = a };
-    try j mut&.open('[');
-    for f: in files.elems[..std.math.min(files.elems.len, 60)] {
+    for k: in missing.elems {
         if now() > deadline {
             break;
         }
-        text := try this.read_file(a, f*);
-        lines := try names.split_lines(a, text);
-        procs: List(A.Node) = .{ };
-        try collect(a, try tree_of(a, text), "decl"&, procs mut&);
-        for n: in procs.elems {
-            d := n*.kind.decl orelse continue;
-            lit := decl_proc(d)? orelse continue;
-            if !lit.has_body() {
-                continue;
+        file := files.files.elems[k*]*.path;
+        said[k*]* = try this.callers_in(a, try this.calling(a, file, name), file, data);
+    }
+    // its own file first
+    j := Json{ .a = a };
+    try j mut&.open('[');
+    for own: in [true, false] {
+        for one: in said, k: usize in 0.. {
+            if one*.len > 0 and same_file(files.files.elems[k]*.path, path) == own {
+                try j mut&.before();
+                try j mut&.raw(one*);
+                j.comma = true;
             }
-            p := ProcDecl{ .decl = d, .pos = n*.pos };
-            end := try this.proc_end(a, f*, p);
-            first := n*.pos.line - 1;
-            if first >= lines.len {
-                continue;
-            }
-            body := try join_lines(a, lines[first..std.math.min(usize.from(end.0) + 1, lines.len)]);
-            if !calls_name(body, name) {
-                continue;
-            }
-            ranges: List(CallSite) = .{ };
-            for call: in try this.calls_in(a, f*, p) {
-                if call*.callee.line + 1 == line and same_file(call*.callee.file, path) {
-                    try ranges mut&.append(a, call*);
-                }
-            }
-            if ranges.elems.len == 0 {
-                continue;
-            }
-            try j mut&.open('{');
-            try j mut&.key("from"&);
-            try this.hierarchy_item(j mut&, a, f*, p);
-            try j mut&.key("fromRanges"&);
-            try j mut&.open('[');
-            for call: in ranges.elems {
-                try j mut&.range(call*.line, call*.col, call*.line, call*.col + call*.len);
-            }
-            try j mut&.close(']');
-            try j mut&.close('}');
         }
     }
     try j mut&.close(']');
     return Reply{ .result = as_text(j.out.elems) };
+};
+
+// The queries on what the calls of `name` call in the file at `path`, and
+// in the others of its program (Ide.part): only for this request.
+Server.calling := proc(this: *mut Self, a: Allocator, path: *str, name: *str) -> Result(AllocError, *mut Ide) {
+    d := try this.closed(a, path);
+    q := try Ide.calling(a, d*.text, path, name);
+    d*.queries = q;
+    return q;
+};
+
+// The procedures of the file at `path` that call that of `data`
+// (item_data), as a call hierarchy has them, with a `,` between them.
+Server.callers_in := proc(this: *mut Self, a: Allocator, q: *mut Ide, path: *str, data: (*str, u32, *str)) -> Result(AllocError, *str) {
+    j := Json{ .a = a };
+    file := try this.look(a, path);
+    lines := file*.lines;
+    for p: in try file.procedures(a) {
+        if !decl_proc(p*.decl)?.has_body() {
+            continue;
+        }
+        end := try this.proc_end(a, path, p*);
+        first := p*.pos.line - 1;
+        if first >= lines.len {
+            continue;
+        }
+        body := try join_lines(a, lines[first..std.math.min(usize.from(end.0) + 1, lines.len)]);
+        if !calls_name(body, data.2) {
+            continue;
+        }
+        ranges: List(CallSite) = .{ };
+        for call: in try calls_in(a, q, p*, data.2) {
+            if call*.callee.line + 1 == data.1 and same_file(call*.callee.file, data.0) {
+                try ranges mut&.append(a, call*);
+            }
+        }
+        if ranges.elems.len == 0 {
+            continue;
+        }
+        try j mut&.open('{');
+        try j mut&.key("from"&);
+        try this.hierarchy_item(j mut&, a, path, p*);
+        try j mut&.key("fromRanges"&);
+        try j mut&.open('[');
+        for call: in ranges.elems {
+            try j mut&.range(call*.line, call*.col, call*.line, call*.col + call*.len);
+        }
+        try j mut&.close(']');
+        try j mut&.close('}');
+    }
+    return as_text(j.out.elems);
 };
 
 // ---- Run / Test code lenses

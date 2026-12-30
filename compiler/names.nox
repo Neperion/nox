@@ -51,9 +51,11 @@ export {
     Tok,
     is_builtin_type,
     is_import,
+    imported_file,
     split_lines,
     sweep,
     parse_leniently,
+    prepare,
     utf16_len,
     col_byte,
     byte_col,
@@ -432,6 +434,7 @@ Kept := struct {
     lines: *[]*str = std.mem.empty(*str),
     tree: *[]Node = std.mem.empty(Node),
     lazy: A.Lazy,
+    parsed: bool = false,
 };
 
 static files: std.HashMap(*str, *mut Kept) = .{ };     // by path
@@ -459,16 +462,92 @@ read_kept := proc(path: *str) -> Result(AllocError, ?*mut Kept) {
         _ = files mut&.remove(path);
         try outdated mut&.append(c, known);
     }
+    k := try new_kept(path, bytes, modified);
+    try k.parse();
+    try files mut&.put(c, k*.path, k);
+    return k;
+};
+
+new_kept := proc(path: *str, bytes: *[]u8, modified: i64) -> Result(AllocError, *mut Kept) {
+    c := memory.allocator;
     k := try c.create(Kept);
     k* = .{ .arena = std.heap.ArenaAllocator.new(c), .path = ""&, .text = ""&, .modified = modified, .lazy = parser.lazy_parser() };
     a := k*.arena mut&.allocator();
     k*.path = try a.dupe_str(path);
     k*.text = try a.dupe(bytes);
-    source := try lossy(a, k*.text);
-    k*.lines = try split_lines(a, source);
-    k*.tree = try parse_bare(a, source, k*.lazy mut&);
-    try files mut&.put(c, k*.path, k);
     return k;
+};
+
+// Finds its lines and its tree, on any thread.
+Kept.parse := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.arena mut&.allocator();
+    source := try lossy(a, this*.text);
+    this*.lines = try split_lines(a, source);
+    this*.tree = try parse_bare(a, source, this*.lazy mut&);
+    this*.parsed = true;
+    return .ok;
+};
+
+// Parses the files that `source`, the text of the file at `path`, imports,
+// and those that they do, on the threads of `pool`: the first analysis of a
+// program loads all of them, one by one. Those kept already have theirs.
+prepare := proc(source: *str, path: *str, pool: *mut std.jobs.Pool) -> Result(AllocError) {
+    c := memory.allocator;
+    arena := std.heap.ArenaAllocator.new(c);
+    defer arena mut&.drop();
+    a := arena mut&.allocator();
+    lib := "lib"&;
+    if modules.lib_dirs(a).ok => dirs: and dirs.len > 0 {
+        lib = dirs[0]*;
+    }
+    s := std.Stream.blocking();
+    seen: std.HashSet(*str) = .{ };
+    found: List(*mut Kept) = .{ };
+    group := std.jobs.Group{ };
+    from := path;
+    text: *[]u8 = source;
+    next: usize = 0;
+    while true {
+        for name: in try modules.imported_in(a, text) {
+            if name*.ends_with(".h"&) {
+                continue;
+            }
+            near := (try imported_file(a, name*, from, lib))? orelse continue;
+            full := as_text(try std.path.normalize(a, near));
+            if !(try seen mut&.insert(a, full)) or files&.contains(full) or full.eq(path) {
+                continue;
+            }
+            now := texts.stat(full)? orelse continue;
+            bytes: *mut []u8 = texts.read(a, full).ok orelse continue;
+            k := try new_kept(full, bytes, now.modified if now.modified < s.now(.real) - inputs.STEP else 0);
+            try found mut&.append(a, k);
+            if pool.spawn(group mut&, Kept.parse, (k,)) != .ok {
+                break;
+            }
+        }
+        if next == found.elems.len {
+            break;
+        }
+        from = found.elems[next]**.path;
+        text = found.elems[next]**.text;
+        next += 1;
+    }
+    pool.wait(group mut&);
+    for k: in found.elems {
+        if k**.parsed {
+            try files mut&.put(c, k**.path, k*);
+        } else {
+            k** mut&.drop();
+        }
+    }
+    return .ok;
+};
+
+Kept.drop := proc(this: *mut Self) {
+    this*.lazy.arena mut&.drop();
+    this*.lazy.lists mut&.drop();
+    this*.arena mut&.drop();
+    memory.allocator.destroy(this);
 };
 
 // `source` parsed, the bodies of its procedures left out to parse later:
@@ -521,10 +600,7 @@ sweep := proc(analyses: *[]*Analysis) {
             continue;
         }
         _ = outdated mut&.swap_remove(k);
-        old*.lazy.arena mut&.drop();
-        old*.lazy.lists mut&.drop();
-        old*.arena mut&.drop();
-        memory.allocator.destroy(old);
+        old.drop();
     }
 };
 
@@ -744,6 +820,9 @@ is_builtin_type := proc(name: *str) -> bool {
         if h*.group.eq("extra_types"&) and h*.word.eq(name) {
             return true;
         }
+    }
+    if name.len >= 2 and (name[0]* == 'i' or name[0]* == 'u') and std.ascii.is_digit(name[1]*) {
+        return lexer.reserved_name(name);       // `u6`, `i48`
     }
     return name.eq("namespace"&);
 };
@@ -1237,17 +1316,26 @@ Analysis.import_table := proc(this: *mut Self, name: *str, path: *str) -> Result
     if name.ends_with(".h"&) {
         return try this.c_header_table(name, path);
     }
-    if (try package_file(a, name, path))? => p: {
+    if (try imported_file(a, name, path, this*.lib))? => p: {
         return try this.exported(p);
     }
+    return try empty_table(a);
+};
+
+// The Nox file that `import("name")` written in `from` reaches: one of a
+// package, one next to it, or one of the library (in `lib`).
+imported_file := proc(a: Allocator, name: *str, from: *str, lib: *str) -> Result(AllocError, ?*str) {
+    if (try package_file(a, name, from))? => p: {
+        return .{ .ok = p };
+    }
     file := name if name.ends_with(".nox"&) else try f"{name}.nox".allocate(a);
-    for dir: in [std.path.parent(path)? orelse "."&, this*.lib] {
+    for dir: in [std.path.parent(from)? orelse "."&, lib] {
         p := as_text(try std.path.join(a, [dir, file]&[..]));
         if std.fs.exists(std.Stream.blocking(), p) {
-            return try this.exported(p);
+            return .{ .ok = p };
         }
     }
-    return try empty_table(a);
+    return .{ .ok = null };
 };
 
 // The file of a package that `import("name")` or `import("name/file.nox")`
