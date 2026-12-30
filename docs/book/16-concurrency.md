@@ -331,12 +331,18 @@ at the same time.
 | Stream | Runs tasks | Good for |
 |---|---|---|
 | `Stream.blocking()` | right away, one after another | scripts, tools, tests, anything sequential |
-| `stream.Threaded` | on a pool of OS threads (one per CPU), more when `concur` needs them | CPU-heavy tasks, blocking libraries |
-| `stream.Evented` | in one thread, each on a fiber, switching when it waits | many connections, mostly waiting |
+| `stream.Threaded` | on a pool of OS threads (one per CPU), more when `concur` needs them | CPU-heavy tasks, blocking libraries, connecting to many other machines |
+| `stream.Evented` | in one thread, each on a fiber, switching when it waits | a server's connections, mostly waiting |
 
 A task on `Evented` runs alone until it waits: a long computation in one
 fiber holds up all the others. Put such work on a `Threaded` stream, or
-on a thread of its own.
+on a thread of its own. Looking up a host's name and connecting to it
+(`net.connect`, `http.Client`) hold up the loop too, for now: a program
+that connects to many machines, some of them dead, wants `Threaded`.
+
+Work that only computes needs no `Stream`: `std.jobs` cuts a loop into
+jobs for every core. [What to use for what](../learn/what-to-use.md) has an
+example of each, and what they cost.
 
 ## Blocking calls
 

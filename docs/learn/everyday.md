@@ -9,8 +9,9 @@ Every block on this page is a whole program, compiled and run by the test
 suite. In the ones made of `test_...` procedures, each procedure is one task
 or more, and `nox test` runs them; `expect_equal(3, x)` fails the test, and
 says what `x` is, unless it is 3. [Nox by example](tour.md) explains the
-language itself, and [the standard library](../reference/stdlib.md) lists
-all there is.
+language itself, [what to use for what](what-to-use.md) says when threads, an
+event loop or the graphics card are worth it, and
+[the standard library](../reference/stdlib.md) lists all there is.
 
 ## Text
 
