@@ -577,7 +577,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   returns when all of the group's jobs are done, running queued jobs
   meanwhile (so jobs can spawn jobs and wait for them);
   `pool.each(count, grain, f, args)` cuts `0..count` into jobs of `grain`
-  items, `f(start, end, args)`, and waits for them. The allocator holds
+  items, `f(start, end, args)`, and waits for them (`args` is one
+  parameter: a slice, a struct, a tuple). The allocator holds
   each job's arguments and must be safe across threads. Without threads
   (wasm32, freestanding) the pool has no workers and `spawn` runs the job
   at once.
