@@ -245,7 +245,7 @@ open document.
 | `repair.nox` | a file with syntax errors: what doesn't parse set aside, the rest checked as usual |
 | `last_text.nox` | the text of each of the program's files as the last check without an error read it (those of a first check in one pack, an edited file's in `checked/`), and from it the declarations of a file that don't parse now |
 | `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
-| `is_used.nox` | whether the program uses a procedure with a mistake, told by the words of its texts and the names an earlier check found in pruned branches (`all_used`), when most bodies weren't checked (`diagnose.sure_of_errors`) |
+| `is_used.nox` | whether the program uses a procedure with a mistake, told by what each declaration names (`reach.naming`) and the names an earlier check found in pruned branches (`all_used`), when most bodies weren't checked (`diagnose.sure_of_errors`) |
 | `purple.nox` | the warnings for code taking a `Stream`: calls that block the thread (followed into the library, bodies checked quietly with `Checker.quiet_body`), locks held across a wait, `Stream.blocking()`; run by `diagnose.nox` on the bodies the checker kept |
 | `orders.nox` | the warning for Dekker's mistake: an atomic store, then a load of another variable without `.seq_cst` on both or a fence between, when the mirror pair is in the program too; uses `purple.calls_of` for the calls in run order |
 | `audit.nox` | `nox audit`: the sites of unchecked features ([safety catalogue](safety.md), section 3), found in the typed bodies |
@@ -947,11 +947,14 @@ its own linker.
   errors of procedures only pruned code names, and of what is in a
   namespace only such code names (`diagnose.held_errors`).
   So whatever it has something to say about must be used by a body it
-  did check (`diagnose.sure_of_errors`), or by one that the texts of the
-  program show is used: the record also has the names in pruned branches,
-  by module, and any other name stands in code that is compiled, so that
-  the words of the texts lead from a procedure to those that name it, up
-  to a method, a test, `main` or one known to be used (`is_used.nox`).
+  did check (`diagnose.sure_of_errors`), or by one that is used, as what
+  the declarations of the program name shows: the record also has the
+  names in pruned branches, by module, and any other name stands in code
+  that is compiled, so that the names each declaration was noted to have
+  (`reach.naming`, from the record) lead from a procedure to those that
+  name it, up to a method, a test, `main`, a value of the top level or one
+  known to be used (`is_used.nox`). Only for a procedure that none names
+  are the texts searched.
   Otherwise it looks at what the modules it skipped declare, which may
   name it, and at last checks the bodies too.
   The declarations of a module whose key is the same (types,
