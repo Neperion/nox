@@ -487,7 +487,8 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   counts within its procedure. Two things that come out
   alike take the next number. A procedure declared at the top level is
   `f_` and its name, a method `f_`, its type's name and its own
-  (`f_Checker_expr`).
+  (`f_Checker_expr`), and one inside a body has the name of that
+  procedure too (`f_Checker_expr_proc` where it has none).
 - **Less C in debug builds.** The C of a debug build, which gcc compiles
   at `-O0`, writes less where the same thing comes back often: a checked
   `+ - * / %` of an integer type C has is a call of the prelude's
@@ -1288,7 +1289,9 @@ its own linker.
   of source at most, they stay (`Plan.does_as_well`, `Store.keeps`) and the
   next build begins with them as well: what it checks and lowers again is
   what changed since then, not since the last build. It writes its own once
-  that is more, or another file or a declaration changed.
+  that is more, or another file or a declaration changed. What it lowers or
+  lays out again of the other files is kept all the same
+  (`Store.has_others`): those a changed procedure was inlined in.
   That is so only if a build with the same options kept its procedures with
   those notes (`Plan.built_so`): a check's say nothing of any, so the first
   build after `nox check` or in the editor's folder keeps all it makes.
@@ -1966,7 +1969,10 @@ its own linker.
   (`in_place.nox`): its pages and its blocks on the disk are there
   already, and clearing, copying and allocating 30 MB took a third of the
   time linking takes. The file has another name (`NAME.PID`) until all of
-  it is written. On Windows it is a new file in memory: to open the old
+  it is written. `nox run` and `nox test`, whose program may be about to be
+  started by another, go over the one before that, kept beside it as
+  `-program.spare` (`uptodate.spare`): the two change names at once
+  (`in_place.changed_places`). On Windows it is a new file in memory: to open the old
   one for reading has the virus protection look through all of it.
 - **What Windows does besides.** Its virus protection looks at a file just
   written when it is opened, for up to 20 ms, so the edited file is opened
@@ -2063,9 +2069,10 @@ its own linker.
 - **Units kept whole.** A build with a cache keeps each unit it laid
   out whose procedures are all kept (`reuse.Store.keep_unit`): its
   object, a graph of its procedures (`whole.written`), and for each name
-  in it that several procedures or globals were given, which of them took
-  which number (a digest, `Native.share_names`): the numbers follow their
-  places in the files, so two that change places there exchange them. In the graph a
+  in it that several procedures or globals would have, and got with a
+  number, whose it is (a hash, `Native.share_names`): the numbers follow
+  their places in the files, so with one more or one fewer, or two that
+  change places there, others have those names (`Native.unit_fits`). In the graph a
   procedure is a number, with what it is (`reuse.who_of`: its place in
   its module, an instance's arguments, by `identity.nox`), the
   procedures it names (one of the unit by its number, another by its
