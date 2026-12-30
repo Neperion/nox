@@ -1768,8 +1768,10 @@ NOX_HELPER NOX_UNUSED void nox_check_slice(size_t lo, size_t hi, size_t len, con
 /* The native code generator's machine code passes an f16 as the x86-64
    ABI passes `_Float16` (in an SSE register), as the C compiler must too
    for calls between it and the C file. Its arithmetic helpers are Nox's
-   (lib/std/start/compiler_rt_64.nox). */
-#if !defined(__FLT16_MAX__)
+   (lib/std/start/compiler_rt_64.nox). On a Cortex-M it is in the low half
+   of a word register, as the 16 bits are that stand for it here where C
+   has no `_Float16` (GCC for the M3). */
+#if !defined(__FLT16_MAX__) && !defined(__arm__)
 #error "the native code generator needs a C compiler with _Float16 (GCC 12, Clang 15 or later)"
 #endif
 #endif

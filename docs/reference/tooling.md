@@ -558,6 +558,9 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   way on four cores, and 14 s through C. `NOX_NATIVE_REPORT=1` prints
   how many procedures it made, and why any others are C; `NOX_TIME=1`
   how long each step of the build took.
+- **Windows without a console**: `--cflag -mwindows` makes a program with
+  windows of its own, in any mode and without a C compiler
+  ([A Windows program](../learn/windows.md)).
 - **The C compiler**: `--cc NAME`, else the first of `gcc`, `cc`, `clang`
   found on the `PATH` (a program that uses no C needs none on x86-64
   Linux, nor for WebAssembly). On Windows, when none is, nox looks in MSYS2's
@@ -1018,7 +1021,10 @@ before. Each dependency is one of:
 `deps` is in that package. A folder of the same name next to the
 importing file makes that an error (rename one), so a path never means
 two things. A package's own files import each other by path, and its
-own `build.nox`, if it has one, names its packages. For a native
+own `build.nox`, if it has one, names its packages. When two `build.nox`
+files take one package from different places, the program has it twice,
+and the types of one copy aren't those of the other: where the two meet,
+the error says which `build.nox` takes which. For a native
 library, `.include` (folders for `import("x.h")` and C files, `-I`),
 `.lib` (folders of its libraries, `-L`, and the run-time search path on
 Linux and macOS) and `.link` (libraries to link, `-l`) take a string or
@@ -1040,6 +1046,9 @@ download into the entry's `.targets`. Downloads go through
 `HTTPS_PROXY`/`HTTP_PROXY` like `std.http.Client`'s. Archives are
 unpacked by `std.archive`: paths with `..` or absolute paths are refused,
 and links become copies of their target.
+
+What a library for others should have, and the tool that checks it, are in
+[What a Nox library promises](libraries.md).
 
 ## Editors
 

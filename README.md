@@ -70,6 +70,9 @@ On Windows, install [MSYS2](https://www.msys2.org/), run
 `bootstrap/README.md` explains the seeds, and how other systems get a first
 compiler.
 
+[A Windows program, from setup to release](docs/learn/windows.md) goes on
+from there to a window of your own.
+
 `bin/nox install` then installs that compiler for your user
 (`%LOCALAPPDATA%\Programs\Nox` on Windows, `~/.local/share/nox`
 elsewhere), and puts it on your `PATH`, so your projects and editor use it
@@ -102,6 +105,9 @@ nox c     file.nox -o out.c   write it as C
 - [The guided tour](https://neperion.github.io/noxlang/tour/index.html): short lessons
   with exercises, in the browser.
 - [Nox by example](docs/learn/tour.md): the whole language in small programs.
+- [What to use for what](docs/learn/what-to-use.md): which part of the library
+  does which job, and when to use threads, an event loop or the graphics card.
+  If an AI model writes your Nox, have it read this page first.
 - [Language reference](docs/reference/language.md),
   [standard library](docs/reference/stdlib.md),
   [tools](docs/reference/tooling.md),

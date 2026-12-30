@@ -155,10 +155,12 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   time), `(*mut str).parse` and `(*mut str).from` the same for text that
   may change, `part(start, end)` (a slice that panics unless both ends
   are between code points), `is_boundary(i)`, `trim(chars)`,
-  `trim_start`, `trim_end`, `split(delimiter)` and `tokenize(chars)`
-  (iterators of `*str`), `chars()`, `to_upper_ascii` and
-  `to_lower_ascii` (on a `*mut str`), `parts.concat(a)` and
-  `parts.join(a, separator)` on a `*[]*str`, `a.dupe_str(text)` (a
+  `trim_start`, `trim_end` (white space when no `chars` are given),
+  `split(delimiter)`, `tokenize(chars)` (white space too: the words) and
+  `lines()` (ended by `\n` or `\r\n`), iterators of `*str` whose
+  `collect(a)` puts them all in new memory, `chars()`, `to_upper_ascii`
+  and `to_lower_ascii` (on a `*mut str`), `replace(a, from, to)`,
+  `parts.concat(a)` and `parts.join(a, separator)` on a `*[]*str`, `a.dupe_str(text)` (a
   `*mut str` copy). `(*str).from_unchecked(bytes)` takes bytes as text
   without looking and `text.bytes_unchecked()` gives a `*mut str`'s
   bytes to write: `nox audit` lists both (safety.md, U15).
@@ -170,7 +172,7 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   whitespace around the number is an error), `T.parse_prefix(text)`
   (and `(text, base)` for integers) for the number at the start of a
   text, C's `strtod`/`strtol`: `?(value, bytes used)`, null when there
-  is none or it doesn't fit, `c.digit_value()` on a `u8`. Numbers to text are
+  is none or it doesn't fit, `c.digit_value(16)` on a `u8`. Numbers to text are
   f-strings, and f-strings to text are methods of `Format`
   (`std/io/reader_writer.nox`): `f.allocate(a)` (new memory),
   `f.write_to(buf)` (the start of `buf`, or `.no_space`), `f.len()` (the
@@ -337,19 +339,25 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `fw.writer mut&`, and `reader(s, buffer)` a `File.Reader`
   (`fr.reader mut&`), which must stay in place while used);
   `read_file(s, a, path)`, `write_file(s, path, bytes)`, `delete_file`,
-  `delete_dir`, `make_dir`, `rename`, `stat` (a `Stat`: `kind`, `size`),
+  `delete_dir`, `make_dir`, `make_dirs(s, path)` (with the folders above
+  it; one that is there is fine), `rename`, `copy_file(s, from, to)` (a
+  program stays one), `copy_tree(s, a, from, to)` (a folder with all it
+  holds, into one that may be there), `stat` (a `Stat`: `kind`, `size`),
   `exists`; `Dir.open(s, path)` then `d mut&.next(s)` (an `Entry`: `name`,
   `kind`: `.file`, `.directory`, `.sym_link`, `.other`, `.unknown`) and
   `close(s)`; `walk(s, a, root)`, a `Walker` giving every entry below,
   depth first (`path`, `name`, `kind`, `depth`; `w mut&.skip(s)` right
-  after a directory leaves out what it holds), `drop(s)` at the end;
+  after a directory leaves out what it holds; an error of `next` is about
+  one folder, `w&.current()`, and the next call goes on after it),
+  `drop(s)` at the end;
   `delete_tree(s, a, path)` (a directory and everything in it, never
   following symbolic links). Temporary files: `temp_dir()` (`TMPDIR`, or
   `TEMP` on Windows, else `/tmp`), `TempDir.create(s, a, prefix)` (a new directory with
   a random name: `path`, `join(a, name)`, and `drop(s, a)`, which deletes
   it with its contents) and `TempFile.create(s, a, prefix)` (`file` open
   for writing, `path`, `drop(s, a)` closes and deletes it).
-- `path`: paths as bytes (`*[]u8`), nothing touching the disk: `join(a, parts)`,
+- `path`: paths, nothing touching the disk (the parts of a `*str` are
+  `*str`, those of a `*[]u8` bytes): `join(a, parts)`,
   `basename`, `parent` (null at the top), `extension` (with its dot),
   `stem`, `is_absolute`, `separator`, `is_separator` (`/`, and `\` too on
   Windows).
@@ -497,10 +505,12 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
     on text and give bytes; `str.nox`'s own give text):
     `items.reverse()` (on a `*mut []T`); and, for items that `==`
     compares, `index_of(needle)`, `last_index_of`, `index_of_scalar(value)`,
-    `last_index_of_scalar`, `contains`, `count` (without overlaps),
+    `last_index_of_scalar`, `has(item)` (one item, texts and slices by
+    what they hold: `names.has("nox"&)`), `contains(needle)` (several in a
+    row), `count` (without overlaps), `replace(a, from, to)` (new memory),
     `starts_with`, `ends_with`, `trim(values)`, `trim_start`, `trim_end`,
     `split(delimiter)` and `tokenize(delimiters)` (iterators,
-    `mem.Split(T)` and `mem.Tokens(T)`). A slice of slices has
+    `mem.Split(T)` and `mem.Tokens(T)`, with `collect(a)`). A slice of slices has
     `parts.concat(a)` and `parts.join(a, separator)` (new memory):
     `path.split("/"&)`, `line.trim(" \t"&)`, `names&.join(a, ", "&)`.
 - `heap`: `allocator`, std's own heap and the one to use: pages from the
@@ -563,7 +573,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   returns when all of the group's jobs are done, running queued jobs
   meanwhile (so jobs can spawn jobs and wait for them);
   `pool.each(count, grain, f, args)` cuts `0..count` into jobs of `grain`
-  items, `f(start, end, args)`, and waits for them. The allocator holds
+  items, `f(start, end, args)`, and waits for them (`args` is one
+  parameter: a slice, a struct, a tuple). The allocator holds
   each job's arguments and must be safe across threads. Without threads
   (wasm32, freestanding) the pool has no workers and `spawn` runs the job
   at once.
@@ -704,7 +715,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
 
 ## The web and cryptography
 
-- `http`: HTTP/1.1. `Uri.parse`, `percent_encode`/`percent_decode`;
+- `http`: HTTP/1.1. `Uri.parse`, `resolve_url(a, base, link)` (where a
+  relative link or redirect leads), `percent_encode`/`percent_decode`;
   `Request` and `Response` heads parsed in place; `BodyReader` (length,
   chunked or until close) and `ChunkedWriter`; `date` (IMF-fixdate);
   `status.reason`. `http.Client` opens exchanges (`open(a, method, url,
@@ -752,6 +764,7 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
 - `testing`: `allocator` (`nox test` fails a test that leaves allocations
   unfreed; it sits on a `DebugAllocator`, so double frees panic), `expect`, `expect_equal`, `expect_equal_slices`,
   `expect_equal_strings` (bytes; shown quoted when they are UTF-8),
+  `expect_near(expected, actual, within)` (floats),
   `expect_error`, `fail()` (`x := f()? orelse return fail();`),
   `skip(reason)` (`return skip("needs a network"&);` counts the test as
   skipped), `Failure` (the `test` variant of `std.Error`), `is_test`
