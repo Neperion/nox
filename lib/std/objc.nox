@@ -1,0 +1,603 @@
+// Objective-C objects, how macOS offers most of itself: Foundation,
+// AppKit, AVFoundation, Metal. `send` sends a message by its name
+// (`[text rangeOfString:word]`), with what it gives back first:
+//
+//   objc := std.objc;
+//
+//   try objc.load("AppKit");
+//   pool := objc.pool();            // (objects lent out until it's dropped)
+//   defer pool.drop();
+//   screen := objc.send(objc.Object, objc.class("NSScreen"), "mainScreen", ());
+//   scale := objc.send(f64, screen, "backingScaleFactor", ());
+//
+// Objective-C's headers aren't read, so the types are the call's own, as
+// Apple's documentation writes them: `CGFloat` is an `f64`, `NSInteger` an
+// `isize`, `NSUInteger` a `usize`, `BOOL` a `bool`, a struct is a
+// `struct.ordered` of the same fields, and an object is an `objc.Object`,
+// or `?objc.Object` where it may be nil. In debug and safe builds each call
+// asks the object what its method really takes, and stops the program
+// where a type differs. A wrong number of arguments is a compile error.
+//
+// The rules of memory are Objective-C's own: what a method starting with
+// `alloc`, `new`, `copy` or `mutableCopy` gave is the program's to
+// `release`; anything else is lent until the pool around it is dropped,
+// unless the program calls `retain`.
+export {
+    Error,
+    Object,
+    Selector,
+    load,
+    class,
+    find_class,
+    selector,
+    send,
+    none,
+    string,
+    text,
+    retain,
+    release,
+    autorelease,
+    Pool,
+    pool,
+    new_class,
+    add_method,
+    add_protocol,
+    register,
+    attach,
+    attached,
+    Block,
+    block,
+}
+
+std := import("../std.nox");
+builtin := import("builtin");
+c := import("c");
+math := import("math.nox");
+mem := import("mem.nox");
+align_forward := mem.align_forward;
+atomic := import("atomic.nox");
+Result := std.Result;
+
+Error := union { no_framework: };
+
+Error.describe := proc(self: Self) -> *str {
+    switch self {
+        .no_framework do { return "no such framework on this computer"& }
+    }
+};
+
+// An object, or a class, which is an object too. CoreFoundation's pointers
+// (`CFStringRef`, `CFURLRef`) are objects as well: `Object.from(p)`.
+Instance := struct.opaque;
+Object := *mut Instance;
+
+// A message's name.
+Name := struct.opaque;
+Selector := *mut Name;
+
+// ---- the runtime (/usr/lib/libobjc.dylib)
+
+Method := struct.opaque;
+extern "objc" objc_getClass: proc(name: [*]u8) -> ?Object;
+extern "objc" object_getClass: proc(object: Object) -> Object;
+extern "objc" class_getInstanceMethod: proc(class: Object, name: Selector) -> ?*Method;
+extern "objc" class_getName: proc(class: Object) -> c.str;
+extern "objc" method_getTypeEncoding: proc(method: *Method) -> ?[*]u8;
+extern "objc" sel_registerName: proc(name: [*]u8) -> Selector;
+extern "objc" objc_msgSend: proc();
+extern "objc" objc_msgSend_stret: proc();
+extern "objc" objc_retain: proc(object: ?Object) -> ?Object;
+extern "objc" objc_release: proc(object: ?Object);
+extern "objc" objc_autorelease: proc(object: ?Object) -> ?Object;
+extern "objc" objc_autoreleasePoolPush: proc() -> ?[*mut]u8;
+extern "objc" objc_autoreleasePoolPop: proc(pool: ?[*mut]u8);
+extern "objc" objc_allocateClassPair: proc(parent: Object, name: [*]u8, extra: usize) -> ?Object;
+extern "objc" objc_registerClassPair: proc(class: Object);
+extern "objc" class_addMethod: proc(class: Object, name: Selector, code: usize, types: [*]u8) -> bool;
+extern "objc" class_addProtocol: proc(class: Object, protocol: *Method) -> bool;
+extern "objc" objc_getProtocol: proc(name: [*]u8) -> ?*Method;
+extern "objc" objc_setAssociatedObject: proc(object: Object, key: *u8, value: ?[*mut]u8, policy: usize);
+extern "objc" objc_getAssociatedObject: proc(object: Object, key: *u8) -> ?[*mut]u8;
+extern dlopen: proc(path: [*]u8, mode: c.int) -> ?[*mut]u8;
+
+// Opens one of the system's frameworks, whose classes are there from then on.
+load := proc(framework: compl str) -> Result(Error) {
+    path := f"/System/Library/Frameworks/{framework}.framework/{framework}\x00";
+    if dlopen(path&.ptr, 9) == null { return Error{ .no_framework } }       // (RTLD_LAZY and RTLD_GLOBAL)
+    return .ok;
+};
+
+// The class `name`, to send messages to. The program stops when there is
+// none: `load` its framework first.
+class := proc(name: compl str, location: *str = builtin.caller_location()&) -> Object {
+    static known: atomic.Value(usize) = .{ .raw = 0 };
+    at := known&.load(.acquire);
+    if at == 0 {
+        found := objc_getClass(f"{name}\x00"&.ptr)? orelse std.panic(f"no Objective-C class '{name}': is its framework loaded?", location);
+        at = usize.from(found);
+        known mut&.store(at, .release);
+    }
+    return Object.from(at);
+};
+
+// The same for a class that older systems don't have: null there.
+find_class := proc(name: compl str) -> ?Object {
+    return objc_getClass(f"{name}\x00"&.ptr);
+};
+
+// The message `name`, for the methods that take one ("setAction:").
+selector := proc(name: compl str) -> Selector {
+    static known: atomic.Value(usize) = .{ .raw = 0 };
+    at := known&.load(.acquire);
+    if at == 0 {
+        at = usize.from(sel_registerName(f"{name}\x00"&.ptr));
+        known mut&.store(at, .release);
+    }
+    return Selector.from(at);
+};
+
+// ---- messages
+
+// nil, among the arguments of `send`.
+none: ?Object = null;
+
+// How many arguments a message takes: one after each colon.
+colons := proc(name: compl str) -> compl usize {
+    n: usize = 0;
+    for i: in 0..name.len {
+        if name&[i]* == ':' { n += 1 }
+    }
+    return n;
+};
+
+checked := builtin.mode == .debug or builtin.mode == .safe;
+
+with O: type, A: type {
+    // Sends the message `name` to `object`, which gives an `R` back:
+    // `objc.send(usize, list, "count", ())`,
+    // `objc.send((), window, "setTitle:", (title,))`. A null `object`
+    // stops the program, and so does nil for an `R` that isn't optional.
+    send := proc(R: type, object: O, name: compl str, args: A, location: *str = builtin.caller_location()&) -> R {
+        given := 0 if A == () else A.fields.len;
+        if given != colons(name) { builtin.compile_error(f"'{name}' has {colons(name)} colons, one for each argument, but {given} arguments are given") }
+        if A != () {
+            for f: in A.fields { passes(f.value_type) }
+        }
+        passes(R);
+        to := address(object)? orelse std.panic(f"'{name}' sent to nil", location);
+        sel := selector(name);
+        if checked { check(R, A, to, name, location) }
+        // (x86-64 returns what is larger than two registers in memory,
+        // where a message has a procedure of its own for it)
+        in_memory := builtin.target.arch == .x86_64 and R.is.struct() and R.size > 16;
+        at := usize.from(objc_msgSend_stret&) if in_memory else usize.from(objc_msgSend&);
+        // An object that isn't there must not pass for one.
+        Got := ?R if is_address(R) else R;
+        out: Got = undefined;
+        if A == () {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector) -> Got).from(at)*(to, sel);
+        } else if A.fields.len == 1 {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector, a: A.fields[0].value_type) -> Got).from(at)*(to, sel, args.0);
+        } else if A.fields.len == 2 {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector, a: A.fields[0].value_type, b: A.fields[1].value_type) -> Got).from(at)*(to, sel, args.0, args.1);
+        } else if A.fields.len == 3 {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector, a: A.fields[0].value_type, b: A.fields[1].value_type, c: A.fields[2].value_type) -> Got).from(at)*(to, sel, args.0, args.1, args.2);
+        } else if A.fields.len == 4 {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector, a: A.fields[0].value_type, b: A.fields[1].value_type, c: A.fields[2].value_type, d: A.fields[3].value_type) -> Got).from(at)*(to, sel, args.0, args.1, args.2, args.3);
+        } else if A.fields.len == 5 {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector, a: A.fields[0].value_type, b: A.fields[1].value_type, c: A.fields[2].value_type, d: A.fields[3].value_type, e: A.fields[4].value_type) -> Got).from(at)*(to, sel, args.0, args.1, args.2, args.3, args.4);
+        } else if A.fields.len == 6 {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector, a: A.fields[0].value_type, b: A.fields[1].value_type, c: A.fields[2].value_type, d: A.fields[3].value_type, e: A.fields[4].value_type, f: A.fields[5].value_type) -> Got).from(at)*(to, sel, args.0, args.1, args.2, args.3, args.4, args.5);
+        } else if A.fields.len == 7 {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector, a: A.fields[0].value_type, b: A.fields[1].value_type, c: A.fields[2].value_type, d: A.fields[3].value_type, e: A.fields[4].value_type, f: A.fields[5].value_type, g: A.fields[6].value_type) -> Got).from(at)*(to, sel, args.0, args.1, args.2, args.3, args.4, args.5, args.6);
+        } else if A.fields.len == 8 {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector, a: A.fields[0].value_type, b: A.fields[1].value_type, c: A.fields[2].value_type, d: A.fields[3].value_type, e: A.fields[4].value_type, f: A.fields[5].value_type, g: A.fields[6].value_type, h: A.fields[7].value_type) -> Got).from(at)*(to, sel, args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7);
+        } else if A.fields.len == 9 {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector, a: A.fields[0].value_type, b: A.fields[1].value_type, c: A.fields[2].value_type, d: A.fields[3].value_type, e: A.fields[4].value_type, f: A.fields[5].value_type, g: A.fields[6].value_type, h: A.fields[7].value_type, i: A.fields[8].value_type) -> Got).from(at)*(to, sel, args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8);
+        } else if A.fields.len == 10 {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector, a: A.fields[0].value_type, b: A.fields[1].value_type, c: A.fields[2].value_type, d: A.fields[3].value_type, e: A.fields[4].value_type, f: A.fields[5].value_type, g: A.fields[6].value_type, h: A.fields[7].value_type, i: A.fields[8].value_type, j: A.fields[9].value_type) -> Got).from(at)*(to, sel, args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9);
+        } else if A.fields.len == 11 {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector, a: A.fields[0].value_type, b: A.fields[1].value_type, c: A.fields[2].value_type, d: A.fields[3].value_type, e: A.fields[4].value_type, f: A.fields[5].value_type, g: A.fields[6].value_type, h: A.fields[7].value_type, i: A.fields[8].value_type, j: A.fields[9].value_type, k: A.fields[10].value_type) -> Got).from(at)*(to, sel, args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9, args.10);
+        } else if A.fields.len == 12 {
+            out = (*proc.callconv(.C)(to: Object, sel: Selector, a: A.fields[0].value_type, b: A.fields[1].value_type, c: A.fields[2].value_type, d: A.fields[3].value_type, e: A.fields[4].value_type, f: A.fields[5].value_type, g: A.fields[6].value_type, h: A.fields[7].value_type, i: A.fields[8].value_type, j: A.fields[9].value_type, k: A.fields[10].value_type, l: A.fields[11].value_type) -> Got).from(at)*(to, sel, args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8, args.9, args.10, args.11);
+        } else {
+            builtin.compile_error("more than 12 arguments");
+        }
+        if R == () {
+            return;
+        } else if Got == R {
+            return out;
+        } else {
+            return out? orelse std.panic(f"'{name}' gave nil: ask for a `?objc.Object` where it may", location);
+        }
+    };
+}
+
+// What Objective-C can't take or give, while compiling.
+passes := proc(T: type) {
+    if T == *str or T == *mut str or T.is.slice() {
+        builtin.compile_error(f"Objective-C has no '{T.name}': `objc.string` makes an NSString of a text, and `.ptr` is a slice's address");
+    }
+    if T.is.struct() {
+        if !in_order(T, 1) { builtin.compile_error(f"'{T.name}' may have its fields in another order: declare it as a `struct.ordered`") }
+        for f: in T.fields {
+            if f.value_type.is.struct() { passes(f.value_type) }
+        }
+    }
+};
+
+// Whether the fields from `i` on lie in the order they're written.
+in_order := proc(T: type, i: compl usize) -> compl bool {
+    if i >= T.fields.len {
+        return true;
+    } else {
+        return T.fields[i].offset >= T.fields[i - 1].offset and in_order(T, i + 1);
+    }
+};
+
+is_address := proc(T: type) -> compl bool {
+    return T.is.pointer() or T.is.many_pointer();
+};
+
+// ---- what a method really takes
+
+// How a method's types are described: a letter for each kind ('i' an
+// integer or a bool, 'f' and 'd' floats, 'p' an object or another address,
+// ':' a message's name, '{' a struct, 'v' nothing, '?' anything) and its size.
+Shape := struct { kind: u8, size: usize = 0, step: usize = 1 };
+
+shape_of := proc(T: type) -> Shape {
+    if T == () { return Shape{ .kind = 'v' } }
+    Q := T.child if T.is.optional() else T;
+    if Q == Selector { return Shape{ .kind = ':', .size = 8, .step = 8 } }
+    if is_address(Q) { return Shape{ .kind = 'p', .size = 8, .step = 8 } }
+    if T == f32 { return Shape{ .kind = 'f', .size = 4, .step = 4 } }
+    if T == f64 { return Shape{ .kind = 'd', .size = 8, .step = 8 } }
+    if T.is.struct() { return Shape{ .kind = '{', .size = T.size, .step = 1 } }
+    if T.is.integer() or T.is.boolean() { return Shape{ .kind = 'i', .size = T.size, .step = 1 } }
+    return Shape{ .kind = '?', .size = T.size };
+};
+
+// Reads one type of an encoding ("@", "{CGRect={CGPoint=dd}{CGSize=dd}}")
+// from `at` on, which it moves.
+read_shape := proc(types: [*]u8, at: *mut usize) -> Shape {
+    // (const, in, out, by reference, one way, atomic...)
+    while true {
+        switch types[at*]* {
+            'r', 'n', 'N', 'o', 'O', 'R', 'V', 'A', '+' do { at* += 1 }
+            else { break }
+        }
+    }
+    letter := types[at*]*;
+    if letter == 0 { return .{ .kind = '?' } }
+    at* += 1;
+    switch letter {
+        'v' do { return .{ .kind = 'v' } }
+        'c', 'C', 'B' do { return .{ .kind = 'i', .size = 1, .step = 1 } }
+        's', 'S' do { return .{ .kind = 'i', .size = 2, .step = 2 } }
+        'i', 'I', 'l', 'L' do { return .{ .kind = 'i', .size = 4, .step = 4 } }
+        'q', 'Q' do { return .{ .kind = 'i', .size = 8, .step = 8 } }
+        'f' do { return .{ .kind = 'f', .size = 4, .step = 4 } }
+        'd' do { return .{ .kind = 'd', .size = 8, .step = 8 } }
+        ':' do { return .{ .kind = ':', .size = 8, .step = 8 } }
+        '*', '#' do { return .{ .kind = 'p', .size = 8, .step = 8 } }
+        '@' do {
+            // (a block is "@?", an object's class may follow in quotes)
+            if types[at*]* == '?' { at* += 1 }
+            if types[at*]* == '<' { skip(types, at, '<', '>') }
+            if types[at*]* == '"' {
+                at* += 1;
+                while types[at*]* != 0 and types[at*]* != '"' { at* += 1 }
+                if types[at*]* != 0 { at* += 1 }
+            }
+            return .{ .kind = 'p', .size = 8, .step = 8 };
+        }
+        '^' do {
+            _ = read_shape(types, at);
+            return .{ .kind = 'p', .size = 8, .step = 8 };
+        }
+        '{', '(' do {
+            close: u8 = '}' if letter == '{' else ')';
+            // the name, which `=` ends; a struct known by its name only has none
+            while types[at*]* != 0 and types[at*]* != '=' and types[at*]* != close { at* += 1 }
+            all: Shape = .{ .kind = '{' };
+            known := types[at*]* == '=';
+            if known { at* += 1 }
+            while types[at*]* != 0 and types[at*]* != close {
+                field := read_shape(types, at);
+                if field.kind == '?' { known = false }
+                all.step = math.max(field.step, all.step);
+                if letter == '(' {
+                    all.size = math.max(field.size, all.size);
+                } else {
+                    all.size = align_forward(all.size, field.step) + field.size;
+                }
+            }
+            if types[at*]* != 0 { at* += 1 }
+            all.size = align_forward(all.size, all.step);
+            return all if known else .{ .kind = '?' };
+        }
+        '[' do {
+            n: usize = 0;
+            while types[at*]* >= '0' and types[at*]* <= '9' {
+                n = n * 10 + usize.from(types[at*]* - '0');
+                at* += 1;
+            }
+            item := read_shape(types, at);
+            if types[at*]* == ']' { at* += 1 }
+            return .{ .kind = item.kind if item.kind == '?' else '[', .size = item.size * n, .step = item.step };
+        }
+        else { return .{ .kind = '?' } }       // (bit fields, vectors, 128 bits)
+    }
+};
+
+// Past the bracket that closes the one at `at`.
+skip := proc(types: [*]u8, at: *mut usize, open: u8, close: u8) {
+    depth: usize = 0;
+    while types[at*]* != 0 {
+        ch := types[at*]*;
+        at* += 1;
+        if ch == open { depth += 1 }
+        if ch == close { depth -= 1 }
+        if depth == 0 { return }
+    }
+};
+
+// Whether a method that has `real` can be called with `given`. (Signs
+// aren't compared; what the reader above doesn't know passes.)
+agrees := proc(real: Shape, given: Shape) -> bool {
+    if real.kind == '?' or given.kind == '?' { return true }
+    if real.kind != given.kind { return false }
+    return real.kind == 'v' or real.size == given.size;
+};
+
+Shape.fmt := proc(self: *Self) -> std.Format {
+    return std.Format.from(self, write_shape&);
+};
+
+write_shape := proc(s: *Shape, out: *mut std.Formatter) {
+    switch s*.kind {
+        'v' do { out.print("nothing") }
+        'i' do {
+            if s*.size == 1 { out.print("a bool or an 8-bit integer") } else { out.print(f"a {8 * s*.size}-bit integer") }
+        }
+        'f' do { out.print("an f32") }
+        'd' do { out.print("an f64") }
+        'p' do { out.print("an object or another address") }
+        ':' do { out.print("a selector") }
+        '{' do { out.print(f"a struct of {s*.size} bytes") }
+        else { out.print("something else") }
+    }
+};
+
+// Stops the program when `to`'s method doesn't take an `A` or give an `R`.
+// (Once for each class a call meets, in a row.)
+check := proc.noinline(R: type, A: type, to: Object, name: compl str, location: *str) {
+    static last: atomic.Value(usize) = .{ .raw = 0 };
+    of := object_getClass(to);
+    if last&.load(.relaxed) == usize.from(of) { return }
+    // (no method: the object may pass the message on, or the runtime says it has none)
+    method := class_getInstanceMethod(of, selector(name))? orelse return;
+    types := method_getTypeEncoding(method)? orelse return;
+    at: usize = 0;
+    back := next_shape(types, at mut&);
+    wanted := shape_of(R);
+    // What it gives may be left, but for a struct, which takes room.
+    if !agrees(back, wanted) and (wanted.kind != 'v' or back.kind == '{') {
+        std.panic(f"'{name}' of {class_getName(of)} gives {back&.fmt()}, not {wanted&.fmt()}", location);
+    }
+    _ = next_shape(types, at mut&);
+    _ = next_shape(types, at mut&);
+    if A != () {
+        for f: in A.fields, i: usize in 1.. {
+            real := next_shape(types, at mut&);
+            given := shape_of(f.value_type);
+            if !agrees(real, given) {
+                std.panic(f"'{name}' of {class_getName(of)} takes {real&.fmt()} as argument {i}, not {given&.fmt()}", location);
+            }
+        }
+    }
+    last mut&.store(usize.from(of), .relaxed);
+};
+
+// The next type, and past the number after it (where the argument lies).
+next_shape := proc(types: [*]u8, at: *mut usize) -> Shape {
+    out := read_shape(types, at);
+    while types[at*]* == '-' or types[at*]* >= '0' and types[at*]* <= '9' { at* += 1 }
+    return out;
+};
+
+// ---- text
+
+// NSUTF8StringEncoding, an NSUInteger (GNUstep's is 32 bits).
+Encoding := usize if builtin.target.os == .macos else u32;
+UTF8: Encoding = 4;
+
+// An NSString of a text, lent until the pool around it is dropped.
+string := proc(s: *str) -> Object {
+    made := send(Object, send(Object, class("NSString"), "alloc", ()), "initWithBytes:length:encoding:", (s.ptr, s.len, UTF8));
+    return autorelease(made);
+};
+
+with O: type {
+    // The text of an NSString in memory from `a`. (Half a character, which
+    // an NSString can hold, is a `?`.)
+    text := proc(s: O, a: mem.Allocator) -> Result(mem.AllocError, *mut str) {
+        lent := pool();
+        defer lent.drop();
+        data := send(Object, s, "dataUsingEncoding:allowLossyConversion:", (UTF8, true));
+        n := send(usize, data, "length", ());
+        out: *mut []u8 = try a.alloc(u8, n);
+        if n > 0 { mem.copy(out, send([*]u8, data, "bytes", ())[0..n]) }
+        return (*mut str).from(out);
+    };
+
+    // ---- memory
+
+    // Keeps an object past its pool: one more to `release`.
+    retain := proc(object: O) -> O {
+        _ = objc_retain(address(object));
+        return object;
+    };
+
+    // Gives an object back. Nothing for null.
+    release := proc(object: O) {
+        objc_release(address(object));
+    };
+
+    // Gives an object back when the pool around it is dropped.
+    autorelease := proc(object: O) -> O {
+        _ = objc_autorelease(address(object));
+        return object;
+    };
+
+    address := proc.inline(object: O) -> ?Object {
+        if O.is.optional() {
+            if object? => o: { return Object.from(o) }
+            return null;
+        } else {
+            return Object.from(object);
+        }
+    };
+}
+
+// What was lent since `pool()` goes when it's dropped. Pools nest; a
+// loop that makes many objects wants one in its body.
+Pool := struct { token: ?[*mut]u8 };
+
+Pool.drop := proc(self: Self) {
+    objc_autoreleasePoolPop(self.token);
+};
+
+pool := proc() -> Pool {
+    return .{ .token = objc_autoreleasePoolPush() };
+};
+
+// ---- classes of the program's own
+
+// A new class under `parent`, for `add_method`; then `register` it. Null
+// when there is one of that name already.
+new_class := proc(parent: Object, name: compl str) -> ?Object {
+    return objc_allocateClassPair(parent, f"{name}\x00"&.ptr, 0);
+};
+
+with F: type {
+    // `code` answers the message `name`: a
+    // `proc.callconv(.C)(self: objc.Object, name: objc.Selector, ...)`,
+    // with the message's arguments after those two.
+    add_method := proc(class: Object, name: compl str, code: *F, location: *str = builtin.caller_location()&) {
+        std.require(F.is.proc(), "a method is a procedure");
+        if F.params.len != colons(name) + 2 { builtin.compile_error(f"a method '{name}' has {colons(name) + 2} parameters (the object, the selector, then its own), this one {F.params.len}") }
+        std.require(shape_of(F.params[0]).kind == 'p' and F.params[1] == Selector, "a method's first parameters are `self: objc.Object` and `name: objc.Selector`");
+        types: Types = .{ };
+        types mut&.add(F.return_type);
+        for P: in F.params { types mut&.add(P) }
+        added := class_addMethod(class, selector(name), usize.from(code), types.text[..]&.ptr);
+        if !added { std.panic(f"the class has a method '{name}' already", location) }
+    };
+}
+
+// Says that a class has a protocol's methods, which some of AppKit asks
+// for. False when the system has no such protocol.
+add_protocol := proc(class: Object, name: compl str) -> bool {
+    protocol := objc_getProtocol(f"{name}\x00"&.ptr)? orelse return false;
+    _ = class_addProtocol(class, protocol);
+    return true;
+};
+
+// Makes a new class ready: `objc.send(objc.Object, made, "new", ())`.
+register := proc(class: Object) {
+    objc_registerClassPair(class);
+};
+
+// How Objective-C describes a method's types, "v@:@" (signs are left out:
+// they don't change how it is called).
+Types := struct { text: [256]u8 = [0].repeat(256), len: usize = 0 };
+
+Types.put := proc(self: *mut Self, s: *str) {
+    std.assert(self*.len + s.len < self*.text.len);        // (a zero stays after it)
+    mem.copy(self*.text mut&[self*.len..self*.len + s.len], s);
+    self*.len += s.len;
+};
+
+Types.add := proc(self: *mut Self, T: type) {
+    if T == () {
+        self.put("v"&);
+    } else if T == ?Object or T == Object {
+        self.put("@"&);
+    } else if T == Selector {
+        self.put(":"&);
+    } else if T.is.boolean() {
+        self.put("B"&);
+    } else if T.is.integer() {
+        self.put("c"& if T.size == 1 else "s"& if T.size == 2 else "i"& if T.size == 4 else "q"&);
+    } else if T == f32 {
+        self.put("f"&);
+    } else if T == f64 {
+        self.put("d"&);
+    } else if T.is.struct() {
+        self.put("{"&);
+        self.put(T.name&);
+        self.put("="&);
+        for f: in T.fields { self.add(f.value_type) }
+        self.put("}"&);
+    } else {
+        std.require(shape_of(T).kind == 'p', f"a method can't take or give a '{T.name}'");
+        self.put("^v"&);
+    }
+};
+
+// ---- the program's own data
+
+static key: u8 = 0;
+
+with T: type {
+    // Leaves an address on an object, for its methods to find: the object
+    // doesn't own it, and holds one at a time.
+    attach := proc(object: Object, data: *mut T) {
+        objc_setAssociatedObject(object, key&, ([*mut]u8).from(data), 0);
+    };
+}
+
+// What `attach` left on an object, a `T`: null when there is nothing.
+attached := proc(T: type, object: Object) -> ?*mut T {
+    return (?*mut T).from(objc_getAssociatedObject(object, key&));
+};
+
+// ---- blocks
+
+// A block (`^(BOOL granted) { ... }`), what a method takes to call back:
+//
+//   answered := proc.callconv(.C)(b: *objc.Block, granted: bool) {
+//       b*.data(App)*.camera = granted;
+//   };
+//   asked := objc.block(app mut&, answered&);
+//   objc.send((), device, "requestAccessForMediaType:completionHandler:", (video, asked&));
+//
+// A method that keeps the block copies it, so it needs to live for the
+// call only; the data (`app`) must live for as long as the block is called.
+// Often that is on another thread.
+Block := struct.ordered {
+    isa: usize,
+    flags: i32 = 0,
+    reserved: i32 = 0,
+    code: usize,
+    about: *About,
+    context: ?[*mut]u8,
+};
+
+About := struct.ordered { reserved: usize = 0, size: usize };
+static about: About = .{ .size = Block.size };
+extern static _NSConcreteStackBlock: [32]usize;
+
+// The data the block was made with.
+Block.data := proc(self: Self, T: type) -> *mut T {
+    return (*mut T).from(self.context?);
+};
+
+with T: type, F: type {
+    block := proc(data: *mut T, code: *F) -> Block {
+        std.require(F.is.proc() and F.params.len > 0 and F.params[0] == *Block, "a block's procedure takes the block first: `b: *objc.Block`");
+        return .{ .isa = usize.from(_NSConcreteStackBlock&), .code = usize.from(code), .about = about&, .context = ([*mut]u8).from(data) };
+    };
+}
