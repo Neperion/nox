@@ -13,6 +13,7 @@ Precise, complete, no persuasion. When the docs disagree, these win.
 | [Language reference](reference/language.md) | the language: syntax, types, expressions, compile time, guards, modules, runtime safety, builtins |
 | [Guide to the standard library](reference/stdlib.md) | the standard library, subject by subject; [name by name](https://neperion.github.io/noxlang/std/index.html) |
 | [Tooling reference](reference/tooling.md) | `nox` commands, build modes and targets, tests, formatter, warnings, editors |
+| [What a Nox library promises](reference/libraries.md) | the quality bar of `std` and the libraries, and the tool that checks it |
 | [Compiler internals](reference/internals.md) | how the compiler is organized, and how to extend it |
 | [Roadmap](reference/roadmap.md) | what's planned, what's waiting, what's been decided against |
 | [How Nox got here](reference/history.md) | the port from Python, self-hosting, and the machine code, step by step |
@@ -28,6 +29,7 @@ Every `nox` block on these pages is compiled and run by the test suite.
 | [The guided tour](https://neperion.github.io/noxlang/tour/index.html) | short lessons with exercises, run in the browser |
 | [Nox by example](learn/tour.md) | the whole language through small, complete programs: the book's ground in a fifth of the words |
 | [The examples](learn/examples.md) | a guided reading of the programs in `examples/`, with exercises |
+| [A Windows program](learn/windows.md) | from setup to an `.exe` without a console that runs on another PC, and what it needs there |
 | [Bytes to text](learn/bytes-to-text.md) | moving code to `str` as UTF-8 text: what to do with each kind of data, by where it comes from |
 
 ## Compare: Nox and other languages

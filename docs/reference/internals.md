@@ -132,6 +132,7 @@ open document.
 | `check_expr.nox` | expressions: names, operators and folding, members, indexing, slices, addresses, literals, `orelse`, f-strings |
 | `check_call.nox` | calls of procedures, methods, builtins (`Checker.intrinsic`), C functions and generic procedures, and their instances |
 | `check_convert.nox` | implicit conversions, each written out as a `convert` node, and their errors |
+| `same_name.nox` | the notes for two types that a message writes the same way (`'*Image' to '*Image'`): the files that declare them, and the package that is in the program twice (`Program.taken_twice`) |
 | `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |
 | `after_call.nox` | what a procedure's body tells its callers about memory, read from the syntax: what it frees, what the pointer it returns is into, which fields it changes, whether it reads what a `*mut` parameter points to before it writes it; part of the declaration's key (`pieces.nox`), so an edit of it checks the callers again |
 | `after_undefined.nox` | uses of what was made undefined (`list mut&.drop(a);`), followed through a checked body in the order it runs: fields, what pointers lead to, `defer`s, loops; and of pointers to the value of an optional or a union set to null or another variant since |
@@ -245,7 +246,7 @@ open document.
 | `repair.nox` | a file with syntax errors: what doesn't parse set aside, the rest checked as usual |
 | `last_text.nox` | the text of each of the program's files as the last check without an error read it (those of a first check in one pack, an edited file's in `checked/`), and from it the declarations of a file that don't parse now |
 | `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
-| `is_used.nox` | whether the program uses a procedure with a mistake, told by what each declaration names (`reach.naming`) and the names an earlier check found in pruned branches (`all_used`), when most bodies weren't checked (`diagnose.sure_of_errors`) |
+| `is_used.nox` | whether the program uses a procedure with a mistake, told by what each declaration names (`reach.naming`) and the names an earlier check found in pruned branches (`all_used`), when most bodies weren't checked (`diagnose.sure_of_errors`); if it isn't known who uses it, whether a pruned branch may lead to it at all (`never_left_out`) |
 | `purple.nox` | the warnings for code taking a `Stream`: calls that block the thread (followed into the library, bodies checked quietly with `Checker.quiet_body`), locks held across a wait, `Stream.blocking()`; run by `diagnose.nox` on the bodies the checker kept |
 | `orders.nox` | the warning for Dekker's mistake: an atomic store, then a load of another variable without `.seq_cst` on both or a fence between, when the mirror pair is in the program too; uses `purple.calls_of` for the calls in run order |
 | `audit.nox` | `nox audit`: the sites of unchecked features ([safety catalogue](safety.md), section 3), found in the typed bodies |
@@ -998,8 +999,12 @@ its own linker.
   file's type: `gives_others`). The next check starts
   from the one of the two whose files differ less from what they are now
   (`Plan.nearer`): the second while mistakes are mended one by one, the
-  first once what brought them is taken back. (A file with a mistake in
-  its syntax leaves nothing.) A program that
+  first once what brought them is taken back. A mistake that is in no body
+  (a constant of the wrong type, a method attached to nothing, one of
+  syntax) is put down to its file (`Checker.blamed_files`), and all of that
+  file is checked again; an `extern` that a C header declares otherwise, to
+  the bodies that name it (`Checker.blamed`). Only a file that can't be
+  loaded leaves nothing. A program that
   uses C only in a file that a computed import names (`import("snd.nox"
   if desktop else "web.nox")`) has to be loaded and checked twice, as
   `builtin.target.libc` may already have been read when that file is met;
@@ -1781,7 +1786,9 @@ its own linker.
   unwinder walks the stack, and the prelude gives it what it asks the C
   library for (`_dl_find_object` of glibc 2.35 on and the older
   `dl_iterate_phdr`, both from the program's own ELF header,
-  `__ehdr_start`; `malloc`, `free`, `abort`).
+  `__ehdr_start`; `malloc`, `free`, `abort`). On macOS a C build finds
+  where a procedure starts by its symbol, so `-O small` keeps the symbols
+  of a program that uses `builtin.call_stack`.
   `lib/std/os/linux_process.nox` keeps the process's state: the
   arguments, environment and auxiliary vector from the stack `_start`
   is given, the thread-local data (the program's `PT_TLS` segment copied
