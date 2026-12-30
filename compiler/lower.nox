@@ -9986,8 +9986,9 @@ Lower.vec_op := proc(this: *mut Self, op: *str, lane: ir.Ty, whole: ?types.Int) 
     }
     if whole? => i: {
         size := this.size_of(lane);
-        if this*.safe or i.bits != 8 * size {
-            return null;                             // (each of them is checked)
+        // (checked: where numbers of that size can be compared)
+        if i.bits != 8 * size or this*.safe and !this.compares(lane) {
+            return null;
         }
         if op.eq("+"&) {
             return .add;
@@ -9996,7 +9997,7 @@ Lower.vec_op := proc(this: *mut Self, op: *str, lane: ir.Ty, whole: ?types.Int) 
             return .sub;
         }
         // (x86-64 has it for 2 bytes alone: `vec_product` makes the others)
-        return .mul if op.eq("*"&) and size <= 4 else null;
+        return .mul if op.eq("*"&) and size <= 4 and !this*.safe else null;
     }
     if lane != .f32 and lane != .f64 {
         return null;
@@ -10117,11 +10118,12 @@ Lower.vec_holds := proc(this: *mut Self, op: *str, lane: ir.Ty, signed: bool, xv
 // many, as a program would write it, so that the optimizer puts it on vector
 // registers as it does those (opt_vector.nox). `written`: how often what is
 // done with an item is to be written, `k` which one it is in the loop.
+// (`checked`: each may panic, which no loop on vector registers does.)
 Lanes := struct { written: u64, n: u64 = 0, k: Val = NONE, counter: Val = NONE, head: u32 = 0, done: u32 = 0 };
 MANY_ITEMS: u64 = 8;
 
-Lower.lanes := proc(this: *mut Self, n: u64) -> Result(LowerError, Lanes) {
-    if n < MANY_ITEMS or !this*.n*.m.optimize or !this*.n*.m&.has_vectors() {
+Lower.lanes := proc(this: *mut Self, n: u64, checked: bool) -> Result(LowerError, Lanes) {
+    if n < MANY_ITEMS or checked or !this*.n*.m.optimize or !this*.n*.m&.has_vectors() {
         return Lanes{ .written = n };
     }
     counter := try this.slot_addr(try this*.f.slot(8, 8));
@@ -10248,7 +10250,7 @@ Lower.vec_binary := proc(this: *mut Self, op: *str, t: Type, vt: Type, xs: Side,
     }
     if (try this.vec_parts(vt))? => n: {
         room := (try g.layout(vt)).size;
-        if compare and (size < 8 or this*.n*.m.aarch64 or this*.level != .common or ir.is_float(lane)) {
+        if compare and this.compares(lane) {
             try this.vec_compare(op, lane, whole != null and whole?.signed, room, (xs, ys, out)&);
             return out;
         }
@@ -10261,16 +10263,25 @@ Lower.vec_binary := proc(this: *mut Self, op: *str, t: Type, vt: Type, xs: Side,
         // (two numbers alone are no more work)
         bits := one != null and (one? == .band or one? == .bor or one? == .bxor);
         if one? => how: and (room >= 16 or bits or room / u64.from(size) >= 4) {
+            bad: List(Val) = .{ };
             for k: u64 in 0..n {
                 x := try this.side_part(xs, k, room);
                 y := NONE if much != 0 else try this.side_part(ys, k, room);
                 r := try this.vec_product(size, x, y) if how == .mul else try this.vec_op_of(how, size, x, y, much);
+                if this*.safe and (how == .add or how == .sub) {
+                    try bad mut&.append(this*.a, try this.vec_wrapped(lane, whole?.signed, how, (x, y, r)&));
+                }
                 try this.put_part(out, k, room, r);
             }
+            try this.vec_check(bad.elems, room, vt*.kind.vec.len * u64.from(size), "integer overflow"&, pos);
             return out;
         }
     }
-    items := try this.lanes(vt*.kind.vec.len);
+    simple := whole == null or compare or op.eq("&"&) or op.eq("|"&) or op.eq("^"&);
+    if !simple and !op.eq("*"&) and !op.eq("+"&) and !op.eq("-"&) and ys.known? => known: {
+        simple = (known.to(i64)? orelse 0) > 0;              // (a shift or a division that fits)
+    }
+    items := try this.lanes(vt*.kind.vec.len, this*.safe and !simple);
     for k: u64 in 0..items.written {
         x := try this.side_item(xs, lane, items, k);
         y := try this.side_item(ys, lane, items, k);
@@ -10300,6 +10311,62 @@ Lower.vec_binary := proc(this: *mut Self, op: *str, t: Type, vt: Type, xs: Side,
     return out;
 };
 
+// Whether vectors of `lane`s can be compared (Lower.vec_holds): numbers of 8
+// bytes only from AVX2 on.
+Lower.compares := proc(this: *Self, lane: ir.Ty) -> bool {
+    return this.size_of(lane) < 8 or ir.is_float(lane) or this*.n*.m.aarch64 or this*.level != .common;
+};
+
+// Where `x how y`, a sum or a difference that is `r`, doesn't fit: all ones
+// in those items.
+Lower.vec_wrapped := proc(this: *mut Self, lane: ir.Ty, signed: bool, how: ir.VecOp, of: *(Val, Val, Val)) -> Result(LowerError, Val) {
+    (x:, y:, r:) = of*;
+    if !signed {
+        // (less than what was added to, or more taken away than there was)
+        return this.vec_holds(">"&, lane, false, x, r) if how == .add else this.vec_holds(">"&, lane, false, y, x);
+    }
+    // (another sign than both, or than the first where the second has another)
+    a := try this.vec_op_of(.bxor, 8, x, r);
+    b := try this.vec_op_of(.bxor, 8, x if how == .sub else r, y);
+    zeros := try this.op(.splat, .v128, try this.iconst(.i64, 0));
+    return this.vec_holds("<"&, lane, true, try this.vec_op_of(.band, 8, a, b), zeros);
+};
+
+// Panics with `message` if anything is set in the vectors `bad`, `room` bytes
+// (as Lower.vec_parts has them) of which the first `real` are items.
+Lower.vec_check := proc(this: *mut Self, bad: *[]Val, room: u64, real: u64, message: *str, pos: Pos) -> Result(LowerError) {
+    if bad.len == 0 {
+        return .ok;
+    }
+    any := NONE;
+    whole := NONE;
+    for v: in bad, k: u64 in 0.. {
+        here := real - std.math.min(real, 16 * k);           // (how many of these bytes are items)
+        if here >= 16 {
+            whole = v* if whole == NONE else try this.vec_op_of(.bor, 8, whole, v*);
+        } else if here > 0 {
+            any = try this.vec_words(any, v*, here);
+        }
+    }
+    if whole != NONE {
+        any = try this.vec_words(any, whole, 16);
+    }
+    return this.check(try this.op(.ne, .i8, any, try this.iconst(.i64, 0)), message, pos);
+};
+
+// `any`, if there is one, with the first `n` bytes of vector `v`.
+Lower.vec_words := proc(this: *mut Self, any: Val, v: Val, n: u64) -> Result(LowerError, Val) {
+    out := any;
+    for k: u64 in 0..(n + 7) / 8 {
+        w := try this.op(.bits, .i64, v if k == 0 else try this.vec_op_of(.down, 1, v, NONE, 8));
+        if n - 8 * k < 8 {
+            w = try this.op(.band, .i64, w, try this.iconst(.i64, (i64.from(1) << u6.truncate(8 * (n - 8 * k))) - 1));
+        }
+        out = w if out == NONE else try this.op(.bor, .i64, out, w);
+    }
+    return out;
+};
+
 // The one instruction that shifts all numbers of `size` bytes by `much`.
 Lower.shift_op := proc(this: *Self, op: *str, i: types.Int, size: u32, much: ?BigInt) -> ?ir.VecOp {
     n := much? orelse return null;
@@ -10321,6 +10388,11 @@ Lower.shift_op := proc(this: *Self, op: *str, i: types.Int, size: u32, much: ?Bi
 Lower.vec_unary := proc(this: *mut Self, op: *str, xv: Val, t: Type, pos: Pos) -> Result(LowerError, Val) {
     et := try this*.g.settle(t*.kind.vec.elem);
     lane := try this.lane_ty(t);
+    if et*.kind.int => i: and op.eq("-"&) {
+        zero := try this.iconst(lane, 0);
+        zeros := try this.op(.splat, .v128, zero) if (try this.vec_parts(t)) != null else NONE;
+        return this.vec_binary(op, t, t, Side{ .one = zero, .all = zeros }, Side{ .at = xv }, pos);
+    }
     size := u64.from(this.size_of(lane));
     out := try this.temp(t);
     flips := op.eq("!"&) or op.eq("~"&);
@@ -10345,28 +10417,22 @@ Lower.vec_unary := proc(this: *mut Self, op: *str, xv: Val, t: Type, pos: Pos) -
         }
         return out;
     }
-    items := try this.lanes(t*.kind.vec.len);
+    items := try this.lanes(t*.kind.vec.len, false);
     for k: u64 in 0..items.written {
         x := try this.load(lane, try this.item_at(items, xv, size), k * size);
-        r: Val = NONE;
-        if flips {
-            r = try this.op(.bnot, lane, x);
-        } else if et*.kind.int => i: {
-            r = try this.arith("-"&, et, i, try this.iconst(lane, 0), x, pos, null, et);
-        } else {
-            r = try this.float_neg(lane, x);
-        }
+        r := try this.op(.bnot, lane, x) if flips else try this.float_neg(lane, x);
         try this.store(try this.item_at(items, out, size), r, k * size);
     }
     try this.items_end(items);
     return out;
 };
 
-// Has the `n` items of the vector at `from` (what fills it up among them), of
-// type `types.0` and machine type `lanes.0`, put at `out` as items of
-// `types.1` and `lanes.1`, by whole registers. False, and nothing done, where
-// each is to be checked or there are no instructions for it.
-Lower.vec_whole := proc(this: *mut Self, from: Val, out: Val, n: u64, both: *(Type, Type), lanes: *(ir.Ty, ir.Ty)) -> Result(LowerError, bool) {
+// Has the items of the vector at `from` (`sizes`: how many, and with what
+// fills it up), of type `both.0` and machine type `lanes.0`, put at `out` as
+// items of `both.1` and `lanes.1`, by whole registers. False, and nothing
+// done, where there are no instructions for it.
+Lower.vec_whole := proc(this: *mut Self, from: Val, out: Val, sizes: *(u64, u64), both: *(Type, Type), lanes: *(ir.Ty, ir.Ty), pos: Pos) -> Result(LowerError, bool) {
+    (len:, n:) = sizes*;
     (have_ty:, want_ty:) = lanes*;
     have := this.size_of(have_ty);
     want := this.size_of(want_ty);
@@ -10376,20 +10442,22 @@ Lower.vec_whole := proc(this: *mut Self, from: Val, out: Val, n: u64, both: *(Ty
     real := ir.is_float(have_ty);
     to_real := ir.is_float(want_ty);
     signed := false;
+    fits := true;
     if both*.0*.kind.int => i: {
         signed = i.signed;
         if i.bits != 8 * have or to_real and have >= 4 and (have > 4 or !signed) {
             return false;
         }
-        if both*.1*.kind.int => j: {
-            fits := i.bits < j.bits and (j.signed or !signed) or i.bits == j.bits and i.signed == j.signed;
-            if j.bits != 8 * want or this*.safe and !fits {
-                return false;
-            }
-        }
     }
-    if both*.1*.kind.int => j: and real {
-        if this*.safe or j.bits != 8 * want or want > 4 or want == 4 and !j.signed {
+    if both*.1*.kind.int => j: {
+        if j.bits != 8 * want or real and (want > 4 or want == 4 and !j.signed) {
+            return false;
+        }
+        fits = !this*.safe;
+        if both*.0*.kind.int => i: {
+            fits = fits or i.bits < j.bits and (j.signed or !signed) or i.bits == j.bits and i.signed == j.signed;
+        }
+        if !fits and !this.compares(have_ty) {
             return false;
         }
     }
@@ -10397,6 +10465,9 @@ Lower.vec_whole := proc(this: *mut Self, from: Val, out: Val, n: u64, both: *(Ty
     room := n * u64.from(have);
     for k: u64 in 0..(room + 15) / 16 {
         try at mut&.append(this*.a, try this.vec_part(from, k, room));
+    }
+    if !fits {
+        try this.vec_fits(at.elems, both, have_ty, room, len * u64.from(have), pos);
     }
     size := have;
     if to_real and !real {
@@ -10432,6 +10503,46 @@ Lower.vec_whole := proc(this: *mut Self, from: Val, out: Val, n: u64, both: *(Ty
         try this.put_part(out, k, room, x*);
     }
     return true;
+};
+
+// That the items of the vectors `at` (`room` bytes, the first `real` of them
+// items) fit in integers of type `both.1`, as each alone is checked.
+Lower.vec_fits := proc(this: *mut Self, at: *[]Val, both: *(Type, Type), lane: ir.Ty, room: u64, real: u64, pos: Pos) -> Result(LowerError) {
+    a := this*.a;
+    g := this*.g;
+    ti := both*.1*.kind.int orelse return no("an integer type of another kind"&);
+    low := try g.bound(ti, false);
+    high := try g.bound(ti, true);
+    bad: List(Val) = .{ };
+    message := try f"value does not fit in '{both*.1.name()}'".allocate(a);
+    if both*.0*.kind.int => si: {
+        below := low.order(try g.bound(si, false)) == .greater;
+        above := high.order(try g.bound(si, true)) == .less;
+        least := try this.op(.splat, .v128, try this.int_const(lane, low)) if below else NONE;
+        most := try this.op(.splat, .v128, try this.int_const(lane, high)) if above else NONE;
+        for x: in at {
+            one := try this.vec_holds("<"&, lane, si.signed, x*, least) if below else NONE;
+            if above {
+                other := try this.vec_holds(">"&, lane, si.signed, x*, most);
+                one = other if one == NONE else try this.vec_op_of(.bor, 8, one, other);
+            }
+            try bad mut&.append(a, one);
+        }
+    } else {
+        // (the part after the point is left out first; an f32 hasn't the
+        // number below the least i32)
+        exact := lane == .f64 or ti.bits < 32;
+        one := try BigInt.from(a, 1);
+        form := float_format(lane);
+        least := try this.op(.splat, .v128, try this.float_const(lane, try ctfloat.from_int(a, try low.sub(a, one) if exact else low, form)));
+        most := try this.op(.splat, .v128, try this.float_const(lane, try ctfloat.from_int(a, try high.add(a, one), form)));
+        ones := try this.op(.splat, .v128, try this.iconst(.i64, -1));
+        for x: in at {
+            good := try this.vec_op_of(.band, 8, try this.vec_holds(">"& if exact else ">="&, lane, true, x*, least), try this.vec_holds("<"&, lane, true, x*, most));
+            try bad mut&.append(a, try this.vec_op_of(.bxor, 8, good, ones));
+        }
+    }
+    return this.vec_check(bad.elems, room, real, message, pos);
 };
 
 // Integers of `size` bytes as ones of `want`: wider ones with their sign, if
@@ -10555,15 +10666,17 @@ Lower.vec_convert := proc(this: *mut Self, v: Val, st: Type, t: Type, pos: Pos) 
         }
         slane := try this.lane_ty(st);
         ssize := u64.from(this.size_of(slane));
-        if try this.vec_whole(v, out, (try g.layout(t)).size / size, (se, te)&, (slane, lane)&) {
+        if try this.vec_whole(v, out, (n, (try g.layout(t)).size / size)&, (se, te)&, (slane, lane)&, pos) {
             return out;
         }
-        items := try this.lanes(n);
+        items := try this.lanes(n, this*.safe and te*.kind.int => _);
         for k: u64 in 0..items.written {
             x := try this.load(slane, try this.item_at(items, v, ssize), k * ssize);
             r: Val = NONE;
             if se*.kind.int => si: and te*.kind.int => ti: {
                 r = try this.int_from(x, se, si, te, ti, pos);
+            } else if te*.kind.int => ti: {
+                r = try this.float_to_int(x, se, te, ti, pos);
             } else {
                 r = try this.number_to(x, se, te);
             }
