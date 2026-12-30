@@ -101,6 +101,88 @@ use it*, explaining why. The [language reference](../reference/language.md) has 
 Your own C code works the same way: `import("shapes.h")` next to your
 file, and the `.c` file on the command line, `nox run main.nox shapes.c`.
 
+## Windows' and macOS's objects
+
+Much of Windows and macOS isn't plain C functions but objects: COM and
+WinRT on Windows, Objective-C on macOS. `std.com` and `std.objc` call their
+methods by name, so you don't have to write a layer of C++ or Objective-C
+in between.
+
+Windows' C headers describe COM's interfaces completely, so a call is
+checked while compiling, like any other. With a header of your own next
+to the program,
+
+```c
+// devices.h
+#define INITGUID           /* the ids have their values */
+#define COBJMACROS
+#include <windows.h>
+#include <mmdeviceapi.h>
+```
+
+this counts what can play sound:
+
+<!-- fragment -->
+```nox
+std := import("std.nox");
+using std.prelude;
+com := std.com;
+win := import("devices.h");
+
+main := proc() -> Result(Error) {
+    try com.start();
+    defer com.stop();
+    devices := try com.create(win.IMMDeviceEnumerator, win.CLSID_MMDeviceEnumerator&, win.IID_IMMDeviceEnumerator&);
+    defer com.release(devices);
+
+    list: ?[*mut]win.IMMDeviceCollection = null;
+    try com.call(devices, "EnumAudioEndpoints", (win.eRender, win.DEVICE_STATE_ACTIVE, list mut&));
+    defer com.release(list);
+    n: win.UINT = 0;
+    try com.call(list, "GetCount", (n mut&,));
+    println(f"{n} sound outputs");
+    return .ok;
+};
+```
+
+`com.call` checks the HRESULT that nearly every method answers, so a
+failure is an error like any other; `com.get` gives the plain value.
+COM counts who uses an object, and nothing here does it for you: what you
+were given, you `release`.
+
+On macOS, a message says what it gives back first, then the object, the
+message's name and its arguments:
+
+<!-- fragment -->
+```nox
+std := import("std.nox");
+using std.prelude;
+objc := std.objc;
+
+main := proc() -> Result(Error) {
+    try objc.load("AppKit");
+    pool := objc.pool();
+    defer pool.drop();
+
+    board := objc.send(objc.Object, objc.class("NSPasteboard"), "generalPasteboard", ());
+    _ = objc.send(isize, board, "clearContents", ());
+    kind := objc.string("public.utf8-plain-text"&);
+    copied := objc.send(bool, board, "setString:forType:", (objc.string("from Nox"&), kind));
+    if copied { println("copied") }
+    return .ok;
+};
+```
+
+Nox doesn't read Objective-C's headers, so the types are yours to give, as
+Apple's documentation writes them (`NSInteger` is an `isize`, `CGFloat` an
+`f64`, `BOOL` a `bool`). In debug and safe builds every call asks the object
+what the method really takes, and a wrong type stops the program with a
+message that says both. Objects you didn't get from a method starting with
+`alloc`, `new` or `copy` are lent until the pool is dropped; `objc.retain`
+keeps one. `std.objc` also makes classes and blocks out of your own
+procedures, for what calls you back: the [standard library
+reference](../reference/stdlib.md) has the list.
+
 ## Exporting to C
 
 `extern name := proc ...` at the top level defines a C function called
