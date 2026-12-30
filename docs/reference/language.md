@@ -1438,6 +1438,29 @@ it; an overflow on a thread started outside `std.thread`, by C code, is
 still a plain crash). `std.panic(msg)` (which, like
 `std.assert`, reports the location of its caller) panics in every mode.
 
+What can only panic doesn't compile, in any build mode, even in a branch
+that may never run: the compiler follows what it knows of each value
+through a procedure, and through the first statements of the ones it
+calls.
+
+```nox
+last := proc(items: *[]i32) -> i32 {
+    return items[items.len]*;       // error: index items.len out of bounds
+};
+
+divide := proc(a: i32, b: i32) -> i32 { return a / b; };
+
+main := proc() {
+    _ = divide(10, 0);              // error: 'divide' always panics here: division by zero
+};
+```
+
+`std.panic(msg)`, `std.unreachable()` and `std.assert(false)` do compile:
+they are there to stop the program. A test that wants to see a check fail
+puts the value in a `static`, which the compiler doesn't follow
+(`static zero: i32 = 0;`, then `10 / zero`). The
+[safety catalogue](safety.md) has what is followed and what isn't (C17).
+
 In `fast` and `small` builds, the checks are gone and breaking those
 rules is undefined behavior, as in Zig: the optimizer may assume it never
 happens. `builtin.set_runtime_safety(enabled)` turns the checks on or off
