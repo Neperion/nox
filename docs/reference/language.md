@@ -2273,6 +2273,54 @@ comparisons, reductions, printing, conversions and `store` see N items.
   literal converts implicitly. Constants may be vectors; arithmetic on
   them happens at run time.
 
+#### Procedures for newer processors
+
+A program runs on every processor of its kind, so its code uses only what
+all of them have: vectors of 16 bytes on x86-64. A procedure that takes a
+proof from `std.cpu` is compiled for the processors that it proves:
+
+```nox
+cpu := std.cpu;
+
+with L: compl cpu.Level {
+    sum_on := proc(_on: cpu.On(L), x: *[]f32) -> f32 {
+        V := Vec(cpu.On(L).lanes(f32), f32);        // 4, 8 or 16 items
+        total := V.splat(0);
+        i: usize = 0;
+        while i + V.len <= x.len {
+            total += V.from(x[i..i + V.len]);
+            i += V.len;
+        }
+        rest: f32 = 0;
+        for v: in x[i..] { rest += v* }
+        return total.sum() + rest;
+    };
+}
+
+sum := proc(x: *[]f32) -> f32 {
+    switch cpu.best() {
+        .common => on: do { return sum_on(on, x) }
+        .avx2 => on: do { return sum_on(on, x) }
+        .avx512 => on: do { return sum_on(on, x) }
+    }
+};
+```
+
+- `cpu.best()` asks the processor, once, and gives the proof of the highest
+  level it has. `cpu.on(.avx2)` gives one level's or null, `cpu.common` is
+  there always, and `cpu.all()` has every one there is, for tests.
+- Only `std.cpu` makes a proof: `cpu.On(.avx2){ }` written elsewhere is an
+  error, and a proof of one level isn't one of another. So such a procedure
+  never runs where it can't. The proof takes no room.
+- What the procedure calls by name, and what that calls, is compiled for
+  the level too: a second copy, if the rest of the program calls it as well.
+  A call through a pointer goes to the procedure the pointer was taken of.
+- The level changes how fast the code is, not what it computes: a `Vec` of
+  as many items gives the same bits. With `lanes`, though, the number of
+  items differs, and with it the order a sum of floats is made in.
+- Builds for Linux on x86-64 through C (`--backend c`) make levels so far.
+  In others `best()` gives `.common`, so the program is right there too.
+
 ### Sentinels and niche types
 
 `Ended`, `NonZero`, `NonMax` and `NonNan` (in the prelude, from

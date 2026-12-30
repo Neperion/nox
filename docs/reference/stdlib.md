@@ -560,6 +560,10 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   one of its kind can, for a program that is fast on a new one and still
   runs on an old one: `if cpu.has(.avx2) { sum_avx2(x) } else { sum(x) }`.
   The faster way is written with inline assembly (`builtin.assemble`).
+  For ordinary code there are levels, `.common`, `.avx2` and `.avx512`: a
+  procedure with a parameter of type `cpu.On(.avx2)` is compiled for that
+  one, and `best()`, `on(level)`, `common` and `all()` give the proofs it
+  takes ([Procedures for newer processors](language.md#procedures-for-newer-processors)).
   `Feature` has x86-64's (`.sse4_2`, `.popcnt`, `.aes`, `.sha`, `.avx`,
   `.avx2`, `.fma`, `.f16c`, `.bmi2`, `.avx512f`...) and AArch64's (`.aes`,
   `.pmull`, `.sha2`, `.crc32`, `.lse`, `.fp16`, `.dotprod`, `.sve`...); all

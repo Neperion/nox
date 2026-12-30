@@ -148,6 +148,7 @@ open document.
 | `cgen_expr.nox` | expressions: checked arithmetic, conversions, calls, builtins (`Gen.intrinsic`), f-strings, `try` and `orelse`; what needs statements is a GNU statement expression `({ ... })` |
 | `cgen_stmt.nox` | statements: blocks, loops and `switch` as C blocks; `break` and `continue` run the `defer`s they leave, then jump; those a `return` leaves are at the procedure's end (`write_exits`) |
 | `entries.nox` | tables of procedures (interfaces) whose entries nothing reads: which fields are entries, what reads one, and the procedures held back until something does (`Gen.hold`, `Gen.entry_read`), for both back ends |
+| `levels.nox` | procedures that take a proof from `std.cpu`: the level of a type `On(...)`, what they call compiled again for it (`Gen.at_level`), and wide vectors handed over in memory, whatever each side is compiled for (`Gen.carrier`) |
 | `cgen_units.nox` | the C as several files that compile side by side (`Gen.units`): what goes in which, what each declares, the small file of edited procedures, the tables of places |
 | `crew.nox` | many jobs alike shared out between the cores (`side_by_side`), for `cgen_units.nox` |
 | `deep.nox` | whether the stack has room for one level more of what a program nests (`has_room`): asked by what calls itself for each level, the parser, the checker, the formatter, the editor's names and the C readers |
