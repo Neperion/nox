@@ -1786,7 +1786,9 @@ its own linker.
   unwinder walks the stack, and the prelude gives it what it asks the C
   library for (`_dl_find_object` of glibc 2.35 on and the older
   `dl_iterate_phdr`, both from the program's own ELF header,
-  `__ehdr_start`; `malloc`, `free`, `abort`).
+  `__ehdr_start`; `malloc`, `free`, `abort`). On macOS a C build finds
+  where a procedure starts by its symbol, so `-O small` keeps the symbols
+  of a program that uses `builtin.call_stack`.
   `lib/std/os/linux_process.nox` keeps the process's state: the
   arguments, environment and auxiliary vector from the stack `_start`
   is given, the thread-local data (the program's `PT_TLS` segment copied
