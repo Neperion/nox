@@ -1018,7 +1018,10 @@ before. Each dependency is one of:
 `deps` is in that package. A folder of the same name next to the
 importing file makes that an error (rename one), so a path never means
 two things. A package's own files import each other by path, and its
-own `build.nox`, if it has one, names its packages. For a native
+own `build.nox`, if it has one, names its packages. When two `build.nox`
+files take one package from different places, the program has it twice,
+and the types of one copy aren't those of the other: where the two meet,
+the error says which `build.nox` takes which. For a native
 library, `.include` (folders for `import("x.h")` and C files, `-I`),
 `.lib` (folders of its libraries, `-L`, and the run-time search path on
 Linux and macOS) and `.link` (libraries to link, `-l`) take a string or
