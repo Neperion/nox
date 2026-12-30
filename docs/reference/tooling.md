@@ -15,7 +15,7 @@ bin/nox build file.nox --test -o tests    the program `nox test` would run, to r
 bin/nox test  file.nox                    run its `test...` procedures (--fuzz, --coverage, --bench: see Tests)
 bin/nox check file.nox                    type-check every declaration
 bin/nox audit file.nox                    list the unsafe sites (--std: the library's too)
-bin/nox stack file.nox -O small           the most stack it can use (gcc; --limit BYTES, --all)
+bin/nox stack file.nox -O small           the most stack it can use (--limit BYTES, --all)
 bin/nox size  file.nox -O small           its flash and RAM, and what takes the most (--all)
 bin/nox c     file.nox -o out.c           emit the C code (its second line names the -l libraries, if any)
 bin/nox translate-c a.c b.c -o out        translate C source files into Nox (see Translating C)
@@ -47,9 +47,10 @@ usual way: a branch on `builtin.target.os` that can't be taken isn't
 compiled, nor is a procedure that only such branches use (a Linux-only
 helper in a build for Windows), and a C header (`posix_poll :=
 import("poll.h");`) is imported only where it's used, so `check` on
-Windows doesn't need `poll.h`. `check --target` checks for another
-system. A procedure that nothing uses at all is still checked, and so
-is a method (the library calls some by name alone: `format` for `{x}`).
+Windows doesn't need `poll.h`. A `namespace { }` that only such a branch
+names is left out whole. `check --target` checks for another system. A
+procedure that nothing uses at all is still checked, and so is a method
+(the library calls some by name alone: `format` for `{x}`).
 `check` keeps what it found in the cache described below: the next one
 looks again only at the files that changed and those that use what
 changed in them, and says the same as a whole check. On the compiler
@@ -241,19 +242,25 @@ deepest calls (bytes, procedure):
 not counted: calls into C (memmove, write): their own stack use comes on top
 ```
 
-In a program built through C the frames are the C compiler's
-(`-fstack-usage`, which gcc and Clang both have; for Clang on x86-64 the
-return address and, in a procedure that calls nothing, the 128-byte red
-zone are added, since it counts neither), measured on the build that
-would be made, so inlining and optimization are counted. The calls are
-those the program makes as written, read from its C after the
+The program is the one `nox build` makes, so inlining and optimization
+are counted, and what earlier builds kept is taken from the cache; asked
+again when nothing changed, the report is told again. Where nox makes the
+machine code itself, the procedures count their own frames (the return
+address, the saved frame pointer, the locals and what a call passes on the
+stack) and the calls they make, and no C compiler is needed. Without an
+OS, the start-up in C is measured as below, once (the cache keeps its
+frames).
+
+In a program built through C, or with procedures that need C, the frames
+are the C compiler's (`-fstack-usage`, which gcc and Clang both have; for
+Clang on x86-64 the return address and, in a procedure that calls
+nothing, the 128-byte red zone are added, since it counts neither). The
+calls are those the program makes as written, read from its C after the
 preprocessor (`cc -E -C`), so a call the C compiler turns into a loop
-still counts as recursion. Where nox makes the machine code itself, the
-procedures count their own frames (the return address, the saved frame
-pointer, the locals and what a call passes on the stack) and the calls
-they make; what stays in C, the start-up and the runtime's C procedures,
-is measured as above. A call through a procedure pointer can reach every
-procedure taken as a pointer of its type (`f&`, an `Allocator`'s
+still counts as recursion.
+
+A call through a procedure pointer can reach every procedure taken as a
+pointer of its type (`f&`, an `Allocator`'s
 procedures); a Format can run only Formats made by the procedures above
 it, since a Format can't be kept. A panic counts with its printing, and
 a panic while printing one stops at once.
