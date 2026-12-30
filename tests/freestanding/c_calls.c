@@ -11,6 +11,14 @@ typedef struct { uint32_t n[6]; } Large;
 typedef struct { float x, y; } Point;
 typedef struct { double d; } One;
 
+#ifdef __FLT16_MAX__
+typedef _Float16 Half;
+#define HALF(value, bits) ((Half)(value))
+#else
+typedef uint16_t Half;
+#define HALF(value, bits) ((Half)(bits))
+#endif
+
 /* an even register for 8 bytes, the fourth word on the stack */
 uint32_t c_even(uint8_t a, uint64_t b, int8_t c, uint64_t d) { return a + (uint32_t)(b >> 32) * 10 + (uint32_t)b * 100 + c * 1000 + (uint32_t)(d >> 32) * 10000 + (uint32_t)d * 100000; }
 /* a struct half in registers, half on the stack */
@@ -25,6 +33,7 @@ Twelve c_ret_twelve(uint32_t n) { return (Twelve){ n, n * 2, n * 3 }; }
 Point c_ret_point(float x) { return (Point){ x, x * 2 }; }
 int64_t c_ret_i64(int32_t n) { return (int64_t)n << 33; }
 double c_ret_f64(float x) { return x * 1.5; }
+Half c_half(int32_t n, Half x, Half y) { return n > 0 ? x : y; }
 uint32_t c_more(const char *kinds, ...) {
     va_list list;
     uint32_t n = 0;
@@ -53,6 +62,7 @@ Twelve n_ret_twelve(uint32_t n);
 Point n_ret_point(float x);
 int64_t n_ret_i64(int32_t n);
 double n_ret_f64(float x);
+Half n_half(int32_t n, Half x, Half y);
 
 /* which call into Nox went wrong, from 1 on */
 int32_t calls_nox(void) {
@@ -73,5 +83,7 @@ int32_t calls_nox(void) {
     if (p.x != 1.25f || p.y != 2.5f) return 10;
     if (n_ret_i64(-3) != -3 * ((int64_t)1 << 33)) return 11;
     if (n_ret_f64(3.0f) != 4.5) return 12;
+    if (n_half(1, HALF(1.5, 0x3e00), HALF(-0.25, 0xb400)) != HALF(1.5, 0x3e00)) return 14;
+    if (n_half(-1, HALF(1.5, 0x3e00), HALF(-0.25, 0xb400)) != HALF(-0.25, 0xb400)) return 15;
     return 0;
 }

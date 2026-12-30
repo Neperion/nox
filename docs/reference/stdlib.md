@@ -360,7 +360,9 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `kind`: `.file`, `.directory`, `.sym_link`, `.other`, `.unknown`) and
   `close(s)`; `walk(s, a, root)`, a `Walker` giving every entry below,
   depth first (`path`, `name`, `kind`, `depth`; `w mut&.skip(s)` right
-  after a directory leaves out what it holds), `drop(s)` at the end;
+  after a directory leaves out what it holds; an error of `next` is about
+  one folder, `w&.current()`, and the next call goes on after it),
+  `drop(s)` at the end;
   `delete_tree(s, a, path)` (a directory and everything in it, never
   following symbolic links). Temporary files: `temp_dir()` (`TMPDIR`, or
   `TEMP` on Windows, else `/tmp`), `TempDir.create(s, a, prefix)` (a new directory with
