@@ -2083,6 +2083,20 @@ its own linker.
   the files of its own modules). A copy stops at its first
   error and hands over what it lowered before; a build that fails ends
   the copies. `NOX_APART=n` makes n copies whatever the size (0: none).
+- **What an edit changed, apart.** An edit can leave every module's key as
+  it was, or most of what a module has, and still change hundreds of
+  procedures: a field added to a struct that many use moves the others.
+  The build looks for them before it starts
+  (`apart.changed_in_copies`): the procedures declared in modules whose
+  units it can't take whole (`Native.is_changed`) that aren't kept as they
+  are now (`Native.is_kept`). If they have 2,500 lines or more, copies of
+  the compiler lower them, each the next one of a list, the longest first,
+  with the closures and instances those reach. Meanwhile the build takes the
+  units it can and replays what is as it was, and a procedure still in a
+  copy waits (`Coming.not_yet`). With a field added at the start of
+  `ir.Func`, 329 of the compiler's procedures, that is 0.42 s in place of
+  0.55. What a build keeps for the next one is written by a copy as well, if it is
+  250 procedures or more, while it links (`apart.keep`).
 - **Linking with the C library itself.** A native build of a Linux
   program with the C library (an executable, a test runner or a shared
   library, no sanitizers or linker script) links
