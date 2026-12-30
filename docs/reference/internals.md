@@ -257,6 +257,7 @@ open document.
 | `names.nox` | name resolution from the syntax tree alone (`Analysis`): what each identifier refers to, its kind (a semantic token type) and members; works on code that doesn't check, and inside generics |
 | `ide.nox` | the editor queries on one version of a file: definition, references, hover, outline, completion, rename |
 | `texts.nox` | the text of a source file: the disk's, or what an editor shows of one that isn't saved |
+| `importers.nox` | which files of an editor's workspace use which, by the `import(` in their texts, and a few programs that have all of those asked about |
 | `lsp.nox` | `nox lsp`: the language server (JSON-RPC on standard input and output, one thread, diagnostics after a pause) |
 
 `lib/builtin.nox` is the Nox part of `import("builtin")`, loaded into
@@ -410,8 +411,11 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   didn't change, as `nox check` does (*Checked only when changed*,
   below), in the open file too. Asked for a name in a body it skipped,
   the server checks that one after all (`diagnose.check_at`), and in a
-  generic procedure, whose instances any file's bodies may make, all of
-  them (`Ide.notes_on`). The record for the next check is written once
+  generic procedure, the instances of it that the program uses
+  (`diagnose.check_made`, from the list in the check record), or
+  everything if it can't tell of all (`Ide.notes_on`). Of several
+  instances the one used first is shown (`Ide.sooner`), whichever was
+  checked first. The record for the next check is written once
   the editor has the errors (`Ide.keep`). `names.nox` reads the files a
   document imports itself; each is split into tokens and parsed once,
   without the bodies of its procedures, for every version of every
@@ -425,6 +429,18 @@ f-strings (`lib/builtin/format.nox`, with Ryu for floats in
   are sent as what is different from those the editor has
   (`on_semantic_tokens`), and the memory of a document's version is used
   again for the next one (`Server.spare`).
+- **Who calls a procedure.** The files that may are those with a call of
+  its name whose imports lead to its file (`importers.nox`). A few
+  programs are chosen that have them all, and each is checked once
+  (`Ide.calling`) for what the callee of every call of that name is, in
+  whichever file (`Checker.calls`, by module; a call in a generic
+  procedure too); its bodies elsewhere aren't noted. `Ide.part` asks about
+  one of those files. Who calls `List.append` in the compiler's own
+  folder, 1,500 procedures in 180 files, takes 1.5 s, and most answers 0.1.
+- **The names of the workspace.** Those declared in each file are kept
+  while its text stays the same (`Listed`, by a hash of it), and new ones
+  found on all cores: a letter typed in the search takes 6 ms in a folder
+  of 1,700 files.
 - **What isn't saved.** An open document whose text isn't the one on the
   disk has that text for every check and analysis in the server
   (`texts.nox`: `lsp.tell` says so, all that reads a source file asks
@@ -1008,11 +1024,14 @@ its own linker.
   folder takes 0.8 s, half of what it takes from nothing.
 - **A file of a program, as a program.** `nox check net.nox`, `nox test
   net.nox` and a file opened in the editor check a program whose first file
-  another one imports. One without a record starts from that of the largest
-  program that has the file: a record leaves, for each folder that its
-  program's own files are in, a note with its name and those files
-  (`Plan.note_folders`, `Plan.holder`). Another file of the compiler takes
-  0.1 s that way instead of 0.5.
+  another one imports, and `nox test tests/net.nox` one that shares files
+  with it. One without a record starts from that of the largest program
+  that has the file, or else one of those it imports: a record leaves, for
+  each folder that its program's own files are in, a note with its name
+  and those files (`Plan.note_folders`, `Plan.relative`). Another file of
+  the compiler takes 0.1 s that way instead of 0.5. Reading a large record
+  takes longer than checking a few small files, so a program must have
+  some text of its own for that (`has_as_much`).
 - **Names followed across files.** `reach.nox` gives each declaration of
   the program's own modules a hash of its text and of that of all it
   names, in whichever file, and those name in turn; the bodies that only
