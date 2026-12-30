@@ -15,3 +15,5 @@
 - **A mistake is told the same way whether one process checks a program or
   several do.** For a file that is wrong whoever uses it, a note named one of
   its uses at some times and not at others.
+- **A procedure whose own type calls it** (`f := proc(x: f(1)) { .. };`) is an
+  error like others that depend on themselves; it crashed the compiler.
