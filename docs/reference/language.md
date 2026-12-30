@@ -2318,8 +2318,12 @@ sum := proc(x: *[]f32) -> f32 {
 - The level changes how fast the code is, not what it computes: a `Vec` of
   as many items gives the same bits. With `lanes`, though, the number of
   items differs, and with it the order a sum of floats is made in.
-- Builds for Linux on x86-64 through C (`--backend c`) make levels so far.
-  In others `best()` gives `.common`, so the program is right there too.
+- Loops over slices gain from it as `Vec`s do: in an optimized build such a
+  procedure does twice as many turns at once.
+- Builds for Linux on x86-64 make levels so far, by Nox itself and through
+  C. In others `best()` gives `.common`, so the program is right there too.
+  Nox's own code has registers of 32 bytes for `.avx2` and `.avx512` both;
+  through C, `.avx512` has those of 64.
 
 ### Sentinels and niche types
 

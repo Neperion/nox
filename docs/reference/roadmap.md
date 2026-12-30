@@ -34,8 +34,10 @@ WebAssembly. What is left:
 - Windows programs that call the system directly instead of the C library,
   as Linux programs do (macOS and OpenBSD keep theirs, which is their
   system's interface);
-- AVX and the other instruction sets of `--cpu` in Nox's own machine code
-  (C makes them today), and WebAssembly's vectors;
+- the instruction sets of `--cpu` in Nox's own machine code (C makes them
+  today; procedures that take a proof from `std.cpu` have AVX2's on Linux),
+  AVX-512's registers there, levels on Windows and macOS, and WebAssembly's
+  vectors;
 - debug information for programs on macOS.
 
 **A build system in Nox.** `build.nox` names the packages a project uses
