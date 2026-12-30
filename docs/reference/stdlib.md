@@ -705,7 +705,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
 
 ## The web and cryptography
 
-- `http`: HTTP/1.1. `Uri.parse`, `percent_encode`/`percent_decode`;
+- `http`: HTTP/1.1. `Uri.parse`, `resolve_url(a, base, link)` (where a
+  relative link or redirect leads), `percent_encode`/`percent_decode`;
   `Request` and `Response` heads parsed in place; `BodyReader` (length,
   chunked or until close) and `ChunkedWriter`; `date` (IMF-fixdate);
   `status.reason`. `http.Client` opens exchanges (`open(a, method, url,
