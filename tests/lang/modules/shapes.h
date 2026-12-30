@@ -130,4 +130,13 @@ struct shape_table {
     int (*last)(int x);
 };
 const struct shape_table *shape_procedures(void);
+
+/* structs and arrays of numbers with their value (Windows' DEFINE_GUID) */
+struct shape_id { unsigned a; unsigned short b[2]; unsigned char c[4]; };
+const struct shape_id SHAPE_ID = { 0x1cb9ad4c, { 0xdbfa, 0x4c32 }, { 1, 2, 1 + 2, 0xff } };
+static const struct { struct shape_id id; double scale; int below; } shape_nested = { { 1, { 2, 3 }, { 4, 5, 6, 7 } }, 0.5, -8 };
+static const float shape_scales[3] = { 0.5f, 1, -2.0f };
+/* (only a part is given: declared, without its value) */
+extern const struct shape_id SHAPE_PART;
+struct shape_id shape_next_id(const struct shape_id *id);
 #endif
