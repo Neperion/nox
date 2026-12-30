@@ -118,7 +118,7 @@ open document.
 | `decls.nox` | `Decls`: name lookup (scopes, `using`, exports) and the evaluation of declarations on first use; type expressions; `require(...)` guards and why they fail; `Value`, the one union for everything known at compile time |
 | `types.nox` | `Types`: interned types (a `Type` is a pointer, and equal pointers mean the same type; structs, unions and integers are nominal), layouts and niches |
 | `target.nox` | the machine built for (C type sizes, `char`, `long double`, alignment), read from the C compiler's predefined macros or the table of known targets; choosing the C compiler for `--target`, once something needs one (`Compiler`) |
-| `restart.nox` | the command run again in this process's place, when what the build went by turned out wrong (`again`): the library's files (`modules.nox`), or what the C compiler builds for (`target.nox`) |
+| `restart.nox` | the command run again in this process's place, when what the build went by turned out wrong (`again`): the library's files (`modules.nox`), or what the C compiler builds for (`target.nox`); without a record of the cache (`aside`), where an earlier build's notes had a mistake told that isn't this program's |
 | `cheader.nox` | `import("x.h")`: a preprocessed C header translated into Nox source; `#pragma pack`, `packed` and `aligned` go to the type as `struct.ordered(pack, alignment)`, which only a header can write (types.nox `CLayout`) |
 | `ccrun.nox` | runs the C compiler for untranslated messages (`LC_ALL=C`), where the compiler reads what it says, and several side by side (`Jobs`) |
 | `c_files.nox` | the C and assembly files of the command line: their objects from the cache, or compiled while the program itself is (`begin`, `finish`); what makes one be made again (`nearby`: a header that would be found first) |
@@ -161,6 +161,7 @@ open document.
 | `reuse.nox` | a procedure's intermediate form and machine code kept in the cache with what its lowering asked of the build (`record`, `finish`, `keep_code`), and read back in a later build that asks it all again (`replay`) instead of lowering it, its code used if this build would make the same (`settle`); each module's key (`Store.new`: its text, what all it names says, `reach.nox`, and what the library's modules it sees show, `interfaces`); the units such a program is made of, kept whole (`Store.keep_unit`), and the parts of `whole.nox`'s graph: what a procedure is (`who_of`, `who_is`) and what it asked of the build (`scan_step`, `ask`) |
 | `pieces.nox` | a module's text by its declarations: which of them the others see (`look`), and a key of each made of its own text and that of those it names (`Look.pieces`), by which a build finds what an edit of the file left as it was |
 | `reach.nox` | what each declaration of the program's own modules says and names, in whichever file (`Reader`, by the text alone; kept in the check record by module), followed from one to the next (`follow`, `Graph.solve`): the keys of the declarations and of the modules by which a later build finds what an edit can't have changed |
+| `made.nox` | the instances of generic procedures a check made, kept in its record: after an edit of such a procedure's body the next check makes and checks those again, not what calls it (`changed`) |
 | `looks.nox` | what a declaration or a procedure asked of how types are laid out, kept with what was made of it, and the answers of this build (`Answers`); in a check, for which declarations each question was asked (`by_declaration`) |
 | `surroundings.nox` | what the machine code kept in `lowered/` was made with besides the program's own modules (the library's files, C headers, what was looked for): a list that builds only add to, kept machine code under its number (`agree`) |
 | `forms.nox` | the intermediate form of a procedure as bytes, for the cache's `lowered/` and `optimized/` (`write`, `read`): it names symbols and the places of failed checks by the order it first names them (`Refs`), so the same form is the same bytes in every build, and has the same hash (`Kept`) |
@@ -877,14 +878,14 @@ its own linker.
   declarations it names say, in whichever module, and those name in turn
   (`reach.nox`, below). What a declaration says is its text, without the
   body of a procedure that nothing but a call reads (not run while
-  compiling, not generic, not inline, with a declared result), and not
-  where it is. Editing a body, adding a line or a declaration changes
-  only its own module's key; editing a struct or a procedure's parameters
-  those of the modules that name it, or what names it. The library, which
-  no edit changes, is taken by module: what the modules seen (imports,
-  theirs, and those attaching to a type of theirs) show
-  (`reuse.interface_of`), the text of what they export and of what that
-  names in turn. What is lowered from another module's text
+  compiling, not inline, with a declared result, and if it is generic without
+  a guard), and not where it is. Editing a body, adding a line or a
+  declaration changes only its own module's key; editing a struct or a
+  procedure's parameters those of the modules that name it, or what names it.
+  The library, which no edit changes, is taken by module: what the modules
+  seen (imports, theirs, and those attaching to a type of theirs) show
+  (`reuse.interface_of`), the text of what they export and of what that names
+  in turn. What is lowered from another module's text
   names no place there: a default (an argument's, a field's) is checked
   at the place of the call or literal that leaves it out
   (`Checker.default_at`), and a module with a value that says where it is
@@ -1226,28 +1227,47 @@ its own linker.
   was then (`Plan.known_quiet`, `Plan.pairs_in`). Of the modules it does
   check, it asks again about each procedure followed then, by its name
   (`Lint.still_quiet`), and compares their pairs with the noted ones. A
-  generic procedure or a type function needs no such look: its text is in
-  what its module shows, so its callers are checked again. If a procedure
-  blocks now, or a pair has its mirror, the bodies skipped are checked
-  after all and both lints read everything, so the warnings are those of
-  a whole check. Without notes (the lints said something) every body is
-  checked. If a file of the library has another text, the library's
-  procedures noted are all followed again (`Lint.library_quiet`): one that
-  is as it was may call one that isn't. The pairs of a generic procedure's
-  instances are kept even when its module is checked again: the body that
-  made the instance may not be.
+  type function needs no such look: its text is in what its module shows, so
+  its callers are checked again. The instances of a generic procedure are
+  noted by where that is, and those checked again (below) asked again. If a
+  procedure blocks now, or a pair has its mirror, the bodies skipped are
+  checked after all and both lints read everything, so the warnings are
+  those of a whole check. Without notes (the lints said something) every body
+  is checked. If a file of the library has another text, the library's
+  procedures noted are all followed again (`Lint.library_quiet`): one that is
+  as it was may call one that isn't. The pairs of a generic procedure's
+  instances are kept even when its module is checked again: the body that made
+  the instance may not be.
 - **An edit of the library.** The first time a file of the library is seen,
   the record has only the hash of its text (`pieces.read_text`, `new`), as
   most of its files never change. The texts themselves go into the cache once
   for all programs (`Plan.add_library`), and when a file's first edit comes,
   what it showed before is read from there (`reuse.says_the_same`,
   `pieces.earlier_interface`). So an edit counts as one of the program's own
-  files does: a body only if it is generic or tells its callers something. A
-  build after an edit of a body in `std/str.nox` or `std/thread.nox` checks
-  nothing of the compiler and takes nearly all its units whole: 0.12 to
-  0.19 s. The start-up code (`std/start/`) isn't among the files a check's
-  record depends on, and of the builtin module, which a check loads late,
-  only its own files are.
+  files does: a body only if the build ran it while compiling, or it tells
+  its callers something. What was lowered of the file's other procedures is
+  found under the name that its file in `lowered/` had with the earlier text
+  (`Store.library_was`). A build after an edit of a body in `std/str.nox` or
+  `std/thread.nox` checks nothing of the compiler and takes nearly all its
+  units whole: 0.12 to 0.19 s. A mistake in a file of the library is told by
+  a run of the compiler without the records of earlier builds, which find
+  mistakes in files the program doesn't need too; it leaves them as they are
+  (`restart.aside`), for when the mistake is gone. The start-up code
+  (`std/start/`) isn't among the files a check's record depends on, and of the
+  builtin module, which a check loads late, only its own files are.
+- **The body of a generic procedure.** Calling one depends on its parameters
+  and its result, like any call; its body is checked for each instance. So
+  the bodies that call it aren't checked again after an edit of it, and the
+  record has a list of the instances (`made.nox`): what each is, and where
+  its generic procedure is declared. Those whose procedure has another body,
+  or that asked of types what has another answer now, are made and checked
+  again by themselves (`diagnose.made_again`). If one of them has a mistake
+  or a warning, who uses it must be told, and all is checked (`Options.every`).
+  A body with guards (`require`), which every call asks, counts for the
+  callers as before, and so does one the build ran while compiling. An edit
+  of `List.append`, of which the compiler has 574 instances, takes 0.16 s to
+  check (0.56 s when all its callers were checked again) and 0.6 s to
+  build (1.7 s).
 - **Notes left as they are.** What the check and the lowering keep of a
   large program is megabytes, nearly all of it the same after an edit, and
   to make and write it again took a third of a check's time. So if only
