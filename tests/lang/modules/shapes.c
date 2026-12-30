@@ -84,3 +84,15 @@ size_t shape_bits_size(int which) {
     default: return offsetof(struct bits_apart, z);
     }
 }
+
+static int shape_first(int x) { return x + 1; }
+static int shape_with_arguments(int x, shape_arguments arguments) { return x + va_arg(arguments, int); }
+static int shape_last(int x) { return x * 2; }
+static const struct shape_table shape_table_value = { shape_first, shape_with_arguments, shape_last };
+const struct shape_table *shape_procedures(void) { return &shape_table_value; }
+const struct shape_id SHAPE_PART = { 9 };
+struct shape_id shape_next_id(const struct shape_id *id) {
+    struct shape_id next = *id;
+    next.a++;
+    return next;
+}

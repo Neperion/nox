@@ -23,6 +23,7 @@ bin/nox fmt   file.nox|dir ...            format in place (--check: only report)
 bin/nox lsp                               the language server for editors (stdin/stdout)
 bin/nox fetch                             download the packages build.nox names (see Packages)
 bin/nox fetch --save NAME URL             add a package to build.nox with its hash (--target T: one target's download)
+bin/nox init [DIR]                        start a program: main.nox, build.nox and AGENTS.md (see below)
 bin/nox setup                             give .nox files the Nox icon for this user (--remove: undo)
 bin/nox install                           install this compiler for this user, on the PATH (--into DIR: the files only)
 bin/nox version                           the release and the system it runs on (also --version)
@@ -160,6 +161,16 @@ On macOS there is nothing to do: `Nox.app`, from the installer, declares
 the type. `nox setup --remove` undoes it, and `nox setup --into DIR`
 writes the two Linux files under `DIR` (a package's `usr/share`)
 without registering anything.
+
+`nox init` starts a program in the current folder, and `nox init DIR` in
+`DIR`, which it makes: `main.nox`, a program that says hello; `build.nox`,
+with the `nox_version` it was made with; and `AGENTS.md`, instructions
+that AI coding tools read by themselves. It tells them what they can't
+know of Nox: to read [what to use for what](../learn/what-to-use.md), where
+the library is, and how to get `media`, `gpu` and `ui`. Add what is special
+about your program, or delete it if no such tool works on it. Files that are
+there already stay as they are, and a folder that has `.nox` files gets no
+`main.nox`, so it can be run in an older project too.
 
 `nox install` installs the compiler that runs it, and its standard
 library, for the current user, so that every project and the editor use
@@ -558,6 +569,9 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   way on four cores, and 14 s through C. `NOX_NATIVE_REPORT=1` prints
   how many procedures it made, and why any others are C; `NOX_TIME=1`
   how long each step of the build took.
+- **Windows without a console**: `--cflag -mwindows` makes a program with
+  windows of its own, in any mode and without a C compiler
+  ([A Windows program](../learn/windows.md)).
 - **The C compiler**: `--cc NAME`, else the first of `gcc`, `cc`, `clang`
   found on the `PATH` (a program that uses no C needs none on x86-64
   Linux, nor for WebAssembly). On Windows, when none is, nox looks in MSYS2's
@@ -1018,7 +1032,10 @@ before. Each dependency is one of:
 `deps` is in that package. A folder of the same name next to the
 importing file makes that an error (rename one), so a path never means
 two things. A package's own files import each other by path, and its
-own `build.nox`, if it has one, names its packages. For a native
+own `build.nox`, if it has one, names its packages. When two `build.nox`
+files take one package from different places, the program has it twice,
+and the types of one copy aren't those of the other: where the two meet,
+the error says which `build.nox` takes which. For a native
 library, `.include` (folders for `import("x.h")` and C files, `-I`),
 `.lib` (folders of its libraries, `-L`, and the run-time search path on
 Linux and macOS) and `.link` (libraries to link, `-l`) take a string or
@@ -1040,6 +1057,9 @@ download into the entry's `.targets`. Downloads go through
 `HTTPS_PROXY`/`HTTP_PROXY` like `std.http.Client`'s. Archives are
 unpacked by `std.archive`: paths with `..` or absolute paths are refused,
 and links become copies of their target.
+
+What a library for others should have, and the tool that checks it, are in
+[What a Nox library promises](libraries.md).
 
 ## Editors
 

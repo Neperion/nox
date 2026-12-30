@@ -84,6 +84,17 @@ p := Point{
 };
 ```
 
+A table of numbers keeps its rows and columns: a `[ ]` that holds only
+numbers and characters (or lists of them), with a trailing `,` and several
+to a line.
+
+```nox
+WEIGHTS := [
+     1,  4,  7,
+    10, 40, 70,
+];
+```
+
 Several `;`-separated statements on one line are accepted but are bad
 style (`nox fmt` warns): a block holds either one short statement or one
 statement per line. Indentation is 4 spaces, empty braces keep one space
@@ -214,8 +225,10 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   same compile error. Through a pointer, `p* = undefined;` does the same
   to what `p` points to, and when a procedure's body does it to a
   parameter among its own statements (not inside a branch), each call
-  leaves the variable passed as `x mut&` undefined. That is what every
-  `drop` ends with:
+  leaves the variable passed as `x mut&` undefined, unless the body then
+  gives it a whole new value, `p* = value;`, also among its own statements
+  and with no `return` or `try` in between that may skip it. Every `drop`
+  ends with `this* = undefined;`:
 
   ```nox
   list mut&.drop(a);
@@ -257,7 +270,7 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   Handing a variable to a procedure as `x mut&` may be how it gets a
   value, so that is an error only when the procedure's body reads what the
   pointer points to before it writes any of it (read from the body, up to
-  four calls deep), or ends by making it undefined again (a second
+  four calls deep), or leaves it undefined again (a second
   `drop`). The same goes for a variable that never had a value
   (`list: List(i32); try list mut&.append(a, 1);`).
 
@@ -301,6 +314,9 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
 - Plain `=` never declares: `x = 1` on an undeclared `x` is an error.
 - `Type.member := value` attaches a declaration to a type (methods,
   associated constants and nested types). `Self` refers to that type.
+  In a procedure that goes for the types it declares itself and for the
+  builtin ones (below): what is attached to another type is there for the
+  whole program, so it is written at the top level of a file.
 - **Builtin names**: the builtin types (`i32`, `f64`, `bool`, `str`,
   `type`, `int`, `namespace`, and every `i` or `u` followed by digits:
   `u3` is a type, `u200` and `u07` are not but are reserved too), `Self`
@@ -547,9 +563,10 @@ matters in one case only:
   `u8` to `i16`, but not `usize` to `i32` or `u32` to `i32`); a float to a
   wider float; an integer to a float that holds every value of its type
   exactly (`u24` and `i25` to `f32`, `u53` to `f64`; not `u32` to `f32`); a
-  compile-time constant to any type that holds its value exactly
-  (`x: f32 = 16777217` is an error; a float without a fraction, `2.0`, is
-  also an integer constant). A float never converts to an integer
+  compile-time integer to any type that holds its value exactly
+  (`x: f32 = 16777217` is an error); a compile-time float to any float type,
+  rounded to it (`x: f32 = 0.1`), and to an integer type when it has no
+  fraction (`2.0`). A float never converts to an integer
   implicitly.
 - **Arithmetic** needs a common type. Untyped literals adapt to the other
   operand, and integers of different types are widened to the type the other
@@ -813,7 +830,10 @@ matters in one case only:
   Several defers may share a label (`@failed defer a.free(x);` after each
   allocation): one `break @failed;` cancels every defer of that label met
   so far.
-  `return` and `break` are not allowed inside a defer.
+  `return`, `break` and `try` are not allowed inside a defer: handle a
+  result there (`if f().err => e: { ... }`, or `_ = f();` to drop it).
+  `break @failed;` goes on with the next statement, so it can't stand for a
+  value (`x? orelse break @failed` is an error).
 - Labeled blocks: `@name { ... break @name; ... }`.
 - `with` has two meanings. `with T: type { ... }` declares generics (see
   below). `with x := v, ... { ... }` opens a block whose variables live only
@@ -943,7 +963,8 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   or dereferencing is written out. A method taking `*Self` is called as
   `x&.method()`, one taking `*mut Self` as `x mut&.method()`, and one
   taking `Self` through a pointer `p` as `p*.method()`. Otherwise the
-  receiver converts like any argument (`*mut T` to `*T`, `T` to `?T`). A
+  receiver converts like any argument (`*mut T` to `*T`, `T` to `?T`, the
+  address of an array to a slice: `names&.join(a, ", "&)`). A
   declaration whose first parameter doesn't take the receiver
   (`Point.new := proc(x: f32, y: f32) -> Self`) is called on the type,
   `Point.new(1.0, 2.0)`; `p.new(2.0)` is an error.
@@ -1322,7 +1343,9 @@ f-strings, which are known at compile time when everything in them is:
   of their names is used.
 - A module, like a `namespace { }`, is a value of type `namespace`
   (compile time only): `std.type == namespace`, and a procedure can take
-  one as a compile-time parameter, `proc(m: namespace)`.
+  one as a compile-time parameter, `proc(m: namespace)`, called with a
+  module's name (`f(std)`): each one it is called with makes a copy of the
+  procedure, as for types.
 - `export { a, b }` lists what importers see: the namespace `import`
   returns holds only those names. A file has at most one such list, and
   importing a file without one is an error (it would give nothing). An
@@ -1351,6 +1374,7 @@ f-strings, which are known at compile time when everything in them is:
   | `enum` constants | `c.int` constants; the enum type is `c.int` |
   | `#define N (4 * 16)`, `#define S "x"` | constants (integers, floats, C strings), computed as C computes them on the target. A string is a `c.str` (`S: c.str = "x";`), its 0 in its type: it passes to a `const char *` as it is, and `S.items()` is its text. Numbers: `(-7 % 3)` is -1, `(0u - 1)` 4294967295, `((unsigned char)300)` 44, function-like macros expanded (`VK_MAKE_API_VERSION(0, 1, 1, 0)`) |
   | `static const` numbers | typed constants: `static const WGPUBufferUsage WGPUBufferUsage_Storage = 0x80;` is `WGPUBufferUsage_Storage: WGPUBufferUsage = 128;` |
+  | `const` structs and arrays of numbers, `static` or not | constants with their value, when every field and item is given: `const GUID IID_IUnknown = { 0, 0, 0, { 0xc0, ... } };` (what Windows' `DEFINE_GUID` writes after `#define INITGUID`) needs no library. Any other is its `extern` declaration, or left out if `static` |
   | `char`, `signed char`, `unsigned char` | `u8`, `i8`, `u8` (as Zig) |
   | `T *`, `const T *`, `void *` | `?[*mut]T`, `?[*]T`, `?[*mut]u8` (C's pointers can be null and point to arrays; `c.void(p)` makes any pointer a `void *`: `[*mut]u8`, or `[*]u8` from a read-only one; back is `(*mut T).from(v)`) |
   | `T (*)(A)` | `?*proc(A) -> T` |
@@ -1369,9 +1393,10 @@ f-strings, which are known at compile time when everything in them is:
   What Nox can't express (`va_list`, `_Complex`, macros with casts or
   statements, ...) becomes a constant that is a compile error, with the
   reason, only if it is used. `va_list` stays out for good: Nox procedures
-  are never variadic, so a Nox program never has one to pass. `static`
+  are never variadic, so a Nox program never has one to pass. A pointer to a
+  procedure that takes one is `?[*mut]u8`, a plain address, so the struct it is in can be used. `static`
   and `inline` functions are left out, and so is anything else `static`
-  but those numbers. A struct only declared is a `struct.opaque`, and C pointers to it (or to
+  but those numbers, structs and arrays. A struct only declared is a `struct.opaque`, and C pointers to it (or to
   a typedef of it) are single pointers: `DIR *` is `?*mut DIR`. The
   translation is cached; `nox` checks every struct's layout against the C
   compiler's when the C code is compiled.
@@ -1387,7 +1412,9 @@ f-strings, which are known at compile time when everything in them is:
 `main := proc()`, `proc() -> Result(E)` or `proc(argv: *[]*[]u8)` (the
 arguments as bytes: a program can be given any). When `main`
 returns an `err`, it is printed (not on a chip, whose program would then
-hold the code that formats it) and the exit code is 1. `nox test` runs
+hold the code that formats it) and the exit code is 1. A `main` that
+returns a number, `proc() -> i32` or `proc() -> Result(E, i32)`, gives
+the exit code itself. `nox test` runs
 every top-level procedure whose name starts with `test` (and takes no
 parameters); `--filter TEXT` runs only those whose name contains TEXT. A
 test fails when it returns an `err`, or when it leaves allocations of
@@ -2074,7 +2101,8 @@ A value converts to another type implicitly only when no value is lost.
 | From | To | When |
 |---|---|---|
 | untyped integer, or an integer known at compile time | any integer type | the value fits, else an error naming the range. The operands of an operator only convert this way when untyped: a typed one keeps its type |
-| untyped integer or float known at compile time | a float type | always; rounded to the type, too large is an error |
+| untyped integer, or an integer known at compile time | a float type | the type holds the value exactly (`x: f32 = 16777217` is an error; `f32.from(16777217)` rounds) |
+| untyped float known at compile time | a float type | always; rounded to the type (`x: f32 = 16777217.0` is 16777216), too large is an error |
 | untyped float known at compile time | an integer type | the value is a whole number that fits (`a + 1.0` with `a: i32` is an `i32`) |
 | integer `S` | integer `T` | same signedness and at least as many bits, or unsigned into a signed type with more bits. C's types count with the sizes C guarantees on every target (`c.int`: 16 to 32 bits); `c.char` only to itself |
 | integer `S` | float `F` | every value of `S` is exact in `F` (`u24`, `i25` into `f32`; `u32` into `f64`; never `i64` into `f64`) |
@@ -2146,7 +2174,10 @@ other operand.
    std makes for every type, which `*mut Lexer` would also match.
 
 On a type (`T.name`): an attached declaration, then a generic method, then
-a variant, then a builtin property (`size`, `align`, `name`, `min`, ...).
+a builtin property (`size`, `align`, `name`, `min`, ...), then a variant. So
+`Kind.size` is the size of `Kind` in bytes also when `Kind` has a variant
+`size`: write that one `.size` where the union is known
+(`k: Kind = .size`), else `Kind{ .size }`.
 
 ### Numbers known at compile time
 

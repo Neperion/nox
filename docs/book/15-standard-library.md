@@ -4,7 +4,8 @@
 This chapter is a guided tour of the parts most programs use; the [guide to
 the standard library](../reference/stdlib.md) covers the rest, and [the
 library, name by name](https://neperion.github.io/noxlang/std/index.html)
-every procedure and type. Three conventions hold throughout, and knowing them makes the rest predictable:
+every procedure and type, and [what to use for what](../learn/what-to-use.md)
+goes from the job to the part that does it. Three conventions hold throughout, and knowing them makes the rest predictable:
 
 - **Whatever allocates takes an `Allocator`** (chapter 9), at each call.
   Containers don't store one.
@@ -31,7 +32,7 @@ test_collections := proc() -> Result(Error) {
 
     words: List(*str) = .{ };
     defer words mut&.drop(a);
-    with it := "the cat sat on the mat"&.tokenize(" "&) while it mut&.next()? => w: {
+    with it := "the cat sat on the mat"&.tokenize() while it mut&.next()? => w: {
         try words mut&.append(a, w);
     }
     try expect(words.elems.len == 6);
@@ -158,7 +159,8 @@ b.txt holds beta
 `fs.File` gives finer control: `File.open`, `File.create`, `read`,
 `write_all`, `seek_to`, `size`, and `writer(s, buffer)`/`reader(s, buffer)`
 for buffered access (the tour shows them). `fs.walk(s, a, root)` visits a
-whole tree. `std.path` takes paths apart and puts them together, without
+whole tree, `fs.make_dirs` makes a folder with those above it, and
+`fs.copy_file` and `fs.copy_tree` copy. `std.path` takes paths apart and puts them together, without
 touching the disk: `join`, `basename`, `parent`, `extension`, `stem`,
 `is_absolute`.
 
