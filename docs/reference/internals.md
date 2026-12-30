@@ -1237,14 +1237,17 @@ its own linker.
   instances are kept even when its module is checked again: the body that
   made the instance may not be.
 - **An edit of the library.** The first time a file of the library is seen,
-  the record has only the hash of its text (`pieces.read_text`, `new`), so
-  its first edit counts for all who see the module. The later ones count
-  as those of the program's own files do: a body only if it is generic or
-  tells its callers something. A build after an edit of a body in
-  `std/str.nox` or `std/thread.nox` checks nothing of the compiler and
-  takes nearly all its units whole: 0.13 to 0.19 s. The start-up code
-  (`std/start/`) isn't among the files a check's record depends on, and
-  of the builtin module, which a check loads late, only its own files are.
+  the record has only the hash of its text (`pieces.read_text`, `new`), as
+  most of its files never change. The texts themselves go into the cache once
+  for all programs (`Plan.add_library`), and when a file's first edit comes,
+  what it showed before is read from there (`reuse.says_the_same`,
+  `pieces.earlier_interface`). So an edit counts as one of the program's own
+  files does: a body only if it is generic or tells its callers something. A
+  build after an edit of a body in `std/str.nox` or `std/thread.nox` checks
+  nothing of the compiler and takes nearly all its units whole: 0.12 to
+  0.19 s. The start-up code (`std/start/`) isn't among the files a check's
+  record depends on, and of the builtin module, which a check loads late,
+  only its own files are.
 - **Notes left as they are.** What the check and the lowering keep of a
   large program is megabytes, nearly all of it the same after an edit, and
   to make and write it again took a third of a check's time. So if only
