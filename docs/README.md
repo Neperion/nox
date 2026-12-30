@@ -29,6 +29,7 @@ Every `nox` block on these pages is compiled and run by the test suite.
 | [Nox by example](learn/tour.md) | the whole language through small, complete programs: the book's ground in a fifth of the words |
 | [A hundred everyday tasks](learn/everyday.md) | text, files, dates, JSON, the web: how each is done, ready to copy |
 | [The examples](learn/examples.md) | a guided reading of the programs in `examples/`, with exercises |
+| [A Windows program](learn/windows.md) | from setup to an `.exe` without a console that runs on another PC, and what it needs there |
 | [Bytes to text](learn/bytes-to-text.md) | moving code to `str` as UTF-8 text: what to do with each kind of data, by where it comes from |
 
 ## Compare: Nox and other languages

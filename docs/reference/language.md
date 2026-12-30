@@ -558,9 +558,10 @@ matters in one case only:
   `u8` to `i16`, but not `usize` to `i32` or `u32` to `i32`); a float to a
   wider float; an integer to a float that holds every value of its type
   exactly (`u24` and `i25` to `f32`, `u53` to `f64`; not `u32` to `f32`); a
-  compile-time constant to any type that holds its value exactly
-  (`x: f32 = 16777217` is an error; a float without a fraction, `2.0`, is
-  also an integer constant). A float never converts to an integer
+  compile-time integer to any type that holds its value exactly
+  (`x: f32 = 16777217` is an error); a compile-time float to any float type,
+  rounded to it (`x: f32 = 0.1`), and to an integer type when it has no
+  fraction (`2.0`). A float never converts to an integer
   implicitly.
 - **Arithmetic** needs a common type. Untyped literals adapt to the other
   operand, and integers of different types are widened to the type the other
@@ -1337,7 +1338,9 @@ f-strings, which are known at compile time when everything in them is:
   of their names is used.
 - A module, like a `namespace { }`, is a value of type `namespace`
   (compile time only): `std.type == namespace`, and a procedure can take
-  one as a compile-time parameter, `proc(m: namespace)`.
+  one as a compile-time parameter, `proc(m: namespace)`, called with a
+  module's name (`f(std)`): each one it is called with makes a copy of the
+  procedure, as for types.
 - `export { a, b }` lists what importers see: the namespace `import`
   returns holds only those names. A file has at most one such list, and
   importing a file without one is an error (it would give nothing). An
@@ -1384,7 +1387,8 @@ f-strings, which are known at compile time when everything in them is:
   What Nox can't express (`va_list`, `_Complex`, macros with casts or
   statements, ...) becomes a constant that is a compile error, with the
   reason, only if it is used. `va_list` stays out for good: Nox procedures
-  are never variadic, so a Nox program never has one to pass. `static`
+  are never variadic, so a Nox program never has one to pass. A pointer to a
+  procedure that takes one is `?[*mut]u8`, a plain address, so the struct it is in can be used. `static`
   and `inline` functions are left out, and so is anything else `static`
   but those numbers. A struct only declared is a `struct.opaque`, and C pointers to it (or to
   a typedef of it) are single pointers: `DIR *` is `?*mut DIR`. The
@@ -2089,7 +2093,8 @@ A value converts to another type implicitly only when no value is lost.
 | From | To | When |
 |---|---|---|
 | untyped integer, or an integer known at compile time | any integer type | the value fits, else an error naming the range. The operands of an operator only convert this way when untyped: a typed one keeps its type |
-| untyped integer or float known at compile time | a float type | always; rounded to the type, too large is an error |
+| untyped integer, or an integer known at compile time | a float type | the type holds the value exactly (`x: f32 = 16777217` is an error; `f32.from(16777217)` rounds) |
+| untyped float known at compile time | a float type | always; rounded to the type (`x: f32 = 16777217.0` is 16777216), too large is an error |
 | untyped float known at compile time | an integer type | the value is a whole number that fits (`a + 1.0` with `a: i32` is an `i32`) |
 | integer `S` | integer `T` | same signedness and at least as many bits, or unsigned into a signed type with more bits. C's types count with the sizes C guarantees on every target (`c.int`: 16 to 32 bits); `c.char` only to itself |
 | integer `S` | float `F` | every value of `S` is exact in `F` (`u24`, `i25` into `f32`; `u32` into `f64`; never `i64` into `f64`) |
@@ -2161,7 +2166,10 @@ other operand.
    std makes for every type, which `*mut Lexer` would also match.
 
 On a type (`T.name`): an attached declaration, then a generic method, then
-a variant, then a builtin property (`size`, `align`, `name`, `min`, ...).
+a builtin property (`size`, `align`, `name`, `min`, ...), then a variant. So
+`Kind.size` is the size of `Kind` in bytes also when `Kind` has a variant
+`size`: write that one `.size` where the union is known
+(`k: Kind = .size`), else `Kind{ .size }`.
 
 ### Numbers known at compile time
 
