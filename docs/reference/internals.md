@@ -191,6 +191,7 @@ open document.
 | `opt_unswitch.nox` | what a loop asks each turn though the answer stays the same, or changes only once: asked before it, with a loop for either answer |
 | `opt_outer.nox` | loops that have loops in them, several turns at once on vectors |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
+| `opt_weave.nox` | vectors put together from the numbers of others (`shuffle`, a block turned around, bytes of a picture in another order), and stores side by side of such numbers: the fewest instructions that move them all at once |
 | `opt_terms.nox` | products of vectors of 32-bit integers that fit in 16 bits, and sums of them, two products in one instruction; the other products as what the processor has (x86-64) |
 | `opt_masks.nox` | whether anything in a vector's mask holds, or all of it, asked of the vectors at once (x86-64) |
 | `opt_choose.nox` | branches that only choose a value as that choice, without a jump; two branches that ask whether a number is in a range as one |
@@ -1604,6 +1605,16 @@ its own linker.
   each sum of their products with constants, or with each other, from its
   terms, if that takes fewer instructions than as it is written
   (`Terms.weigh`).
+  A `Vec` that is put together from numbers of others, by `shuffle` or one
+  by one, is found in the finished procedure by where each of its bytes
+  comes from (`opt_weave.nox`): the same is done for stores side by side of
+  numbers from vectors or from memory, however the program says it. The
+  fewest instructions that bring the bytes there are looked for: two
+  vectors' numbers in turn, one's in another order, any bytes from AVX2 on
+  and on AArch64. What is made for one vector costs nothing for the next, so
+  a block of 8 by 8 numbers that two loops turn around takes 24 of them.
+  For that a loop that only moves the numbers of `Vec`s is written out
+  before anything else is tried (`Unroll.moves_only`), also if it is long.
   Three or more small numbers of a local that lie in 4 or 8 bytes, like a
   colour's, are one number where the local is copied far more often than
   one of them is read or written (`Split.together`).

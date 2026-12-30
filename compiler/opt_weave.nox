@@ -1,0 +1,1245 @@
+// Vectors put together from numbers of other vectors: on vectors of 16
+// bytes, part of the optimizer (opt.nox), once the loops are what they stay.
+//
+// `v.shuffle([7, 6, 5, 4, 3, 2, 1, 0])`, a block of numbers turned around by
+// `out[i][j] = in[j][i]`, or `Vec.from([a[0], b[0], a[1], b[1]])`: each
+// number is taken out of its vector and put or stored where it goes, one
+// after the other. A processor moves all of a vector's at once: those of
+// two vectors in turn, or one's in another order. This looks at where every
+// byte of such a vector comes from (`Weave.trace`), and looks for the fewest
+// of those instructions that bring them there (`Weave.find`).
+//
+// What is found is a `Node` made from other nodes, from the vectors the
+// numbers are from (the sources) up. A node knows its own 16 bytes, worked
+// out from what it is made of (`Weave.made_of`), so whatever way it was
+// found, it is taken only if it has the bytes that were asked for. A node
+// that is made for one vector costs nothing for the next: that is how the
+// eight rows of a block become 24 instructions and not 56.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+opt_lanes := import("opt_lanes.nox");
+
+export { weave }
+
+Val := ir.Val;
+NONE := ir.NONE;
+Graph := opt_graph.Graph;
+Lanes := opt_lanes.Lanes;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+// What a byte of a vector is: byte `x & 15` of source `x >> 4`, or one of
+// these.
+Byte := u16;
+ANY: Byte = 0xFFFF;                      // whatever it is, nothing asks
+ZERO: Byte = 0xFFFE;
+SIGN: Byte = 0xFFFD;                     // the sign of what is below it
+OTHER: Byte = 0xFFFC;                    // something else
+SOURCES: usize = 0xFFC;
+Bytes := [16]Byte;
+
+// The most nodes for one block, and the most values looked at for a byte.
+MOST: usize = 600;
+STEPS: u32 = 48;
+// How many bytes or numbers of 2 a block moves at least to be looked at if
+// it has no vectors.
+FEW: usize = 8;
+
+// A vector: a source (`v`, nothing else), or `op` of nodes `x` and `y`.
+Node := struct {
+    has: Bytes,
+    op: ir.VecOp = .low,
+    size: u32 = 0,                       // (0: a source, a constant)
+    from: u32 = NONE,                    // a load: which of `Weave.loads`
+    x: u32 = NONE,
+    y: u32 = NONE,
+    z: u32 = NONE,                       // (for `pick`: a constant)
+    much: i64 = 0,
+    known: bool = false,                 // a constant: its bytes
+    low: u64 = 0,
+    high: u64 = 0,
+    cost: f32 = 0,                       // with what it is made of, if that isn't there yet
+    v: Val = NONE,                       // once it is there
+};
+
+// A node that has the bytes asked for from `at` on, for `cost` more.
+Found := struct { cost: f32, node: u32, at: u32 = 0, anywhere: bool = false };
+
+Weave := struct {
+    l: *mut Lanes,
+    level: u8,
+    slack: f32 = 0,                      // how many instructions more a vector may take than before,
+    saved: f32 = 0,                      // and how many fewer all of them take
+    roots: *mut []bool,                  // by value: something else than putting together asks for it
+    now: u32 = 0,                        // the instruction looked at,
+    loads: List(opt_lanes.Group) = .{ }, // loads side by side that could be one,
+    first: List((Val, u32, u32)) = .{ }, // and what they load: of which, from which byte on
+    sources: List(Val) = .{ },           // of this block (NONE: one of `loads`),
+    nodes: List(Node) = .{ },            // and the vectors, the sources among them
+    there: List(u32) = .{ },             // the nodes that are there
+};
+
+// Whether any vector of `g`'s procedure is made another way now.
+weave := proc(a: Allocator, g: *mut Graph, arm: bool) -> Result(AllocError, bool) {
+    f := g*.f;
+    some := false;
+    for b: in g*.order.elems {
+        n: usize = 0;
+        moved: usize = 0;
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.op == .bits and f.ty(i*.a) == .v128 or i*.op == .vec and puts_together(ir.vec_op(i)) {
+                n += 1;
+            } else if i*.op == .store and is_small(f.ty(i*.b)) {
+                moved += 1;
+            }
+        }
+        some = some or n > 0 or moved >= FEW;
+    }
+    if !some {
+        return false;
+    }
+    lanes := try opt_lanes.tables(a, g, arm);
+    w := Weave{ .l = lanes mut&, .level = f*.level, .roots = try filled(bool, a, f*.vals.elems.len, false) };
+    this := w mut&;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for phi: in blk*.phis.elems {
+            for v: in phi*.ins {
+                is_root(w.roots, v);
+            }
+        }
+        for i: in blk*.insts.elems {
+            if !this.is_step(i) {
+                opt_graph.each_use(i, is_root, w.roots);
+            }
+        }
+        opt_graph.each_end_use(blk, is_root, w.roots);
+    }
+    any := false;
+    for b: in g*.order.elems {
+        any = (try this.look(b*)) or any;
+    }
+    return any;
+};
+
+is_small := proc(t: ir.Ty) -> bool {
+    return t == .i8 or t == .i16;
+};
+
+is_root := proc(roots: *mut []bool, v: *mut Val) {
+    if v* != NONE {
+        roots[ix(v*)]* = true;
+    }
+};
+
+puts_together := proc(op: ir.VecOp) -> bool {
+    return op == .low or op == .high or op == .pair or op == .turn or op == .mix;
+};
+
+// Whether `i` only moves bytes to other places: `Weave.trace` sees through
+// it.
+Weave.is_step := proc(this: *Self, i: *ir.Inst) -> bool {
+    l := this*.l;
+    switch i*.op {
+        .vec do { return puts_together(ir.vec_op(i)) or ir.vec_op(i) == .down }
+        .bits, .zext, .bor, .trunc, .splat do { return true }
+        .shl, .shr do { return (l.konst(i*.b)? orelse 1) % 8 == 0 }
+        else { return false }
+    }
+};
+
+// ------------------------------------------------------------ a block
+
+// (What takes as many instructions as before may be what the next ones share:
+// the first of a block's rows. So with those too, and if that isn't better
+// in the end, without.)
+Weave.look := proc(this: *mut Self, b: u32) -> Result(AllocError, bool) {
+    this*.slack = 0.3;
+    this*.saved = 0;
+    if !try this.look_at(b) {
+        return false;
+    }
+    if this*.saved <= 0 {
+        this*.slack = -0.1;
+        if !try this.look_at(b) {
+            return false;
+        }
+    }
+    try this*.l.settle();
+    return true;
+};
+
+Weave.look_at := proc(this: *mut Self, b: u32) -> Result(AllocError, bool) {
+    l := this*.l;
+    a := l*.a;
+    f := l*.f;
+    insts := f*.blocks.elems[ix(b)]*.insts.elems;
+    stores := try l.stores(b, true);
+    groups := (try l.find(stores, insts, true)) if stores.len > 1 else std.mem.empty(opt_lanes.Group);
+    this*.loads = .{ };
+    this*.first = .{ };
+    if groups.len > 0 {
+        try this.side_by_side(insts);
+    }
+    l*.gone = try filled(bool, a, insts.len, false);
+    this*.sources = .{ };
+    this*.nodes = .{ };
+    this*.there = .{ };
+    any := false;
+    for i: in insts, k: u32 in 0.. {
+        this*.now = k;
+        if (i*.op == .vec and puts_together(ir.vec_op(i)) or i*.op == .splat and l.konst(i*.a) == null) and this*.roots[ix(i*.dst)]* {
+            had := this.share(i*.dst, 1, 0);
+            if had > 1 {
+                want: Bytes = [ANY].repeat(16);
+                for x: in want mut&, off: u32 in 0.. {
+                    x* = try this.trace(i*.dst, off);
+                }
+                if (try this.better(want, had, i*.dst))? => n: {
+                    v := try this.make(n, k);
+                    try l*.out mut&.append(a, .{ .at = k, .i = .{ .op = .mov, .dst = i*.dst, .a = v } });
+                    l*.gone[ix(k)]* = true;
+                    any = true;
+                }
+            }
+        }
+        for group: in groups {
+            if group*.last == k and try this.stored(group, insts) {
+                any = true;
+            }
+        }
+    }
+    return any;
+};
+
+// Finds the loads that one of 16 or 8 bytes could do: together they read
+// all of those, so it may.
+Weave.side_by_side := proc(this: *mut Self, insts: *[]ir.Inst) -> Result(AllocError) {
+    l := this*.l;
+    a := l*.a;
+    all: List(usize) = .{ };
+    for x: in l*.memory.elems, k: usize in 0.. {
+        if !x*.write and x*.size > 0 and x*.size <= 8 {
+            try all mut&.append(a, k);
+        }
+    }
+    if all.elems.len < 2 {
+        return .ok;
+    }
+    for group: in try l.find(all.elems, insts, true) {
+        n := u32.truncate(this*.loads.elems.len);
+        for x: in group*.list[0..group*.n], k: u32 in 0.. {
+            m := l*.memory.elems[x];
+            try this*.first mut&.append(a, (insts[ix(m*.k)]*.dst, n, k * m*.size));
+        }
+        try this*.loads mut&.append(a, group*);
+    }
+    return .ok;
+};
+
+// Makes stores side by side one, if that is better.
+Weave.stored := proc(this: *mut Self, group: *opt_lanes.Group, insts: *[]ir.Inst) -> Result(AllocError, bool) {
+    l := this*.l;
+    f := l*.f;
+    first := insts[ix(l*.memory.elems[group*.list[0]]*.k)]*;
+    size := ir.ty_size(f.ty(first.b), 8);
+    want: Bytes = [ANY].repeat(16);
+    had: f32 = -1;                           // (one store stays)
+    for x: in group*.list[0..group*.n], k: u32 in 0.. {
+        v := insts[ix(l*.memory.elems[x]*.k)]*.b;
+        had += 1 + this.share(v, 1, 0);
+        for off: u32 in 0..size {
+            want[usize.from(k * size + off)] = try this.trace(v, off);
+        }
+    }
+    n := (try this.better(want, had))? orelse return false;
+    v := try this.make(n, group*.last);
+    if group*.n * usize.from(size) == 8 {
+        v = try l.put(group*.last, .f64, .{ .op = .bits, .a = v });
+    }
+    first.b = v;
+    try l*.out mut&.append(l*.a, .{ .at = group*.last, .i = first });
+    for x: in group*.list[0..group*.n] {
+        l*.gone[ix(l*.memory.elems[x]*.k)]* = true;
+    }
+    return true;
+};
+
+// The node to make for the bytes `want`, which take `had` instructions as
+// they are now (for `v`, or a store), if that takes fewer.
+Weave.better := proc(this: *mut Self, want: Bytes, had: f32, v: Val = NONE) -> Result(AllocError, ?u32) {
+    for x: in want& {
+        // (what isn't known of `v` is from itself)
+        if x* == OTHER or x* == SIGN or x* < OTHER and v != NONE and this*.sources.elems[usize.from(x* >> 4)]* == v {
+            return null;
+        }
+    }
+    found := (try this.find(want&, 16, had + this*.slack))? orelse return null;
+    if found.at != 0 or !has(this*.nodes.elems[ix(found.node)]*.has&, 0, want&, 16) {
+        return null;
+    }
+    this*.saved += had - found.cost;
+    return found.node;
+};
+
+// ------------------------------------------------------------ where bytes are from
+
+// What byte `off` of `v` is.
+Weave.trace := proc(this: *mut Self, v: Val, off: u32) -> Result(AllocError, Byte) {
+    steps: u32 = 0;
+    return this.trace_on(v, off, steps mut&);
+};
+
+Weave.trace_on := proc(this: *mut Self, v0: Val, off0: u32, steps: *mut u32) -> Result(AllocError, Byte) {
+    l := this*.l;
+    f := l*.f;
+    v := v0;
+    off := off0;
+    while true {
+        steps* += 1;
+        is_vector := f.ty(v) == .v128;
+        d := l.def(v);
+        if steps* > STEPS {
+            return try this.source(v, off) if is_vector else OTHER;
+        }
+        size := ir.ty_size(f.ty(v), 8);
+        switch d.op {
+            .iconst do {
+                return ZERO if d.imm >> u6.truncate(8 * off) & 0xFF == 0 else OTHER;
+            }
+            .bits do {
+                if off >= ir.ty_size(f.ty(d.a), 8) {
+                    return ANY;
+                }
+                if is_vector {
+                    // (of a number that came from somewhere else)
+                    x := try this.trace_on(d.a, off, steps);
+                    return x if x != OTHER else try this.source(v, off);
+                }
+                v = d.a;
+            }
+            .splat do {
+                x := try this.trace_on(d.a, off % ir.ty_size(f.ty(d.a), 8), steps);
+                return x if x != OTHER else try this.source(v, off);
+            }
+            .zext do {
+                if off >= ir.ty_size(f.ty(d.a), 8) {
+                    return ZERO;
+                }
+                v = d.a;
+            }
+            .trunc do { v = d.a }
+            .shl, .shr do {
+                n := l.konst(d.b)? orelse return OTHER;
+                if n < 0 or n % 8 != 0 or n >= 8 * i64.from(size) {
+                    return OTHER;
+                }
+                much := u32.truncate(u64.bitcast(n / 8));
+                if d.op == .shl and off < much or d.op == .shr and off + much >= size {
+                    return ZERO;
+                }
+                off = off - much if d.op == .shl else off + much;
+                v = d.a;
+            }
+            .bor do {
+                x := try this.trace_on(d.a, off, steps);
+                y := try this.trace_on(d.b, off, steps);
+                return y if x == ZERO else x if y == ZERO else OTHER;
+            }
+            .vec do {
+                op := ir.vec_op(d&);
+                if !puts_together(op) and op != .down {
+                    return this.source(v, off);
+                }
+                if op == .pair {
+                    x := try this.trace_on(d.a if off < 8 else d.b, off % 8, steps);
+                    return x if x != OTHER else try this.source(v, off);
+                }
+                (from:, at:) = place_of(op, ir.vec_size(d&), d.imm2, off);
+                if at >= 16 {
+                    return ANY;
+                }
+                v = d.a if from == 0 else d.b;
+                off = at;
+            }
+            .load do {
+                if is_vector {
+                    return this.source(v, off);
+                }
+                for x: in this*.first.elems {
+                    if x*.0 == v and this*.loads.elems[ix(x*.1)]*.last < this*.now {
+                        return this.loaded(x*.1, x*.2 + off);
+                    }
+                }
+                return OTHER;
+            }
+            else { return try this.source(v, off) if is_vector else OTHER }
+        }
+    }
+};
+
+// Which byte of x (0) or y (1) byte `off` of `op` with those is (`at` 16 and
+// more: anything).
+place_of := proc(op: ir.VecOp, size: u32, much: i64, off: u32) -> (u32, u32) {
+    k := off / size;
+    in_it := off % size;
+    n := 16 / size;
+    order := u64.bitcast(much);
+    switch op {
+        .low do { return (k % 2, k / 2 * size + in_it) }
+        .high do { return (k % 2, 8 + k / 2 * size + in_it) }
+        .down do { return (0, off + u32.truncate(order)) }
+        .turn do { return (0, u32.truncate(order >> u6.truncate(off / 4 * 2) & 3) * 4 + off % 4) }
+        .mix do { return (off / 8, u32.truncate(order >> u6.truncate(off / 4 * 2) & 3) * 4 + off % 4) }
+        .turn_low do { return (0, off if off >= 8 else u32.truncate(order >> u6.truncate(off / 2 * 2) & 3) * 2 + off % 2) }
+        .turn_high do { return (0, off if off < 8 else 8 + u32.truncate(order >> u6.truncate((off - 8) / 2 * 2) & 3) * 2 + off % 2) }
+        .evens, .odds do { return (2 * k / n, 2 * k % n * size + in_it + (size if op == .odds else 0)) }
+        else { return (0, 16) }
+    }
+};
+
+// Byte `off` of `v`, a vector that nothing more is known of.
+Weave.source := proc(this: *mut Self, v: Val, off: u32) -> Result(AllocError, Byte) {
+    a := this*.l*.a;
+    for s: in this*.sources.elems, k: u16 in 0.. {
+        if s* == v {
+            return k << 4 | u16.truncate(off);
+        }
+    }
+    k := this*.sources.elems.len;
+    if k >= SOURCES {
+        return OTHER;
+    }
+    try this*.sources mut&.append(a, v);
+    n := Node{ .has = [ANY].repeat(16), .v = v };
+    for x: in n.has mut&, j: u16 in 0.. {
+        x* = u16.truncate(k) << 4 | j;
+    }
+    try this*.there mut&.append(a, u32.truncate(this*.nodes.elems.len));
+    try this*.nodes mut&.append(a, n);
+    return u16.truncate(k) << 4 | u16.truncate(off);
+};
+
+// Byte `off` of what `loads` has at `n`.
+Weave.loaded := proc(this: *mut Self, n: u32, off: u32) -> Result(AllocError, Byte) {
+    a := this*.l*.a;
+    for x: in this*.nodes.elems {
+        if x*.from == n {
+            return x*.has[0] + u16.truncate(off);
+        }
+    }
+    k := this*.sources.elems.len;
+    if k >= SOURCES {
+        return OTHER;
+    }
+    try this*.sources mut&.append(a, NONE);
+    group := this*.loads.elems[ix(n)];
+    size := u16.truncate(this*.l*.memory.elems[group*.list[0]]*.size) * u16.truncate(group*.n);
+    x := Node{ .has = [ANY].repeat(16), .from = n, .cost = 1 };
+    for y: in x.has mut&[..usize.from(size)], j: u16 in 0.. {
+        y* = u16.truncate(k) << 4 | j;
+    }
+    try this*.there mut&.append(a, u32.truncate(this*.nodes.elems.len));
+    try this*.nodes mut&.append(a, x);
+    return u16.truncate(k) << 4 | u16.truncate(off);
+};
+
+// The instructions that make `v` as it is, those that something else needs
+// too by their share.
+Weave.share := proc(this: *Self, v: Val, part: f32, deep: u32) -> f32 {
+    l := this*.l;
+    d := l.def(v);
+    if deep > 24 or l*.block[ix(v)]* != l*.b or d.op == .line or d.op == .shl and l.konst(d.b) == null or d.op == .shr and l.konst(d.b) == null {
+        return 0;
+    }
+    if d.op == .load and !in_vectors(l*.f.ty(v)) {
+        return part / f32.from(std.math.max(l*.uses[ix(v)]*, 1));
+    }
+    if d.op != .vec and d.op != .bits and d.op != .zext and d.op != .trunc and d.op != .bor and d.op != .shl and d.op != .shr and d.op != .splat or !this.is_step(d&) {
+        return 0;
+    }
+    mine := part / f32.from(std.math.max(l*.uses[ix(v)]*, 1));
+    sum := mine;
+    if d.op == .zext or d.op == .trunc {
+        sum = 0;
+    } else if d.op == .bits {
+        // (in the same kind of register, or not)
+        sum = 0 if in_vectors(l*.f.ty(v)) and in_vectors(l*.f.ty(d.a)) else mine;
+    } else if d.op == .splat {
+        sum = mine if in_vectors(l*.f.ty(d.a)) else 2 * mine if this*.level > 0 or l*.arm else 3 * mine;
+    } else if d.op == .vec and ir.vec_op(d&) == .pair {
+        sum = 3 * mine;
+    } else if d.op == .vec and ir.vec_op(d&) == .down and l*.uses[ix(v)]* == 1 {
+        // (part of taking out what is there)
+        sum = mine if l*.arm or this*.roots[ix(v)]* else 0.5 * mine;
+    }
+    sum += this.share(d.a, mine, deep + 1);
+    if d.b != NONE and d.op != .shl and d.op != .shr {
+        sum += this.share(d.b, mine, deep + 1);
+    }
+    return sum;
+};
+
+in_vectors := proc(t: ir.Ty) -> bool {
+    return t == .f32 or t == .f64 or t == .v128;
+};
+
+// ------------------------------------------------------------ nodes
+
+// Whether `have` has the first `n` of `want` from byte `at` on.
+has := proc(have: *Bytes, at: usize, want: *Bytes, n: usize) -> bool {
+    for x: in want*[..n], y: in have*[at..at + n] {
+        if x != ANY and x != y {
+            return false;
+        }
+    }
+    return true;
+};
+
+is_in := proc(x: Byte, have: *Bytes) -> bool {
+    for y: in have {
+        if x == y* {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The bytes that `n`, made of other nodes, has.
+Weave.made_of := proc(this: *Self, n: *Node) -> Bytes {
+    out: Bytes = [OTHER].repeat(16);
+    x := this*.nodes.elems[ix(n*.x)]*.has;
+    y := this*.nodes.elems[ix(n*.y)]*.has if n*.y != NONE else x;
+    size := usize.from(n*.size);
+    much := usize.truncate(u64.bitcast(n*.much)) / 8;
+    for to: in out mut&, k: usize in 0.. {
+        at := k % size;
+        switch n*.op {
+            .shl do { to* = x[k - much] if at >= much else ZERO }
+            .shr do { to* = x[k + much] if at + much < size else ZERO }
+            .sar do { to* = x[k + much] if at + much < size else SIGN }
+            .bor do { to* = x[k] if y[k] == ZERO else y[k] if x[k] == ZERO else OTHER }
+            .band do {
+                // (y is a constant)
+                m := this*.nodes.elems[ix(n*.y)]*;
+                byte := (m.low if k < 8 else m.high) >> u6.truncate(k % 8 * 8) & 0xFF;
+                to* = x[k] if byte == 0xFF else ZERO if byte == 0 else OTHER;
+            }
+            .band_not, .pick do {
+                m := this*.nodes.elems[ix(n*.x if n*.op == .band_not else n*.z)]*;
+                byte := (m.low if k < 8 else m.high) >> u6.truncate(k % 8 * 8) & 0xFF;
+                to* = OTHER if byte != 0 and byte != 0xFF else y[k] if byte == 0 else ZERO if n*.op == .band_not else x[k];
+            }
+            .after do { to* = x[k + usize.truncate(u64.bitcast(n*.much))] if k + usize.truncate(u64.bitcast(n*.much)) < 16 else y[k + usize.truncate(u64.bitcast(n*.much)) - 16] }
+            .bytes do {
+                m := this*.nodes.elems[ix(n*.y)]*;
+                byte := (m.low if k < 8 else m.high) >> u6.truncate(k % 8 * 8) & 0xFF;
+                to* = x[usize.from(byte)] if byte < 16 else ZERO;
+            }
+            .pack_s, .pack_u do {
+                // (of numbers that fit)
+                half := size / 2;
+                item := k / half * size % 16;
+                from := x if k < 8 else y;
+                above: Byte = SIGN if n*.op == .pack_s else ZERO;
+                fits := true;
+                for z: in from[item + half..item + size] {
+                    fits = fits and z == above;
+                }
+                to* = from[item + k % half] if fits else OTHER;
+            }
+            else {
+                (from:, off:) = place_of(n*.op, n*.size, n*.much, u32.truncate(k));
+                to* = ANY if off >= 16 else x[usize.from(off)] if from == 0 else y[usize.from(off)];
+            }
+        }
+    }
+    return out;
+};
+
+// What it takes to have node `k`.
+Weave.cost := proc(this: *Self, k: u32) -> f32 {
+    n := this*.nodes.elems[ix(k)];
+    return 0 if n*.v != NONE else n*.cost;
+};
+
+// The node that is `op` of `x` and `y`, which takes `price` instructions.
+Weave.node := proc(this: *mut Self, price: f32, op: ir.VecOp, size: u32, x: u32, y: u32 = NONE, much: i64 = 0, z: u32 = NONE) -> Result(AllocError, u32) {
+    cost := price + this.cost(x) + (this.cost(z) if z != NONE else 0);
+    if y != NONE and y != x {
+        cost += this.cost(y);
+    }
+    for n: in this*.nodes.elems, k: u32 in 0.. {
+        if n*.size == size and n*.op == op and n*.x == x and n*.y == y and n*.z == z and n*.much == much {
+            n*.cost = cost;
+            return k;
+        }
+    }
+    n := Node{ .has = [OTHER].repeat(16), .op = op, .size = size, .x = x, .y = y, .z = z, .much = much, .cost = cost };
+    n.has = this.made_of(n&);
+    try this*.nodes mut&.append(this*.l*.a, n);
+    return u32.truncate(this*.nodes.elems.len - 1);
+};
+
+// The node that is a constant.
+Weave.constant := proc(this: *mut Self, low: u64, high: u64) -> Result(AllocError, u32) {
+    for n: in this*.nodes.elems, k: u32 in 0.. {
+        if n*.known and n*.low == low and n*.high == high {
+            return k;
+        }
+    }
+    zeros := low | high == 0;
+    try this*.nodes mut&.append(this*.l*.a, .{ .has = [ZERO if zeros else OTHER].repeat(16), .known = true, .low = low, .high = high, .cost = 0.5 });
+    return u32.truncate(this*.nodes.elems.len - 1);
+};
+
+// The first number that `loads` has at `n`.
+Weave.first_of := proc(this: *Self, n: u32) -> Val {
+    for x: in this*.first.elems {
+        if x*.1 == n {
+            return x*.0;
+        }
+    }
+    return NONE;
+};
+
+// The value of node `k`, before instruction `at`.
+Weave.make := proc(this: *mut Self, k: u32, at: u32) -> Result(AllocError, Val) {
+    l := this*.l;
+    n := this*.nodes.elems[ix(k)]*;
+    if n.v != NONE {
+        return n.v;
+    }
+    v := NONE;
+    if n.from != NONE {
+        // (where the last of them is)
+        group := this*.loads.elems[ix(n.from)];
+        i := l.def(this.first_of(n.from));
+        if group*.n * usize.from(l*.memory.elems[group*.list[0]]*.size) == 8 {
+            v = try l.put(group*.last, .v128, .{ .op = .bits, .a = try l.put(group*.last, .f64, i) });
+        } else {
+            v = try l.put(group*.last, .v128, i);
+        }
+        this*.nodes.elems[ix(k)]*.v = v;
+        return v;
+    }
+    if n.known {
+        x := try l.put(at, .i64, .{ .op = .iconst, .imm = i64.bitcast(n.low) });
+        if n.low == n.high and (!l*.arm or n.low >> 32 == n.low & 0xFFFF_FFFF) {
+            v = try l.put(at, .v128, .{ .op = .splat, .a = x });
+        } else {
+            // (from behind the code)
+            v = try l.vector(at, .pair, 8, x, try l.put(at, .i64, .{ .op = .iconst, .imm = i64.bitcast(n.high) }));
+        }
+    } else {
+        x := try this.make(n.x, at);
+        y := (try this.make(n.y, at)) if n.y != NONE else NONE;
+        if n.z != NONE {
+            v = try l.put(at, .v128, .{ .op = .vec, .imm = ir.vec_code(n.op, n.size), .a = x, .b = y, .c = try this.make(n.z, at) });
+        } else {
+            v = try l.vector(at, n.op, n.size, x, y, n.much);
+        }
+    }
+    this*.nodes.elems[ix(k)]*.v = v;
+    try this*.there mut&.append(l*.a, k);
+    return v;
+};
+
+// ------------------------------------------------------------ the fewest instructions
+
+// The node with the first `n` of the bytes `want` that takes the fewest
+// instructions, fewer than `most`: all of them from one byte on.
+Weave.find := proc(this: *mut Self, want: *Bytes, n: usize, most: f32) -> Result(AllocError, ?Found) {
+    nothing := true;
+    zeros := true;
+    for x: in want*[..n] {
+        nothing = nothing and x == ANY;
+        zeros = zeros and (x == ANY or x == ZERO);
+    }
+    if nothing and this*.nodes.elems.len > 0 {
+        return .{ .cost = 0, .node = 0, .anywhere = true };
+    }
+    if zeros {
+        k := try this.constant(0, 0);
+        return .{ .cost = this.cost(k), .node = k, .anywhere = true };
+    }
+    for k: in this*.there.elems {
+        have := this*.nodes.elems[ix(k*)]*.has&;
+        for at: usize in 0..=16 - n {
+            if has(have, at, want, n) {
+                return .{ .cost = this.cost(k*), .node = k*, .at = u32.truncate(at) };
+            }
+        }
+    }
+    if most <= 0.5 or this*.nodes.elems.len > MOST {
+        return null;
+    }
+    best: ?Found = null;
+    padded: Bytes = [ANY].repeat(16);
+    for x: in want*[..n], y: in padded mut& {
+        y* = x;
+    }
+    try this.from_one(padded&, best mut&, most);
+    try this.from_two(padded&, n, best mut&, most);
+    if n == 16 and !this*.l*.arm and this*.level == 0 {
+        try this.bytes_swapped(padded&, best mut&, most);
+        try this.either_byte(padded&, best mut&, most);
+    }
+    try this.in_turn(want, n, best mut&, most);
+    return best;
+};
+
+// Takes node `k` as what has the bytes from `at` on, if it is the best yet
+// (`even`: or as good).
+Weave.offer := proc(this: *Self, best: *mut ?Found, most: f32, k: u32, at: u32 = 0, even: bool = false) {
+    cost := this.cost(k);
+    if cost < most and (best* == null or cost < best*?.cost or even and cost == best*?.cost) {
+        best* = .{ .cost = cost, .node = k, .at = at };
+    }
+};
+
+// From two halves, or from every second number and the others, of any size:
+// found by themselves, and put in turn. (What others share with it, a block
+// turned around: so rather than by a way as good.)
+Weave.in_turn := proc(this: *mut Self, want: *Bytes, n: usize, best: *mut ?Found, most0: f32) -> Result(AllocError) {
+    half := n / 2;
+    // (nothing asks for the upper half)
+    upper := true;
+    for x: in want*[half..n] {
+        upper = upper and x == ANY;
+    }
+    if upper {
+        if (try this.find(want, half, most0))? => r: {
+            if r.at + u32.truncate(n) <= 16 or r.anywhere {
+                this.offer(best, most0, r.node, r.at);
+            } else {
+                this.offer(best, most0, try this.moved(r, 0), 0);
+            }
+        }
+        return .ok;
+    }
+    size := half;
+    while size >= 1 {
+        most := best*?.cost + 0.1 if best* != null else most0;
+        one: Bytes = [ANY].repeat(16);
+        two: Bytes = [ANY].repeat(16);
+        for x: in want*[..n], k: usize in 0.. {
+            to := k / (2 * size) * size + k % size;
+            if k / size % 2 == 0 {
+                one[to] = x;
+            } else {
+                two[to] = x;
+            }
+        }
+        if size == 1 or !splits(want, n, size) {
+            if (try this.find(one&, half, most - 1))? => p: and (try this.find(two&, half, most - 1))? => q: {
+                try this.put_in_turn(p, q, size, half, best, most);
+            }
+        }
+        size /= 2;
+    }
+    return .ok;
+};
+
+// Whether numbers of `size` bytes are too large to find the bytes `want`:
+// some of one of them aren't side by side.
+splits := proc(want: *Bytes, n: usize, size: usize) -> bool {
+    for k: usize in 0..n {
+        if k % size == 0 {
+            continue;
+        }
+        (x:, y:) = (want*[k - 1], want*[k]);
+        if x < OTHER and y < OTHER and (x + 1 != y or x >> 4 != y >> 4) or x < OTHER and y == ZERO or x == ZERO and y < OTHER {
+            return true;
+        }
+    }
+    return false;
+};
+
+Weave.put_in_turn := proc(this: *mut Self, p: Found, q: Found, size: usize, half: usize, best: *mut ?Found, most: f32) -> Result(AllocError) {
+    for way: usize in 0..3 {
+        at := p.at if way == 0 else q.at if way == 1 else 0;
+        if p.anywhere and way == 0 or q.anywhere and way == 1 {
+            continue;
+        }
+        if usize.from(at) % size != 0 or usize.from(at % 8) + half > 8 {
+            continue;
+        }
+        x := try this.moved(p, at);
+        y := try this.moved(q, at);
+        if x == NONE or y == NONE {
+            continue;
+        }
+        n := try this.node(1, .low if at < 8 else .high, u32.truncate(size), x, y);
+        this.offer(best, most, n, 2 * (at % 8), true);
+    }
+    return .ok;
+};
+
+// The node with what `p` has at `p.at` from `at` on, or NONE.
+Weave.moved := proc(this: *mut Self, p: Found, at: u32) -> Result(AllocError, u32) {
+    if p.anywhere or p.at == at {
+        return p.node;
+    }
+    if p.at > at {
+        return this.node(1, .down, 1, p.node, NONE, i64.from(p.at - at));
+    }
+    if p.at % 4 != at % 4 {
+        return NONE;
+    }
+    order: i64 = 0;
+    for k: u32 in 0..4 {
+        order |= i64.from((k + 4 + p.at / 4 - at / 4) % 4) << u6.truncate(2 * k);
+    }
+    return this.node(this.of_turn(order), .turn, 4, p.node, NONE, order);
+};
+
+// What a `turn` takes: on AArch64, one more for each number that no
+// instruction has where it goes with the others.
+Weave.of_turn := proc(this: *Self, order: i64) -> f32 {
+    sum: f32 = 1;
+    if this*.l*.arm {
+        n := u32.truncate(u64.bitcast(order));
+        for k: u5 in 0..4 {
+            sum += f32.from(u8.from((ir.turn_like(n, 0xFF).order ^ n) >> (2 * k) & 3 != 0));
+        }
+    }
+    return sum;
+};
+
+// Where the `size` bytes of `want` from `at` on are in `have`, a place that
+// is a multiple of `size`: NONE if they aren't, `anything` if nothing asks.
+at_in := proc(have: *Bytes, want: *Bytes, at: usize, size: usize) -> u32 {
+    anything := true;
+    for x: in want*[at..at + size] {
+        anything = anything and x == ANY;
+    }
+    if anything {
+        return ANYTHING;
+    }
+    for k: usize in 0..16 / size {
+        fine := true;
+        for x: in want*[at..at + size], y: in have*[k * size..(k + 1) * size] {
+            fine = fine and (x == ANY or x == y);
+        }
+        if fine {
+            return u32.truncate(k);
+        }
+    }
+    return NONE;
+};
+
+ANYTHING: u32 = NONE - 1;
+
+// The 16 bytes `want`, out of one vector.
+Weave.from_one := proc(this: *mut Self, want: *Bytes, best: *mut ?Found, most: f32) -> Result(AllocError) {
+    arm := this*.l*.arm;
+    for j: usize in 0..this*.there.elems.len {
+        k := this*.there.elems[j]*;
+        have := this*.nodes.elems[ix(k)]*.has;
+        first := true;
+        for x: in want {
+            if x* < OTHER {
+                first = is_in(x*, have&);
+                break;
+            }
+        }
+        if !first {
+            continue;
+        }
+        // four numbers of 4 bytes
+        order: i64 = 0;
+        fine := true;
+        for i: u32 in 0..4 {
+            at := at_in(have&, want, usize.from(4 * i), 4);
+            fine = fine and at != NONE;
+            order |= i64.from(at if at < 4 else i) << u6.truncate(2 * i);
+        }
+        if fine {
+            cost := this.of_turn(order);
+            this.offer(best, most, try this.node(cost, .turn, 4, k, NONE, order));
+            if cost <= 1 {
+                continue;
+            }
+        }
+        if arm or this*.level > 0 {
+            // any bytes
+            n: [2]u64 = [0, 0];
+            fine = true;
+            for x: in want, i: usize in 0.. {
+                at := u32.truncate(i) if x* == ANY else 0x80 if x* == ZERO else at_in(have&, want, i, 1);
+                fine = fine and at != NONE;
+                n[i / 8] |= u64.from(at & 0xFF) << u6.truncate(i % 8 * 8);
+            }
+            if fine {
+                this.offer(best, most, try this.node(1, .bytes, 1, k, try this.constant(n[0], n[1])));
+            }
+        } else {
+            try this.words(k, have&, want, best, most);
+        }
+    }
+    return .ok;
+};
+
+// Eight numbers of 2 bytes, out of node `k`: those of the low half in
+// another order, those of the high half, and four of 4 bytes before or after.
+Weave.words := proc(this: *mut Self, k: u32, have: *Bytes, want: *Bytes, best: *mut ?Found, most: f32) -> Result(AllocError) {
+    at: [8]u32 = [ANYTHING].repeat(8);
+    for x: in at mut&, i: usize in 0.. {
+        x* = at_in(have, want, 2 * i, 2);
+        if x* == NONE {
+            return .ok;
+        }
+    }
+    // before: which two pairs each half needs
+    pairs: [4]u32 = [ANYTHING].repeat(4);
+    in_pairs: [8]u32 = [ANYTHING].repeat(8);
+    fine := true;
+    for x: in at&, i: usize in 0.. {
+        if x* == ANYTHING {
+            continue;
+        }
+        half := i / 4 * 2;
+        pair := x* / 2;
+        found := false;
+        // (where it is, if it can be)
+        for way: usize in 0..2 {
+            for to: usize in half..half + 2 {
+                if !found and (pairs[to] == pair or pairs[to] == ANYTHING and (way == 1 or u32.truncate(to) == pair)) {
+                    pairs[to] = pair;
+                    in_pairs[i] = u32.truncate(2 * to) + x* % 2;
+                    found = true;
+                }
+            }
+        }
+        fine = fine and found;
+    }
+    if fine {
+        n := try this.turned(k, pairs&);
+        n = try this.half_turned(n, in_pairs&);
+        this.offer(best, most, n);
+    }
+    // after: two pairs made in each half, and those put where they go
+    pairs = [ANYTHING].repeat(4);            // where each pair of `want` is made
+    made: [8]u32 = [ANYTHING].repeat(8);     // and of what
+    fine = true;
+    for to: in pairs mut&, i: usize in 0.. {
+        (x:, y:) = (at[2 * i], at[2 * i + 1]);
+        if x == ANYTHING and y == ANYTHING {
+            continue;
+        }
+        half := usize.from((x if x != ANYTHING else y) / 4);
+        if x != ANYTHING and y != ANYTHING and x / 4 != y / 4 {
+            return .ok;
+        }
+        found := false;
+        for way: usize in 0..2 {
+            for j: usize in 2 * half..2 * half + 2 {
+                (p:, q:) = (made[2 * j], made[2 * j + 1]);
+                empty := p == ANYTHING and q == ANYTHING;
+                if !found and (p == x and q == y or empty and (way == 1 or j == i)) {
+                    made[2 * j] = x;
+                    made[2 * j + 1] = y;
+                    to* = u32.truncate(j);
+                    found = true;
+                }
+            }
+        }
+        fine = fine and found;
+    }
+    if fine {
+        n := try this.half_turned(k, made&);
+        n = try this.turned(n, pairs&);
+        this.offer(best, most, n);
+    }
+    return .ok;
+};
+
+// Node `k` with its numbers of 4 bytes in the order `at`.
+Weave.turned := proc(this: *mut Self, k: u32, at: *[4]u32) -> Result(AllocError, u32) {
+    order: i64 = 0;
+    for x: in at, i: u32 in 0.. {
+        order |= i64.from(x* if x* != ANYTHING else i) << u6.truncate(2 * i);
+    }
+    return k if order == 0b11_10_01_00 else try this.node(1, .turn, 4, k, NONE, order);
+};
+
+// Node `k` with the numbers of 2 bytes of each half in the order `at`.
+Weave.half_turned := proc(this: *mut Self, k: u32, at: *[8]u32) -> Result(AllocError, u32) {
+    n := k;
+    for half: usize in 0..2 {
+        order: i64 = 0;
+        for x: in at*[4 * half..][..4], i: u32 in 0.. {
+            order |= i64.from(x* % 4 if x* != ANYTHING else i) << u6.truncate(2 * i);
+        }
+        if order != 0b11_10_01_00 {
+            n = try this.node(1, .turn_low if half == 0 else .turn_high, 2, n, NONE, order);
+        }
+    }
+    return n;
+};
+
+// The two bytes of each u16 the other way around, and those u16s found.
+Weave.bytes_swapped := proc(this: *mut Self, want: *Bytes, best: *mut ?Found, most: f32) -> Result(AllocError) {
+    other := want*;
+    for i: usize in 0..8 {
+        (x:, y:) = (want*[2 * i], want*[2 * i + 1]);
+        if x < OTHER and y < OTHER and (x != y + 1 or y % 2 != 0) {
+            return .ok;
+        }
+        (other[2 * i], other[2 * i + 1]) = (y, x);
+    }
+    swapped := false;
+    for x: in other&, i: u16 in 0.. {
+        swapped = swapped or x* < OTHER and x* % 2 == i % 2;
+    }
+    if !swapped {
+        return .ok;                          // (it would only go back and forth)
+    }
+    now := best*?.cost if best* != null else most;
+    if (try this.find(other&, 16, now - 3))? => r: and r.at == 0 {
+        up := try this.node(1, .shl, 2, r.node, NONE, 8);
+        down := try this.node(1, .shr, 2, r.node, NONE, 8);
+        n := try this.node(1, .bor, 1, up, down);
+        this*.nodes.elems[ix(n)]*.cost = 3 + r.cost;
+        this.offer(best, most, n);
+    }
+    return .ok;
+};
+
+// The low byte of each u16 found by itself, and the high one.
+Weave.either_byte := proc(this: *mut Self, want: *Bytes, best: *mut ?Found, most: f32) -> Result(AllocError) {
+    parts: [2]Bytes = [[ANY].repeat(16)].repeat(2);
+    some: [2]bool = [false, false];
+    for x: in want, i: usize in 0.. {
+        if x* == ZERO or x* < OTHER and usize.from(x* % 2) != i % 2 {
+            return .ok;                      // (it would have to be moved first)
+        }
+        parts[i % 2][i] = x*;
+        some[i % 2] = some[i % 2] or x* != ANY;
+    }
+    if !some[0] or !some[1] {
+        return .ok;
+    }
+    now := best*?.cost if best* != null else most;
+    if (try this.find(parts[0]&, 16, now - 3))? => p: and (try this.find(parts[1]&, 16, now - 3))? => q: and p.at == 0 and q.at == 0 {
+        mask := try this.constant(0x00FF_00FF_00FF_00FF, 0x00FF_00FF_00FF_00FF);
+        one := try this.node(1, .band, 1, p.node, mask);
+        two := try this.node(1, .band_not, 1, mask, q.node);
+        this.offer(best, most, try this.node(1, .bor, 1, one, two));
+    }
+    return .ok;
+};
+
+// The bytes `want`, out of two vectors.
+Weave.from_two := proc(this: *mut Self, want: *Bytes, n: usize, best: *mut ?Found, most: f32) -> Result(AllocError) {
+    arm := this*.l*.arm;
+    // which have any of them
+    of: [16]u32 = [NONE].repeat(16);
+    count: usize = 0;
+    for x: in want {
+        if x* >= OTHER {
+            continue;
+        }
+        known := false;
+        for k: in of[..count] {
+            known = known or is_in(x*, this*.nodes.elems[ix(k)]*.has&);
+        }
+        if !known {
+            for j: u32 in 0..u32.truncate(this*.nodes.elems.len) {
+                s := this*.nodes.elems[ix(j)];
+                if s*.size == 0 and !s*.known and s*.has[0] >> 4 == x* >> 4 {
+                    of[count] = j;
+                    count += 1;
+                    break;
+                }
+            }
+        }
+    }
+    if count == 0 or count > 4 {
+        return .ok;
+    }
+    if !arm and splits(want, 16, 4) == false {
+        try this.mixed(want, best, most);
+    }
+    if count > 2 {
+        return .ok;
+    }
+    x := of[0];
+    y := of[1] if count > 1 else x;
+    (p:, q:) = (this*.nodes.elems[ix(x)]*.has, this*.nodes.elems[ix(y)]*.has);
+    // every second number of the one, then of the other
+    for size: u32 in [1, 2, 4] {
+        if n <= 8 and x != y {
+            break;
+        }
+        for odd: u32 in 0..2 {
+            for turned: usize in 0..2 {
+                both := [x, y] if turned == 0 else [y, x];
+                shape := Node{ .has = [OTHER].repeat(16), .op = .evens if odd == 0 else .odds, .size = size, .x = both[0], .y = both[1] };
+                shape.has = this.made_of(shape&);
+                if !has(shape.has&, 0, want, 16) {
+                    continue;
+                }
+                if arm {
+                    this.offer(best, most, try this.node(1, shape.op, size, both[0], both[1]));
+                } else if size < 4 {
+                    // (made twice as wide, with nothing or their sign above them)
+                    wide: [2]u32 = [NONE, NONE];
+                    for to: in wide mut&, k: in both& {
+                        if size == 1 {
+                            to* = (try this.node(1, .shr, 2, k*, NONE, 8)) if odd == 1 else try this.node(1, .band, 2, k*, try this.constant(0x00FF_00FF_00FF_00FF, 0x00FF_00FF_00FF_00FF));
+                        } else {
+                            to* = k* if odd == 1 else try this.node(1, .shl, 4, k*, NONE, 16);
+                            to* = try this.node(1, .sar, 4, to*, NONE, 16);
+                        }
+                    }
+                    this.offer(best, most, try this.node(1, .pack_u if size == 1 else .pack_s, 2 * size, wide[0], wide[1]));
+                }
+            }
+        }
+    }
+    if x == y {
+        return .ok;
+    }
+    // those of the one from some byte on, then the other's first
+    for turned: usize in 0..2 {
+        (first:, then:) = (x, y) if turned == 0 else (y, x);
+        for by_much: i64 in 1..16 {
+            shape := Node{ .has = [OTHER].repeat(16), .op = .after, .size = 1, .x = first, .y = then, .much = by_much };
+            shape.has = this.made_of(shape&);
+            if has(shape.has&, 0, want, 16) {
+                this.offer(best, most, try this.node(1 if arm or this*.level > 0 else 3, .after, 1, first, then, by_much));
+            }
+        }
+    }
+    // each byte where it is, of the one or the other
+    (low:, high:) = (u64.from(0), u64.from(0));
+    fine := true;
+    for b: in want, i: usize in 0.. {
+        if b* == p[i] {
+            m := u64.from(0xFF) << u6.truncate(i % 8 * 8);
+            low |= m if i < 8 else 0;
+            high |= m if i >= 8 else 0;
+        } else {
+            fine = fine and (b* == ANY or b* == q[i]);
+        }
+    }
+    if fine {
+        mask := try this.constant(low, high);
+        if arm or this*.level > 0 {
+            this.offer(best, most, try this.node(1.5, .pick, 1, x, y, 0, mask));
+        } else {
+            one := try this.node(1, .band, 1, x, mask);
+            two := try this.node(1, .band_not, 1, mask, y);
+            this.offer(best, most, try this.node(1, .bor, 1, one, two));
+        }
+    }
+    // any bytes of both
+    if arm or this*.level > 0 {
+        from: [2]u32 = [NONE, NONE];
+        for to: in from mut&, have: in [p&, q&]&, k: in [x, y]& {
+            m: [2]u64 = [0, 0];
+            for b: in want, i: usize in 0.. {
+                at := 0x80 if b* >= OTHER else at_in(have*, want, i, 1);
+                m[i / 8] |= u64.from(at & 0xFF if at < 0x80 else 0x80) << u6.truncate(i % 8 * 8);
+            }
+            to* = try this.node(1, .bytes, 1, k*, try this.constant(m[0], m[1]));
+        }
+        this.offer(best, most, try this.node(1, .bor, 1, from[0], from[1]));
+    }
+    return .ok;
+};
+
+// Four numbers of 4 bytes, by `mix`: two of one, then two of another.
+Weave.mixed := proc(this: *mut Self, want: *Bytes, best: *mut ?Found, most: f32) -> Result(AllocError) {
+    of: [4]u32 = [NONE].repeat(4);
+    at: [4]u32 = [0].repeat(4);
+    for i: usize in 0..4 {
+        for k: in this*.there.elems {
+            p := at_in(this*.nodes.elems[ix(k*)]*.has&, want, 4 * i, 4);
+            if p == ANYTHING {
+                break;
+            }
+            // (where the one next to it is too, if there is such a one)
+            if p != NONE and (of[i] == NONE or i % 2 == 1 and k* == of[i - 1]) {
+                of[i] = k*;
+                at[i] = p;
+            }
+        }
+        if of[i] == NONE and at_in([OTHER].repeat(16)&, want, 4 * i, 4) != ANYTHING {
+            return .ok;
+        }
+    }
+    // each half: out of one, or put together
+    half: [2]u32 = [NONE, NONE];
+    order: i64 = 0;
+    for to: in half mut&, h: usize in 0.. {
+        (x:, y:) = (of[2 * h], of[2 * h + 1]);
+        places := [at[2 * h], at[2 * h + 1]];
+        if x == NONE and y == NONE {
+            continue;
+        }
+        if x == NONE or y == NONE or x == y {
+            to* = x if x != NONE else y;
+        } else {
+            to* = try this.node(1, .mix, 4, x, y, i64.from(places[0] * 5 | places[1] * 5 << 4));
+            places = [0, 2];
+        }
+        order |= i64.from(places[0] | places[1] << 2) << u6.truncate(4 * h);
+    }
+    if half[0] == NONE or half[1] == NONE {
+        one := half[0] if half[0] != NONE else half[1];
+        half = [one, one];
+    }
+    if half[0] != half[1] {
+        this.offer(best, most, try this.node(1, .mix, 4, half[0], half[1], order));
+    } else {
+        this.offer(best, most, try this.node(1, .turn, 4, half[0], NONE, order));
+    }
+    // two of each, in any order
+    x := of[0];
+    y := NONE;
+    for k: in of& {
+        if x == NONE {
+            x = k*;
+        }
+        if k* != NONE and k* != x {
+            if y != NONE and k* != y {
+                return .ok;
+            }
+            y = k*;
+        }
+    }
+    if y == NONE {
+        return .ok;
+    }
+    counts: [2]u32 = [0, 0];
+    places: [4]u32 = [0, 1, 2, 3];
+    order = 0;
+    for k: in of&, i: u32 in 0.. {
+        if k* == NONE {
+            order |= i64.from(i) << u6.truncate(2 * i);
+            continue;
+        }
+        w: usize = 0 if k* == x else 1;
+        if counts[w] == 2 {
+            return .ok;
+        }
+        to := u32.truncate(2 * w) + counts[w];
+        counts[w] += 1;
+        places[usize.from(to)] = at[usize.from(i)];
+        order |= i64.from(to) << u6.truncate(2 * i);
+    }
+    if counts[0] == 1 {
+        places[1] = places[0];
+    }
+    if counts[1] == 1 {
+        places[3] = places[2];
+    }
+    both := try this.node(1, .mix, 4, x, y, i64.from(places[0] | places[1] << 2 | places[2] << 4 | places[3] << 6));
+    this.offer(best, most, try this.node(1, .turn, 4, both, NONE, order));
+    return .ok;
+};
