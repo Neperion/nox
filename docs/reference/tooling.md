@@ -15,7 +15,7 @@ bin/nox build file.nox --test -o tests    the program `nox test` would run, to r
 bin/nox test  file.nox                    run its `test...` procedures (--fuzz, --coverage, --bench: see Tests)
 bin/nox check file.nox                    type-check every declaration
 bin/nox audit file.nox                    list the unsafe sites (--std: the library's too)
-bin/nox stack file.nox -O small           the most stack it can use (gcc; --limit BYTES, --all)
+bin/nox stack file.nox -O small           the most stack it can use (--limit BYTES, --all)
 bin/nox size  file.nox -O small           its flash and RAM, and what takes the most (--all)
 bin/nox c     file.nox -o out.c           emit the C code (its second line names the -l libraries, if any)
 bin/nox translate-c a.c b.c -o out        translate C source files into Nox (see Translating C)
@@ -47,9 +47,10 @@ usual way: a branch on `builtin.target.os` that can't be taken isn't
 compiled, nor is a procedure that only such branches use (a Linux-only
 helper in a build for Windows), and a C header (`posix_poll :=
 import("poll.h");`) is imported only where it's used, so `check` on
-Windows doesn't need `poll.h`. `check --target` checks for another
-system. A procedure that nothing uses at all is still checked, and so
-is a method (the library calls some by name alone: `format` for `{x}`).
+Windows doesn't need `poll.h`. A `namespace { }` that only such a branch
+names is left out whole. `check --target` checks for another system. A
+procedure that nothing uses at all is still checked, and so is a method
+(the library calls some by name alone: `format` for `{x}`).
 `check` keeps what it found in the cache described below: the next one
 looks again only at the files that changed and those that use what
 changed in them, and says the same as a whole check. On the compiler
@@ -241,19 +242,25 @@ deepest calls (bytes, procedure):
 not counted: calls into C (memmove, write): their own stack use comes on top
 ```
 
-In a program built through C the frames are the C compiler's
-(`-fstack-usage`, which gcc and Clang both have; for Clang on x86-64 the
-return address and, in a procedure that calls nothing, the 128-byte red
-zone are added, since it counts neither), measured on the build that
-would be made, so inlining and optimization are counted. The calls are
-those the program makes as written, read from its C after the
+The program is the one `nox build` makes, so inlining and optimization
+are counted, and what earlier builds kept is taken from the cache; asked
+again when nothing changed, the report is told again. Where nox makes the
+machine code itself, the procedures count their own frames (the return
+address, the saved frame pointer, the locals and what a call passes on the
+stack) and the calls they make, and no C compiler is needed. Without an
+OS, the start-up in C is measured as below, once (the cache keeps its
+frames).
+
+In a program built through C, or with procedures that need C, the frames
+are the C compiler's (`-fstack-usage`, which gcc and Clang both have; for
+Clang on x86-64 the return address and, in a procedure that calls
+nothing, the 128-byte red zone are added, since it counts neither). The
+calls are those the program makes as written, read from its C after the
 preprocessor (`cc -E -C`), so a call the C compiler turns into a loop
-still counts as recursion. Where nox makes the machine code itself, the
-procedures count their own frames (the return address, the saved frame
-pointer, the locals and what a call passes on the stack) and the calls
-they make; what stays in C, the start-up and the runtime's C procedures,
-is measured as above. A call through a procedure pointer can reach every
-procedure taken as a pointer of its type (`f&`, an `Allocator`'s
+still counts as recursion.
+
+A call through a procedure pointer can reach every procedure taken as a
+pointer of its type (`f&`, an `Allocator`'s
 procedures); a Format can run only Formats made by the procedures above
 it, since a Format can't be kept. A panic counts with its printing, and
 a panic while printing one stops at once.
@@ -412,12 +419,15 @@ that long; `--filter` picks the test. A run fails when the procedure
 returns an error, leaves an allocation of `std.testing.allocator` unfreed,
 panics or crashes, and the input that failed is written to that folder,
 named by its hash, so every `nox test` after runs it. The search is
-guided as AFL's and libFuzzer's are: the C compiler instruments the
-program (`-fsanitize-coverage=trace-pc,trace-cmp`; gcc 12 or later, or
-Clang), an input that reaches pairs of blocks no other input reached is
-kept and mutated in turn, and values the program compares are written
-into inputs. `--fuzz` builds with the C backend, the C library, and
-`-O safe` unless `-O` says otherwise; `builtin.is_fuzz()` is true.
+guided as AFL's and libFuzzer's are: the program tells which ways its code
+goes and what it compares. An input that reaches code no other input
+reached is kept and mutated in turn, and where an input has one of two
+numbers or texts that were compared, the other one is tried in its place.
+`--fuzz` builds `-O safe` unless `-O` says otherwise, and needs no C
+compiler; `builtin.is_fuzz()` is true. With C files on the command line,
+`--backend c` or `--target x86_64-macos` the program is built through C, so
+that the search is guided in C files too, and the C compiler has to be
+gcc 12 or later, or Clang (`-fsanitize-coverage=trace-pc,trace-cmp`).
 
 ```nox
 test_parse_json := proc() -> Result(Error) {
@@ -440,8 +450,11 @@ often each statement of the program's own files runs (the library's
 aren't counted) and print, per file, the share of lines with statements
 that ran and the lines that never did; `--coverage=FILE` also writes them
 in LCOV, which editors show beside the code (VS Code's Coverage Gutters,
-...). The program writes its counts when it ends, a panic included. It
-builds with the C backend and the C library.
+...). A procedure that nothing calls has never run, whether a test forgot
+it or no one needs it. Left out are procedures that only code for another
+system calls (`if builtin.target.os == .windows`), those that ran while
+compiling, and tests that `--filter` left out. The program writes its
+counts when it ends, a panic included.
 
 ```
 coverage:
@@ -497,11 +510,22 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   installed (`valgrind ./program`).
 - **The native code generator** makes the machine code of every
   procedure itself, without the C compiler (internals.md, "The native
-  code generator"). A program that uses no C (no C header, `extern` C
-  function, C or assembly file or `-l` library) is then assembled and
-  linked by nox too, into one static executable, so no C compiler is
-  needed at all (hello world: 56 KB; `NOX_LINK=cc` links it with the C
-  compiler instead: 93 KB); one that uses C, nox links with the C
+  code generator"). A program for Linux on x86-64 or AArch64 that uses no
+  C (no C header, `extern` C function, C or assembly file or `-l`
+  library) is then assembled and linked by nox too, into one static
+  executable, so no C compiler is needed at all, whatever system it is
+  built on (hello world: 56 KB; `NOX_LINK=cc` links it with the C
+  compiler instead: 93 KB). So is one for x86-64 Windows, with the C
+  runtime that is part of Windows 10 and later (`ucrtbase.dll`), also if
+  it declares `extern` procedures of Windows' DLLs or of that runtime, and
+  one for macOS on Apple silicon, with the libraries that are part of
+  macOS (it runs on macOS 11 and later, or from the version that
+  `MACOSX_DEPLOYMENT_TARGET` names). Libraries for these systems are made
+  the same way: `--lib` never needs a C compiler where the code uses no C
+  (threads do on Linux, where a library has the C library's), nor
+  does `--shared` for Windows and macOS; for Linux it asks the C compiler,
+  once, where the C library is. A program
+  that uses more of C, nox links with the C
   library itself, and the C compiler compiles only what is C in it (C
   files, a header's inline functions). It builds the programs for x86-64
   Linux, x86-64 Windows, AArch64 Linux and macOS on Apple silicon by
@@ -1031,9 +1055,10 @@ rename, formatting, signature help inside a call, quick fixes for the
 explicit `&`, `mut&` and `*` Nox asks for (and `_` for an unused name),
 symbol search across the workspace, call hierarchy and Run/Test code
 lenses. One process lives as long as the editor and checks each version of
-a file once, after a short pause in typing (0.2 to 0.4 s, longer for a
-program that takes longer to check); it looks again only at the files that
-changed, as `nox check` does. The check is `nox check`'s, and
+a file once, after a short pause in typing (0.05 s, up to 0.4 s for a
+program that takes longer to check); it looks again only at what changed,
+as `nox check` does. An editor sends it only what was typed, and gets only
+the colors that changed (`semanticTokens/full/delta`). The check is `nox check`'s, and
 hover and go to definition ask it what each name stands for (past aliases,
 with the values known at compile time), falling back on a name resolution
 that works on any text where the check didn't go (a generic never used, a

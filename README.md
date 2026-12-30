@@ -78,7 +78,8 @@ which Nox it needs: `nox_version := "0.1.0-dev.1";`.
 
 Nox still needs a C compiler for what is C in a program (a header, a `.c`
 file) and to build for most other systems. A program that uses no C is
-built without one on x86-64 Linux, and for WebAssembly on any system.
+built without one for Linux and Windows on x86-64 and for WebAssembly, on
+any system.
 
 ## Using it
 

@@ -68,10 +68,13 @@ to vanish entirely outside debug builds.
 
 `--target ARCH-OS` builds for another machine: `x86_64-linux`,
 `x86_64-windows`, `aarch64-linux`, `aarch64-macos`, `riscv64-linux`, ...
-(the list is in `grammar/backend.json`). WebAssembly (`wasm32-wasi`,
-`wasm32-freestanding`) needs nothing else for a program that uses no C. The
-others need a C compiler for that target (`--cc NAME`, or found by
-convention, like `x86_64-w64-mingw32-gcc`). `run` and `test` work for
+(the list is in `grammar/backend.json`). For `x86_64-linux`,
+`aarch64-linux`, `x86_64-windows`, `aarch64-macos` and WebAssembly
+(`wasm32-wasi`, `wasm32-freestanding`), a program that uses no C needs
+nothing else, whatever system you build on. A program that does, and the
+other targets, need a C compiler for that target (`--cc NAME`, or found by
+convention, like
+`x86_64-w64-mingw32-gcc`). `run` and `test` work for
 another target when an emulator can run the result: `wine` for Windows,
 `qemu-aarch64` and its siblings for Linux on other CPUs.
 

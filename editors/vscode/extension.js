@@ -79,7 +79,9 @@ class Server {
         this.nextId = 1;
         this.waiting = new Map();          // id -> {resolve, reject}
         this.buffer = Buffer.alloc(0);
-        this.open = new Set();             // uris of the documents it was told about
+        this.open = new Map();             // uri of each document it was told about -> the version it has
+        this.can = {};                     // the server's capabilities
+        this.changed = new Map();          // uri of each file changed on disk it isn't told of yet -> how
         this.restarts = 0;
         this.ready = this.start();
     }
@@ -111,8 +113,10 @@ class Server {
         const folders = (vscode.workspace.workspaceFolders || []).map(f => ({ uri: f.uri.toString(), name: f.name }));
         return this.request('initialize', {
             processId: process.pid, rootUri: vscode.Uri.file(this.root).toString(),
-            workspaceFolders: folders.length ? folders : null, capabilities: {},
-        }).then(() => {
+            workspaceFolders: folders.length ? folders : null,
+            capabilities: { workspace: { semanticTokens: { refreshSupport: true } } },
+        }).then(r => {
+            this.can = (r && r.capabilities) || {};
             this.notify('initialized', {});
             this.open.clear();
             vscode.workspace.textDocuments.forEach(doc => this.didOpen(doc));
@@ -182,6 +186,7 @@ class Server {
             return;
         }
         if (msg.method === 'textDocument/publishDiagnostics') publishDiagnostics(msg.params);
+        else if (msg.method === 'workspace/semanticTokens/refresh') colors.fire();
         else if (msg.method === 'window/logMessage' || msg.method === 'window/showMessage') output.appendLine(msg.params.message);
         if (msg.id !== undefined) this.write({ id: msg.id, result: null });   // requests to us: nothing to say
     }
@@ -191,22 +196,48 @@ class Server {
         if (!isNox(doc) || noxRoot(doc.uri) !== this.root) return;
         const uri = doc.uri.toString();
         if (this.open.has(uri)) return;
-        this.open.add(uri);
+        this.open.set(uri, doc.version);
         this.notify('textDocument/didOpen', {
             textDocument: { uri, languageId: 'nox', version: doc.version, text: doc.getText() },
         });
     }
 
-    didChange(doc) {
+    // `changes` made version `version` of the document: only they are sent,
+    // where the server can take that and has the version before.
+    didChange(doc, version, changes) {
         const uri = doc.uri.toString();
-        if (!this.open.has(uri)) return this.didOpen(doc);
-        this.notify('textDocument/didChange', {
-            textDocument: { uri, version: doc.version }, contentChanges: [{ text: doc.getText() }],
-        });
+        const has = this.open.get(uri);
+        if (has === undefined) return this.didOpen(doc);
+        if (version <= has) return;        // opened, or sent whole, after them
+        const sync = this.can.textDocumentSync;
+        if (sync && sync.change === 2 && version === has + 1) {
+            this.open.set(uri, version);
+            this.notify('textDocument/didChange', {
+                textDocument: { uri, version },
+                contentChanges: changes.map(c => ({ range: fromRange(c.range), text: c.text })),
+            });
+        } else {
+            this.open.set(uri, doc.version);
+            this.notify('textDocument/didChange', {
+                textDocument: { uri, version: doc.version }, contentChanges: [{ text: doc.getText() }],
+            });
+        }
     }
 
     didSave(doc) {
         if (this.open.has(doc.uri.toString())) this.notify('textDocument/didSave', { textDocument: { uri: doc.uri.toString() } });
+    }
+
+    // Files changed on disk, those of one moment (a `git checkout`) together.
+    fileChanged(uri, type) {
+        if (!this.changed.size) {
+            setTimeout(() => this.ready.then(() => {
+                const changes = [...this.changed].map(([uri, type]) => ({ uri, type }));
+                this.changed.clear();
+                this.notify('workspace/didChangeWatchedFiles', { changes });
+            }), 50);
+        }
+        this.changed.set(uri.toString(), type);
     }
 
     didClose(doc) {
@@ -218,6 +249,7 @@ class Server {
 
 const isNox = doc => doc.languageId === 'nox' && doc.uri.scheme === 'file';
 const servers = new Map();     // root -> Server
+const colors = new vscode.EventEmitter();      // the server's may be others now
 
 function serverFor(uri) {
     const root = noxRoot(uri);
@@ -287,7 +319,15 @@ const providers = {
     semanticTokens: {
         async provideDocumentSemanticTokens(doc, cancel) {
             const r = await ask(doc, 'textDocument/semanticTokens/full', {}, cancel);
-            return new vscode.SemanticTokens(new Uint32Array((r && r.data) || []));
+            return new vscode.SemanticTokens(new Uint32Array((r && r.data) || []), r ? r.resultId : undefined);
+        },
+        // What changed since the colors called `had` (VS Code asks for it
+        // when those had a `resultId`).
+        async provideDocumentSemanticTokensEdits(doc, had, cancel) {
+            const r = await ask(doc, 'textDocument/semanticTokens/full/delta', { previousResultId: had }, cancel);
+            if (!r || !r.edits) return new vscode.SemanticTokens(new Uint32Array((r && r.data) || []), r ? r.resultId : undefined);
+            return new vscode.SemanticTokensEdits(
+                r.edits.map(e => new vscode.SemanticTokensEdit(e.start, e.deleteCount, new Uint32Array(e.data || []))), r.resultId);
         },
     },
     definition: {
@@ -644,10 +684,16 @@ function extendMarkdownIt(md) {
 
 function activate(context) {
     const nox = { language: 'nox', scheme: 'file' };
+    providers.semanticTokens.onDidChangeSemanticTokens = colors.event;
     const lenses = new vscode.EventEmitter();
     providers.codeLens.onDidChangeCodeLenses = lenses.event;
+    const files = vscode.workspace.createFileSystemWatcher('**/*.{nox,h}');
+    const changed = type => uri => { for (const s of servers.values()) s.fileChanged(uri, type); };
+    files.onDidCreate(changed(1));
+    files.onDidChange(changed(2));
+    files.onDidDelete(changed(3));
     context.subscriptions.push(
-        output, diagnostics, lenses,
+        output, diagnostics, colors, lenses, files,
         vscode.languages.registerDocumentSemanticTokensProvider(nox, providers.semanticTokens, legend),
         vscode.languages.registerDefinitionProvider(nox, providers.definition),
         vscode.languages.registerReferenceProvider(nox, providers.references),
@@ -681,7 +727,8 @@ function activate(context) {
         vscode.workspace.onDidChangeTextDocument(e => {
             if (!isNox(e.document) || !e.contentChanges.length) return;
             const s = serverFor(e.document.uri);
-            if (s) s.ready.then(() => s.didChange(e.document));
+            const version = e.document.version;
+            if (s) s.ready.then(() => s.didChange(e.document, version, e.contentChanges));
         }),
         vscode.workspace.onDidSaveTextDocument(doc => {
             if (!isNox(doc)) return;

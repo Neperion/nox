@@ -53,13 +53,14 @@ need no namespace: `x.hash()`, `name.eq("nox"&)`, `i32.parse(text)`,
 Everything is written in Nox. On Linux, files, directories, processes,
 sockets, clocks and memory mappings are the kernel's own system calls
 (`std/os/linux.nox`, on its `syscall`, inline assembly). A program for
-x86-64 Linux that uses no C has no C library in it at all: std keeps the
-environment, makes the threads and ends the program itself
+Linux on x86-64 or AArch64 that uses no C has no C library in it at all: std
+keeps the environment, makes the threads and ends the program itself
 (`std/os/linux_process.nox`), and looks host names up with its own resolver
 (`os.resolver`). For WebAssembly's WASI, too, such a program calls the
 system directly (`std/os/wasi.nox`). Elsewhere, and in a program that uses
-C, std goes through the C library for these, which only `std/libc.nox`
-declares (used by `std/os.nox` and a few low-level places). On a target
+C, std goes through the C library for these, which only `std/libc.nox` and,
+for macOS, `std/os/darwin.nox`
+declare (used by `std/os.nox` and a few low-level places). On a target
 without an OS its names are compile errors that say so, so what doesn't
 reach them (numbers to text and back, allocators on a buffer, containers)
 works there unchanged.

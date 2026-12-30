@@ -62,6 +62,12 @@ results and `try`. A panic during compile-time evaluation is a compile
 error at that line, so `std.assert` at the top level is a static
 assertion.
 
+It is quick enough for tables of thousands of items, not for long
+computations: the error `compile-time code runs too long` stops a constant
+after ten million steps, about a second, so that an endless loop doesn't
+hang the build. Each constant is worked out once, however many others read
+it.
+
 ## `compl`: arguments known at compile time
 
 `N: compl usize` in `primes` marks a **compile-time parameter**: its
