@@ -225,8 +225,10 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   same compile error. Through a pointer, `p* = undefined;` does the same
   to what `p` points to, and when a procedure's body does it to a
   parameter among its own statements (not inside a branch), each call
-  leaves the variable passed as `x mut&` undefined. That is what every
-  `drop` ends with:
+  leaves the variable passed as `x mut&` undefined, unless the body then
+  gives it a whole new value, `p* = value;`, also among its own statements
+  and with no `return` or `try` in between that may skip it. Every `drop`
+  ends with `this* = undefined;`:
 
   ```nox
   list mut&.drop(a);
@@ -268,7 +270,7 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   Handing a variable to a procedure as `x mut&` may be how it gets a
   value, so that is an error only when the procedure's body reads what the
   pointer points to before it writes any of it (read from the body, up to
-  four calls deep), or ends by making it undefined again (a second
+  four calls deep), or leaves it undefined again (a second
   `drop`). The same goes for a variable that never had a value
   (`list: List(i32); try list mut&.append(a, 1);`).
 
@@ -1372,6 +1374,7 @@ f-strings, which are known at compile time when everything in them is:
   | `enum` constants | `c.int` constants; the enum type is `c.int` |
   | `#define N (4 * 16)`, `#define S "x"` | constants (integers, floats, C strings), computed as C computes them on the target. A string is a `c.str` (`S: c.str = "x";`), its 0 in its type: it passes to a `const char *` as it is, and `S.items()` is its text. Numbers: `(-7 % 3)` is -1, `(0u - 1)` 4294967295, `((unsigned char)300)` 44, function-like macros expanded (`VK_MAKE_API_VERSION(0, 1, 1, 0)`) |
   | `static const` numbers | typed constants: `static const WGPUBufferUsage WGPUBufferUsage_Storage = 0x80;` is `WGPUBufferUsage_Storage: WGPUBufferUsage = 128;` |
+  | `const` structs and arrays of numbers, `static` or not | constants with their value, when every field and item is given: `const GUID IID_IUnknown = { 0, 0, 0, { 0xc0, ... } };` (what Windows' `DEFINE_GUID` writes after `#define INITGUID`) needs no library. Any other is its `extern` declaration, or left out if `static` |
   | `char`, `signed char`, `unsigned char` | `u8`, `i8`, `u8` (as Zig) |
   | `T *`, `const T *`, `void *` | `?[*mut]T`, `?[*]T`, `?[*mut]u8` (C's pointers can be null and point to arrays; `c.void(p)` makes any pointer a `void *`: `[*mut]u8`, or `[*]u8` from a read-only one; back is `(*mut T).from(v)`) |
   | `T (*)(A)` | `?*proc(A) -> T` |
@@ -1393,7 +1396,7 @@ f-strings, which are known at compile time when everything in them is:
   are never variadic, so a Nox program never has one to pass. A pointer to a
   procedure that takes one is `?[*mut]u8`, a plain address, so the struct it is in can be used. `static`
   and `inline` functions are left out, and so is anything else `static`
-  but those numbers. A struct only declared is a `struct.opaque`, and C pointers to it (or to
+  but those numbers, structs and arrays. A struct only declared is a `struct.opaque`, and C pointers to it (or to
   a typedef of it) are single pointers: `DIR *` is `?*mut DIR`. The
   translation is cached; `nox` checks every struct's layout against the C
   compiler's when the C code is compiled.
