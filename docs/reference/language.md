@@ -1374,6 +1374,7 @@ f-strings, which are known at compile time when everything in them is:
   | `enum` constants | `c.int` constants; the enum type is `c.int` |
   | `#define N (4 * 16)`, `#define S "x"` | constants (integers, floats, C strings), computed as C computes them on the target. A string is a `c.str` (`S: c.str = "x";`), its 0 in its type: it passes to a `const char *` as it is, and `S.items()` is its text. Numbers: `(-7 % 3)` is -1, `(0u - 1)` 4294967295, `((unsigned char)300)` 44, function-like macros expanded (`VK_MAKE_API_VERSION(0, 1, 1, 0)`) |
   | `static const` numbers | typed constants: `static const WGPUBufferUsage WGPUBufferUsage_Storage = 0x80;` is `WGPUBufferUsage_Storage: WGPUBufferUsage = 128;` |
+  | `const` structs and arrays of numbers, `static` or not | constants with their value, when every field and item is given: `const GUID IID_IUnknown = { 0, 0, 0, { 0xc0, ... } };` (what Windows' `DEFINE_GUID` writes after `#define INITGUID`) needs no library. Any other is its `extern` declaration, or left out if `static` |
   | `char`, `signed char`, `unsigned char` | `u8`, `i8`, `u8` (as Zig) |
   | `T *`, `const T *`, `void *` | `?[*mut]T`, `?[*]T`, `?[*mut]u8` (C's pointers can be null and point to arrays; `c.void(p)` makes any pointer a `void *`: `[*mut]u8`, or `[*]u8` from a read-only one; back is `(*mut T).from(v)`) |
   | `T (*)(A)` | `?*proc(A) -> T` |
@@ -1395,7 +1396,7 @@ f-strings, which are known at compile time when everything in them is:
   are never variadic, so a Nox program never has one to pass. A pointer to a
   procedure that takes one is `?[*mut]u8`, a plain address, so the struct it is in can be used. `static`
   and `inline` functions are left out, and so is anything else `static`
-  but those numbers. A struct only declared is a `struct.opaque`, and C pointers to it (or to
+  but those numbers, structs and arrays. A struct only declared is a `struct.opaque`, and C pointers to it (or to
   a typedef of it) are single pointers: `DIR *` is `?*mut DIR`. The
   translation is cached; `nox` checks every struct's layout against the C
   compiler's when the C code is compiled.
