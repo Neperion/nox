@@ -227,7 +227,7 @@ open document.
 | `asm_a64.nox` | the instructions of AArch64's global assembly for `asm.nox`: `a64_text.nox`'s, and those that name an address (branches, `adrp`, `:lo12:`, `:got:`, `:tprel_hi12:`...) with their relocations |
 | `link.nox` | the linker of Linux programs on x86-64 and AArch64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
 | `link_a64.nox` | AArch64 for `link.nox`: its relocations' values in its instructions, PLT entries, the instructions a Cortex-A53 may run wrongly |
-| `in_place.nox` | the file of the program built before, taken for the one being linked, on Linux: the linker writes straight into it (`Place`) |
+| `in_place.nox` | the file of the program being linked, which the linker writes straight into (`Place`): that of the one built before, on Linux, or a new one, on Windows |
 | `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too, whose objects of the C library's are kept between builds (`gather_kept`) |
 | `link_pe.nox` | the linker of Windows programs on x86-64 (`program`): the COFF objects of the program, of MinGW's start-up code and of its libraries (import libraries among them) into one PE file, laid out as GNU ld lays it out, with its imports, base relocations, unwinding table, thread-local data, debug information and symbols |
 | `library.nox` | a static library (`--lib`): the program's objects joined into one that keeps only the names given to others (`joined`), in an archive as `ar` writes it (`archive`, on macOS `bsd_archive`) |
@@ -1920,14 +1920,21 @@ its own linker.
   thread's work, and the kernel clears each page of memory when it is
   first used, which was a sixth of that thread's time. On Linux another
   thread now has the kernel make the pages ready a few megabytes ahead of
-  it (`ahead.nox`), once 4 MB are used.
+  it (`ahead.nox`), once 4 MB are used. On Windows it touches them itself.
 - **A program linked over the one before.** On Linux a program of 1 MB or
   more is linked straight into the file of the one it replaces, if that
   isn't running, has no other name and is on ext4, XFS or in memory
   (`in_place.nox`): its pages and its blocks on the disk are there
   already, and clearing, copying and allocating 30 MB took a third of the
   time linking takes. The file has another name (`NAME.PID`) until all of
-  it is written.
+  it is written. On Windows it is a new file in memory: to open the old
+  one for reading has the virus protection look through all of it.
+- **What Windows does besides.** Its virus protection looks at a file just
+  written when it is opened, for up to 20 ms, so the edited file is opened
+  on a thread as soon as its size shows that it changed
+  (`uptodate.read_ahead`). `user32.dll` and `shell32.dll`, which only
+  `nox install` and `nox setup` need, are loaded by those: they took
+  4 of the 9 ms that starting the compiler takes (`windows.on_demand`).
 
 - **The C compiler asked when something needs it, once a day.** A program
   that uses no C is built without one, so a build starts with the target
