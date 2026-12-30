@@ -1,0 +1,83 @@
+# What a Nox library promises
+
+`std` and the libraries of the Nox project (media, gpu, ui and those that
+follow) hold themselves to the same twelve points, so that knowing one
+helps with the next. A library of your own can use the same list, and the
+[same checks](#the-checks).
+
+## The twelve points
+
+1. **Bad input is an error, never a crash.** Files, network data, fonts and
+   markup come from strangers. Every reader has a fuzz test
+   (`std.testing.fuzz`), run for some seconds on every change and for long
+   each week.
+2. **Huge input is refused before memory is taken.** Every reader takes a
+   limit, and what a file claims about its size is checked before anything
+   is allocated for it.
+3. **Nothing leaks, and running out of memory is an error.** Tests use
+   `std.testing.allocator`, and the main entry points also run with
+   `std.heap.FailingAllocator`.
+4. **Tests run on every system the README names.** One that is only built
+   for is listed as that.
+5. **It reads like `std`.** `T.new` and `T.from` make a value and `drop`
+   ends it, the caller passes the allocator, and what can fail returns a
+   `Result` with an error that says what went wrong and has `describe`.
+6. **Every public name has a comment**, and the main ones an example.
+7. **It is in the standard format and free of warnings**, on every system
+   it is for.
+8. **It imports only the public files of other packages.** Those are the
+   ones in a package's own folder (`import("media")`,
+   `import("media/image.nox")`). A file in a folder inside it can change or
+   go at any time.
+9. **Getting started works as written**, from `nox fetch` to a running
+   program, with an example for each main use.
+10. **Every repository has the same files**: `README.md`, `LICENSE`,
+    `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD_PARTY.md` when
+    parts of it come from elsewhere, and a `build.nox` whose `nox_version`
+    is the oldest Nox it builds with.
+11. **Versions are tagged**, and the changelog names what breaks.
+12. **Speed and limits are public**: timings against the usual C library,
+    and a list of what is missing.
+
+## The checks
+
+`tools/library.nox` checks what a program can: points 6, 7, 8 and 10. Run it
+with a checkout of Nox beside the library:
+
+```
+nox run ../nox/tools/library.nox -- --target x86_64-windows --target aarch64-macos
+```
+
+It prints a line for each problem, then a line for each check, and its exit
+code is 1 when there is something to fix:
+
+```
+ui/theme.nox:281: ThemeError has no `describe`
+comments: 1 to fix
+format: ok
+warnings: ok
+imports: ok
+files: ok
+```
+
+| Check | What it wants |
+|---|---|
+| `comments` | A comment above every name that the `export` list of a public file has, or above the name it stands for, and above every method of an exported type (`drop` and `describe` mean the same everywhere and need none). One comment does for a group of lines without an empty one between them, and for a method that is written once for each system. An error type has `describe`. |
+| `format` | `nox fmt --check` |
+| `warnings` | `nox check` of every public file finds nothing in the library, for this machine and for each `--target`, and so for the programs of `examples/` on this machine. Warnings in other packages are left to them. A file that needs the C headers of a target that aren't there is said not to be checked for it. |
+| `imports` | No import of an inner file of a package that `build.nox` names |
+| `files` | The files of point 10, and each `LICENSE-...` of the repository named in `THIRD_PARTY.md` |
+
+`--skip CHECK` leaves one out, `--nox PROGRAM` is the compiler to use (`nox`
+from the `PATH` unless given), and a folder at the end is the library's, when
+it isn't the one you are in. Programs and tests (`examples`, `tests`,
+`tools`, `docs`, `site`, `testers`, `benchmarks`, `testdata`) are formatted
+like the rest, and what they declare needs no comment.
+
+On GitHub, after the steps that build Nox:
+
+```yaml
+- name: Quality bar
+  working-directory: mylib
+  run: nox run ../nox/tools/library.nox -- --target x86_64-windows
+```

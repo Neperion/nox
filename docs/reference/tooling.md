@@ -1041,6 +1041,9 @@ download into the entry's `.targets`. Downloads go through
 unpacked by `std.archive`: paths with `..` or absolute paths are refused,
 and links become copies of their target.
 
+What a library for others should have, and the tool that checks it, are in
+[What a Nox library promises](libraries.md).
+
 ## Editors
 
 **The language server.** `bin/nox lsp` speaks the Language Server
