@@ -87,6 +87,7 @@ any system.
 ## Using it
 
 ```
+nox init  hello               start a program in a new folder
 nox run   file.nox            compile and run (program arguments after --)
 nox build file.nox -o app     build an executable (-O debug|safe|fast|small)
 nox test  file.nox            run its test procedures
