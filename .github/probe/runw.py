@@ -1,7 +1,7 @@
 # runw.py BASE BIN: ways to write a program that is started at once, on Windows: ms to write, to start, both
 import subprocess,sys,os,time,shutil,mmap,ctypes,threading
 from ctypes import wintypes as w
-B=os.path.abspath(sys.argv[1]); E=os.path.abspath(sys.argv[2]); W='C:\\t\\rw'; shutil.rmtree(W,ignore_errors=True); os.makedirs(W+'\\bin'); os.chdir(W)
+B=os.path.abspath(sys.argv[1]); E=os.path.abspath(sys.argv[2]); W=sys.argv[3]+'\\t\\rw'; shutil.rmtree(W,ignore_errors=True); os.makedirs(W+'\\bin'); os.chdir(W)
 shutil.copytree(B+'\\nox\\compiler',W+'\\compiler'); shutil.copytree(B+'\\nox\\lib',W+'\\lib'); shutil.copy(E,W+'\\bin\\nox.exe'); shutil.copytree(B+'\\nox\\tests',W+'\\tests')
 k=ctypes.WinDLL('kernel32',use_last_error=True); k.CreateFileW.restype=w.HANDLE; k.CreateFileW.argtypes=[w.LPCWSTR,w.DWORD,w.DWORD,w.LPVOID,w.DWORD,w.DWORD,w.HANDLE]; k.FlushViewOfFile.argtypes=[ctypes.c_void_p,ctypes.c_size_t]; k.WriteFile.argtypes=[w.HANDLE,ctypes.c_void_p,w.DWORD,ctypes.POINTER(w.DWORD),w.LPVOID]; k.VirtualAlloc.restype=ctypes.c_void_p; k.VirtualAlloc.argtypes=[ctypes.c_void_p,ctypes.c_size_t,w.DWORD,w.DWORD]
 class OV(ctypes.Structure): _fields_=[('i',ctypes.c_void_p),('ih',ctypes.c_void_p),('off',w.DWORD),('offh',w.DWORD),('ev',w.HANDLE)]
@@ -40,7 +40,7 @@ subprocess.run([N,'build','compiler/nox.nox','-o','big.exe'],env=env); subproces
 for name in ['big','small']:
     D=open(name+'.exe','rb').read(); print('TIMES',name,len(D),flush=True); R={}
     ways={'mapped':mapped,'mapped, flushed by 1':lambda p,d: mapped(p,d,1),'mapped, flushed by 4':lambda p,d: mapped(p,d,4),'mapped, flushed by 16':lambda p,d: mapped(p,d,16),'written 1 MB':pieces,'written 64 KB':lambda p,d: pieces(p,d,1<<16),'written at once':lambda p,d: pieces(p,d,1<<30),'direct 1':lambda p,d: direct(p,d,1),'direct 4':direct,'direct 8':lambda p,d: direct(p,d,8),'direct 8 of 256 KB':lambda p,d: direct(p,d,8,1<<18)}
-    for r in range(7):
+    for r in range(5):
         for x,f in ways.items():
             p='%s_%d_%d.exe'%(name,r,len(R)+r*100); d=D[:-8]+os.urandom(8); s=time.perf_counter(); f(p,d); t=(time.perf_counter()-s)*1000; R.setdefault(x,[]).append((t,start(p),start(p))); os.remove(p)
         for part in (4,20,1000000):
