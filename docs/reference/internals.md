@@ -1314,6 +1314,24 @@ its own linker.
   That is so only if a build with the same options kept its procedures with
   those notes (`Plan.built_so`): a check's say nothing of any, so the first
   build after `nox check` or in the editor's folder keeps all it makes.
+- **From one branch to another and back.** What the program was on a branch
+  comes back with it, so the record of the check isn't one for a program
+  but up to four (`State`, `STATES`), each with the hashes of the program's
+  files as they were. A check begins with the one most like what they are
+  now (`Plan.nearest`, by a few of the files that differ between two), and
+  the record it writes takes that one's place after an edit. If two files or
+  more are others, or if one is and an eighth of the program is checked
+  again for it, the record goes beside it (`Plan.settle`). With no place
+  left, that of a state not used for two weeks is taken, or of the two most
+  alike the older's (`Plan.free_slot`): several steps on one branch don't
+  drive out another. Units of machine code are kept in the same way: which
+  of them a state uses is in its list (`units_ahead.keep`), and a build
+  doesn't write over one that another state's list has
+  (`Store.unit_name`), so those that are the same are there once. The
+  compiler going back to a commit 70 files away: `nox check` 0.03 s instead
+  of 0.7, `-O debug` 0.1 instead of 0.9, `-O safe` 0.15 instead of 0.9. Not
+  for a program of less than 64 KB of source, where making all of it again
+  takes no longer.
 - **C procedures declared by hand.** One must agree with every header the
   program's own files import (`Checker.check_externs`), wherever that is.
   The record keeps those the bodies used (`Plan.externs`); when a file
