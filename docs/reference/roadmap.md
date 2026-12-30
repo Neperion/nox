@@ -36,8 +36,7 @@ WebAssembly. What is left:
   system's interface);
 - the instruction sets of `--cpu` in Nox's own machine code (C makes them
   today; procedures that take a proof from `std.cpu` have AVX2's and
-  AVX-512's on Linux), levels on Windows and macOS, and WebAssembly's
-  vectors;
+  AVX-512's), and WebAssembly's vectors;
 - loops that read a number only in some of their turns, on vectors (`x if
   k & 4 != 0 else y` with `x` and `y` from slices), as AVX2's masks allow;
 - debug information for programs on macOS.

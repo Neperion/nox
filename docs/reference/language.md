@@ -2354,11 +2354,13 @@ sum := proc(x: *[]f32) -> f32 {
   by itself.
 - `std.math.floor`, `ceil`, `trunc`, `round` and `round_even`, and those of
   `std.math.vec`, are an instruction there too, and the same bits elsewhere.
-- Builds for Linux and Windows on x86-64 make levels so far, by Nox itself
-  and through C. In others `best()` gives `.common`, so the program is right
-  there too. (Through C for Windows such a procedure is as fast as the
-  common copy, but for `fma` and what makes floats whole: GCC doesn't align
-  the stack there for longer vectors.)
+- Builds for Linux, Windows and macOS on x86-64 make levels so far, by Nox
+  itself and through C. In others `best()` gives `.common`, so the program is
+  right there too. On macOS it gives `.avx2` at most: the system doesn't tell
+  a program about AVX-512 before the program has used it. (Through C for
+  Windows such a procedure is as fast as the common copy, but for `fma` and
+  what makes floats whole: GCC doesn't align the stack there for longer
+  vectors.)
 
 ### Sentinels and niche types
 
