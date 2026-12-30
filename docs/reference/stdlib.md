@@ -85,8 +85,8 @@ and `try` converts errors into a union that has a variant holding them.
   `using std.testing;`.
 - **`Error`**: the error of everyday code, a union holding any error of
   the library as it is: `alloc`, `os`, `read`, `write`, `parse_int`,
-  `parse_float`, `utf8`, `spawn`, `concur`, `run`, `canceled`, `json`,
-  `test`. It holds no text and allocates nothing (12 bytes). `try` puts an
+  `json`, `http`, `authentication` and so on (`lib/std.nox` lists them).
+  It holds no text and allocates nothing (12 bytes). `try` puts an
   error into the variant holding its type, and a union error whose
   variants all exist in the target (by name and type, like
   `io.ReadAllocError { read, alloc }`) variant by variant, so in a
@@ -156,7 +156,9 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   may change, `part(start, end)` (a slice that panics unless both ends
   are between code points), `is_boundary(i)`, `trim(chars)`,
   `trim_start`, `trim_end` (white space when no `chars` are given),
-  `split(delimiter)`, `tokenize(chars)` (white space too: the words) and
+  `split(delimiter)`, `split_once(delimiter)` (before and after the first
+  one: `(name:, value:) = line.split_once("="&)? orelse continue;`),
+  `tokenize(chars)` (white space too: the words) and
   `lines()` (ended by `\n` or `\r\n`), iterators of `*str` whose
   `collect(a)` puts them all in new memory, `chars()`, `to_upper_ascii`
   and `to_lower_ascii` (on a `*mut str`), `replace(a, from, to)`,
@@ -338,7 +340,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `writer(s, buffer)` gives a `File.Writer`, written through
   `fw.writer mut&`, and `reader(s, buffer)` a `File.Reader`
   (`fr.reader mut&`), which must stay in place while used);
-  `read_file(s, a, path)`, `write_file(s, path, bytes)`, `delete_file`,
+  `read_file(s, a, path)`, `write_file(s, path, bytes)`,
+  `append_file(s, path, bytes)` (at its end), `delete_file`,
   `delete_dir`, `make_dir`, `make_dirs(s, path)` (with the folders above
   it; one that is there is fine), `rename`, `copy_file(s, from, to)` (a
   program stays one), `copy_tree(s, a, from, to)` (a folder with all it
@@ -507,7 +510,7 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
     what they hold: `names.has("nox"&)`), `contains(needle)` (several in a
     row), `count` (without overlaps), `replace(a, from, to)` (new memory),
     `starts_with`, `ends_with`, `trim(values)`, `trim_start`, `trim_end`,
-    `split(delimiter)` and `tokenize(delimiters)` (iterators,
+    `split_once(delimiter)`, `split(delimiter)` and `tokenize(delimiters)` (iterators,
     `mem.Split(T)` and `mem.Tokens(T)`, with `collect(a)`). A slice of slices has
     `parts.concat(a)` and `parts.join(a, separator)` (new memory):
     `path.split("/"&)`, `line.trim(" \t"&)`, `names&.join(a, ", "&)`.
@@ -685,6 +688,10 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `read`, ...) is in `std.Error`.
 - `base64`: `standard` and `url` codecs (`encode`, `decode`, with
   `_alloc` forms and `encoded_length`/`decoded_length`), RFC 4648.
+- `hex`: bytes as hexadecimal digits, two for each: `encode_alloc(a,
+  bytes)`, `decode_alloc(a, text)` (capitals too), `encode(out, bytes)`,
+  `decode(out, text)`, and `digits(array)` for an array of bytes such as a
+  digest, without an allocator.
 - `archive`: reading `.tar` (ustar, pax headers, GNU long names,
   base-256 sizes), `.tar.gz` and `.zip` (stored or deflated, ZIP64,
   CRC-checked). `tar.iterate(bytes)` and `zip.open(bytes)` walk the
@@ -696,9 +703,9 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   close); `format_of(bytes)` tells them apart; `unpack(s, a, bytes, dir,
   .{ .strip = N })` writes one out into `dir`, dropping N leading folders.
   It refuses absolute paths and `..` (`.unsafe_path`) and writes links as
-  copies of their target. Errors: `archive.Error` (`.truncated`,
-  `.corrupt`, `.unsupported`, `.checksum`, `.unsafe_path`, `.compress`,
-  `.os`, `.alloc`; `describe()`).
+  copies of their target. Errors: `archive.Error` (`.archive` with a
+  `Problem`: `.truncated`, `.corrupt`, `.unsupported`, `.checksum`,
+  `.unsafe_path`; `.compress`, `.os`, `.alloc`; `describe()`).
 - `compress`: DEFLATE decompression and the formats around it:
   `flate` (raw DEFLATE, RFC 1951), `zlib` (RFC 1950, an Adler-32 check)
   and `gzip` (RFC 1952, a CRC-32 check; members one after the other read
