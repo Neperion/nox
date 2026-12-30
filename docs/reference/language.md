@@ -351,7 +351,8 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   `align(N)`, and the name is a string known at compile time; `""` means
   no section, so a condition can choose (`linksection(".vector_table" if
   cortex_m else "")`). Such a global is compiled even if nothing in the
-  program names it (the linker script does), and its value is data: one
+  program names it (the linker script does; one in a `namespace { }` only
+  if something names it), and its value is data: one
   only known when the program runs is an error. Procedures take it as a
   modifier, beside `callconv`: `proc.linksection(".ramfunc")(x: i32) ->
   i32 { ... }`. `linksection` is a keyword (Zig's word), so that
@@ -1016,7 +1017,8 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   defines a C function named `name`, for C (or anything linking with C) to
   call; it is compiled even if Nox never calls it. It takes no compile-time
   parameters, and its name must be a C identifier not starting with `nox_`
-  or `f_`. `nox build --lib` (a static library) or `--shared` (`.so`,
+  or `f_`. In a `namespace { }` it is an error, and so are two of one name
+  in a program: C has one of each. `nox build --lib` (a static library) or `--shared` (`.so`,
   `.dll`, `.dylib`) builds a file's exported procedures without a `main`;
   its globals are set up when the library is loaded. Other code can name
   only those procedures, so one program can have several Nox libraries.
@@ -1377,7 +1379,11 @@ f-strings, which are known at compile time when everything in them is:
   translation is cached; `nox` checks every struct's layout against the C
   compiler's when the C code is compiled.
 - `namespace { decls }` groups declarations. Namespaces can get more members
-  later with `ns.name := value`.
+  later with `ns.name := value`. What is in one is checked as the file's own
+  declarations are, whether something uses it or not. Two that take each
+  other's place (`sys := win if builtin.target.os == .windows else posix;`)
+  can each use what only its system has: the one that only such a branch
+  names is left out of the check for the other systems.
 
 ## Program entry
 
