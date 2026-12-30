@@ -28,10 +28,15 @@ starting a program; the [book](../book/README.md) explains the rest.
 | Memory that all goes at once | `std.heap.ArenaAllocator` | freeing piece by piece |
 | Sorting, searching a sorted list | `std.sort` | |
 | Building text | f-strings: `f"{name}: {n#>6}"`, `.allocate(a)` to keep one | joining pieces |
-| Taking text apart | `split`, `tokenize`, `trim`, `std.ascii.Scanner`, `std.regex` | index arithmetic |
+| Taking text apart | `text.lines()`, `split`, `tokenize`, `trim`, `std.ascii.Scanner`, `std.regex` | index arithmetic |
+| All the parts at once, as a list | `line.split(","&).collect(a)`, after `lines` and `tokenize` too | a loop that appends |
+| Changing or joining text | `text.replace(a, from, to)`, `parts.join(a, ", "&)` | |
+| Is it in the list? | `names.has("nox"&)`, `ports.has(8080)` | a loop with a flag |
 | Numbers from text | `i32.parse(text)`, `f64.parse(text)` | |
 | JSON | `std.json`: into your structs and back, or piece by piece | |
 | Every file under a folder | `std.fs.walk` | |
+| Making folders, copying files and folders | `fs.make_dirs`, `fs.copy_file`, `fs.copy_tree` | running `mkdir` or `cp` |
+| The parts of a path | `std.path`: `parent`, `basename`, `stem`, `extension`, `join` | looking for `/` |
 | Reading or writing a lot | `file.reader(s, buffer)`, `file.writer(s, buffer)` | a call for each line |
 | gzip, zlib, zip and tar | `std.compress`, `std.archive` | |
 | Hashes, signatures, random keys | `std.crypto` (`blake3`, `sha512`...), `std.random.os` | |
@@ -50,7 +55,7 @@ starting a program; the [book](../book/README.md) explains the rest.
 | Text on a picture | `media` (`nox fetch`): fonts | a bitmap font of your own |
 | A window, keyboard, mouse, gamepad | `media` (`nox fetch`) | SDL |
 | Buttons, tables, text fields | `ui` (`nox fetch`) | |
-| Tests, fuzzing | `std.testing`, `nox test`, `nox test --fuzz` | |
+| Tests, fuzzing | `std.testing` (`expect_near` for floats), `nox test`, `nox test --fuzz` | |
 
 ### Adding a library
 
@@ -360,7 +365,7 @@ std := import("std.nox");
 using std.prelude;
 
 main := proc() {
-    with it := "red green blue"&.tokenize(" "&) while it mut&.next()? => word: {
+    with it := "red green blue"&.tokenize() while it mut&.next()? => word: {
         println(f"{word}");
     }
 };
