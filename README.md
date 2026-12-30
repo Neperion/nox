@@ -107,6 +107,9 @@ nox c     file.nox -o out.c   write it as C
 - [Nox by example](docs/learn/tour.md): the whole language in small programs.
 - [A hundred everyday tasks](docs/learn/everyday.md): how each is done, ready
   to copy.
+- [What to use for what](docs/learn/what-to-use.md): which part of the library
+  does which job, and when to use threads, an event loop or the graphics card.
+  If an AI model writes your Nox, have it read this page first.
 - [Language reference](docs/reference/language.md),
   [standard library](docs/reference/stdlib.md),
   [tools](docs/reference/tooling.md),

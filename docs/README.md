@@ -27,6 +27,7 @@ Every `nox` block on these pages is compiled and run by the test suite.
 |---|---|
 | [The book](book/README.md) | **The Nox book**: 18 chapters from the first program to fibers and C headers, with the reasons behind each feature and exercises. Start here. |
 | [The guided tour](https://neperion.github.io/noxlang/tour/index.html) | short lessons with exercises, run in the browser |
+| [What to use for what](learn/what-to-use.md) | which part of Nox does which job, when threads, an event loop or the graphics card pay off, and habits to leave behind: read it before starting a program, or give it to the AI model that writes one |
 | [Nox by example](learn/tour.md) | the whole language through small, complete programs: the book's ground in a fifth of the words |
 | [A hundred everyday tasks](learn/everyday.md) | text, files, dates, JSON, the web: how each is done, ready to copy |
 | [The examples](learn/examples.md) | a guided reading of the programs in `examples/`, with exercises |
