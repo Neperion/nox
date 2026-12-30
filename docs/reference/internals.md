@@ -1656,11 +1656,16 @@ its own linker.
   its code may use; one of a higher level is never put into one of a lower.
   Lowering and the optimizer work on vectors of 16 bytes as in all others,
   because AVX2 does nearly everything in each half of its registers as SSE2
-  does in all of one. Only in the end `opt_halves.nox` makes one value of
-  32 bytes (`ir.Ty.v256`) of two that are made alike: it starts from loads
-  and stores side by side, goes on to what these read and what reads them,
-  through loops too, and keeps what saves more instructions than it takes
-  to put halves together and take them apart. The instructions of such a
+  does in all of one; a loop does two or four of its vectors a turn. Only in
+  the end `opt_halves.nox` makes one value of 32 bytes (`ir.Ty.v256`) of two
+  that are made alike: it starts from loads and stores side by side, goes on
+  to what these read and what reads them, through loops too, and keeps what
+  saves more instructions than it takes to put halves together and take them
+  apart. For AVX-512 it then does the same with two of 32 bytes, for one of
+  64 (`ir.Ty.v512`). What isn't the same in each half has steps of its own:
+  numbers made larger, or two vectors made one of smaller numbers. On 64
+  bytes a compare gives a mask, a bit for each number, made a vector again
+  at once: what follows knows only those. The instructions of such a
   procedure are all written as AVX has them (`Asm.vex`): one written as SSE2
   has it makes some processors wait after one of 32 bytes. For the same
   reason a procedure that used those clears their upper halves before it

@@ -2330,7 +2330,8 @@ sum := proc(x: *[]f32) -> f32 {
   as many items gives the same bits. With `lanes`, though, the number of
   items differs, and with it the order a sum of floats is made in.
 - Loops over slices gain from it as `Vec`s do: in an optimized build such a
-  procedure does twice as many turns at once.
+  procedure does twice as many turns at once for `.avx2`, and four times as
+  many for `.avx512`.
 - `std.math.fma` and `std.math.vec.fma` are one instruction for `.avx2` and
   `.avx512`. The common copy computes the same bits without it, some 50
   times slower. Where a sum may differ in its last bits between processors,
@@ -2339,8 +2340,6 @@ sum := proc(x: *[]f32) -> f32 {
   by itself.
 - Builds for Linux on x86-64 make levels so far, by Nox itself and through
   C. In others `best()` gives `.common`, so the program is right there too.
-  Nox's own code has registers of 32 bytes for `.avx2` and `.avx512` both;
-  through C, `.avx512` has those of 64.
 
 ### Sentinels and niche types
 
