@@ -556,6 +556,16 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `fetch_and`, `fetch_or`, `fetch_xor`, `fetch_max`, `fetch_min`; `Order`
   (`builtin.AtomicOrder`), `fence`, `spin_hint`. `testing.allocator` and
   `DebugAllocator` can be shared between threads.
+- `cpu`: what the processor that runs the program can do beyond what every
+  one of its kind can, for a program that is fast on a new one and still
+  runs on an old one: `if cpu.has(.avx2) { sum_avx2(x) } else { sum(x) }`.
+  The faster way is written with inline assembly (`builtin.assemble`).
+  `Feature` has x86-64's (`.sse4_2`, `.popcnt`, `.aes`, `.sha`, `.avx`,
+  `.avx2`, `.fma`, `.f16c`, `.bmi2`, `.avx512f`...) and AArch64's (`.aes`,
+  `.pmull`, `.sha2`, `.crc32`, `.lse`, `.fp16`, `.dotprod`, `.sve`...); all
+  can be asked anywhere, and `has` is `false` for another kind of
+  processor's, for registers the system doesn't save, and where there is
+  no way to ask. The processor is asked once.
 - `jobs`: a job system. `jobs.Pool.start(a, .{ })` starts worker threads
   (one per CPU less one; `.threads = N`), `pool.stop()` waits for the
   queue and ends them. `pool.spawn(group mut&, f, (args...))` queues
