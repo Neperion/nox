@@ -105,8 +105,8 @@ nox c     file.nox -o out.c   write it as C
 - [The guided tour](https://neperion.github.io/noxlang/tour/index.html): short lessons
   with exercises, in the browser.
 - [Nox by example](docs/learn/tour.md): the whole language in small programs.
-- [A hundred everyday tasks](docs/learn/everyday.md): how each is done, ready
-  to copy.
+- [More than a hundred everyday tasks](docs/learn/everyday.md): how each is
+  done, ready to copy.
 - [Language reference](docs/reference/language.md),
   [standard library](docs/reference/stdlib.md),
   [tools](docs/reference/tooling.md),

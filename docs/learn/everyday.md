@@ -1,4 +1,4 @@
-# A hundred everyday tasks
+# More than a hundred everyday tasks
 
 What programs do all day, each in the few lines it takes in Nox: cut a text
 apart, count words, copy a folder, read JSON, answer a web request. Look for
@@ -97,6 +97,7 @@ test_trim := proc() -> Result(Error) {
 test_contains := proc() -> Result(Error) {
     url := "https://example.com/logo.png"&;
     try expect(url.starts_with("https://"&) and url.ends_with(".png"&));
+    try expect_equal_strings("example.com/logo.png"&, url.strip_prefix("https://"&)?);
     return expect(url.contains("example"&));
 };
 
@@ -480,32 +481,27 @@ test_group := proc() -> Result(Error) {
 // First in, first out
 test_queue := proc() -> Result(Error) {
     a := std.testing.allocator;
-    queue: List(u32) = .{ };
-    defer queue mut&.drop(a);
-    next: usize = 0;
-    try queue mut&.append(a, 10);
-    while next < queue.elems.len {
-        n := queue.elems[next]*;
-        next += 1;
+    waiting: std.Queue(u32) = .{ };
+    defer waiting mut&.drop(a);
+    try waiting mut&.append(a, 10);
+    done: u32 = 0;
+    while waiting mut&.pop_first()? => n: {
+        done += 1;
         if n > 7 {
-            try queue mut&.append(a, n - 1);
+            try waiting mut&.append(a, n - 1);
         }
     }
-    return expect(queue.elems.eq([10, 9, 8, 7]&));
+    return expect_equal(4, done);
 };
 
-// Rows and columns
-test_grid := proc() -> Result(Error) {
-    grid: [3][4]u8 = [['.'].repeat(4)].repeat(3);
-    grid[1][2] = '#';
-    // of a size known only when the program runs: one list, row by row
+// The most urgent first
+test_urgent_first := proc() -> Result(Error) {
     a := std.testing.allocator;
-    width: usize = 4;
-    cells := try a.alloc(u8, width * 3);
-    defer a.free(cells);
-    std.mem.set(cells, '.');
-    cells[1 * width + 2]* = '#';
-    return expect_equal_slices(grid[1]&, cells[width..2 * width]);
+    calls: std.PriorityQueue(u32, *str) = .{ };
+    defer calls mut&.drop(a);
+    try calls mut&.add(a, 30, "water the plants"&);
+    try calls mut&.add(a, 1, "put out the fire"&);
+    return expect_equal_strings("put out the fire"&, calls mut&.pop_first()?.item);
 };
 ```
 
@@ -680,21 +676,23 @@ std := import("std.nox");
 using std.prelude;
 using std.testing;
 
-// Options: a field for each, `--output FILE`, `--jobs 4`, `--verbose`
+// Options: a field for each, `--output FILE`, `--jobs 4` or `-j4`, `--verbose`
 Options := struct {
     output: *str = "out.txt"&,
     jobs: u32 = 1,
     verbose: bool = false,
 };
 
+// What `--help` says of them, and their letters
+Options.about: [.]std.cli.About = [
+    .{ .option = "output"&, .letter = 'o', .text = "the file to write"& },
+    .{ .option = "jobs"&, .letter = 'j', .text = "how many files at a time"& },
+];
+
 // Say what went wrong, and end with a number of your choice
 main := proc(args: *[]*[]u8) -> i32 {
-    parsed := std.cli.parse(Options, std.heap.allocator, args[1..]);
-    if parsed.err => problem: {
-        eprintln(f"{problem.describe()}\n{std.cli.usage(Options)}");
-        return 2;
-    }
-    if work(parsed.ok.options&, parsed.ok.positional).err => problem: {
+    p := std.cli.parse_or_exit(Options, std.heap.allocator, args[1..], "program [options] <files>"&);
+    if work(p.options&, p.positional).err => problem: {
         eprintln(f"error: {problem.describe()}");
         return 1;
     }
@@ -813,17 +811,28 @@ test_json_tree := proc() -> Result(Error) {
     return expect_equal(36, user.get("age"&)?.integer);
 };
 
-// A table of values separated by commas (CSV)
-test_csv := proc() -> Result(Error) {
+// A table saved by a spreadsheet (CSV) into your own types
+test_csv_read := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    Item := struct { name: *str, price: f64, note: ?*str };
+    items := try std.csv.parse(Item, a, "name,price,note\npear,0.5,\nmelon,3.25,\"ripe, sweet\"\n"&);
+    defer items mut&.drop();
     total: f64 = 0;
-    rows := "item,price\npear,0.5\nmelon,3.25\n"&.lines();
-    _ = rows mut&.next();                        // the names of the columns
-    while rows mut&.next()? => row: {
-        cells := row.split(","&);
-        _ = cells mut&.next();
-        total += try f64.parse(cells mut&.next()? orelse return fail());
+    for item: in items.value {
+        total += item*.price;
     }
+    try expect_equal_strings("ripe, sweet"&, items.value[1]*.note?);
     return expect_near(3.75, total, 0.0001);
+};
+
+// A table for a spreadsheet
+test_csv_write := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    out := std.io.Allocating.new(a);
+    defer out mut&.drop();
+    tracks := [Track{ .title = "So What"&, .seconds = 545 }, Track{ .title = "Hello, Dolly"&, .seconds = 147 }];
+    try std.csv.write(out.writer mut&, tracks&[..]);
+    return expect_equal_strings("title,seconds,liked\nSo What,545,false\n\"Hello, Dolly\",147,false\n"&, out&.written());
 };
 
 // A file of settings: `name = value`, `#` before a comment
@@ -1126,6 +1135,23 @@ test_token := proc() -> Result(Error) {
     return expect(name.len >= 22);
 };
 
+// An id that nobody else has, later ones after earlier ones
+test_unique_id := proc() -> Result(Error) {
+    id := std.uuid.v7(std.Stream.blocking());
+    text := try f"{id&.fmt()}".allocate(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    return expect(try std.uuid.parse(text) == id);
+};
+
+// What to keep of a user's password, and check it at the next visit
+test_password := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    kept := try crypto.password.hash(a, "correct horse"&);
+    defer a.free(kept);
+    try crypto.password.verify(a, kept, "correct horse"&);
+    return expect(crypto.password.verify(a, kept, "battery staple"&).err == .wrong_password);
+};
+
 // Sign a message with a shared key, and check it
 test_mac := proc() -> Result(Error) {
     Mac := crypto.Hmac(crypto.Sha256);
@@ -1144,6 +1170,20 @@ test_encrypt := proc() -> Result(Error) {
     tag := crypto.Aes256Gcm.encrypt(text mut&, text&, ""&, nonce, key);
     try expect(!text&.eq("secret"&));
     try crypto.Aes256Gcm.decrypt(text mut&, text&, tag, ""&, nonce, key);
+    return expect(text&.eq("secret"&));
+};
+
+// Encrypt with a password: the salt and the nonce go beside what is encrypted
+test_encrypt_with_password := proc() -> Result(Error) {
+    salt: [16]u8 = undefined;
+    std.random.os.bytes(salt mut&);
+    nonce: [12]u8 = undefined;
+    std.random.os.bytes(nonce mut&);
+    key := try crypto.password.key(std.testing.allocator, "correct horse"&, salt);
+    text: [6]u8 = "secret";
+    tag := crypto.Aes256Gcm.encrypt(text mut&, text&, ""&, nonce, key);
+    same := try crypto.password.key(std.testing.allocator, "correct horse"&, salt);
+    try crypto.Aes256Gcm.decrypt(text mut&, text&, tag, ""&, nonce, same);
     return expect(text&.eq("secret"&));
 };
 ```
