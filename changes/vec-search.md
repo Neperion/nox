@@ -3,7 +3,7 @@
   of either, `split`, `eq`, `order`, checking UTF-8, JSON's strings, and
   copying and clearing memory in Linux programs without the C library. They
   look at 64 bytes at once. On one machine 4 KB are searched in 62 ns, not
-  228. Short texts take as long as before, whatever their length.
+  228. Short texts take about as long as before.
 - **Taking out one of the first items of a long list is many times as
   fast** on Linux without the C library: moving bytes down by less than 64
   used an instruction that moves them one by one. For the first of 1,000
