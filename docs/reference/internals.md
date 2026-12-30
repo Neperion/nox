@@ -1245,6 +1245,14 @@ its own linker.
   takes nearly all its units whole: 0.13 to 0.19 s. The start-up code
   (`std/start/`) isn't among the files a check's record depends on, and
   of the builtin module, which a check loads late, only its own files are.
+- **Notes left as they are.** What the check and the lowering keep of a
+  large program is megabytes, nearly all of it the same after an edit, and
+  to make and write it again took a third of a check's time. So if only
+  bodies of one file changed since the notes this build began with, 16 KB
+  of source at most, they stay (`Plan.does_as_well`, `Store.keeps`) and the
+  next build begins with them as well: what it checks and lowers again is
+  what changed since then, not since the last build. It writes its own once
+  that is more, or another file or a declaration changed.
 - **C procedures declared by hand.** One must agree with every header the
   program's own files import (`Checker.check_externs`), wherever that is.
   The record keeps those the bodies used (`Plan.externs`); when a file
