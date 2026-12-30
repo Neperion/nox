@@ -84,6 +84,17 @@ p := Point{
 };
 ```
 
+A table of numbers keeps its rows and columns: a `[ ]` that holds only
+numbers and characters (or lists of them), with a trailing `,` and several
+to a line.
+
+```nox
+WEIGHTS := [
+     1,  4,  7,
+    10, 40, 70,
+];
+```
+
 Several `;`-separated statements on one line are accepted but are bad
 style (`nox fmt` warns): a block holds either one short statement or one
 statement per line. Indentation is 4 spaces, empty braces keep one space
