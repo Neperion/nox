@@ -9,7 +9,8 @@ starting a program; the [book](../book/README.md) explains the rest.
 
 ## Before you write a helper
 
-1. Look for the job in the table below.
+1. Look for the job in the table below. [More than a hundred
+   everyday tasks](everyday.md) has the code of most of them, ready to copy.
 2. Look at `lib/std.nox`, in the compiler's folder: it starts with a line for
    each part of the library, and each file in `lib/std/` starts with what it
    does and an example. [The same, on the web](https://neperion.github.io/noxlang/std/index.html).
@@ -27,14 +28,18 @@ starting a program; the [book](../book/README.md) explains the rest.
 | A growable list, text, a table, a set | `List(T)`, `String`, `HashMap(K, V)`, `HashSet(T)` | your own |
 | Memory that all goes at once | `std.heap.ArenaAllocator` | freeing piece by piece |
 | Sorting, searching a sorted list | `std.sort` | |
+| First in, first out; the most urgent first | `std.Queue(T)`, `std.PriorityQueue(P, T)` | a list you take the first from |
 | Building text | f-strings: `f"{name}: {n#>6}"`, `.allocate(a)` to keep one | joining pieces |
 | Taking text apart | `split`, `tokenize`, `trim`, `std.ascii.Scanner`, `std.regex` | index arithmetic |
 | Numbers from text | `i32.parse(text)`, `f64.parse(text)` | |
 | JSON | `std.json`: into your structs and back, or piece by piece | |
+| CSV | `std.csv` | splitting at the commas |
 | Every file under a folder | `std.fs.walk` | |
 | Reading or writing a lot | `file.reader(s, buffer)`, `file.writer(s, buffer)` | a call for each line |
 | gzip, zlib, zip and tar | `std.compress`, `std.archive` | |
 | Hashes, signatures, random keys | `std.crypto` (`blake3`, `sha512`...), `std.random.os` | |
+| Keeping a password | `std.crypto.password` | a hash made for speed (`sha256`) |
+| An id nobody else has | `std.uuid` | |
 | Dates and time zones | `std.time` | |
 | Running another program | `std.process.run` | C's `system` |
 | Fetching a web page | `std.http.Client` | running `curl` |

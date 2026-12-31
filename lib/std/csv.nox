@@ -1,0 +1,481 @@
+// CSV: tables as text, a row on each line, as spreadsheets save them. Rows
+// into your own types and back, by the names of the columns:
+//
+//   Person := struct { name: *str, age: u32, city: ?*str };
+//   people := try csv.parse(Person, a, "name,age,city\nAda,36,London\n"&);
+//   defer people mut&.drop();
+//   for p: in people.value { ... p.name ... }
+//   try csv.write(w, people.value);                // and back to text
+//
+// The first row names the columns. Each field of the struct is read from the
+// column of its name (`@"First name": *str` for one that isn't a word), in
+// whatever order they are; other columns are skipped. A field can be text
+// (`*str`), an integer, a float, a `bool` (`true` and `false`, in capitals or
+// not), a union without payloads (by its name), or an optional of those. An
+// empty value is null, or the field's default; without either, only text can
+// be empty. `parse(T, a, text, .{ .header = false })` is for a table without
+// names: its columns are the fields in their order.
+//
+// For tables of any kind, or too big to hold: a `Scanner` gives the rows one
+// at a time, from any `io.Reader`, and `write_row` writes one.
+//
+//   scanner := csv.Scanner.new(a, reader, .{ .separator = ';' });
+//   defer scanner mut&.drop();
+//   while (try scanner mut&.next())? => row: { ... row[0]* ... }
+//
+// A value with a separator, a quote or a new line in it is in quotes, and
+// its quotes are doubled (RFC 4180). The text has to be UTF-8.
+
+export { Options, Parsed, ParseError, parse, read, Scanner, write, write_row }
+
+std := import("../std.nox");
+builtin := import("builtin");
+ascii := import("ascii.nox");
+mem := import("mem.nox");
+heap := import("heap.nox");
+io := import("io/reader_writer.nox");
+json := import("json.nox");
+List := import("list.nox").List;
+
+require := builtin.require;
+Result := std.Result;
+Allocator := mem.Allocator;
+Writer := io.Writer;
+WriteError := io.WriteError;
+Reader := io.Reader;
+
+// What differs from one table to another.
+Options := struct {
+    separator: u8 = ',',         // between values: `;` where numbers have commas, or '\t'
+    header: bool = true,         // whether the first row names the columns
+};
+
+// Why a text isn't the table asked for. The numbers are of the line, from 1.
+ParseError := union {
+    out_of_memory:,
+    unclosed_quote: u32,         // the quote opened there is never closed
+    after_quote: u32,            // something between a closing quote and the separator
+    not_utf8: u32,
+    row_too_long: u32,           // more than the scanner's `max_row_len`
+    read: io.ReadError,          // the reader failed
+    missing_column: u32,         // the index in `T.fields` of one that no column is named after
+    invalid_value: u32,          // a value that doesn't fit the field's type
+};
+
+// What the error means, in a few words: `e.describe()`.
+ParseError.describe := proc(self: Self) -> *str {
+    switch self {
+        .out_of_memory do { return "out of memory"& }
+        .unclosed_quote do { return "a quote in the CSV is never closed"& }
+        .after_quote do { return "text after a closing quote in the CSV"& }
+        .not_utf8 do { return "the CSV is not UTF-8"& }
+        .row_too_long do { return "a CSV row too long"& }
+        .read => e: do { return e.describe() }
+        .missing_column do { return "a column is missing in the CSV"& }
+        .invalid_value do { return "an invalid value in the CSV"& }
+    }
+};
+
+// The rows (`p.value`) and the arena holding them: `p mut&.drop()` frees all.
+Parsed := proc(T: type) -> type {
+    return json.Parsed(*mut []T);
+};
+
+// The rows of `text`, each into a `T` (see the top of this file).
+parse := proc(
+    T: type,
+    a: Allocator,
+    text: *[]u8,
+    options: Options = .{ },
+) -> Result(ParseError, Parsed(T)) {
+    r := Reader.fixed(text);
+    return read_rows(T, a, r mut&, options, text.len);
+};
+
+// `parse` from a reader, without holding the text: only the rows.
+read := proc(
+    T: type,
+    a: Allocator,
+    r: *mut Reader,
+    options: Options = .{ },
+) -> Result(ParseError, Parsed(T)) {
+    return read_rows(T, a, r, options, Scanner{ .r = r, .a = a }.max_row_len);
+};
+
+read_rows := proc(
+    T: type,
+    a: Allocator,
+    r: *mut Reader,
+    options: Options,
+    longest: usize,
+) -> Result(ParseError, Parsed(T)) {
+    require(T.is.struct(), "csv.parse reads each row into a struct");
+    arena := a.create(heap.ArenaAllocator).ok orelse return .out_of_memory;
+    arena* = heap.ArenaAllocator.new(a);
+    scanner := Scanner.new(a, r, options);
+    defer scanner mut&.drop();
+    scanner.max_row_len = longest;
+    rows: List(T) = .{ };                    // (in the arena once whole: it moves as it grows)
+    defer rows mut&.drop(a);
+    result := fill(T, scanner mut&, a, arena.allocator(), rows mut&);
+    if result.ok => value: {
+        return Parsed(T){ .value = value, .arena = arena };
+    }
+    arena.drop();
+    a.destroy(arena);
+    return .{ .err = result.err };
+};
+
+fill := proc(
+    T: type,
+    scanner: *mut Scanner,
+    a: Allocator,
+    kept: Allocator,
+    rows: *mut List(T),
+) -> Result(ParseError, *mut []T) {
+    columns: [T.fields.len + 1]?usize;       // where each field is in a row
+    for f: in T.fields {
+        columns[f.index] = f.index;
+    }
+    if scanner*.options.header {
+        names := (try scanner.next())? orelse mem.empty(*str);
+        for f: in T.fields {
+            columns[f.index] = null;
+            for name: in names, i: in 0.. {
+                if name*.eq(f.name&) {
+                    columns[f.index] = i;
+                    break;
+                }
+            }
+            if columns[f.index] == null and !f.has_default and f.value_type.kind != .optional {
+                return .{ .missing_column = u32.from(f.index) };
+            }
+        }
+    }
+    while (try scanner.next())? => row: {
+        item: T;
+        for f: in T.fields {
+            text := ""&;
+            if columns[f.index]? => i: and i < row.len {
+                text = row[i]*;
+            }
+            if text.len == 0 and f.has_default {
+                f.set(item mut&, f.default);
+            } else {
+                f.set(item mut&, try value(f.value_type, kept, text, scanner*.row_line));
+            }
+        }
+        if rows.append(a, item) == .err {
+            return .out_of_memory;
+        }
+    }
+    return kept.dupe(rows*.elems).ok orelse return .out_of_memory;
+};
+
+value := proc(V: type, a: Allocator, text: *str, line: u32) -> Result(ParseError, V) {
+    if V == *str {
+        return a.dupe_str(text).ok orelse return .out_of_memory;
+    } else if V.kind == .optional {
+        if text.len == 0 {
+            return .{ .ok = null };
+        }
+        out: V = try value(V.child, a, text, line);
+        return out;
+    } else if V.kind == .int or V.kind == .float {
+        return V.parse(text.trim(" "&)).ok orelse return .{ .invalid_value = line };
+    } else if V == bool {
+        if ascii.eq_ignore_case(text, "true"&) {
+            return true;
+        }
+        if ascii.eq_ignore_case(text, "false"&) {
+            return false;
+        }
+        return .{ .invalid_value = line };
+    } else if V.kind == .union {
+        return V.from_tag_name(text)? orelse return .{ .invalid_value = line };
+    } else {
+        builtin.compile_error("csv: a field can be a `*str`, a number, a bool, a union without payloads, or an optional of one");
+    }
+};
+
+// ------------------------------------------------------------ row by row
+
+// Reads a table from an `io.Reader` a row at a time, checking it as it goes.
+// It holds one row (at most `max_row_len` bytes), whatever the size of the
+// table. Lines with nothing on them are skipped.
+Scanner := struct {
+    r: *mut Reader,
+    a: Allocator,                // for the row
+    options: Options = .{ },
+    max_row_len: usize = 4 * 1024 * 1024,
+    row_line: u32 = 0,           // the line that the last row starts on, from 1
+    line: u32 = 1,               // the line of the next byte
+    text: List(u8) = .{ },       // the values of the row, without quotes, one after the other,
+    ends: List(usize) = .{ },    // where each ends,
+    row: List(*str) = .{ },      // and what `next` gives
+};
+
+// A scanner of the table that `r` gives.
+Scanner.new := proc(a: Allocator, r: *mut Reader, options: Options = .{ }) -> Self {
+    return .{ .r = r, .a = a, .options = options };
+};
+
+// Frees the last row.
+Scanner.drop := proc(this: *mut Self) {
+    this*.text mut&.drop(this*.a);
+    this*.ends mut&.drop(this*.a);
+    this*.row mut&.drop(this*.a);
+    this* = undefined;
+};
+
+// The values of the next row, or null after the last one. They are the
+// scanner's: valid until it reads on.
+Scanner.next := proc(this: *mut Self) -> Result(ParseError, ?*[]*str) {
+    if this*.row_line == 0 {
+        this.skip_mark();
+    }
+    while true {
+        this*.text mut&.clear();
+        this*.ends mut&.clear();
+        this*.row_line = this*.line;
+        if !(try this.more()) {
+            return .{ .ok = null };
+        }
+        quoted := this.byte() == '"';
+        while try this.value() { }
+        if quoted or this*.ends.elems.len > 1 or this*.text.elems.len > 0 {
+            break;
+        }
+    }
+    this*.row mut&.clear();
+    start: usize = 0;
+    for end: in this*.ends.elems {
+        text := (*str).parse(this*.text.elems[start..end*]).ok orelse return .{ .not_utf8 = this*.row_line };
+        if this*.row mut&.append(this*.a, text) == .err {
+            return .out_of_memory;
+        }
+        start = end*;
+    }
+    return this*.row.elems;
+};
+
+// Reads a value and what ends it; whether another one follows in the row.
+Scanner.value := proc(this: *mut Self) -> Result(ParseError, bool) {
+    separator := this*.options.separator;
+    if (try this.more()) and this.byte() == '"' {
+        this*.r*.seek += 1;
+        try this.quoted();
+        if !(try this.more()) {
+            return this.ended(false);
+        }
+        c := this.byte();
+        this*.r*.seek += 1;
+        if c == '\r' and (try this.more()) and this.byte() == '\n' {
+            c = '\n';
+            this*.r*.seek += 1;
+        }
+        if c != separator and c != '\n' {
+            return .{ .after_quote = this*.line };
+        }
+        if c == '\n' {
+            this.next_line();
+        }
+        return this.ended(c == separator);
+    }
+    start := this*.text.elems.len;
+    while try this.more() {
+        bytes := this*.r.buffered();
+        n: usize = 0;
+        while n < bytes.len and bytes[n]* != separator and bytes[n]* != '\n' { n += 1 }
+        try this.keep(bytes[..n]);
+        this*.r*.seek += n;
+        if n < bytes.len {
+            c := bytes[n]*;
+            this*.r*.seek += 1;
+            if c == '\n' {
+                this.next_line();
+                text := this*.text.elems;
+                if text.len > start and text[text.len - 1]* == '\r' {
+                    this*.text mut&.truncate(text.len - 1);
+                }
+            }
+            return this.ended(c == separator);
+        }
+    }
+    return this.ended(false);
+};
+
+// The rest of a value in quotes, up to the closing one.
+Scanner.quoted := proc(this: *mut Self) -> Result(ParseError) {
+    opened := this*.line;
+    while try this.more() {
+        bytes := this*.r.buffered();
+        n: usize = 0;
+        while n < bytes.len and bytes[n]* != '"' {
+            if bytes[n]* == '\n' { this.next_line() }
+            n += 1;
+        }
+        try this.keep(bytes[..n]);
+        this*.r*.seek += n;
+        if n < bytes.len {
+            this*.r*.seek += 1;
+            if !(try this.more()) or this.byte() != '"' {
+                return .ok;
+            }
+            try this.keep("\""&);            // (a doubled one)
+            this*.r*.seek += 1;
+        }
+    }
+    return .{ .unclosed_quote = opened };
+};
+
+Scanner.keep := proc(this: *mut Self, bytes: *[]u8) -> Result(ParseError) {
+    if bytes.len > this*.max_row_len - this*.text.elems.len {
+        return .{ .row_too_long = this*.row_line };
+    }
+    if this*.text mut&.extend(this*.a, bytes) == .err {
+        return .out_of_memory;
+    }
+    return .ok;
+};
+
+// Notes where the value ends.
+Scanner.ended := proc(this: *mut Self, more: bool) -> Result(ParseError, bool) {
+    // (a row of nothing but separators holds memory too)
+    if this*.ends.elems.len >= this*.max_row_len {
+        return .{ .row_too_long = this*.row_line };
+    }
+    if this*.ends mut&.append(this*.a, this*.text.elems.len) == .err {
+        return .out_of_memory;
+    }
+    return more;
+};
+
+// Whether another byte is there.
+Scanner.more := proc(this: *mut Self) -> Result(ParseError, bool) {
+    r := this*.r;
+    if r*.seek < r*.end {
+        return true;
+    }
+    filled := r.fill_more();
+    if filled.err => e: {
+        return .{ .read = e };
+    }
+    return filled.ok;
+};
+
+// The next byte, when there is `more`.
+Scanner.byte := proc(this: *Self) -> u8 {
+    return this*.r*.buffer[this*.r*.seek]*;
+};
+
+Scanner.next_line := proc(this: *mut Self) {
+    if this*.line < u32.max {
+        this*.line += 1;
+    }
+};
+
+// Steps over the mark (U+FEFF) that some programs put before UTF-8.
+Scanner.skip_mark := proc(this: *mut Self) {
+    if this*.r.peek(3).ok => start: and start.eq("\u{feff}"&) {
+        this*.r*.seek += 3;
+    }
+};
+
+// ------------------------------------------------------------ writing
+
+with T: type {
+    require(T.is.struct(), "csv.write writes a row for each struct of a slice");
+
+    // The table of `items`: the names of the fields of `T`, then a row for
+    // each (`parse` lists the types a field can have). For one more part of a
+    // table, leave the names out: `.{ .header = false }`.
+    write := proc(w: *mut Writer, items: *[]T, options: Options = .{ }) -> Result(WriteError) {
+        alone := T.fields.len == 1;
+        if options.header {
+            for f: in T.fields {
+                try begin(w, f.index, options);
+                try write_text(w, f.name&, alone, options);
+            }
+            try w.write_byte('\n');
+        }
+        for item: in items {
+            for f: in T.fields {
+                try begin(w, f.index, options);
+                try put(w, f.get(item*), alone, options);
+            }
+            try w.write_byte('\n');
+        }
+        return .ok;
+    };
+}
+
+// One row, of texts.
+write_row := proc(w: *mut Writer, values: *[]*str, options: Options = .{ }) -> Result(WriteError) {
+    for text: in values, i: in 0.. {
+        try begin(w, i, options);
+        try write_text(w, text*, values.len == 1, options);
+    }
+    return w.write_byte('\n');
+};
+
+// What goes before value `i` of a row.
+begin := proc(w: *mut Writer, i: usize, options: Options) -> Result(WriteError) {
+    if i > 0 {
+        try w.write_byte(options.separator);
+    }
+    return .ok;
+};
+
+with V: type {
+    // A value; `alone` when it is all the row has.
+    put := proc(w: *mut Writer, value: V, alone: bool, options: Options) -> Result(WriteError) {
+        if V.kind == .optional {
+            if value? => there: {
+                return put(w, there, alone, options);
+            }
+            return write_text(w, ""&, alone, options);
+        } else if V == *str {
+            return write_text(w, value, alone, options);
+        } else if V == bool {
+            return w.write_all("true"& if value else "false"&);
+        } else if V.kind == .int or V.kind == .float {
+            return w.print(value);
+        } else if V.kind == .union {
+            for var: in V.variants {
+                if var.value_type != () {
+                    builtin.compile_error("csv.write: a union with payloads is no single value");
+                }
+                if var.active(value) {
+                    return write_text(w, var.name&, alone, options);
+                }
+            }
+            return .ok;
+        } else {
+            builtin.compile_error("csv.write: a field can be a `*str`, a number, a bool, a union without payloads, or an optional of one");
+        }
+    };
+}
+
+// A text, in quotes if it couldn't be read back without: nothing at all in a
+// row of one value would be a line to skip.
+write_text := proc(w: *mut Writer, text: *str, alone: bool, options: Options) -> Result(WriteError) {
+    plain := !(alone and text.len == 0);
+    for c: in text {
+        if c* == options.separator or c* == '"' or c* == '\n' or c* == '\r' {
+            plain = false;
+        }
+    }
+    if plain and !text.starts_with("\u{feff}"&) {
+        return w.write_all(text);
+    }
+    try w.write_byte('"');
+    rest := text;
+    while rest.index_of("\""&)? => i: {
+        try w.write_all(rest.part(0, i + 1));
+        try w.write_byte('"');
+        rest = rest.part(i + 1, rest.len);
+    }
+    try w.write_all(rest);
+    return w.write_byte('"');
+};
