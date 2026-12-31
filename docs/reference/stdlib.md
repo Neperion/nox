@@ -208,8 +208,13 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
 - `unicode`: `utf8_encode`, `utf8_decode`, `utf8_len`, `utf8_validate`,
   `utf8_count`, `code_points(text)` (an iterator; invalid bytes give
   U+FFFD), `Utf8Error`. Grapheme clusters (UAX #29): `graphemes(text)`
-  (an iterator of `*[]u8`), `grapheme_end(text, start)`. Terminal
-  columns: `width(cp)` (0, 1 or 2; East Asian ambiguous counts 1),
+  (an iterator of `*[]u8`), `grapheme_end(text, start)`. Where a line
+  may be broken (UAX #14, its default rules): `line_breaks(text)`, an
+  iterator of `LineBreak` (`at`, the byte the next line starts at, after
+  the spaces; `must`, after a line break and at the text's end). It
+  allocates nothing. Scripts written without spaces whose words only a
+  dictionary knows (Thai, Khmer, Lao, Burmese) break at spaces alone.
+  Terminal columns: `width(cp)` (0, 1 or 2; East Asian ambiguous counts 1),
   `grapheme_width(cluster)` (an emoji with U+FE0F and a flag take 2) and
   `text_width(text)` (by cluster; controls and tab take 0).
   `next_case(cp)`: the next code point that is the same letter in another
@@ -586,10 +591,14 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `f(args...)` as a job of a `jobs.Group{ }`; `pool.wait(group mut&)`
   returns when all of the group's jobs are done, running queued jobs
   meanwhile (so jobs can spawn jobs and wait for them);
-  `pool.each(count, grain, f, args)` cuts `0..count` into jobs of `grain`
+  `pool.each(count, grain, f, args)` cuts `0..count` into parts of `grain`
   items, `f(start, end, args)`, and waits for them (`args` is one
-  parameter: a slice, a struct, a tuple). The allocator holds
-  each job's arguments and must be safe across threads. Without threads
+  parameter: a slice, a struct, a tuple). `each` takes no memory
+  and hands out a part in a few nanoseconds; the allocator holds the
+  arguments of each job spawned and must be safe across threads. A worker
+  with nothing to do looks for more for some 50 microseconds before it
+  sleeps, so that one short loop after another keeps its workers: loops of
+  50 microseconds are worth sharing. Without threads
   (wasm32, freestanding) the pool has no workers and `spawn` runs the job
   at once.
 - `time`: through a Stream: `timestamp(s)`, `milli_timestamp(s)`,
