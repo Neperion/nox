@@ -50,6 +50,7 @@ starting a program; the [book](../book/README.md) explains the rest.
 | Doing the same to many items | `std.jobs`, `std.stream.Threaded` (next section) | your own threads and queue |
 | Waiting for many things | tasks on a `Stream` (next section) | a thread each |
 | Adding up or changing long lists of numbers | `Vec(8, f32)`, `std.math.vec` | one number at a time, C intrinsics |
+| Complex numbers | `std.math.Complex` | a struct of your own |
 | The same on millions of items, many times | `gpu` (`nox fetch`) | |
 | Reading, writing and resizing pictures; sound | `media` (`nox fetch`) | a PNG writer or a decoder of your own |
 | Text on a picture | `media` (`nox fetch`): fonts | a bitmap font of your own |
