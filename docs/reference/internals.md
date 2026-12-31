@@ -135,6 +135,7 @@ open document.
 | `check_call.nox` | calls of procedures, methods, builtins (`Checker.intrinsic`), C functions and generic procedures, and their instances |
 | `check_convert.nox` | implicit conversions, each written out as a `convert` node, and their errors |
 | `guesses.nox` | the notes for a name that isn't there: what other languages call a thing and how the library does it (`list.push`, `std.time.now`, `@intCast`; the tables), and the nearest name of the module or type (`Near`: capitals and `_` left out, a letter or two apart). Asked only once an error is certain: nothing here changes what a program means |
+| `library_guesses.nox` | the same for a package: the list in the `guesses.nox` beside its build.nox (docs/reference/libraries.md), read by the first error that asks |
 | `habits.nox` | the notes for the syntax of other languages (`let x = 1;`, `x++`, `fn f() { }`) |
 | `same_name.nox` | the notes for two types that a message writes the same way (`'*Image' to '*Image'`): the files that declare them, and the package that is in the program twice (`Program.taken_twice`) |
 | `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |
@@ -177,7 +178,7 @@ open document.
 | `outline.nox` | where the bodies of a library file's procedures are, told by its lines before it is lexed, for a build that no record tells (`bodies`) |
 | `lint_kept.nox` | what the lint found of a file, by its declarations, so that after an edit it reads only what the edit changed: what its top level names, and of each procedure that nothing was said of its text's hash, the names it reads and where its body is (`write`, `find`) |
 | `kept_data.nox` | the data of a program's globals, kept in the cache's `checked/` for the next build of the same program (`open`, `Data.save`), which takes that of a global whose value can't have changed instead of working it out (`lower.Native.kept_global`) |
-| `units_ahead.nox` | what the last build of a program used after its check, read on other threads while the next one checks: the units of machine code it kept, the C headers its lowering asked for, and the program's unchanged files that something looked into |
+| `units_ahead.nox` | what the last check or build of a program used, read on other threads while the next one loads and checks it: the program's unchanged files that something looked into and, for a build, the units of machine code it kept and the C headers its lowering asked for |
 | `lean.nox` | what a procedure that isn't optimized does twice, left out before its registers are given (`lean`): copies to temporaries only passed or returned, zeros written over at once |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame, and which temporaries share one there (`share`); not for optimized code, which `opt_regs.nox` does |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention or Windows' |
@@ -2058,11 +2059,13 @@ its own linker.
   mostly what the last build of the program used: a list of it is kept
   beside the program's record (`units_ahead.keep`). When the check
   starts, the threads that parsed the files read the units on that list
-  (`units_ahead.start`: their graphs and objects), and when one is
+  (`Units.start`: their graphs and objects), and when one is
   needed only whether what its procedures see is as it was is left to
-  ask (`whole.open`). The program's own files that wait to be asked for
-  (`Program.fill`) are on the list too: the threads parse those first
-  (`Program.all_come`). Whether the headers the program imports changed (each
+  ask (`whole.open`). The files that wait to be asked for (`Program.fill`)
+  are on the list too, also after a `nox check` alone (`units_ahead.add`):
+  the threads parse those before the program's first file is loaded
+  (`units_ahead.read`, `Program.these_come`), and so they do the files
+  that a warning is told of, which never wait (`Program.whole`). Whether the headers the program imports changed (each
   is made of others, which the cache's entry names by size and time) those
   threads look at first, all at once (`Cache.headers_ahead`). A unit or a header no thread has begun is read
   where it is needed (`modules.Job`). The C headers of the record are
@@ -2158,8 +2161,8 @@ its own linker.
   it (`Decls.place_for`). A file waits only if it gives nothing else that
   way (`may_wait.written`): no statement, procedure exported to C or method
   in a `with` block, and all it attaches something to must surely be a
-  type, also after the edit (`Decls.end_doubts`). A build has threads parse
-  those that wait meanwhile (`Program.come_ahead`). While a mistake stays in
+  type, also after the edit (`Decls.end_doubts`). Threads parse
+  those that the last check or build asked for meanwhile (`Program.come_ahead`). While a mistake stays in
   another file they wait too: whether it is told hangs on what the program
   names, which the record and the texts tell (`is_used.nox`, `Own.passed`).
 
@@ -2226,6 +2229,19 @@ its own linker.
   (`uptodate.read_ahead`). `user32.dll` and `shell32.dll`, which only
   `nox install` and `nox setup` need, are loaded by those: they took
   4 of the 9 ms that starting the compiler takes (`windows.on_demand`).
+  A question about a file takes ten times as long as on Linux and a new
+  file a millisecond, whatever its size, which is most of what a small
+  program's build spends:
+  - Threads write what is kept, and the command ends when they have
+    (`Cache.write_beside`, `write_until_end`).
+  - `packages.prepare` follows the imports of all of the program's files
+    before a build looks at its entry. What each imports is in the entry
+    (its `imports` lines, `uptodate.imports_of`), so a file whose size and
+    time are as they were isn't read.
+  - The entry names the files that changed last first: the next edit is
+    most likely in one of those, and what follows needn't be looked at.
+  - The folder for what the C compiler is given is made once something is
+    written there (`driver.folder`).
 
 - **The C compiler asked when something needs it, once a day.** A program
   that uses no C is built without one, so a build starts with the target
@@ -2527,7 +2543,10 @@ its own linker.
   the DLL of each name
   the program doesn't define: std's `extern` declarations name theirs or
   are among the runtime's in `KNOWN`; others are looked up there, or, on
-  Windows, asked of the DLL (`GetProcAddress`). A name that isn't found
+  Windows, in the DLL's own list of names (`own_windows.given_by`), read
+  where Windows lays the DLL out only to look at: loading it as a program
+  does runs its start and loads the DLLs it needs, which took 9.6 ms for
+  ui's gallery and up to 90 for one DLL the first time. A name that isn't found
   leaves the link to MinGW (`NOX_LINK_REPORT=1` says why), and without
   MinGW an `extern "NAME"`'s library is believed. On GitHub's Windows machine
   the first build ever of hello world takes 72 ms instead of 131, and the

@@ -118,6 +118,9 @@ test_allocators := proc() -> Result(Error) {
   (AddressSanitizer reports a use after free where it happens).
 - `std.testing.allocator`: a debug allocator for tests. A test that
   doesn't free everything it allocated **fails**, with the leaks listed.
+- `FallbackAllocator`: from a second allocator once the first has no more,
+  and it says so (`fell_back()`): a budget for a part of a program, or a
+  buffer that is nearly always large enough.
 - `FailingAllocator`: succeeds `n` times, then fails: for testing that
   your code handles running out of memory.
 
