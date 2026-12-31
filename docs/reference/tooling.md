@@ -563,7 +563,9 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   so after an edit only that procedure is optimized again, and those it
   could be inlined into: the compiler is then built in 1.1 s. On x86-64,
   arithmetic on several numbers at once is SSE2's, as every such
-  processor has it: for AVX, `--cpu x86-64-v3` (or `native`), through C.
+  processor has it: for AVX2 there are procedures that take a proof from
+  `std.cpu` (on Linux; [Procedures for newer processors](language.md#procedures-for-newer-processors)),
+  or `--cpu x86-64-v3` (or `native`) for all of the program, through C.
   The machine code is made on every core once the procedures are
   lowered. A debug build of the compiler (80,000 lines) takes 2.7 s this
   way on four cores, and 14 s through C. `NOX_NATIVE_REPORT=1` prints

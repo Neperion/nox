@@ -794,7 +794,7 @@ matters in one case only:
   optional's absence is passed on with `x? orelse return null`.
 - **Literals**: `T{ a, b }` / `T{ .a = 1 }` / `.{ ... }` (type from context),
   arrays `[1, 2]`, tuples `(1, "x")`. Missing struct fields take their
-  default; a missing field without a default is an error (as in Zig).
+  default (known while compiling, see Procedures); a missing field without a default is an error (as in Zig).
   `.{ .n = 1, .s = "x"& }` without context makes an anonymous struct.
 - `[x].repeat(n)` and `a.cat(b)` build arrays (and strings) of a length
   known at compile time. The items are evaluated once, then copied:
@@ -813,7 +813,9 @@ matters in one case only:
 - `while cond { }`. `break` and `continue` target the innermost loop, or a
   label: `@outer while ... { break @outer; }`.
 - `for x: in items, i: in 0.. { }` iterates several sequences in lockstep and
-  stops at the shortest. Arrays yield values, `arr mut&` and slices yield
+  stops at the shortest. It never calls a procedure, so what has a `next`
+  is gone over with `while`: `with it := text.tokenize() while it
+  mut&.next()? => word: { }`. Arrays yield values, `arr mut&` and slices yield
   pointers, ranges yield integers (`usize` unless typed: `for i: u8 in 0..10`).
   A typed capture over an array literal types its items (`for n: usize in
   [0, 2, 100]`); over anything else it must be the items' own type.
@@ -981,6 +983,14 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
 ```
 
 - Parameters may have default values. `proc(...) { }` returns nothing.
+- **A default is known while compiling**, a parameter's and a field's: the
+  value itself, or what a procedure gives that the compiler runs, as for a
+  constant (`empty: *[]u8 = std.mem.empty(u8)`, `root: f64 =
+  std.math.sqrt(2.0)`). Leaving a default out shows nothing, so nothing
+  may happen there: one that would call a procedure in the running program
+  (`id: u32 = next_id()`), or read a `static`, is an error where it is
+  written. The address of a `static` is fine, and so is
+  `builtin.caller_location()`, which is known for each call.
 - Every number type has its operators as methods (`lib/builtin.nox`),
   named as in `T.supports`: `add`, `sub`, `mul`, `div`, `rem`, `neg`,
   `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shl`, `shr` (by a `u32`),
@@ -1073,8 +1083,8 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   or `f_`. In a `namespace { }` it is an error, and so are two of one name
   in a program: C has one of each. `nox build --lib` (a static library) or `--shared` (`.so`,
   `.dll`, `.dylib`) builds a file's exported procedures without a `main`;
-  its globals are set up when the library is loaded. Other code can name
-  only those procedures, so one program can have several Nox libraries.
+  no code runs when the library is loaded. Other code can name only those
+  procedures, so one program can have several Nox libraries.
 - **WebAssembly without WASI** (`--target wasm32-freestanding`, a module
   for a page or any other host): `extern "env" f: proc(...) -> R;`
   imports `f` from the host's module `env` (the string names the import's
@@ -1974,6 +1984,22 @@ declared, so the file is the full list. The rest is ordinary Nox:
   known. `sqrt(-0.0)` is `-0.0`, below zero it's NaN. On a processor
   without the instruction it is the C toolchain's `sqrt`. `std.math.sqrt`
   is it.
+- `floor(x)`, `ceil(x)`, `trunc(x)`, `round_even(x)`: an `f32`, an `f64` or
+  each item of a `Vec` of them made whole, as one instruction, and
+  `has_rounding() -> bool`: whether the processors this copy of the
+  procedure is for have it. Every AArch64 and WebAssembly has, and x86-64
+  where it has `fma` (below), which is asked and used in the same way.
+  `std.math.floor` and the others are the instruction where there is one
+  and give the same bits elsewhere.
+- `fma(x, y, z)`: `x * y + z` rounded once, of `f32`s, `f64`s or a `Vec` of
+  them, as one instruction, and `has_fma() -> bool`: whether the processors
+  this copy of the procedure is for have that instruction. Every AArch64
+  has, and x86-64 in a procedure that takes a proof of `.avx2` or more
+  ([Procedures for newer processors](#procedures-for-newer-processors)) or
+  with `--cpu x86-64-v3`. `if builtin.has_fma()` leaves nothing of the other
+  way in the program; `fma` where it is `false` stops the program.
+  `std.math.fma` and `std.math.vec.fma` are the instruction where there is
+  one and give the same bits elsewhere.
 - `assemble(text: str)` at the top level: global assembly, added to the
   program as written (gcc's syntax: AT&T on x86). Its procedures are
   declared with `extern` and called like C ones:
@@ -2327,9 +2353,17 @@ comparisons, reductions, printing, conversions and `store` see N items.
   another type is an error, `f32.from(x)` converts it). Integer `+ - * / % << >>`
   and unary `-` are checked per item in debug and safe builds (the panics
   of single numbers); floats take `+ - * /`. `op=` works the same.
-- `== != < <= > >=` give a mask, `Vec(N, bool)`; masks take `and`, `or`,
-  `!`, `.all()` and `.any()`. A mask isn't a `bool`: `if a == b` is an
-  error.
+- `== != < <= > >=` give a mask, `Vec(N, bool)`; masks take `and`, `or`
+  and `!`. A mask isn't a `bool`: `if a == b` is an error.
+- What a mask says is asked with `.all()`, `.any()`, `.count()` (how many
+  items are true, a `usize`) and `.first()` (which is the first that is, a
+  `?usize`: null if none is).
+- `mask.select(x, y)` chooses item by item: a vector of the items of `x`
+  where the mask is true and of `y` where it isn't. Both are made first, as
+  the arguments of any call are. They have the same type, of as many items
+  as the mask; one of them may be a single value or an array literal
+  (`(v < 0).select(0, v)`). In a kernel it is WGSL's `select`, which takes
+  the two the other way around.
 - `Vec(2, f32){ x, y }` writes one out where nothing gives its type (else
   `[x, y]` does); `Vec(N, T).splat(x)`; `Vec(N, T).from(x)` from an array `[N]T`, a slice
   `*[]T` of exactly N items (checked), or a vector of N other items (each
@@ -2339,10 +2373,77 @@ comparisons, reductions, printing, conversions and `store` see N items.
   written like `v[0]`. `v.shuffle([2, 0, 1])` is a new vector of the
   items at those indices, known at compile time (any number of them,
   repeats allowed: `v.shuffle([0, 1])` is a `Vec(2, T)`); `v` is read once.
+  The array may be worked out: with `from_last := proc(N: compl usize) ->
+  [N]usize { ... }`, `v.shuffle(from_last(N))` is right for each `N` that a
+  generic procedure is for, such as `cpu.On(L).lanes(u8)`.
 - `v[i]` (bounds-checked; mask items are read-only), `v.len`, `V.len`,
   `V.child`, `V.kind == .vector`; `.sum()`, `.min()`, `.max()`. An array
   literal converts implicitly. Constants may be vectors; arithmetic on
   them happens at run time.
+
+#### Procedures for newer processors
+
+A program runs on every processor of its kind, so its code uses only what
+all of them have: vectors of 16 bytes on x86-64. A procedure that takes a
+proof from `std.cpu` is compiled for the processors that it proves:
+
+```nox
+cpu := std.cpu;
+
+with L: compl cpu.Level {
+    sum_on := proc(_on: cpu.On(L), x: *[]f32) -> f32 {
+        V := Vec(cpu.On(L).lanes(f32), f32);        // 4, 8 or 16 items
+        total := V.splat(0);
+        i: usize = 0;
+        while i + V.len <= x.len {
+            total += V.from(x[i..i + V.len]);
+            i += V.len;
+        }
+        rest: f32 = 0;
+        for v: in x[i..] { rest += v* }
+        return total.sum() + rest;
+    };
+}
+
+sum := proc(x: *[]f32) -> f32 {
+    switch cpu.best() {
+        .common => on: do { return sum_on(on, x) }
+        .avx2 => on: do { return sum_on(on, x) }
+        .avx512 => on: do { return sum_on(on, x) }
+    }
+};
+```
+
+- `cpu.best()` asks the processor, once, and gives the proof of the highest
+  level it has. `cpu.on(.avx2)` gives one level's or null, `cpu.common` is
+  there always, and `cpu.all()` has every one there is, for tests.
+- Only `std.cpu` makes a proof: `cpu.On(.avx2){ }` written elsewhere is an
+  error, and a proof of one level isn't one of another. So such a procedure
+  never runs where it can't. The proof takes no room.
+- What the procedure calls by name, and what that calls, is compiled for
+  the level too: a second copy, if the rest of the program calls it as well.
+  A call through a pointer goes to the procedure the pointer was taken of.
+- The level changes how fast the code is, not what it computes: a `Vec` of
+  as many items gives the same bits. With `lanes`, though, the number of
+  items differs, and with it the order a sum of floats is made in.
+- Loops over slices gain from it as `Vec`s do: in an optimized build such a
+  procedure does twice as many turns at once for `.avx2`, and four times as
+  many for `.avx512`.
+- `std.math.fma` and `std.math.vec.fma` are one instruction for `.avx2` and
+  `.avx512`. The common copy computes the same bits without it, some 50
+  times slower. Where a sum may differ in its last bits between processors,
+  `builtin.has_fma()` chooses: `math.vec.fma(a, b, t) if builtin.has_fma()
+  else a * b + t`. The compiler never makes an `fma` of a product and a sum
+  by itself.
+- `std.math.floor`, `ceil`, `trunc`, `round` and `round_even`, and those of
+  `std.math.vec`, are an instruction there too, and the same bits elsewhere.
+- Builds for Linux, Windows and macOS on x86-64 make levels so far, by Nox
+  itself and through C. In others `best()` gives `.common`, so the program is
+  right there too. On macOS it gives `.avx2` at most: the system doesn't tell
+  a program about AVX-512 before the program has used it. (Through C for
+  Windows such a procedure is as fast as the common copy, but for `fma` and
+  what makes floats whole: GCC doesn't align the stack there for longer
+  vectors.)
 
 ### Sentinels and niche types
 
