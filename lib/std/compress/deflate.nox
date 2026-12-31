@@ -1,0 +1,953 @@
+// DEFLATE (RFC 1951) compression. A `Compressor` takes the data a piece at
+// a time and writes what stands for it to an `io.Writer`; `compress` does
+// it all at once. The names are exported by flate.nox, beside the reader's.
+//
+// Repeats are looked for in the last 32 KiB. The places where the same
+// four bytes came before are chained, newest first, and the last place of
+// each three bytes is kept too, for the shortest repeats. A repeat waits
+// until the next byte has been looked at: a longer one may start there.
+//
+// Each block is written in whichever of its three forms is the shortest:
+// as it is, with the codes that DEFLATE has, or with Huffman codes made
+// for it.
+//
+// `.best` doesn't take repeats as they come: it notes all that there are
+// in a stretch of the data, and finds the cheapest way through it, by what
+// each symbol costs in the block so far.
+std := import("../../std.nox");
+using std.prelude;
+builtin := import("builtin");
+mem := std.mem;
+io := std.io;
+Allocator := mem.Allocator;
+
+export {
+    Level,
+    Compressor,
+    compress,
+    compress_with,
+}
+
+// How hard to look for repeats. `.fast` takes about half of the time of
+// `.default` and gives up to an eighth more. `.best` takes 5 to 30 times
+// as long as `.default`, for 3 to 17% less: for what is compressed once
+// and read often.
+Level := union { fast:, default:, best: };
+
+// What a level stands for.
+Search := struct {
+    depth: u32,                 // how many earlier places are compared at most
+    nice: u32,                  // a repeat this long is taken at once
+    lazy: bool = false,         // a longer one may start at the next byte
+    all: bool = false,          // the cheapest way (`look_best`)
+};
+
+search_of := proc(level: Level) -> Search {
+    switch level {
+        .fast do { return .{ .depth = 6, .nice = 16 } }
+        .default do { return .{ .depth = 35, .nice = 75, .lazy = true } }
+        .best do { return .{ .depth = 100, .nice = 200, .all = true } }
+    }
+};
+
+WINDOW := 32768;                // how far back a repeat may be, and one more
+DATA := 2 * WINDOW;             // bytes kept: what is behind and what comes next
+AHEAD := 1024;                  // bytes that follow the last place looked at, but at the end
+SHORTEST := 3;
+LONGEST := 258;
+SYMBOLS := 32768;               // in a block
+PENDING := 4096;                // bytes written before the output gets them (a block's header takes 600 at most)
+STRETCH := 4096;                // bytes that `.best` finds the way through at once
+PLACES := STRETCH + LONGEST;    // (one more, and a long repeat may end after it)
+REPEATS := 8 * STRETCH;         // and how many repeats it notes for them
+PASSES := 2;                    // how often it does, each time with better costs
+
+// The places of four bytes and of three, by their hash. 0 is none.
+FOURS_BITS := 15;
+THREES_BITS := 13;
+
+LENGTH_BASE: [29]u16 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+LENGTH_EXTRA: [29]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+LENGTHS_ORDER: [19]u8 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+LITERALS := 286;                // the bytes, the end of the block, and the length codes
+DISTANCES := 30;
+END := 256;
+
+// The length code (0 to 28) of each length.
+LENGTH_CODES: [LONGEST + 1]u8 = length_codes();
+
+length_codes := proc() -> [LONGEST + 1]u8 {
+    codes: [LONGEST + 1]u8 = [0].repeat(LONGEST + 1);
+    k: usize = 0;
+    for length: usize in SHORTEST..LONGEST + 1 {
+        while k < 28 and usize.from(LENGTH_BASE[k + 1]) <= length { k += 1 }
+        codes[length] = u8.truncate(k);
+    }
+    return codes;
+};
+
+// The distance code of `d`, a distance less one: its highest bit and the one after it.
+distance_code := proc(d: u32) -> u32 {
+    if d < 4 {
+        return d;
+    }
+    top := 31 - std.math.clz(d);
+    return 2 * top + ((d >> (top - 1)) & 1);
+};
+
+// How many bits follow a distance code: the lowest ones of the distance less one.
+distance_extra := proc(code: u32) -> u32 {
+    return 0 if code < 4 else code / 2 - 1;
+};
+
+// ------------------------------------------------------------ Huffman codes
+
+// The bits of a symbol's code, the first one lowest, and from bit 24 on
+// how many they are.
+Code := u32;
+
+// The length of each symbol's code, for how often each comes: the best
+// there are, or nearly so where one would be longer than `limit`. Two
+// symbols at least get a code, as some readers want.
+code_lengths := proc(counts: *[]u32, limit: usize, lengths: *mut []u8) {
+    // the symbols that come at all, the rarest first
+    room: [LITERALS]u32 = undefined;
+    n: usize = 0;
+    for c: in counts, symbol: in 0.. {
+        lengths[symbol]* = 0;
+        if c* > 0 {
+            room[n] = c* << 9 | u32.from(symbol);
+            n += 1;
+        }
+    }
+    if n < 2 {
+        only := usize.from(room[0] & 511) if n == 1 else 0;
+        lengths[only]* = 1;
+        lengths[1 if only == 0 else 0]* = 1;
+        return;
+    }
+    order := room mut&[..n];
+    std.sort.sort(order);
+    // the tree: again and again the two lightest of the leaves and of the
+    // knots so far (which are made in order) are joined
+    weights: [2 * LITERALS]u32 = undefined;
+    parents: [2 * LITERALS]u16 = undefined;
+    for key: in order, i: in 0.. { weights[i] = key* >> 9 }
+    leaf: usize = 0;
+    knot := n;
+    for made: in n..2 * n - 1 {
+        weight: u32 = 0;
+        for _ in 0..2 {
+            lightest: usize = undefined;
+            if leaf < n and (knot == made or weights[leaf] <= weights[knot]) {
+                lightest = leaf;
+                leaf += 1;
+            } else {
+                lightest = knot;
+                knot += 1;
+            }
+            parents[lightest] = u16.truncate(made);
+            weight += weights[lightest];
+        }
+        weights[made] = weight;
+    }
+    // how many codes there are of each length (`weights` holds the depths from here on)
+    of_length: [16]u32 = [0].repeat(16);
+    weights[2 * n - 2] = 0;
+    i := 2 * n - 2;
+    while i > 0 {
+        i -= 1;
+        depth := weights[usize.from(parents[i])] + 1;
+        weights[i] = depth;
+        if i < n {
+            of_length[std.math.min(usize.from(depth), limit)] += 1;
+        }
+    }
+    // those cut to `limit` take too much of it: a shorter code becomes one
+    // bit longer and has one of them beside it
+    taken: u32 = 0;
+    for length: in 1..limit + 1 { taken += of_length[length] << u32.from(limit - length) }
+    while taken > u32.from(1) << u32.from(limit) {
+        length := limit - 1;
+        while of_length[length] == 0 { length -= 1 }
+        of_length[length] -= 1;
+        of_length[length + 1] += 2;
+        of_length[limit] -= 1;
+        taken -= 1;
+    }
+    // the longest for the rarest
+    next: usize = 0;
+    length := limit;
+    while length > 0 {
+        for _ in 0..of_length[length] {
+            lengths[usize.from(order[next]* & 511)]* = u8.truncate(length);
+            next += 1;
+        }
+        length -= 1;
+    }
+};
+
+// The codes that go with `lengths` (RFC 1951, 3.2.2).
+make_codes := proc(lengths: *[]u8, codes: *mut []Code) {
+    next: [17]u32 = [0].repeat(17);
+    for l: in lengths { next[usize.from(l*) + 1] += 1 }
+    next[1] = 0;
+    for l: in 1..16 { next[l + 1] = (next[l + 1] + next[l]) << 1 }
+    // (`next[l]` is now the first code of `l` bits)
+    for l: in lengths, symbol: in 0.. {
+        n := u32.from(l*);
+        if n == 0 {
+            codes[symbol]* = 0;
+            continue;
+        }
+        code := next[usize.from(l*)];
+        next[usize.from(l*)] += 1;
+        codes[symbol]* = std.math.bit_reverse(code) >> (32 - n) | n << 24;
+    }
+};
+
+// ------------------------------------------------------------ the compressor
+
+// Compresses what is written to it as raw DEFLATE data, which it writes to
+// `output`; `finish` ends it. How the data is cut into `write`s makes no
+// difference to what comes out.
+//
+//     c := try a.create(flate.Compressor);
+//     defer a.destroy(c);
+//     c.init(output, .default);
+//     try c.write(bytes);
+//     try c.finish();
+//
+// It holds the data it looks for repeats in, about 540 KB: allocate it, or
+// keep it in a `static`; `init` sets it up.
+Compressor := struct {
+    output: *mut io.Writer,
+    search: Search,
+    data: [DATA + 8]u8 = undefined,         // (8 more, which `longest` may read)
+    at: usize = 1,                          // the next byte to stand for (place 0 is none)
+    end: usize = 1,                         // where the data ends
+    // the places before `at` by what is there, and each one's next older one
+    fours: [1 << FOURS_BITS]u16 = undefined,
+    threes: [1 << THREES_BITS]u16 = undefined,
+    older: [WINDOW]u16 = undefined,
+    // the block: bytes, and repeats as `length << 16 | distance`
+    symbols: [SYMBOLS]u32 = undefined,
+    symbol_count: usize = 0,
+    literal_counts: [LITERALS]u32 = undefined,
+    distance_counts: [DISTANCES]u32 = undefined,
+    recent: Mix = .{ },                     // the last symbols, by kind, and those before them
+    before: Mix = .{ },
+    shortest: u32 = SHORTEST,               // repeats that are shorter take more bits than their bytes
+    block_start: usize = 1,
+    block_kept: bool = true,                // its data is still in `data`
+    // what is written
+    bits: u64 = 0,
+    bit_count: u32 = 0,                     // in `bits`: 7 at most
+    pending: [PENDING + 8]u8 = undefined,
+    pending_end: usize = 0,
+    ways: Ways = undefined,                 // `.best` only
+};
+
+// Starts compressing to `output`.
+Compressor.init := proc(this: *mut Self, output: *mut io.Writer, level: Level = .default) {
+    this* = .{ .output = output, .search = search_of(level) };
+    mem.set(this*.fours mut&[..], 0);
+    mem.set(this*.threes mut&[..], 0);
+    this.clear_counts();
+};
+
+Compressor.clear_counts := proc(this: *mut Self) {
+    mem.set(this*.literal_counts mut&[..], 0);
+    mem.set(this*.distance_counts mut&[..], 0);
+};
+
+// Compresses `bytes`. Some of what stands for them is written later.
+Compressor.write := proc(this: *mut Self, bytes: *[]u8) -> Result(io.WriteError) {
+    rest := bytes;
+    while rest.len > 0 {
+        n := std.math.min(rest.len, DATA - this*.end);
+        mem.copy(this*.data mut&[this*.end..this*.end + n], rest[..n]);
+        this*.end += n;
+        rest = rest[n..];
+        if this*.end == DATA {
+            try this.look(DATA - AHEAD);
+            try this.slide();
+        }
+    }
+    return .ok;
+};
+
+// Writes all there is so far, so that who reads `output` gets every byte
+// written until now (once `output` is flushed too). It costs a few bytes
+// each time.
+Compressor.flush := proc(this: *mut Self) -> Result(io.WriteError) {
+    try this.look(this*.end);
+    if this*.symbol_count > 0 {
+        try this.end_block(false);
+    }
+    try this.write_stored(this*.data&[0..0], false);
+    return this.drain();
+};
+
+// Ends the data: nothing can be written after it but `init` starts anew.
+// (`output` isn't flushed.)
+Compressor.finish := proc(this: *mut Self) -> Result(io.WriteError) {
+    try this.look(this*.end);
+    try this.end_block(true);
+    this.align();
+    return this.drain();
+};
+
+// Gives `output` the whole bytes written.
+Compressor.drain := proc(this: *mut Self) -> Result(io.WriteError) {
+    n := this*.pending_end;
+    this*.pending_end = 0;
+    return this*.output.write_all(this*.pending&[..n]);
+};
+
+// Forgets the older half of the data, to make room for more.
+Compressor.slide := proc(this: *mut Self) -> Result(io.WriteError) {
+    if this*.block_start < WINDOW {
+        // the block can't be written as it is any more: if that may be the
+        // shortest, it ends here
+        if this*.block_kept and this*.at - this*.block_start < 2 * this*.symbol_count {
+            try this.end_block(false);
+        } else {
+            this*.block_kept = false;
+            this*.block_start = WINDOW;
+        }
+    }
+    mem.copy(this*.data mut&[..WINDOW], this*.data&[WINDOW..DATA]);
+    this*.at -= WINDOW;
+    this*.end -= WINDOW;
+    this*.block_start -= WINDOW;
+    move_back(this*.fours mut&[..]);
+    move_back(this*.threes mut&[..]);
+    move_back(this*.older mut&[..]);
+    return .ok;
+};
+
+move_back := proc(places: *mut []u16) {
+    for p: in places { p* = u16.saturating.sub(p*, WINDOW) }
+};
+
+// ------------------------------------------------------------ repeats
+
+hash := proc(value: u32, bits: u32) -> usize {
+    return usize.from(u32.wrapping.mul(value, 0x9e37_79b1) >> (32 - bits));
+};
+
+// Keeps the place `at`, and gives the longest repeat there that is longer
+// than `least`, as `length << 16 | distance`; 0 if there is none. `depth`
+// is how many earlier places it compares. With `all`, each repeat longer
+// than those before it is added to `ways`: the nearest of its length.
+Compressor.longest := proc(this: *mut Self, at: usize, least: u32, depth: u32, all: compl bool) -> u32 {
+    limit := std.math.min(LONGEST, this*.end - at);
+    if limit < 4 {
+        return 0;
+    }
+    builtin.set_runtime_safety(false);          // (`at + limit` and the 8 bytes after it are in `data`)
+    data := ([*]u8).from(this*.data&);
+    word := u32.read(data[at..at + 4], .little);
+    three := hash(word << 8, THREES_BITS);
+    near := usize.from(this*.threes[three]);
+    this*.threes[three] = u16.truncate(at);
+    four := hash(word, FOURS_BITS);
+    place := usize.from(this*.fours[four]);
+    this*.fours[four] = u16.truncate(at);
+    this*.older[at & (WINDOW - 1)] = u16.truncate(place);
+    lowest := std.math.max(at, WINDOW) - (WINDOW - 1);
+
+    best := std.math.max(usize.from(least), 3);
+    distance: usize = 0;
+    if least < 3 and near >= lowest and (u32.read(data[near..near + 4], .little) ^ word) << 8 == 0 {
+        distance = at - near;
+        if all { this*.ways mut&.add(u32.truncate(3 << 16 | distance)) }
+    }
+    if best < limit {
+        nice := std.math.min(usize.from(this*.search.nice), limit);
+        left := depth;
+        while place >= lowest and left > 0 {
+            // (a longer one has the four bytes that end just past `best`)
+            if u32.read(data[place + best - 3..place + best + 1], .little) == u32.read(data[at + best - 3..at + best + 1], .little) and u32.read(data[place..place + 4], .little) == word {
+                n: usize = 4;
+                while n < limit {
+                    differ := u64.read(data[place + n..place + n + 8], .little) ^ u64.read(data[at + n..at + n + 8], .little);
+                    if differ != 0 {
+                        n += usize.from(std.math.ctz(differ) / 8);
+                        break;
+                    }
+                    n += 8;
+                }
+                n = std.math.min(n, limit);
+                if n > best {
+                    best = n;
+                    distance = at - place;
+                    if all { this*.ways mut&.add(u32.truncate(best << 16 | distance)) }
+                    if n >= nice {
+                        break;
+                    }
+                }
+            }
+            place = usize.from(this*.older[place & (WINDOW - 1)]);
+            left -= 1;
+        }
+    }
+    if distance == 0 {
+        return 0;
+    }
+    return u32.truncate(best << 16 | distance);
+};
+
+// Keeps the places from `at` to `end`, in a repeat already found.
+Compressor.pass := proc(this: *mut Self, from: usize, end: usize) {
+    last := std.math.min(end, std.math.max(this*.end, 3) - 3);
+    builtin.set_runtime_safety(false);          // (the 4 bytes at each place before `last` are in `data`)
+    data := ([*]u8).from(this*.data&);
+    at := from;
+    while at < last {
+        word := u32.read(data[at..at + 4], .little);
+        this*.threes[hash(word << 8, THREES_BITS)] = u16.truncate(at);
+        four := hash(word, FOURS_BITS);
+        this*.older[at & (WINDOW - 1)] = this*.fours[four];
+        this*.fours[four] = u16.truncate(at);
+        at += 1;
+    }
+};
+
+// Adds the byte at `at` to the block.
+Compressor.literal := proc(this: *mut Self, at: usize) {
+    byte := u32.from(this*.data[at]);
+    this*.symbols[this*.symbol_count] = byte;
+    this*.symbol_count += 1;
+    this*.literal_counts[usize.from(byte)] += 1;
+    this*.recent.counts[usize.from(byte >> 6 << 1 | byte & 1)] += 1;
+    this*.recent.total += 1;
+};
+
+// Adds a repeat to it.
+Compressor.repeat := proc(this: *mut Self, found: u32) {
+    this*.symbols[this*.symbol_count] = found;
+    this*.symbol_count += 1;
+    this*.literal_counts[END + 1 + usize.from(LENGTH_CODES[usize.from(found >> 16)])] += 1;
+    this*.distance_counts[usize.from(distance_code((found & 0xffff) - 1))] += 1;
+    this*.recent.counts[9 if found >> 16 >= 9 else 8] += 1;
+    this*.recent.total += 1;
+};
+
+// How many symbols of each kind there are: bytes of eight kinds, short
+// repeats and long ones.
+Mix := struct { counts: [10]u32 = [0].repeat(10), total: u32 = 0 };
+
+RECENT := 512;                  // symbols after which the mix is looked at
+SHORT_BLOCK := 5000;            // bytes: a block that ends for its mix has more
+
+// Whether the last symbols are of another mix than the block's others: a
+// new block, with codes of its own, is shorter then.
+Compressor.mix_changed := proc(this: *mut Self, at: usize) -> bool {
+    recent := this*.recent;
+    before := this*.before mut&;
+    size := at - this*.block_start;
+    if before*.total > 0 and (size >= SHORT_BLOCK or !this*.block_kept) {
+        difference: u64 = 0;
+        for n: in recent.counts, k: in 0.. {
+            x := u64.from(n) * u64.from(before*.total);
+            y := u64.from(before*.counts[k]) * u64.from(recent.total);
+            difference += x - y if x > y else y - x;
+        }
+        // (for a long block, the new codes are little beside what they save)
+        if difference >= u64.from(before*.total) * 200 {
+            return true;
+        }
+    }
+    for n: in recent.counts, k: in 0.. { before*.counts[k] += n }
+    before*.total += recent.total;
+    this*.recent = .{ };
+    return false;
+};
+
+// How much better `next`, a repeat one byte after `now`, is: four for
+// each byte that it is longer, and one for each bit less to its distance.
+gain := proc(now: u32, next: u32) -> i32 {
+    longer := i32.from(next >> 16) - i32.from(now >> 16);
+    nearer := i32.from(std.math.clz(next & 0xffff)) - i32.from(std.math.clz(now & 0xffff));
+    return longer * 4 + nearer;
+};
+
+// Whether a repeat takes more bits than its bytes may.
+too_far := proc(found: u32) -> bool { return found >> 16 == 3 and found & 0xffff > 4096 };
+
+// How long a repeat must be to take fewer bits than its bytes: where few
+// different bytes come, each takes few bits.
+Compressor.set_shortest := proc(this: *mut Self) {
+    seen: [256]bool = [false].repeat(256);
+    for b: in this*.data&[this*.at..std.math.min(this*.at + 4096, this*.end)] { seen[usize.from(b*)] = true }
+    n: u32 = 0;
+    for there: in seen { n += u32.from(there) }
+    this*.shortest = 3 if n >= 80 else 4 if n >= 40 else 5 if n >= 16 else 6 if n >= 10 else 7 if n >= 8 else 9;
+};
+
+// Finds what stands for the data up to `until`, or a repeat past it.
+Compressor.look := proc(this: *mut Self, until: usize) -> Result(io.WriteError) {
+    depth := this*.search.depth;
+    nice := this*.search.nice;
+    lazy := this*.search.lazy;
+    at := this*.at;
+    if this*.search.all {
+        while this*.at < until {
+            try this.look_best(std.math.min(until - this*.at, STRETCH));
+        }
+        return .ok;
+    }
+    while at < until {
+        if this*.symbol_count >= SYMBOLS - LONGEST or (this*.recent.total >= RECENT and this.mix_changed(at)) {
+            this*.at = at;
+            try this.end_block(false);
+        }
+        if this*.symbol_count == 0 {
+            this*.at = at;
+            this.set_shortest();
+        }
+        found := this.longest(at, this*.shortest - 1, depth, false);
+        if found == 0 or too_far(found) {
+            this.literal(at);
+            at += 1;
+            continue;
+        }
+        kept := at + 1;                         // the first place that isn't kept yet
+        while lazy and found >> 16 < nice {
+            next := this.longest(at + 1, (found >> 16) - 1, depth / 2, false);
+            kept = at + 2;
+            if next == 0 or gain(found, next) <= 2 {
+                break;
+            }
+            this.literal(at);
+            at += 1;
+            found = next;
+        }
+        this.repeat(found);
+        at += usize.from(found >> 16);
+        this.pass(kept, at);
+    }
+    this*.at = at;
+    return .ok;
+};
+
+// ------------------------------------------------------------ the cheapest way
+
+// What a stretch of the data may stand for, and the cheapest way through it.
+Ways := struct {
+    repeats: [REPEATS]u32,          // those at each place, shorter ones first
+    count: usize,
+    first: [PLACES]u32,             // where each place's begin
+    costs: [PLACES]u32,             // from each place to the end
+    steps: [PLACES]u32,             // the symbol there
+    // what a symbol costs, in 16ths of a bit
+    literals: [256]u32,
+    lengths: [LONGEST + 1]u32,
+    distances: [DISTANCES]u32,
+};
+
+Ways.add := proc(this: *mut Self, found: u32) {
+    this*.repeats[this*.count] = found;
+    this*.count += 1;
+};
+
+// log2 of `x` in 16ths, or a little less.
+log2 := proc(x: u32) -> u32 {
+    top := 31 - std.math.clz(x);
+    return 16 * top + u32.truncate((u64.from(x) << 4) >> u64.from(top)) - 16;
+};
+
+// What each of `counts` costs, of `total` symbols; one that didn't come
+// a bit more than one that did once.
+cost_of := proc(total: u32, count: u32) -> u32 {
+    all := log2(2 * total + 2);
+    return std.math.max(all - (log2(2 * count) if count > 0 else 0), 16);
+};
+
+// The costs, by how often each symbol comes.
+Ways.set_costs := proc(this: *mut Self, literals: *[]u32, distances: *[]u32) {
+    total: u32 = 0;
+    for n: in literals { total += n* }
+    for cost: in this*.literals mut&[..], byte: in 0.. { cost* = cost_of(total, literals[byte]*) }
+    of_code: [29]u32 = undefined;
+    for cost: in of_code mut&[..], k: in 0.. { cost* = cost_of(total, literals[END + 1 + k]*) + 16 * u32.from(LENGTH_EXTRA[k]) }
+    for length: in SHORTEST..LONGEST + 1 { this*.lengths[length] = of_code[usize.from(LENGTH_CODES[length])] }
+    total = 0;
+    for n: in distances { total += n* }
+    for cost: in this*.distances mut&[..], k: in 0.. { cost* = cost_of(total, distances[k]*) + 16 * distance_extra(u32.truncate(k)) }
+};
+
+// Finds the cheapest way through `data`, from its end back.
+Ways.choose := proc(this: *mut Self, data: *[]u8) {
+    builtin.set_runtime_safety(false);          // (every step ends in `data`)
+    this*.costs[data.len] = 0;
+    i := data.len;
+    while i > 0 {
+        i -= 1;
+        byte := u32.from(data[i]*);
+        cost := this*.costs[i + 1] + this*.literals[usize.from(byte)];
+        step := byte;
+        length: usize = SHORTEST;
+        for found: in this*.repeats&[usize.from(this*.first[i])..usize.from(this*.first[i + 1])] {
+            distance := found* & 0xffff;
+            far := this*.distances[usize.from(distance_code(distance - 1))];
+            last := std.math.min(usize.from(found* >> 16), data.len - i);
+            while length <= last {
+                c := this*.costs[i + length] + this*.lengths[length] + far;
+                if c < cost {
+                    cost = c;
+                    step = u32.truncate(length << 16) | distance;
+                }
+                length += 1;
+            }
+        }
+        this*.costs[i] = cost;
+        this*.steps[i] = step;
+    }
+};
+
+// Finds what stands for up to `size` of the next bytes, or a long repeat past them.
+Compressor.look_best := proc(this: *mut Self, size: usize) -> Result(io.WriteError) {
+    ways := this*.ways mut&;
+    start := this*.at;
+    // all the repeats: but in a long one, those that start later are left out
+    ways*.count = 0;
+    n: usize = 0;
+    while n < size and ways*.count + LONGEST < REPEATS {
+        ways*.first[n] = u32.truncate(ways*.count);
+        found := this.longest(start + n, 2, this*.search.depth, true);
+        n += 1;
+        if found >> 16 >= this*.search.nice {
+            end := n + usize.from(found >> 16) - 1;
+            this.pass(start + n, start + end);
+            while n < end {
+                ways*.first[n] = u32.truncate(ways*.count);
+                n += 1;
+            }
+        }
+    }
+    ways*.first[n] = u32.truncate(ways*.count);
+    data := this*.data&[start..start + n];
+
+    // the costs by what is in the block so far, and what the way found last has
+    literals: [LITERALS]u32 = undefined;
+    distances: [DISTANCES]u32 = undefined;
+    for turn: in 0..PASSES {
+        mem.copy(literals mut&[..], this*.literal_counts&[..]);
+        mem.copy(distances mut&[..], this*.distance_counts&[..]);
+        if turn == 0 {
+            // a guess at first: every byte once, and a repeat for each six
+            for byte: in data { literals[usize.from(byte*)] += 1 }
+            for count: in literals mut&[END + 1..] { count* += u32.truncate(n / 200) }
+            for count: in distances mut&[..] { count* += u32.truncate(n / 200) }
+        } else {
+            i: usize = 0;
+            while i < n {
+                step := ways*.steps[i];
+                if step < 256 {
+                    literals[usize.from(step)] += 1;
+                    i += 1;
+                } else {
+                    literals[END + 1 + usize.from(LENGTH_CODES[usize.from(step >> 16)])] += 1;
+                    distances[usize.from(distance_code((step & 0xffff) - 1))] += 1;
+                    i += usize.from(step >> 16);
+                }
+            }
+        }
+        ways.set_costs(literals&[..], distances&[..]);
+        ways.choose(data);
+    }
+    i: usize = 0;
+    while i < n {
+        if this*.symbol_count == SYMBOLS or (this*.recent.total >= RECENT and this.mix_changed(start + i)) {
+            this*.at = start + i;
+            try this.end_block(false);
+        }
+        step := ways*.steps[i];
+        if step < 256 {
+            this.literal(start + i);
+            i += 1;
+        } else {
+            this.repeat(step);
+            i += usize.from(step >> 16);
+        }
+    }
+    this*.at = start + n;
+    return .ok;
+};
+
+// ------------------------------------------------------------ blocks
+
+// Writes the `n` lowest bits of `value` (56 at most), which has no others.
+Compressor.put := proc(this: *mut Self, value: u64, n: u32) {
+    bits := this*.bits | value << u64.from(this*.bit_count);
+    count := this*.bit_count + n;
+    bits.write(this*.pending mut&[this*.pending_end..this*.pending_end + 8], .little);
+    this*.pending_end += usize.from(count / 8);
+    this*.bits = bits >> u64.from(count & ~7);
+    this*.bit_count = count % 8;
+};
+
+// Fills up the last byte.
+Compressor.align := proc(this: *mut Self) {
+    if this*.bit_count > 0 { this.put(0, 8 - this*.bit_count) }
+};
+
+// Writes `bytes` as they are.
+Compressor.write_stored := proc(this: *mut Self, bytes: *[]u8, last: bool) -> Result(io.WriteError) {
+    rest := bytes;
+    while true {
+        n := std.math.min(rest.len, 65535);
+        this.put(1 if last and n == rest.len else 0, 3);
+        this.align();
+        this.put(u64.from(n) | u64.from(n ^ 0xffff) << 16, 32);
+        try this.drain();
+        try this*.output.write_all(rest[..n]);
+        rest = rest[n..];
+        if rest.len == 0 {
+            return .ok;
+        }
+    }
+};
+
+// A run of a code length: its symbol, and the bits that follow it.
+Run := struct { symbol: u8, extra: u8 };
+
+// How the code lengths of a block's codes are written: as symbols of a
+// code of their own.
+Header := struct {
+    runs: [LITERALS + DISTANCES]Run = undefined,
+    run_count: usize = 0,
+    counts: [19]u32 = [0].repeat(19),
+    lengths: [19]u8 = undefined,
+    literals: usize = LITERALS,             // the codes written, without the unused ones at the end
+    distances: usize = DISTANCES,
+    order: usize = 19,
+};
+
+Header.add := proc(this: *mut Self, symbol: u8, extra: usize) {
+    this*.runs[this*.run_count] = .{ .symbol = symbol, .extra = u8.truncate(extra) };
+    this*.run_count += 1;
+    this*.counts[usize.from(symbol)] += 1;
+};
+
+// How many bits follow a symbol of the lengths' code.
+run_bits := proc(symbol: u8) -> u32 {
+    return 2 if symbol == 16 else 3 if symbol == 17 else 7 if symbol == 18 else 0;
+};
+
+// Finds the runs in the two codes' lengths, and a code for them.
+Header.build := proc(this: *mut Self, literals: *[]u8, distances: *[]u8) {
+    while this*.literals > 257 and literals[this*.literals - 1]* == 0 { this*.literals -= 1 }
+    while this*.distances > 1 and distances[this*.distances - 1]* == 0 { this*.distances -= 1 }
+    all: [LITERALS + DISTANCES]u8 = undefined;
+    total := this*.literals + this*.distances;
+    mem.copy(all mut&[..this*.literals], literals[..this*.literals]);
+    mem.copy(all mut&[this*.literals..total], distances[..this*.distances]);
+    i: usize = 0;
+    while i < total {
+        length := all[i];
+        start := i;
+        while i < total and all[i] == length { i += 1 }
+        n := i - start;
+        if length == 0 {
+            while n >= 11 {
+                take := std.math.min(n, 138);
+                this.add(18, take - 11);
+                n -= take;
+            }
+            if n >= 3 {
+                this.add(17, n - 3);
+                n = 0;
+            }
+        } else {
+            this.add(length, 0);
+            n -= 1;
+            while n >= 3 {
+                take := std.math.min(n, 6);
+                this.add(16, take - 3);
+                n -= take;
+            }
+        }
+        for _ in 0..n { this.add(length, 0) }
+    }
+    code_lengths(this*.counts&[..], 7, this*.lengths mut&[..]);
+    while this*.order > 4 and this*.lengths[usize.from(LENGTHS_ORDER[this*.order - 1])] == 0 { this*.order -= 1 }
+};
+
+// How many bits it takes.
+Header.size := proc(this: *Self) -> u32 {
+    bits := 14 + 3 * u32.from(this*.order);
+    for n: in this*.counts, symbol: in 0.. {
+        bits += n * (u32.from(this*.lengths[symbol]) + run_bits(u8.truncate(symbol)));
+    }
+    return bits;
+};
+
+Compressor.write_header := proc(this: *mut Self, h: *Header) {
+    this.put(u64.from(h*.literals - 257) | u64.from(h*.distances - 1) << 5 | u64.from(h*.order - 4) << 10, 14);
+    for symbol: in LENGTHS_ORDER&[..h*.order] { this.put(u64.from(h*.lengths[usize.from(symbol*)]), 3) }
+    codes: [19]Code = undefined;
+    make_codes(h*.lengths&[..], codes mut&[..]);
+    for r: in h*.runs&[..h*.run_count] {
+        code := codes[usize.from(r*.symbol)];
+        this.put(u64.from(code & 0xff_ffff), code >> 24);
+        this.put(u64.from(r*.extra), run_bits(r*.symbol));
+    }
+};
+
+// How many bits the block's symbols take with codes of these lengths.
+Compressor.symbols_size := proc(this: *Self, literals: *[]u8, distances: *[]u8) -> u32 {
+    bits: u32 = 0;
+    for n: in this*.literal_counts, symbol: in 0.. {
+        extra := LENGTH_EXTRA[symbol - 257] if symbol > END else 0;
+        bits += n * u32.from(literals[symbol]* + extra);
+    }
+    for n: in this*.distance_counts, code: in 0.. {
+        bits += n * (u32.from(distances[code]*) + distance_extra(u32.truncate(code)));
+    }
+    return bits;
+};
+
+// The lengths of the codes that DEFLATE has for blocks that name none.
+FIXED_LITERALS: [288]u8 = fixed_literals();
+FIXED_DISTANCES: [DISTANCES]u8 = [5].repeat(DISTANCES);
+
+fixed_literals := proc() -> [288]u8 {
+    lengths: [288]u8 = [8].repeat(288);
+    for symbol: usize in 144..256 { lengths[symbol] = 9 }
+    for symbol: usize in 256..280 { lengths[symbol] = 7 }
+    return lengths;
+};
+
+// Writes the block, which ends at `at`, in the shortest of its forms, and
+// starts the next one.
+Compressor.end_block := proc(this: *mut Self, last: bool) -> Result(io.WriteError) {
+    try this.drain();                       // (room for the header)
+    this*.literal_counts[END] = 1;
+    literals: [LITERALS]u8 = undefined;
+    distances: [DISTANCES]u8 = undefined;
+    code_lengths(this*.literal_counts&[..], 15, literals mut&[..]);
+    code_lengths(this*.distance_counts&[..], 15, distances mut&[..]);
+    header := Header{ };
+    header mut&.build(literals&[..], distances&[..]);
+    own := header&.size() + this.symbols_size(literals&[..], distances&[..]);
+    fixed := this.symbols_size(FIXED_LITERALS&[..], FIXED_DISTANCES&[..]);
+    raw := this*.at - this*.block_start;
+    if this*.block_kept and u32.from(raw) * 8 + 42 <= std.math.min(own, fixed) {
+        try this.write_stored(this*.data&[this*.block_start..this*.at], last);
+    } else if fixed <= own {
+        this.put(u64.from(last) | 1 << 1, 3);
+        try this.write_symbols(FIXED_LITERALS&[..], FIXED_DISTANCES&[..]);
+    } else {
+        this.put(u64.from(last) | 2 << 1, 3);
+        this.write_header(header&);
+        try this.write_symbols(literals&[..], distances&[..]);
+    }
+    this*.symbol_count = 0;
+    this*.block_start = this*.at;
+    this*.block_kept = true;
+    this*.recent = .{ };
+    this*.before = .{ };
+    this.clear_counts();
+    return .ok;
+};
+
+// Writes the block's symbols with codes of these lengths, and its end.
+Compressor.write_symbols := proc(this: *mut Self, literals: *[]u8, distances: *[]u8) -> Result(io.WriteError) {
+    codes: [288]Code = undefined;
+    distance_codes: [DISTANCES]Code = undefined;
+    make_codes(literals, codes mut&[..literals.len]);
+    make_codes(distances, distance_codes mut&[..]);
+    // each length with its extra bits
+    lengths: [LONGEST + 1]Code = undefined;
+    for length: in SHORTEST..LONGEST + 1 {
+        k := usize.from(LENGTH_CODES[length]);
+        code := codes[END + 1 + k];
+        lengths[length] = code + (u32.truncate(length - usize.from(LENGTH_BASE[k])) << (code >> 24)) + (u32.from(LENGTH_EXTRA[k]) << 24);
+    }
+    i: usize = 0;
+    while i < this*.symbol_count {
+        if this*.pending_end >= PENDING - 16 {
+            try this.drain();
+        }
+        s := this*.symbols[i];
+        i += 1;
+        if s < 256 {
+            code := codes[usize.from(s)];
+            bits := u64.from(code & 0xff_ffff);
+            n := code >> 24;
+            // (with up to two more: 45 bits at most)
+            for _ in 0..2 {
+                if i >= this*.symbol_count or this*.symbols[i] >= 256 { break }
+                code = codes[usize.from(this*.symbols[i])];
+                i += 1;
+                bits |= u64.from(code & 0xff_ffff) << u64.from(n);
+                n += code >> 24;
+            }
+            this.put(bits, n);
+            continue;
+        }
+        length := lengths[usize.from(s >> 16)];
+        d := (s & 0xffff) - 1;
+        k := distance_code(d);
+        code := distance_codes[usize.from(k)];
+        extra := distance_extra(k);
+        // (20 bits at most, and 15 and 13)
+        bits := u64.from(length & 0xff_ffff);
+        n := length >> 24;
+        bits |= u64.from(code & 0xff_ffff) << u64.from(n);
+        n += code >> 24;
+        bits |= u64.from(d & ((u32.from(1) << extra) - 1)) << u64.from(n);
+        this.put(bits, n + extra);
+    }
+    this.put(u64.from(codes[END] & 0xff_ffff), codes[END] >> 24);
+    return .ok;
+};
+
+// The compressor as an `io.Writer`, with `buffer` as its buffer: flush it
+// before `finish`.
+Compressor.writer := proc(this: *mut Self, buffer: *mut []u8) -> io.Writer {
+    return .{ .vtable = writer_vtable&, .ctx = usize.from(this), .buffer = buffer };
+};
+
+writer_drain := proc(w: *mut io.Writer, data: *[]u8) -> Result(io.WriteError, usize) {
+    c := (*mut Compressor).from(w*.ctx);
+    n := w*.end;
+    w*.end = 0;
+    try c.write(w*.buffer[..n]);
+    try c.write(data);
+    return data.len;
+};
+
+writer_vtable := io.WriterVTable{ .drain = writer_drain& };
+
+// ------------------------------------------------------------ all at once
+
+// `bytes` as raw DEFLATE data, in memory from `a`.
+compress := proc(a: Allocator, bytes: *[]u8, level: Level = .default) -> Result(mem.AllocError, *mut []u8) {
+    return compress_with(Compressor, a, bytes, level);
+};
+
+// What a compressor of type `C` (this one, zlib's, gzip's) makes of
+// `bytes`, in memory from `a`.
+compress_with := proc(C: type, a: Allocator, bytes: *[]u8, level: Level) -> Result(mem.AllocError, *mut []u8) {
+    c := try a.create(C);
+    defer a.destroy(c);
+    out := io.Allocating.new(a);
+    @failed defer out mut&.drop();
+    c.init(out.writer mut&, level);
+    // (nothing but memory can be missing here)
+    if c.write(bytes).err => _ {
+        return .out_of_memory;
+    }
+    if c.finish().err => _ {
+        return .out_of_memory;
+    }
+    made := try out mut&.to_owned_slice();
+    break @failed;
+    return made;
+};
