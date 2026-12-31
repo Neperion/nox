@@ -85,8 +85,8 @@ and `try` converts errors into a union that has a variant holding them.
   `using std.testing;`.
 - **`Error`**: the error of everyday code, a union holding any error of
   the library as it is: `alloc`, `os`, `read`, `write`, `parse_int`,
-  `parse_float`, `utf8`, `spawn`, `concur`, `run`, `canceled`, `json`,
-  `test`. It holds no text and allocates nothing (12 bytes). `try` puts an
+  `json`, `http`, `authentication` and so on (`lib/std.nox` lists them).
+  It holds no text and allocates nothing (12 bytes). `try` puts an
   error into the variant holding its type, and a union error whose
   variants all exist in the target (by name and type, like
   `io.ReadAllocError { read, alloc }`) variant by variant, so in a
@@ -117,13 +117,22 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
 - `HashSet(T)`: a `HashMap(T, ())`: `insert` (true if it was new),
   `contains`, `get` (the stored value equal to it), `remove`, `count`,
   `iterator()` (pointers to the values), `clear`, `clone`, `drop`.
+- `Queue(T)`: items that wait their turn, in a ring, quick at both ends:
+  `append`, `pop_first` (the one that waited longest), `prepend`, `pop`
+  (the last), `first`, `last`, `at(i)` (a pointer), `iterator()`
+  (pointers), `len()`, `reserve`, `clear`, `drop`.
+- `PriorityQueue(P, T)`: items that come out by their priority, the lowest
+  first: `add(a, priority, item)`, `first` and `pop_first` (a struct of
+  `priority` and `item`), `len()`, `clear`, `drop`. Priorities are compared
+  with `<`, or their `order` method (texts).
 - `sort`: `sort` (by `<`, or `a.order(b)` for types without `<`, so
   text and bytes too), `sort_by(items, less_than)` (introsort, not
   stable, no allocation), `stable_sort(a, items)` and
   `stable_sort_by(a, items, less_than)` (merge sort, `O(n log n)`, equal
   items keep their order; it needs `n / 2` items of room, from `a`),
   `insertion_sort_by` (stable, for short slices), `is_sorted`,
-  `binary_search`.
+  `binary_search`; `before(x, y)`, the order `sort` goes by, for a
+  `less_than` of your own (`return sort.before(x.name, y.name);`).
 - `hash`: `x.hash()` (a method of every type that `T.is.hashable()`:
   any value, through its type), `equal(a, b)` (`==` with slices compared
   by contents), `bytes` (as wyhash hashes them: not the same across
@@ -156,7 +165,10 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   may change, `part(start, end)` (a slice that panics unless both ends
   are between code points), `is_boundary(i)`, `trim(chars)`,
   `trim_start`, `trim_end` (white space when no `chars` are given),
-  `split(delimiter)`, `tokenize(chars)` (white space too: the words) and
+  `split(delimiter)`, `split_once(delimiter)` (before and after the first
+  one: `(name:, value:) = line.split_once("="&)? orelse continue;`),
+  `strip_prefix(prefix)` and `strip_suffix(suffix)` (the rest, or null if
+  it isn't there), `tokenize(chars)` (white space too: the words) and
   `lines()` (ended by `\n` or `\r\n`), iterators of `*str` whose
   `collect(a)` puts them all in new memory, `chars()`, `to_upper_ascii`
   and `to_lower_ascii` (on a `*mut str`), `replace(a, from, to)`,
@@ -343,7 +355,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `writer(s, buffer)` gives a `File.Writer`, written through
   `fw.writer mut&`, and `reader(s, buffer)` a `File.Reader`
   (`fr.reader mut&`), which must stay in place while used);
-  `read_file(s, a, path)`, `write_file(s, path, bytes)`, `delete_file`,
+  `read_file(s, a, path)`, `write_file(s, path, bytes)`,
+  `append_file(s, path, bytes)` (at its end), `delete_file`,
   `delete_dir`, `make_dir`, `make_dirs(s, path)` (with the folders above
   it; one that is there is fine), `rename`, `copy_file(s, from, to)` (a
   program stays one), `copy_tree(s, a, from, to)` (a folder with all it
@@ -514,7 +527,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
     what they hold: `names.has("nox"&)`), `contains(needle)` (several in a
     row), `count` (without overlaps), `replace(a, from, to)` (new memory),
     `starts_with`, `ends_with`, `trim(values)`, `trim_start`, `trim_end`,
-    `split(delimiter)` and `tokenize(delimiters)` (iterators,
+    `strip_prefix(prefix)`, `strip_suffix(suffix)`,
+    `split_once(delimiter)`, `split(delimiter)` and `tokenize(delimiters)` (iterators,
     `mem.Split(T)` and `mem.Tokens(T)`, with `collect(a)`). A slice of slices has
     `parts.concat(a)` and `parts.join(a, separator)` (new memory):
     `path.split("/"&)`, `line.trim(" \t"&)`, `names&.join(a, ", "&)`.
@@ -551,8 +565,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   and each freed block those that freed it, so a leak shows where it was
   allocated and a double free where it was freed before and allocated,
   `.traces = false` turns that off) and
-  `FailingAllocator.new(child, n)` (fails after `n` allocations, for
-  testing). Call `.allocator()` on a pointer to them (`fba mut&.allocator()`).
+  `FailingAllocator.new(child, n)` (fails after `n` allocations;
+  `testing.run_out_of_memory` tries every `n`). Call `.allocator()` on a pointer to them (`fba mut&.allocator()`).
 
 ## Threads and time
 
@@ -695,8 +709,30 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   offset, `unexpected_end`, `type_mismatch`, `overflow`,
   `missing_field: u32`, the index in `T.fields`, `value_too_long`,
   `read`, ...) is in `std.Error`.
+- `csv`: tables as text (RFC 4180; UTF-8, a mark before it skipped).
+  `parse(T, a, text)` reads each row into a struct, the columns found by
+  the names in the first row; a value can be text, a number, a `bool`, a
+  union without payloads, or an optional (null when nothing is there; so
+  is a field with a default its default). It gives a `Parsed(T)`: the rows
+  in `value`, all freed by `drop()`. `write(w, items)` writes them back,
+  `write_row(w, values)` a row of texts. A row at a time, for tables of any
+  form or size: `Scanner.new(a, reader)` and `next()` (the values of the
+  next row, or null), holding one row (`max_row_len`, 4 MiB);
+  `read(T, a, reader)` is `parse` from an `io.Reader`. All take `Options`:
+  `.separator` (`','`) and `.header` (whether the first row has the
+  names). `ParseError` gives the line (`unclosed_quote`, `after_quote`,
+  `not_utf8`, `invalid_value`) or, for `missing_column`, the index in
+  `T.fields`.
+- `uuid`: unique ids (RFC 9562), a `Uuid` of 16 `bytes`: `v7(s)` (starts
+  with the time, so later ones sort after: for rows of a database),
+  `v4()` (all random), `parse(text)`, `f"{id&.fmt()}"`, `zero`. Both take a
+  `Random` too, for the same ids again in a test.
 - `base64`: `standard` and `url` codecs (`encode`, `decode`, with
   `_alloc` forms and `encoded_length`/`decoded_length`), RFC 4648.
+- `hex`: bytes as hexadecimal digits, two for each: `encode_alloc(a,
+  bytes)`, `decode_alloc(a, text)` (capitals too), `encode(out, bytes)`,
+  `decode(out, text)`, and `digits(array)` for an array of bytes such as a
+  digest, without an allocator.
 - `archive`: reading `.tar` (ustar, pax headers, GNU long names,
   base-256 sizes), `.tar.gz` and `.zip` (stored or deflated, ZIP64,
   CRC-checked). `tar.iterate(bytes)` and `zip.open(bytes)` walk the
@@ -706,20 +742,24 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   an archive in a `fs.File` (`ArchiveFile`: `iterator()`, `extract(s, a,
   e)` reads that member from the file, `drop()`; the file stays yours to
   close); `format_of(bytes)` tells them apart; `unpack(s, a, bytes, dir,
-  .{ .strip = N })` writes one out into `dir`, dropping N leading folders.
+  .{ .strip = N })` writes one out into `dir`, dropping N leading folders,
+  at most `.max_size` bytes in all (4 GiB; more is `.too_large`).
   It refuses absolute paths and `..` (`.unsafe_path`) and writes links as
-  copies of their target. Errors: `archive.Error` (`.truncated`,
-  `.corrupt`, `.unsupported`, `.checksum`, `.unsafe_path`, `.compress`,
-  `.os`, `.alloc`; `describe()`).
+  copies of their target. Errors: `archive.Error` (`.archive` with a
+  `Problem`: `.truncated`, `.corrupt`, `.unsupported`, `.checksum`,
+  `.unsafe_path`, `.too_large`; `.compress`, `.os`, `.alloc`;
+  `describe()`).
 - `compress`: DEFLATE decompression and the formats around it:
   `flate` (raw DEFLATE, RFC 1951), `zlib` (RFC 1950, an Adler-32 check)
   and `gzip` (RFC 1952, a CRC-32 check; members one after the other read
-  as one). Each has `decompress(a, bytes)` (everything in memory) and a
+  as one). Each has `decompress(a, bytes, .{ .max_size = N })` (everything
+  in memory, at most N bytes: 1 GiB unless you say so, since a small file
+  can hold a huge one) and a
   `Decompressor`: `d.init(input)` over a `*mut io.Reader`, then
   `d.read(dest)`, or `d.reader(buffer)` to read it as an `io.Reader` (when
   that fails with `.failed = .input_output`, `d.err` says why). Errors:
   `flate.Error` (`.corrupt` with a `flate.Corrupt` saying how, `.truncated`,
-  `.checksum`, `.read`, `.alloc`; small, so `std.Error` holds it), shared by the three. `Adler32` and `Crc32` compute
+  `.checksum`, `.too_large`, `.read`, `.alloc`; small, so `std.Error` holds it), shared by the three. `Adler32` and `Crc32` compute
   the checksums in pieces (`update`, `value`). No compressor yet.
 
 ## The web and cryptography
@@ -732,7 +772,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   options)`, then `response()` and `body()`) over plain TCP or TLS,
   honours `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` (CONNECT tunnels), and
   `fetch(a, url, options)` does a whole request in one call, following
-  redirects. Errors are an `http.HttpError`.
+  redirects (one to another site doesn't take your `Authorization` and
+  `Cookie` headers along). Errors are an `http.HttpError`.
 - `tls`: TLS 1.3, both sides, over any `io.Reader`/`io.Writer` pair
   (usually a socket). `tls.Connection.connect(a, input, output, options)`
   runs a client's handshake and checks the server's chain against
@@ -753,6 +794,12 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `derive_key`, any output length); each has `new`, `update`, `final`
   and a one-shot `hash`, plus `digest_length` and `block_length`, so
   `Hmac(H)` and `Hkdf(H)` (`extract`, `expand`) take any of them.
+  `Blake2b` too, for formats that ask for it (its digest has the length
+  given to `new`). Passwords: `password.hash(a, given)` is what to keep of
+  one (Argon2id, RFC 9106: `$argon2id$v=19$m=19456,...`, as other
+  languages' libraries write it), `password.verify(a, kept, given)` fails
+  with `.wrong_password`, and `password.key(a, given, salt)` is a key for a
+  cipher; all take a `Cost` (19 MiB and 2 passes).
   `timing_safe.equal`/`is_zero`/`select`. AEADs: `ChaCha20Poly1305`,
   `Aes128Gcm`, `Aes256Gcm` (`encrypt(cipher, plain, ad, nonce, key)`
   returns the 16-byte tag; `decrypt` checks it and fails with
@@ -774,7 +821,11 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   unfreed; it sits on a `DebugAllocator`, so double frees panic), `expect`, `expect_equal`, `expect_equal_slices`,
   `expect_equal_strings` (bytes; shown quoted when they are UTF-8),
   `expect_near(expected, actual, within)` (floats),
-  `expect_error`, `fail()` (`x := f()? orelse return fail();`),
+  `expect_error`, `run_out_of_memory(work)` (runs `work`, a `proc(a:
+  Allocator) -> Result(Error)`, with memory for no allocation, for one, for
+  two, until there is enough: each time it must say that memory ran out, or
+  do without, and free what it took), `fail()` (`x := f()? orelse return
+  fail();`),
   `skip(reason)` (`return skip("needs a network"&);` counts the test as
   skipped), `Failure` (the `test` variant of `std.Error`), `is_test`
   (true in programs built by `nox test`), and `fuzz(target, options)`,
@@ -809,11 +860,17 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `*str` (an argument that isn't UTF-8 is an `invalid_value`), `*[]u8`
   (any bytes, for paths), unions without payloads (by variant name) and
   optionals of them; a field without a default and not optional must be
-  given. `args` is the program's, `*[]*[]u8`. A `Parsed(T)` holds
-  `options` and `positional` (the other arguments, as bytes, all of
-  them after `--`; `drop(a)`); a `CliError` gives the index of the
-  argument at fault. `usage(T)` is a `Format` listing the options, their
-  values and defaults.
+  given. `args` is the program's without its name, `args[1..]`. A
+  `Parsed(T)` holds `options` and `positional` (the other arguments, as
+  bytes, all of them after `--`; `drop(a)`). `--help` and `-h` are the
+  error `.help`; any other `CliError` gives the index of the argument at
+  fault. `parse_or_exit(T, a, args, "tool [options] <files>"&)` prints
+  the help or what is wrong, and ends the program (0, or 2).
+  `usage(T)` is a `Format` listing the options, their values and
+  defaults; `explain(T, a, args, problem)` the error in a sentence
+  ("unknown option '--ouput': did you mean '--output'?"). A constant
+  `T.about`, a list of `cli.About`, gives options a letter (`-j 4`,
+  `-j4`, `-vj4`) and a text for `--help`.
 - `require` (from `lib/builtin.nox`): compile-time guards, see Guards in
   the [language reference](language.md) (the predicates they use are `T.is` and `T.has`).
 
