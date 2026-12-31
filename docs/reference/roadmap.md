@@ -84,7 +84,9 @@ These have a direction and no final shape.
   loops (`break @blk value`, a loop's `else`).
 - **Hidden work:** operator overloading, implicit dereferencing or
   address-taking, `==` on slices, a `format` method that `f"{x}"` calls on
-  its own (`f"{x&.fmt()}"` asks for it).
+  its own (`f"{x&.fmt()}"` asks for it), a `for` that calls a type's
+  `next` (`while it mut&.next()? => x: { }` shows the call), defaults that
+  run a procedure in the program.
 - **Operators:** wrapping or saturating ones (they are procedures with a
   name), operator methods on `bool`.
 - **In the type system:** immutable locals, packed unions (a bitcast between

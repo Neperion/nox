@@ -124,7 +124,7 @@ open document.
 | `c_files.nox` | the C and assembly files of the command line: their objects from the cache, or compiled while the program itself is (`begin`, `finish`); what makes one be made again (`nearby`: a header that would be found first) |
 | `cache.nox` | the compiler's cache in the user's cache folder: preprocessed C headers, and the objects of the C that stays with `--backend native` (`driver.compiled_c`) and of the C files of the command line (`c_files.nox`), each with the files the C compiler read (`-MD`) and where it looked (`-v`), used only while those are unchanged; an entry is a file named by the hash of what made it, written whole, then renamed; using one sets its time (`used`). Once a day, or when builds have written an eighth of what the cache may hold (the size of the file `written` counts it), a thread beside the build (`trim`, `sweep`) removes those unused for five days and, if the rest is too much, those used longest ago; it ends 0.2 s after the build at the latest (`swept`), and the next build goes on |
 | `packs.nox` | the entries of the cache's `lowered/`, `optimized/` and `texts/`, hundreds for a build from nothing, in a few files: what a process keeps there goes into one new file, a pack, each entry after its name (`to_write`, `Job.write`), and an index says where each is (below) |
-| `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used (one of the library's also with the time it changed last, `settled`), the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
+| `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used and the time it changed last (`settled`), the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
 | `uptodate.nox` | skipping a build that would make what it made before, or a `nox check` that would say what it said: `find` names the build (command line, folder, compiler, target, variables) and looks at what its entry in `builds/` says it depended on; `keep` writes the entry once the build succeeds, with the program of `nox run` and `nox test` beside it |
 | **Checking** | |
 | `typed.nox` | the typed form: `Expr` (type, kind, known value, whether it is a place), `Stmt`, `Body`, `Local`, `Global` |
@@ -132,6 +132,8 @@ open document.
 | `check_expr.nox` | expressions: names, operators and folding, members, indexing, slices, addresses, literals, `orelse`, f-strings |
 | `check_call.nox` | calls of procedures, methods, builtins (`Checker.intrinsic`), C functions and generic procedures, and their instances |
 | `check_convert.nox` | implicit conversions, each written out as a `convert` node, and their errors |
+| `guesses.nox` | the notes for a name that isn't there: what other languages call a thing and how the library does it (`list.push`, `std.time.now`, `@intCast`; the tables), and the nearest name of the module or type (`Near`: capitals and `_` left out, a letter or two apart). Asked only once an error is certain: nothing here changes what a program means |
+| `habits.nox` | the notes for the syntax of other languages (`let x = 1;`, `x++`, `fn f() { }`) |
 | `same_name.nox` | the notes for two types that a message writes the same way (`'*Image' to '*Image'`): the files that declare them, and the package that is in the program twice (`Program.taken_twice`) |
 | `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |
 | `after_call.nox` | what a procedure's body tells its callers about memory, read from the syntax: what it frees, what the pointer it returns is into, which fields it changes, whether it reads what a `*mut` parameter points to before it writes it; part of the declaration's key (`pieces.nox`), so an edit of it checks the callers again |
@@ -250,7 +252,7 @@ open document.
 | `link_wasm.nox` | the linker of WebAssembly programs (`program`): the objects of the program (`elf.nox`'s, with relocations of its own) into one module: the numbers of its types, procedures and places in the table, which of them are the same and kept once, what it imports and exports, the data after the stack, the debug information and the names of the procedures |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
-| `repair.nox` | a file with syntax errors: what doesn't parse set aside, the rest checked as usual |
+| `repair.nox` | a file with syntax errors, or with what parses but can't stand (a name declared again, a second `export` list): that set aside, the rest checked as usual |
 | `last_text.nox` | the text of each of the program's files as the last check without an error read it (those of a first check in one pack, an edited file's in `checked/`), and from it the declarations of a file that don't parse now |
 | `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
 | `is_used.nox` | whether the program uses a procedure with a mistake, told by what each declaration names (`reach.naming`) and the names an earlier check found in pruned branches (`all_used`), when most bodies weren't checked (`diagnose.sure_of_errors`); if it isn't known who uses it, whether a pruned branch may lead to it at all (`never_left_out`) |
@@ -264,7 +266,7 @@ open document.
 | **Editors** | |
 | `names.nox` | name resolution from the syntax tree alone (`Analysis`): what each identifier refers to, its kind (a semantic token type) and members; works on code that doesn't check, and inside generics |
 | `ide.nox` | the editor queries on one version of a file: definition, references, hover, outline, completion, rename |
-| `texts.nox` | the text of a source file: the disk's, or what an editor shows of one that isn't saved |
+| `texts.nox` | the text of a source file: the disk's, or what an editor shows of one that isn't saved; and what the system says of a file, with the time that anything of it changed last (`stat`) |
 | `importers.nox` | which files of an editor's workspace use which, by the `import(` in their texts, and a few programs that have all of those asked about |
 | `lsp.nox` | `nox lsp`: the language server (JSON-RPC on standard input and output, one thread, diagnostics after a pause) |
 
@@ -1030,8 +1032,8 @@ its own linker.
   (`Plan.nearer`): the second while mistakes are mended one by one, the
   first once what brought them is taken back. A mistake that is in no body
   (a constant of the wrong type, a method attached to nothing, one of
-  syntax) is put down to its file (`Checker.blamed_files`), and all of that
-  file is checked again; an `extern` that a C header declares otherwise, to
+  syntax, a name declared again: `Program.set_aside`) is put down to its
+  file (`Checker.blamed_files`), and all of that file is checked again; an `extern` that a C header declares otherwise, to
   the bodies that name it (`Checker.blamed`). Only a file that can't be
   loaded leaves nothing. A program that
   uses C only in a file that a computed import names (`import("snd.nox"
@@ -2075,15 +2077,26 @@ its own linker.
   file may so be loaded while procedures are lowered: its top-level
   statements run before the first of its own is (`Checker.safety_of`).
   Whichever files are loaded, and when, the program is the same.
-- **The library's files told unchanged without reading them.** With a
-  record (the program's, or in its first build the one for all programs)
-  nothing has to be read of a library file to know that it is as it was:
-  its size and the time it changed last say so (`unchanged.all_same`), and
-  `uptodate.fresh` goes by the same. As with Git and Go, a time counts
-  only if it was 2 seconds old when the file was read
-  (`inputs.settled`): a later change could have the same, on a disk that
-  tells whole seconds. Else the file is read and its hash compared.
-  If all are as they were, those that would wait (above) become modules
+- **Files told unchanged without reading them.** Nothing has to be read
+  of a file to know that it is as an earlier build found it: its size and
+  the time it changed last say so (`cache.Seen.known`, `modules.are_same`).
+  Programs can set the time a file was written, as `cp -p` and unpacking an
+  archive do, so it is another one, which the system notes for every change
+  of a file and nobody can set (`texts.Known.changed`: `st_ctime` on Linux
+  and macOS, `ChangeTime` on Windows). Two files made at once can have the
+  same time, and one take the other's place with the folder it is in, so
+  the file's number goes into it. As with Git and Go, a time counts only if
+  it was 2 seconds old when the file was read (`inputs.settled`): a later
+  change could have the same. Else the file is read and its hash compared.
+  That is so for each of the program's own files where the system doesn't
+  tell this time (the compiler built with Linux's C library, FreeBSD, WASI,
+  Windows before version 1709 of Windows 10), or not to less than a second
+  (FAT, file systems made as images); the library's then go by the time they
+  were written.
+- **The library's files that nothing asks for.** With a record (the
+  program's, or in its first build the one for all programs), if all the
+  library's files are as they were (`unchanged.all_same`), those that would
+  wait (above) become modules
   that aren't read (`Module.waits`), in the order in which loading all of
   them would add them (`Program.place_imports`, from the imports that the
   record has), with what they show, their hashes and where their bodies are
@@ -2096,6 +2109,23 @@ its own linker.
   library's files did change, all are read. `NOX_REUSE_REPORT=1` says how
   many weren't. `lib/builtin.nox`, which nearly every program needs, is
   read and parsed on a thread from the start (`Program.read_builtin`).
+
+- **The program's own files parsed when asked for.** A file that has the
+  text it had, and that the last check found nothing wrong in, waits like
+  the library's (`Program.leave_unread`, `Module.of`): whatever looks at
+  its tree, its text or its names has it parsed first (`Module.tree`,
+  `source`, `scope`), so nothing else has to know that it waits. After a
+  small edit of the compiler that leaves 160 of its 184 files alone. What
+  a file gives to code that doesn't name it must be known without it, so
+  the record has the names each attaches to types
+  (`may_wait.table`), and asking for `T.name` parses the files that attach
+  it (`Decls.place_for`). A file waits only if it gives nothing else that
+  way (`may_wait.written`): no statement, procedure exported to C or method
+  in a `with` block, and all it attaches something to must surely be a
+  type, also after the edit (`Decls.end_doubts`). A build has threads parse
+  those that wait meanwhile (`Program.come_ahead`). While a mistake stays in
+  another file they wait too: whether it is told hangs on what the program
+  names, which the record and the texts tell (`is_used.nox`, `Own.passed`).
 
 - **Attached declarations placed when named.** Of a file that comes from
   the cache, `T.name := ..` isn't attached to its type until something
@@ -2763,6 +2793,7 @@ to know:
 | anything in `grammar/*.json` | then `bin/nox run tools/gen_grammar.nox`, which writes `compiler/grammar.nox`, and `bin/nox run tools/editors.nox` for the editor files (the tests check both are up to date) |
 | a syntax node | `compiler/ast.nox` and `parser.nox`; its typed form in `typed.nox` if it needs one; `check_expr.nox` or `check_stmt.nox`; `cgen_expr.nox` or `cgen_stmt.nox`; `ctrun.nox`; and the walkers that must know every node: `lint.nox`, `fmt.nox`, `names.nox`, `tdump.nox`, `audit.nox`, `purple.nox`, `cgen_prog.nox` (`collect_*`) |
 | an error or warning | where it is decided (`check_*.nox`, `lint.nox`, `purple.nox`), plus a test in `tests/errors/` or `tests/warnings/` |
+| a name others would look for | a line in the tables of `guesses.nox`, and one in `GUESSES` of `tests/run.nox`; `tests/compiler/guesses.nox` checks that every name a note gives is in the library |
 | a safety rule | usually `check_flow.nox`; then the [safety catalogue](safety.md) |
 | runtime support code | `compiler/prelude.c` (keep everything `static`; state the program has one of is `NOX_SHARED`, and a function that keeps it is defined under `#if NOX_ONCE`) |
 | library code | the file of its namespace in `lib/std/` (prefer Nox plus `extern` over compiler changes; C functions are declared in `std/libc.nox`; on Linux, a system call goes through `std/os/linux.nox`, in an `if linux { } else { }` whose `else` keeps the C library's way, so Linux code reaches no C header) |
