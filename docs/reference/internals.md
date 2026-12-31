@@ -1636,7 +1636,10 @@ its own linker.
   wide as they were compared. `select` makes the bytes as wide as the
   numbers it chooses from (`Lower.vec_select`), which is what was there
   before they were bytes (`Values.mask_again`); the smaller of two numbers
-  is one instruction (`Values.least`). Several conditions of the same
+  is one instruction (`Values.least`). `pack` moves a block at a time, each
+  to where the one before ended (`Lower.of_pack`): by an instruction for it
+  with AVX-512, elsewhere by one that puts bytes or numbers in the order that
+  a table has for each mask of eight. Several conditions of the same
   numbers, such as those of UTF-8, are first put together one vector at a
   time and only then asked (`Asked.of_same_items`), so that wider vectors
   stay whole, and take fewer instructions where the constants of two of them
@@ -1746,7 +1749,10 @@ its own linker.
   saves more instructions than it takes to put halves together and take them
   apart. For AVX-512 it then does the same with two of 32 bytes, for one of
   64 (`ir.Ty.v512`). What isn't the same in each half has steps of its own:
-  numbers made larger, or two vectors made one of smaller numbers. On 64
+  numbers made larger, or two vectors made one of smaller numbers. Numbers
+  that go from one half to the other in a `shuffle` are one instruction on the
+  whole register from the start (`Lower.turned`), whose order is a constant
+  made larger from bytes (`constants`). On 64
   bytes a compare gives a mask, a bit for each number, made a vector again
   at once: what follows knows only those. The instructions of such a
   procedure are all written as AVX has them (`Asm.vex`): one written as SSE2
