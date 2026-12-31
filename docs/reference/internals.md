@@ -173,6 +173,7 @@ open document.
 | `lint_kept.nox` | what the lint found of a file, by its declarations, so that after an edit it reads only what the edit changed: what its top level names, and of each procedure that nothing was said of its text's hash, the names it reads and where its body is (`write`, `find`) |
 | `kept_data.nox` | the data of a program's globals, kept in the cache's `checked/` for the next build of the same program (`open`, `Data.save`), which takes that of a global whose value can't have changed instead of working it out (`lower.Native.kept_global`) |
 | `units_ahead.nox` | what the last build of a program used after its check, read on other threads while the next one checks: the units of machine code it kept, and the C headers its lowering asked for |
+| `lean.nox` | what a procedure that isn't optimized does twice, left out before its registers are given (`lean`): copies to temporaries only passed or returned, zeros written over at once |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame, and which temporaries share one there (`share`); not for optimized code, which `opt_regs.nox` does |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention or Windows' |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
@@ -226,7 +227,7 @@ open document.
 | `parts.nox` | what those copies lower handed over module by module (`Teller`), and the build's process taking it as it comes: which procedures wait for a copy (`Coming`) |
 | `units.nox` | a program all in machine code as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
-| `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's, SSE2's and those of `asm_vex.nox`, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object`; the same for AArch64's global assembly |
+| `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's, most of SSE's up to SSE4.2, AES's, SHA's, `pclmulqdq` and those of `asm_vex.nox`, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object`; the same for AArch64's global assembly |
 | `asm_vex.nox` | the table of the instructions of AVX, AVX2, FMA, F16C and AVX-512 for `asm.nox` (`find`): of each form, its prefix, map and opcode, the operands it takes, which processor registers and masks it may name, and how much its memory operand's distance counts by |
 | `asm_a64.nox` | the instructions of AArch64's global assembly for `asm.nox`: `a64_text.nox`'s, and those that name an address (branches, `adrp`, `:lo12:`, `:got:`, `:tprel_hi12:`...) with their relocations |
 | `link.nox` | the linker of Linux programs on x86-64 and AArch64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
@@ -745,7 +746,8 @@ its own linker.
   is reached through C (`ir.Module.tls_via_c`).
   Inline assembly becomes machine code too (`a64.Gen.assembly`): its text
   through `a64_text.nox`, a small assembler of the instructions such text
-  has; a procedure whose text has another, or names a symbol, stays C.
+  has (scalar ones, and vectors of integers with AES's and SHA's); a
+  procedure whose text has another, or names a symbol, stays C.
   `link.nox` links the program (`link_a64.nox`: AArch64's relocations,
   its PLT entries, and the Cortex-A53's fault, whose instructions it
   moves away as GNU ld does). A debug build runs under
@@ -815,9 +817,20 @@ its own linker.
   other is written (`regalloc.share`; a variable has its own,
   `Slot.own`, where a debugger finds it), and the places reached most
   for their size are nearest to `rbp` (`Gen.nearest`), where an
-  instruction names them with 1 byte and not 4. A copy goes 8 bytes at
-  a time: one load of 16 bytes waits when two stores wrote them just
-  before.
+  instruction names them with 1 byte and not 4. A copy of less than 32
+  bytes goes 8 bytes at a time: one load of 16 bytes waits when two
+  stores wrote them just before. Before all that `lean.nox` takes out
+  what lowering does twice: it writes each value into memory of its own,
+  so that nothing changes it until it is used, and `lean` reads one that
+  is only passed, returned or copied on where it was copied from, if no
+  instruction in between may write there (`Lean.writes`: a call may
+  write to every place whose address was given away, `Slot.shared`). A
+  text (its address and its length) put together for one argument goes
+  into its registers right away (`ir.Arg.vals`), and memory that is
+  written whole isn't filled with zeros first. A load used once, by the
+  comparison or the sum after it, is part of that instruction
+  (`Gen.folds`), and one of what was just stored takes it from the
+  register, on the same line of the source (`x64_asm.Stored`).
 - **On every core.** Lowering is one thread's work: it asks the
   checker's types and the C backend's names, which change as it goes.
   Making the machine code of a lowered procedure needs only its
