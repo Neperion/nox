@@ -6,5 +6,5 @@
 - **A wrong type is told also where nothing uses the variable**, if that starts
   `undefined`: `static rows: [ROWS]u8 = undefined;` with no `ROWS`, or a
   constant without a value. So far only those that something uses were told.
-- **"unused import" isn't lost** in a check after an edit that took out a
-  `using` beside a procedure that doesn't parse.
+- **"unused import" isn't lost** in a check after an edit that took out
+  what used it beside a procedure that doesn't parse.
