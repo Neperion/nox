@@ -1626,7 +1626,8 @@ its own linker.
   where the processor has them (`Lower.vec_binary`, `vec_compare`,
   `vec_whole`); what it hasn't is written item by item, as a loop if there
   are eight or more, which may be put on vectors like any other
-  (`Lower.lanes`). A mask has a byte for each item, so `any` and `all` read
+  (`Lower.lanes`). Before AVX2 numbers of 8 bytes are compared by their halves
+  (`Lower.vec_eights`). A mask has a byte for each item, so `any` and `all` read
   it as a few numbers of 8 bytes. On x86-64 `opt_masks.nox` finds those
   questions and asks the vectors that the mask was made of: one instruction
   gives the highest bit of each byte (`ir.Op.signs`). `count` and `first`
@@ -1635,7 +1636,11 @@ its own linker.
   wide as they were compared. `select` makes the bytes as wide as the
   numbers it chooses from (`Lower.vec_select`), which is what was there
   before they were bytes (`Values.mask_again`); the smaller of two numbers
-  is one instruction (`Values.least`).
+  is one instruction (`Values.least`). Several conditions of the same
+  numbers, such as those of UTF-8, are first put together one vector at a
+  time and only then asked (`Asked.of_same_items`), so that wider vectors
+  stay whole, and take fewer instructions where the constants of two of them
+  can be one (`Values.simpler_vector`).
   A product of `i32`s stays one `ir.VecOp.mul` until `opt_terms.nox`, which
   knows what numbers were widened from 16 bits (`Terms.range`) and writes
   each sum of their products with constants, or with each other, from its
@@ -1653,6 +1658,9 @@ its own linker.
   vectors' numbers in turn, one's in another order, any bytes from AVX2 on
   and on AArch64. What is made for one vector costs nothing for the next, so
   a block of 8 by 8 numbers that two loops turn around takes 24 of them.
+  A vector of memory that `shuffle` takes is loaded whole first, so that
+  this knows that all of it may be; where nothing puts its numbers together
+  in fewer instructions, each is loaded by itself again (`one_by_one`).
   For that a loop that only moves the numbers of `Vec`s is written out
   before anything else is tried (`Unroll.moves_only`), also if it is long.
   Three or more small numbers of a local that lie in 4 or 8 bytes, like a

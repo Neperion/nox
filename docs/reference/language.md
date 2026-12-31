@@ -2334,6 +2334,9 @@ comparisons, reductions, printing, conversions and `store` see N items.
   written like `v[0]`. `v.shuffle([2, 0, 1])` is a new vector of the
   items at those indices, known at compile time (any number of them,
   repeats allowed: `v.shuffle([0, 1])` is a `Vec(2, T)`); `v` is read once.
+  The array may be worked out: with `from_last := proc(N: compl usize) ->
+  [N]usize { ... }`, `v.shuffle(from_last(N))` is right for each `N` that a
+  generic procedure is for, such as `cpu.On(L).lanes(u8)`.
 - `v[i]` (bounds-checked; mask items are read-only), `v.len`, `V.len`,
   `V.child`, `V.kind == .vector`; `.sum()`, `.min()`, `.max()`. An array
   literal converts implicitly. Constants may be vectors; arithmetic on
