@@ -1,7 +1,7 @@
 # probe.py DIR: what this Windows does with mapped files (deleted, replaced), and what reading, mapping and writing 48 MB cost
 import ctypes as C,os,sys,time,mmap,threading
 from ctypes import wintypes as w
-k=C.WinDLL('kernel32',use_last_error=True); D=sys.argv[1]; os.makedirs(D,exist_ok=True); os.chdir(D)
+k=C.WinDLL('kernel32',use_last_error=True); D=sys.argv[1]; __file__=os.path.abspath(__file__); os.makedirs(D,exist_ok=True); os.chdir(D)
 H=w.HANDLE; P=C.c_void_p
 for n,r,a in [('CreateFileW',H,[w.LPCWSTR,w.DWORD,w.DWORD,P,w.DWORD,w.DWORD,H]),('CreateFileMappingW',H,[H,P,w.DWORD,w.DWORD,w.DWORD,w.LPCWSTR]),('MapViewOfFile',P,[H,w.DWORD,w.DWORD,w.DWORD,C.c_size_t]),('UnmapViewOfFile',w.BOOL,[P]),('CloseHandle',w.BOOL,[H]),('VirtualAlloc',P,[P,C.c_size_t,w.DWORD,w.DWORD]),('VirtualFree',w.BOOL,[P,C.c_size_t,w.DWORD]),('ReadFile',w.BOOL,[H,P,w.DWORD,P,P]),('WriteFile',w.BOOL,[H,P,w.DWORD,P,P]),('SetFilePointerEx',w.BOOL,[H,C.c_longlong,P,w.DWORD]),('PrefetchVirtualMemory',w.BOOL,[H,C.c_size_t,P,w.DWORD]),('GetCurrentProcess',H,[])]:
     f=getattr(k,n); f.restype=r; f.argtypes=a
@@ -36,7 +36,7 @@ def viewed(i,ahead=False,part=1):
     if ahead: r=Range(v,N); k.PrefetchVirtualMemory(k.GetCurrentProcess(),1,C.byref(r),0)
     C.memmove(C.addressof(touch),v,N//part); k.UnmapViewOfFile(v)
 print('PROBE 48 MB read into new memory',ms(fresh),'ms, into used memory',ms(used),', mapped and copied into used memory',ms(viewed),', the same asked for ahead',ms(lambda i:viewed(i,True)),', mapped and an 8th of it copied',ms(lambda i:viewed(i,False,8)),', copied from memory',ms(lambda i:C.memmove(C.addressof(touch),S,N)))
-M=30<<20
+exe=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'nox-tk.exe'),'rb').read(); M=len(exe); src2=C.create_string_buffer(exe,M); S=C.addressof(src2)
 def newmap(i):
     if os.path.exists('p.exe'): os.remove('p.exe')
     h=op('p.exe',R|W,1); m=k.CreateFileMappingW(h,None,4,0,M,None); v=k.MapViewOfFile(m,2,0,0,0); C.memmove(v,S,M); k.UnmapViewOfFile(v); k.CloseHandle(m); k.CloseHandle(h)
@@ -47,7 +47,7 @@ steps=[[],[],[]]
 def over(acc):
     def f(i):
         a=t(); h=op('p.exe',acc); b=t()
-        for j in range(60): k.SetFilePointerEx(h,(j*7919%7000)*4096,None,0); k.WriteFile(h,S+j*4096+i,4096+100*i,C.byref(done),None)
+        for j in range(60): k.SetFilePointerEx(h,(j*7919%4000)*4096,None,0); k.WriteFile(h,S+j*4096+i,4096+100*i,C.byref(done),None)
         c=t(); k.CloseHandle(h); d=t(); steps[0].append((b-a)*1e3); steps[1].append((c-b)*1e3); steps[2].append((d-c)*1e3)
     return f
 mid=lambda v:'%.1f'%sorted(v)[len(v)//2]
@@ -57,7 +57,7 @@ for pause in 0,1.0:
         v=[]
         for i in range(n): time.sleep(pause); s=t(); f(i); v.append((t()-s)*1e3)
         print('PROBE pause',pause,what,mid(v),'ms')
-    one('30 MB program new, mapped',newmap); one('new, written',newwrite)
+    one('20 MB program new, mapped',newmap); one('new, written',newwrite)
     for name,acc in ('written over (opened to write)',W),('written over (opened to read and write)',R|W):
         for x in steps: x.clear()
         one('60 pieces of 4 KB '+name,over(acc)); print('PROBE    open',mid(steps[0]),'write',mid(steps[1]),'close',mid(steps[2]))
