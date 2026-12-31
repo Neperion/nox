@@ -5,8 +5,10 @@
   alone the longer ones take up to twice that). Bytes are counted on every
   processor: a million in 0.35 milliseconds, not 12. An optimized program that sorts
   numbers grows by 12 KB for each processor and size of number.
-- **Floats have one order in `std.sort.sort`**: -0 before 0, and those that are
-  no number (NaN) after all others. Before, one NaN could leave everything around
-  it out of order. And `std.sort.stable_sort` of integers no longer allocates.
+- **Floats have one order in `std.sort`**: those that are no number (NaN) come
+  after all others, for `before`, `stable_sort`, `is_sorted`, `binary_search`
+  and `PriorityQueue` too, and `sort` puts -0 before 0. Before, one NaN could
+  leave everything around it out of order. And `stable_sort` of integers no
+  longer allocates.
 - **`shuffle` of a whole `Vec` of 32 or 64 bytes** is one instruction with AVX2 and
   AVX-512, also where numbers go from one half to the other.
