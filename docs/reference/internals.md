@@ -242,6 +242,7 @@ open document.
 | `link.nox` | the linker of Linux programs on x86-64 and AArch64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
 | `link_a64.nox` | AArch64 for `link.nox`: its relocations' values in its instructions, PLT entries, the instructions a Cortex-A53 may run wrongly |
 | `in_place.nox` | the file of the program being linked, which the linker writes straight into (`Place`): that of the one built before, on Linux, or a new one, on Windows |
+| `relink.nox` | a debug program linked again after an edit (Linux on x86-64, no C library): what is new or elsewhere since the last link written into its file (`again`), by what a record of that link says (`note`, `settle`) |
 | `link_inputs.nox` | what the C compiler's link of a program with the C library would read: the linker's command from `cc -###` (`plan`), then its objects, archives, linker scripts and shared libraries in order (`gather`); a Windows program's too, whose objects of the C library's are kept between builds (`gather_kept`) |
 | `link_pe.nox` | the linker of Windows programs on x86-64 (`program`): the COFF objects of the program, of MinGW's start-up code and of its libraries (import libraries among them) into one PE file, laid out as GNU ld lays it out, with its imports, base relocations, unwinding table, thread-local data, debug information and symbols |
 | `library.nox` | a static library (`--lib`): the program's objects joined into one that keeps only the names given to others (`joined`), in an archive as `ar` writes it (`archive`, on macOS `bsd_archive`) |
@@ -2192,6 +2193,33 @@ its own linker.
   `-program.spare` (`uptodate.spare`): the two change names at once
   (`in_place.changed_places`). On Windows it is a new file in memory: to open the old
   one for reading has the virus protection look through all of it.
+- **Only what an edit changed linked again.** The bytes of all but a few
+  objects are in that file already, and right where neither they nor what
+  they name are elsewhere now. So a debug program of 1 MB or more for
+  Linux on x86-64, without a C library, is linked again by `relink.nox`:
+  the compiler's own, with 490 objects and 547,000 relocations, in 1 ms
+  instead of 14.
+  - Room: the code, constants and debug information of each unit have zeros
+    after them (`dwarf.with_room`, `Linker.groups_of`), so one that grows a
+    little moves nothing. Units stand in groups of about 16, chosen by the
+    hashes of their names, with more room after each group, and one that
+    outgrows its room moves only the rest of its group. It is 2 % of the
+    program.
+  - A record of each link is kept in the cache (`links/`): the file, by its
+    number, size and times, and of each object a hash of what it is
+    (`id_of`, kept with the unit), where its sections went and the hashes
+    of its names. The program's file gets a time to the nanosecond
+    (`in_place.stamp`), so one that something else wrote to since isn't
+    taken for it.
+  - The next link lays the sections out as ever, so it is the program a
+    link from nothing makes, then writes what is new or elsewhere, applies
+    the relocations of the others that name what moved, and changes the
+    unwinder's table, the symbols and the headers. What is unusual (a new
+    kind of section, other thread-local data, a weak name) or much (a
+    quarter of the program) is linked from nothing.
+  - `NOX_LINK_REPORT=1` says which it was and why, `NOX_PROVE_LINK=1` links
+    from nothing too and stops if the two differ, and `NOX_LINK_LEAST=1`
+    has programs under 1 MB linked this way, for tests.
 - **What Windows does besides.** Its virus protection looks at a file just
   written when it is opened, for up to 20 ms, so the edited file is opened
   on a thread as soon as its size shows that it changed

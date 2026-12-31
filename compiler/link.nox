@@ -26,6 +26,7 @@ as_text := import("text.nox").as_text;
 arm := import("link_a64.nox");
 in_place := import("in_place.nox");
 dwarf := import("dwarf.nox");
+relink := import("relink.nox");
 using std.prelude;
 
 export {
@@ -54,6 +55,21 @@ export {
     fill,
     crew,
     dismiss,
+    // for relink.nox
+    Linker,
+    OutSection,
+    Tail,
+    Fde,
+    NONE,
+    kept,
+    out_name,
+    fdes_of,
+    groups_of,
+    apply_piece,
+    SHT_NOBITS,
+    SHF_COMPRESSED,
+    STT_FILE,
+    STT_GNU_IFUNC,
     // the ELF numbers the assembler (asm.nox) writes too
     SHT_PROGBITS,
     SHT_NOBITS,
@@ -124,8 +140,9 @@ Symbol := struct { name: *str, value: u64, size: u64, section: u32, bind: u8, ki
 // they need depends on (stack_tells.nox). `types`: of those its debug
 // information names, a unit each, which the program has once (units.nox).
 // `hashes`: of its symbols' names, by symbol, if another thread made them
-// (NO_HASH: a local one's, or none).
-Object := struct { name: *str, aarch64: bool = false, thumb: bool = false, sections: List(Section) = .{ }, syms: List(Symbol) = .{ }, hashes: *[]u64 = []&, stacks: *[]u8 = []&, types: dwarf.TypeUnits = .{ }, types_named: usize = 0 };
+// (NO_HASH: a local one's, or none). `id`: what it is, all but the types,
+// if that is known (relink.id_of; 0: not yet).
+Object := struct { name: *str, id: u64 = 0, aarch64: bool = false, thumb: bool = false, sections: List(Section) = .{ }, syms: List(Symbol) = .{ }, hashes: *[]u64 = []&, stacks: *[]u8 = []&, types: dwarf.TypeUnits = .{ }, types_named: usize = 0 };
 
 NO_HASH: u64 = 0;
 
@@ -359,6 +376,9 @@ OutSection := struct {
     link_to: usize = NONE,       // the section its header links to (sh_link)
     info: u32 = 0,
     entsize: u64 = 0,
+    roomy: bool = false,         // its inputs have room after them (OutSection.add),
+    group: u32 = 0,              // and the groups of objects: the one it is at,
+    group_at: u64 = 0,           // and where that starts
 };
 
 Input := struct { object: usize, section: usize };
@@ -673,6 +693,11 @@ Linker := struct {
     page: u64 = PAGE,
     fixes: List(Fix) = .{ },     // the instructions moved (find_faults)
     fixes_out: usize = NONE,
+    roomy: bool = false,         // room after each object's part of the code and constants (dwarf.with_room)
+    ids: *mut []u64 = []mut&,    // what each object is (relink.id_of), if that was asked
+    fdes: *mut []u32 = []mut&,   // how many FDEs each has
+    odd: bool = false,           // one has a weak symbol (relink.nox wants none)
+    firsts: *[]u32 = []&,        // each object's first symbol for all in the program's table, and after the last (Linker.write)
 };
 
 // An instruction moved to the section FIXES: where it was (`at`: in
@@ -680,13 +705,27 @@ Linker := struct {
 Fix := struct { out: usize, at: u64 };
 
 // The executable made from `objects`, starting at symbol `entry`
-// (`strip`: without its symbols, `-O small`).
-link := proc(a: Allocator, objects: *[]Object, entry: *str, strip: bool, place: ?*mut in_place.Place = null) -> Result(LinkError, *[]u8) {
+// (`strip`: without its symbols, `-O small`; `roomy`: with room for edits,
+// if it is large).
+link := proc(a: Allocator, objects: *[]Object, entry: *str, strip: bool, roomy: bool = false, place: ?*mut in_place.Place = null) -> Result(LinkError, *[]u8) {
+    large := roomy and is_large(objects);
+    if large and place? => p: {
+        // (what an edit changed: relink.nox)
+        if (try relink.again(a, objects, entry, p))? => program: {
+            if relink.proving() {
+                whole := try link(a, objects, entry, strip, roomy);
+                if !whole.eq(program) {
+                    std.panic("NOX_PROVE_LINK: the program linked again isn't the one linked from nothing");
+                }
+            }
+            return program;
+        }
+    }
     names := Names{ };
     for o: in objects {
         try names mut&.note(a, o);
     }
-    l := Linker{ .a = a, .objects = objects, .names = names mut&, .opts = .{ .strip = strip, .place = place } };
+    l := Linker{ .a = a, .objects = objects, .names = names mut&, .opts = .{ .strip = strip, .place = place }, .roomy = large };
     lk := l mut&;
     lk*.pool = crew(count_relocs(objects));
     defer dismiss(lk*.pool);
@@ -793,6 +832,7 @@ Linker.resolve := proc(this: *mut Self) -> Result(LinkError) {
             if s*.kind == STT_GNU_IFUNC and s*.section != SHN_UNDEF {
                 return bad(a, try f"{o*.name}: {s*.name} is chosen when the program starts (C's `ifunc`), which this linker doesn't do".allocate(a));
             }
+            this*.odd = this*.odd or s*.bind == STB_WEAK;
             if s*.bind == STB_LOCAL or s*.section == SHN_UNDEF or s*.name.len == 0 {
                 continue;
             }
@@ -1079,28 +1119,39 @@ Linker.add_got := proc(this: *mut Self, key: GotKey) -> Result(LinkError) {
     return .ok;
 };
 
+// How many FDEs the unwind tables of an object have, those that go into the
+// program.
+fdes_of := proc(a: Allocator, o: *Object) -> Result(LinkError, u32) {
+    count: u32 = 0;
+    for s: in o*.sections.elems {
+        if s*.out == NONE or !s*.name.eq(".eh_frame"&) {
+            continue;
+        }
+        at: usize = 0;
+        while at + 8 <= s*.bytes.len {
+            length := u32.read(s*.bytes[at..], .little);
+            if length == 0 {
+                break;
+            }
+            if length == 0xFFFF_FFFF {
+                return bad(a, try f"{o*.name}: a 64-bit unwind table entry".allocate(a));
+            }
+            if u32.read(s*.bytes[at + 4..], .little) != 0 {
+                count += 1;
+            }
+            at += usize.from(length) + 4;
+        }
+    }
+    return count;
+};
+
 // The FDEs of the unwind tables: `.eh_frame_hdr` lists them.
 Linker.count_fdes := proc(this: *mut Self) -> Result(LinkError) {
-    for o: in this*.objects {
-        for s: in o*.sections.elems {
-            if s*.out == NONE or !s*.name.eq(".eh_frame"&) {
-                continue;
-            }
-            at: usize = 0;
-            while at + 8 <= s*.bytes.len {
-                length := u32.read(s*.bytes[at..], .little);
-                if length == 0 {
-                    break;
-                }
-                if length == 0xFFFF_FFFF {
-                    return bad(this*.a, try f"{o*.name}: a 64-bit unwind table entry".allocate(this*.a));
-                }
-                if u32.read(s*.bytes[at + 4..], .little) != 0 {
-                    this*.fde_count += 1;
-                }
-                at += usize.from(length) + 4;
-            }
-        }
+    this*.fdes = try this*.a.alloc(u32, this*.objects.len);
+    for o: in this*.objects, k: usize in 0.. {
+        n := try fdes_of(this*.a, o);
+        this*.fdes[k]* = n;
+        this*.fde_count += u64.from(n);
     }
     if this*.fde_count > 0 {
         this*.hdr_out = try this.out_section(".eh_frame_hdr"&, SHT_PROGBITS, SHF_ALLOC);
@@ -1124,9 +1175,8 @@ align_up := proc(n: u64, alignment: u64) -> u64 {
     return (n + alignment - 1) / alignment * alignment;
 };
 
-// The program's sections in order, each at its address and file offset:
-// the segments start on pages, the first with the file's headers. The
-// number of program headers.
+// The program's sections in order, each at its address and file offset.
+// The number of program headers.
 Linker.layout := proc(this: *mut Self) -> Result(LinkError, u16) {
     a := this*.a;
     // in order of rank (stable: in order of first appearance)
@@ -1180,22 +1230,80 @@ Linker.layout := proc(this: *mut Self) -> Result(LinkError, u16) {
     this*.fixes_out = moved_to(this*.fixes_out, moved);
     this.dyn_moved(moved);
     // each input section's offset in its section of the program
+    groups := try groups_of(a, this*.objects) if this*.roomy else std.mem.empty(u32);
     for o: in this*.outs.elems {
         if o*.inputs.elems.len == 0 {
             continue;
         }
-        size: u64 = 0;
+        o*.size = 0;
+        o*.roomy = this*.roomy and o*.flags & (SHF_ALLOC | SHF_WRITE) == SHF_ALLOC and !o*.name.eq(".eh_frame"&);
         for i: in o*.inputs.elems {
-            s := this*.objects[i*.object]*.sections.elems[i*.section];
-            size = align_up(size, s*.alignment);
-            s*.offset = size;
-            size += s*.size;
+            o.add(this*.objects[i*.object]*.sections.elems[i*.section], groups[i*.object]* if o*.roomy else 0);
         }
-        if o*.name.eq(".eh_frame"&) {
-            size += 4;
-        }
-        o*.size = size;
+        o.end();
     }
+    return this.place_outs();
+};
+
+// Puts input `s`, of an object of this group (groups_of), after what the
+// section has so far.
+OutSection.add := proc.inline(this: *mut Self, s: *mut Section, group: u32) {
+    if this*.roomy and this*.group != group {
+        this.end_group();
+        this*.group = group;
+    }
+    offset := align_up(this*.size, s*.alignment);
+    s*.offset = offset;
+    this*.size = offset + (dwarf.with_room(s*.size) if this*.roomy else s*.size);
+};
+
+OutSection.end_group := proc(this: *mut Self) {
+    this*.size = this*.group_at + dwarf.with_room(this*.size - this*.group_at);
+    this*.group_at = this*.size;
+};
+
+// After the last one.
+OutSection.end := proc(this: *mut Self) {
+    if this*.roomy {
+        this.end_group();
+    }
+    if this*.name.eq(".eh_frame"&) {
+        this*.size += 4;                 // (the zero that ends the tables)
+    }
+};
+
+// Whether what is linked again after an edit is (relink.nox).
+is_large := proc(objects: *[]Object) -> bool {
+    size: u64 = 0;
+    for o: in objects {
+        for s: in o*.sections.elems {
+            size += s*.size if s*.kind != SHT_NOBITS else 0;
+        }
+    }
+    return size >= u64.from(in_place.small());
+};
+
+// The group each object is in, by number: about 16 objects that follow each
+// other. In a program with room each group's part of the code and constants
+// has some after it, besides that after each object's: where one outgrows
+// its own, only the rest of its group moves. The names say where one starts,
+// so that an object more or less changes no other group.
+groups_of := proc(a: Allocator, objects: *[]Object) -> Result(AllocError, *[]u32) {
+    out := try a.alloc(u32, objects.len);
+    group: u32 = 0;
+    for o: in objects, one: in out {
+        if std.hash.bytes(o*.name) >> 60 == 0 {
+            group += 1;
+        }
+        one* = group;
+    }
+    return out;
+};
+
+// The program's sections, whose order and sizes are known, each at its
+// address and file offset: the segments start on pages, the first with the
+// file's headers. The number of program headers.
+Linker.place_outs := proc(this: *mut Self) -> Result(LinkError, u16) {
     // the program headers: a PT_LOAD for each segment with sections (the
     // first always: the headers), PT_TLS, PT_GNU_EH_FRAME, PT_GNU_STACK
     used := [true, false, false, false];
@@ -1272,6 +1380,9 @@ Linker.layout := proc(this: *mut Self) -> Result(LinkError, u16) {
                 this*.relro_end = ahead + offset;
             }
         }
+        if this*.roomy and o*.name.eq(".eh_frame"&) {
+            offset = align_up(offset, this*.page);     // (more procedures in `.eh_frame_hdr` don't move it)
+        }
         o*.addr = align_up(ahead + offset, o*.alignment);
         o*.offset = o*.addr - ahead;
         if o*.name.eq(FIXES) {
@@ -1306,7 +1417,7 @@ Linker.layout := proc(this: *mut Self) -> Result(LinkError, u16) {
     }
     for o: in this*.outs.elems {
         if segment_of(o*.rank) == SEG_NONE {
-            file_end = align_up(file_end, o*.alignment);
+            file_end = align_up(file_end, std.math.max(o*.alignment, this*.page if this*.roomy else 1));
             o*.offset = file_end;
             o*.addr = 0;
             file_end += o*.size;
@@ -1898,14 +2009,27 @@ Linker.write_hdr := proc(this: *mut Self) -> Result(LinkError) {
     if this*.hdr_out == NONE or this*.eh_out == NONE {
         return .ok;
     }
+    entries: List(Fde) = .{ };
+    try entries mut&.reserve(this*.a, usize.from(this*.fde_count));
+    try this.fdes_in(0, this*.outs.elems[this*.eh_out]*.bytes.len, entries mut&);
+    std.sort.sort_by(entries.elems, proc(x:, y:) -> {
+        return x.pc < y.pc;
+    });
+    this.write_table(entries.elems);
+    return .ok;
+};
+
+// An FDE of the program and the start of its code, by their addresses.
+Fde := struct { pc: u64, fde: u64 };
+
+// Adds those of the tables from `start` to `end` of `.eh_frame`, which are
+// written.
+Linker.fdes_in := proc(this: *Self, start: usize, end: usize, entries: *mut List(Fde)) -> Result(LinkError) {
     a := this*.a;
     eh := this*.outs.elems[this*.eh_out];
-    hdr := this*.outs.elems[this*.hdr_out];
-    Entry := struct { pc: u64, fde: u64 };
-    entries: List(Entry) = .{ };
     encodings: std.HashMap(u64, u8) = .{ };      // CIE -> its FDEs' pointer encoding
-    bytes := eh*.bytes;
-    at: usize = 0;
+    bytes := eh*.bytes[..end];
+    at := start;
     while at + 8 <= bytes.len {
         length := usize.from(u32.read(bytes[at..], .little));
         if length == 0 {
@@ -1920,25 +2044,28 @@ Linker.write_hdr := proc(this: *mut Self) -> Result(LinkError) {
             enc := encodings&.get(cie)? orelse return bad(a, "an FDE before its CIE in .eh_frame"&);
             field := eh*.addr + u64.from(at + 8);
             pc := try read_pointer(a, bytes[at + 8..], enc, field);
-            try entries mut&.append(a, .{ .pc = pc, .fde = eh*.addr + u64.from(at) });
+            try entries.append(a, .{ .pc = pc, .fde = eh*.addr + u64.from(at) });
         }
         at += length + 4;
     }
-    std.sort.sort_by(entries.elems, proc(x:, y:) -> {
-        return x.pc < y.pc;
-    });
+    return .ok;
+};
+
+// Writes `.eh_frame_hdr` for `entries`, which are in order.
+Linker.write_table := proc(this: *Self, entries: *[]Fde) {
+    eh := this*.outs.elems[this*.eh_out];
+    hdr := this*.outs.elems[this*.hdr_out];
     out := hdr*.bytes;
     out[0]* = 1;                          // version
     out[1]* = 0x1B;                       // .eh_frame's address: pc-relative, 4 bytes signed
     out[2]* = 0x03;                       // the count: 4 bytes
     out[3]* = 0x3B;                       // the table: from the header's start, 4 bytes signed
     i32.truncate(i64.bitcast(eh*.addr) - i64.bitcast(hdr*.addr + 4)).write(out[4..], .little);
-    u32.truncate(u64.from(entries.elems.len)).write(out[8..], .little);
-    for e: in entries.elems, k: usize in 0.. {
+    u32.truncate(u64.from(entries.len)).write(out[8..], .little);
+    for e: in entries, k: usize in 0.. {
         i32.truncate(i64.bitcast(e*.pc) - i64.bitcast(hdr*.addr)).write(out[12 + k * 8..], .little);
         i32.truncate(i64.bitcast(e*.fde) - i64.bitcast(hdr*.addr)).write(out[16 + k * 8..], .little);
     }
-    return .ok;
 };
 
 // The encoding of the code addresses of a CIE's FDEs (its augmentation
@@ -2043,9 +2170,11 @@ Linker.write := proc(this: *mut Self, entry: *str, phnum: u16) -> Result(LinkErr
         }
     }
     first_global := count;
+    firsts := try a.alloc(u32, this*.objects.len + 1);
     for o: in this*.objects, k: usize in 0.. {
+        firsts[k]* = u32.truncate(symtab.elems.len / 24);
         if this*.opts.strip {
-            break;
+            continue;
         }
         for s: in o*.syms.elems, n: usize in 0.. {
             if s*.bind == STB_LOCAL or s*.section == SHN_UNDEF or s*.name.len == 0 {
@@ -2059,37 +2188,11 @@ Linker.write := proc(this: *mut Self, entry: *str, phnum: u16) -> Result(LinkErr
             count += 1;
         }
     }
-    // the section names
-    shstrtab: List(u8) = .{ };
-    try shstrtab mut&.append(a, 0);
-    names := try a.alloc(u32, this*.outs.elems.len);
-    for o: in this*.outs.elems, k: usize in 0.. {
-        names[k]* = u32.truncate(shstrtab.elems.len);
-        try shstrtab mut&.extend(a, o*.name);
-        try shstrtab mut&.append(a, 0);
-    }
-    symtab_name := u32.truncate(shstrtab.elems.len);
-    try shstrtab mut&.extend(a, ".symtab\x00"&);
-    strtab_name := u32.truncate(shstrtab.elems.len);
-    try shstrtab mut&.extend(a, ".strtab\x00"&);
-    shstrtab_name := u32.truncate(shstrtab.elems.len);
-    try shstrtab mut&.extend(a, ".shstrtab\x00"&);
-    // the file: the headers, the sections, the symbols, their names, the
-    // section names, the section headers
+    firsts[this*.objects.len]* = u32.truncate(symtab.elems.len / 24);
+    this*.firsts = firsts;
+    t := try this.tail(symtab.elems.len, strtab.elems.len, first_global, phnum);
     headers := usize.from(64 + 56 * u64.from(phnum));
-    end := headers;
-    for o: in this*.outs.elems {
-        if o*.kind != SHT_NOBITS {
-            end = std.math.max(end, usize.from(o*.offset + o*.size));
-        }
-    }
-    symtab_at := usize.from(align_up(u64.from(end), 8));
-    strtab_at := symtab_at + symtab.elems.len;
-    shstrtab_at := strtab_at + strtab.elems.len;
-    shoff := usize.from(align_up(u64.from(shstrtab_at + shstrtab.elems.len), 8));
-    shnum := u16.truncate(this*.outs.elems.len + 4);
-    size := shoff + 64 * usize.from(shnum);
-    out := try this.room(size);
+    out := try this.room(t.size);
     // the sections, and zeros where none is: the headers' room (written
     // below), and between the sections
     std.mem.set(out[0..headers], 0);
@@ -2102,16 +2205,79 @@ Linker.write := proc(this: *mut Self, entry: *str, phnum: u16) -> Result(LinkErr
         std.mem.set(out[filled..at], 0);
         filled = at + usize.from(o*.size);
     }
-    std.mem.set(out[filled..symtab_at], 0);
+    std.mem.set(out[filled..t.symtab_at], 0);
     try this.relocate(out);
     try this.write_hdr();
     if this*.dynamic {
         try this.write_dynamic();
     }
-    std.mem.copy(out[symtab_at..], symtab.elems);
-    std.mem.copy(out[strtab_at..], strtab.elems);
-    std.mem.copy(out[shstrtab_at..], shstrtab.elems);
-    std.mem.set(out[shstrtab_at + shstrtab.elems.len..shoff], 0);
+    std.mem.copy(out[t.symtab_at..], symtab.elems);
+    std.mem.copy(out[t.strtab_at..], strtab.elems);
+    try this.write_headers(out, t&, entry_at, phnum);
+    if this*.roomy {
+        try relink.note(this, out, t&);
+    }
+    if this*.dynamic and this*.opts.build_id {
+        try this.write_build_id(out);
+    }
+    return out;
+};
+
+// What follows the sections in the file: the symbols, their names, the
+// sections' names and headers.
+Tail := struct {
+    symtab_at: usize,
+    symtab: usize,               // (the bytes of the symbols)
+    strtab_at: usize,
+    strtab: usize,
+    shstrtab_at: usize,
+    shstrtab: *[]u8,
+    names: *[]u32,               // where each section's name is in that,
+    own_names: u32,              // and that of the first of these three, whose names follow each other
+    shoff: usize,
+    shnum: u16,
+    first_global: u32,
+    size: usize,                 // the file's
+};
+
+// Where it goes, with `symtab` bytes of symbols and `strtab` of their names.
+Linker.tail := proc(this: *Self, symtab: usize, strtab: usize, first_global: u32, phnum: u16) -> Result(AllocError, Tail) {
+    a := this*.a;
+    // the section names
+    shstrtab: List(u8) = .{ };
+    try shstrtab mut&.append(a, 0);
+    names := try a.alloc(u32, this*.outs.elems.len);
+    for o: in this*.outs.elems, k: usize in 0.. {
+        names[k]* = u32.truncate(shstrtab.elems.len);
+        try shstrtab mut&.extend(a, o*.name);
+        try shstrtab mut&.append(a, 0);
+    }
+    own_names := u32.truncate(shstrtab.elems.len);
+    try shstrtab mut&.extend(a, OWN_NAMES);
+    // the file: the headers, the sections, the symbols, their names, the
+    // section names, the section headers
+    end := usize.from(64 + 56 * u64.from(phnum));
+    for o: in this*.outs.elems {
+        if o*.kind != SHT_NOBITS {
+            end = std.math.max(end, usize.from(o*.offset + o*.size));
+        }
+    }
+    symtab_at := usize.from(align_up(u64.from(end), 8));
+    strtab_at := symtab_at + symtab;
+    shstrtab_at := strtab_at + strtab;
+    shoff := usize.from(align_up(u64.from(shstrtab_at + shstrtab.elems.len), 8));
+    shnum := u16.truncate(this*.outs.elems.len + 4);
+    return Tail{ .symtab_at = symtab_at, .symtab = symtab, .strtab_at = strtab_at, .strtab = strtab, .shstrtab_at = shstrtab_at, .shstrtab = shstrtab.elems, .names = names, .own_names = own_names, .shoff = shoff, .shnum = shnum, .first_global = first_global, .size = shoff + 64 * usize.from(shnum) };
+};
+
+OWN_NAMES := ".symtab\x00.strtab\x00.shstrtab\x00"&;
+
+// The file's headers, those of its sections, and their names (all but the
+// symbols and what they are called).
+Linker.write_headers := proc(this: *mut Self, out: *mut []u8, t: *Tail, entry_at: u64, phnum: u16) -> Result(LinkError) {
+    shoff := t*.shoff;
+    std.mem.copy(out[t*.shstrtab_at..], t*.shstrtab);
+    std.mem.set(out[t*.shstrtab_at + t*.shstrtab.len..shoff], 0);
     // the section headers: the null section, the program's, then the
     // symbols' and the names'
     std.mem.set(out[shoff..shoff + 64], 0);
@@ -2121,13 +2287,13 @@ Linker.write := proc(this: *mut Self, entry: *str, phnum: u16) -> Result(LinkErr
         if o*.link_to != NONE {
             link_to = u32.from(this*.outs.elems[o*.link_to]*.index);
         }
-        section_header(out[sh..], names[k]*, o*.kind, o*.flags, o*.addr, o*.offset, o*.size, link_to, o*.info, o*.alignment, o*.entsize);
+        section_header(out[sh..], t*.names[k]*, o*.kind, o*.flags, o*.addr, o*.offset, o*.size, link_to, o*.info, o*.alignment, o*.entsize);
         sh += 64;
     }
-    symtab_index := u32.from(shnum) - 3;
-    section_header(out[sh..], symtab_name, SHT_SYMTAB, 0, 0, u64.from(symtab_at), u64.from(symtab.elems.len), symtab_index + 1, first_global, 8, 24);
-    section_header(out[sh + 64..], strtab_name, SHT_STRTAB, 0, 0, u64.from(strtab_at), u64.from(strtab.elems.len), 0, 0, 1, 0);
-    section_header(out[sh + 128..], shstrtab_name, SHT_STRTAB, 0, 0, u64.from(shstrtab_at), u64.from(shstrtab.elems.len), 0, 0, 1, 0);
+    symtab_index := u32.from(t*.shnum) - 3;
+    section_header(out[sh..], t*.own_names, SHT_SYMTAB, 0, 0, u64.from(t*.symtab_at), u64.from(t*.symtab), symtab_index + 1, t*.first_global, 8, 24);
+    section_header(out[sh + 64..], t*.own_names + 8, SHT_STRTAB, 0, 0, u64.from(t*.strtab_at), u64.from(t*.strtab), 0, 0, 1, 0);
+    section_header(out[sh + 128..], t*.own_names + 16, SHT_STRTAB, 0, 0, u64.from(t*.shstrtab_at), u64.from(t*.shstrtab.len), 0, 0, 1, 0);
     // the file header
     h := out;
     for b: in "\x7fELF"&, k: usize in 0.. {
@@ -2147,8 +2313,8 @@ Linker.write := proc(this: *mut Self, entry: *str, phnum: u16) -> Result(LinkErr
     u16.from(56).write(h[54..], .little);
     phnum.write(h[56..], .little);
     u16.from(64).write(h[58..], .little);
-    shnum.write(h[60..], .little);
-    (shnum - 1).write(h[62..], .little);
+    t*.shnum.write(h[60..], .little);
+    (t*.shnum - 1).write(h[62..], .little);
     // the program headers
     ph: usize = 64;
     if this*.dynamic and !this*.opts.library {
@@ -2267,10 +2433,7 @@ Linker.write := proc(this: *mut Self, entry: *str, phnum: u16) -> Result(LinkErr
         program_header(h[ph..], PT_GNU_RELRO, 4, this*.relro_at, this*.relro_start, size, size, 1);
         ph += 56;
     }
-    if this*.dynamic and this*.opts.build_id {
-        try this.write_build_id(out);
-    }
-    return out;
+    return .ok;
 };
 
 // `size` bytes for the program, all of which are written: the file's own
@@ -2299,29 +2462,34 @@ Linker.global_defined := proc(this: *Self, name: *str) -> bool {
 Linker.add_symbol := proc(this: *mut Self, symtab: *mut List(u8), strtab: *mut List(u8), object: usize, sym: usize) -> Result(LinkError) {
     a := this*.a;
     s := this*.objects[object]*.syms.elems[sym];
-    value := this.address(object, sym);
-    index: u16 = 0xFFF1;                  // SHN_ABS
-    if s*.section != SHN_ABS {
-        sect := this*.objects[object]*.sections.elems[usize.from(s*.section)];
-        if sect*.out == NONE {
-            return .ok;                    // (in a section left out)
-        }
-        index = this*.outs.elems[sect*.out]*.index;
-        if s*.kind == STT_TLS {
-            value = value - this*.tls_start;      // (from the start of the thread-local data)
-        }
+    if s*.section != SHN_ABS and this*.objects[object]*.sections.elems[usize.from(s*.section)]*.out == NONE {
+        return .ok;                        // (in a section left out)
     }
     entry: [24]u8 = undefined;
-    u32.truncate(strtab*.elems.len).write(entry mut&[0..], .little);
-    entry[4] = (s*.bind << 4) | s*.kind;
-    entry[5] = s*.other;
-    index.write(entry mut&[6..], .little);
-    value.write(entry mut&[8..], .little);
-    s*.size.write(entry mut&[16..], .little);
+    this.write_symbol(entry mut&[..], u32.truncate(strtab*.elems.len), object, sym);
     try symtab.extend(a, entry&[..]);
     try strtab.extend(a, s*.name);
     try strtab.append(a, 0);
     return .ok;
+};
+
+// The entry of a symbol whose name is at `name` in their table.
+Linker.write_symbol := proc(this: *Self, entry: *mut []u8, name: u32, object: usize, sym: usize) {
+    s := this*.objects[object]*.syms.elems[sym];
+    value := this.address(object, sym);
+    index: u16 = 0xFFF1;                  // SHN_ABS
+    if s*.section != SHN_ABS {
+        index = this*.outs.elems[this*.objects[object]*.sections.elems[usize.from(s*.section)]*.out]*.index;
+        if s*.kind == STT_TLS {
+            value = value - this*.tls_start;      // (from the start of the thread-local data)
+        }
+    }
+    name.write(entry, .little);
+    entry[4]* = (s*.bind << 4) | s*.kind;
+    entry[5]* = s*.other;
+    index.write(entry[6..], .little);
+    value.write(entry[8..], .little);
+    s*.size.write(entry[16..], .little);
 };
 
 // A section header (64 bytes) at the start of `h`.

@@ -1,0 +1,1284 @@
+// A debug build after a small edit links only what the edit changed (Linux
+// on x86-64, programs without a C library).
+//
+// To link all of a large program writes each of its bytes and applies each
+// of its relocations. But the program of the build before is still there,
+// and the new one is written into its very file (in_place.nox): all but a
+// few of its objects are the same as then, so their bytes are in the file
+// already, and right as long as neither they nor what they name are
+// elsewhere now. For an edit to move little, each unit of a debug program
+// has room after it (dwarf.with_room).
+//
+// Each link of such a program leaves a record of it in the cache (`links/`,
+// `note`, `settle`): what file it wrote and when, and of each object what
+// it was (`id_of`) and where its sections went. The next one (`again`)
+//
+//   - finds which objects are the same, and where each section goes now, as
+//     the linker does it (Linker.layout), so the program is the one a link
+//     from nothing makes;
+//   - finds the names that are of something else or elsewhere now, and who
+//     names them: by the hashes of all objects' names;
+//   - writes the sections that are new or elsewhere, applies the
+//     relocations of the others that name what moved, and changes the
+//     tables: the unwinder's, the symbols, the headers.
+//
+// Whatever is unusual (a symbol defined twice or weak, thread-local data
+// that moved, a new kind of section, much that moved), or a file that isn't
+// as it was left, is linked from nothing, as ever. NOX_LINK_REPORT=1 says
+// which it was, and why.
+std := import("std.nox");
+as_text := import("text.nox").as_text;
+link := import("link.nox");
+in_place := import("in_place.nox");
+cache := import("cache.nox");
+using std.prelude;
+
+export { id_of, again, note, written, waits, settle, follow, proving }
+
+// Whether each program linked again is linked from nothing too, to see that
+// they are the same (NOX_PROVE_LINK=1). As much as can be is linked again
+// then, however much an edit changed.
+proving := proc() -> bool {
+    return std.os.getenv("NOX_PROVE_LINK"&) != null;
+};
+
+// ------------------------------------------------------------ the record
+
+// What a record begins with.
+Start := struct.ordered { magic: u64, file: in_place.State };
+
+Head := struct.ordered {
+    start: Start,                // of which program it is
+    hash: u64,                   // of all that follows
+    symtab_at: u64,              // where in it the symbols are, the null one first,
+    symbols: u64,                // how many,
+    strtab_at: u64,              // and their names
+    strtab: u64,
+    fdes: u64,
+    objects: u32,
+    parts: u32,
+    outs: u32,
+    names: u32,                  // the bytes of the sections' names
+};
+
+MAGIC: u64 = 0x3130_6b6e_696c_6f6e;      // "nolink01"
+
+// An object: its name's hash, and what it was; its first part, its first
+// symbol in the program's table (those of the next end it), its FDEs.
+Was := struct.ordered { name: u64, id: u64, part: u32, sym: u32, fdes: u32, _spare: u32 = 0 };
+
+// A section of an object that is in the program (`section`: its number
+// there), in section `out` of that.
+Part := struct.ordered { offset: u64, size: u64, alignment: u64, section: u32, out: u32 };
+
+// A section of the program, in their order there: its name, the last byte of
+// it at `name_end` in `names`; when it was come to among the objects'
+// sections, and in which object first.
+Out := struct.ordered { flags: u64, alignment: u64, size: u64, kind: u32, rank: u32, name_end: u32, seen: u32, first: u32, _spare: u32 = 0 };
+
+Record := struct { head: *Head, objects: *[]Was, parts: *[]Part, outs: *[]Out, names: *[]u8 };
+
+NONE := usize.max;
+
+// No object, no order.
+NEW: u32 = u32.max;
+
+// What an object is, for the linker: a hash of its sections, their
+// relocations and its symbols.
+id_of := proc(o: *link.Object) -> u64 {
+    h: u64 = o*.sections.elems.len;
+    for s: in o*.sections.elems {
+        h = mixed(mixed(mixed(h, std.hash.bytes(s*.name)), u64.from(s*.kind) | s*.flags << 32), s*.size);
+        h = mixed(mixed(mixed(h, s*.alignment), u64.from(s*.info)), std.hash.bytes(s*.bytes));
+        h = mixed(h, std.hash.bytes(std.mem.bytes_of(s*.relocs.elems)));
+    }
+    for s: in o*.syms.elems {
+        h = mixed(mixed(mixed(h, std.hash.bytes(s*.name)), s*.value), s*.size);
+        h = mixed(h, u64.from(s*.section) | u64.from(s*.bind) << 32 | u64.from(s*.kind) << 40 | u64.from(s*.other) << 48);
+    }
+    return h | 1;                        // (0: not known)
+};
+
+mixed := proc.inline(h: u64, x: u64) -> u64 {
+    return std.hash.mix(u64.wrapping.mul(h, 31) ^ x);
+};
+
+ids_of := proc(start: usize, end: usize, linker: usize) {
+    l := (*mut link.Linker).from(linker);
+    for k: in start..end {
+        known := l*.objects[k]*.id;
+        l*.ids[k]* = known if known != 0 else id_of(l*.objects[k]);
+    }
+};
+
+// The record of the link just made, until the program has its name for good
+// (`settle`); and what its file was then.
+Waiting := struct { bytes: *mut []u8, file: ?in_place.State = null };
+
+static waiting: ?Waiting = null;
+
+// Remembers how `l` linked `program`, for the next link. (Not what that
+// couldn't use: a program with constructors, a GOT, weak names.)
+note := proc(l: *mut link.Linker, program: *[]u8, t: *link.Tail) -> Result(AllocError) {
+    a := l*.a;
+    waiting = null;
+    if l*.odd or l*.got_out != link.NONE or l*.firsts.len != l*.objects.len + 1 or l*.firsts[0]* != 1 or program.len < in_place.small() {
+        return .ok;
+    }
+    if l*.ids.len != l*.objects.len {
+        l*.ids = try a.alloc(u64, l*.objects.len);
+        if l*.pool? => pool: {
+            try pool.each(l*.ids.len, 1, ids_of, usize.from(l));
+        } else {
+            ids_of(0, l*.ids.len, usize.from(l));
+        }
+    }
+    outs := try a.alloc(Out, l*.outs.elems.len);
+    names: List(u8) = .{ };
+    for o: in l*.outs.elems, one: in outs {
+        if o*.name.starts_with(".init_array"&) or o*.name.starts_with(".fini_array"&) or o*.name.starts_with(".preinit_array"&) {
+            return .ok;
+        }
+        try names mut&.extend(a, o*.name);
+        one* = .{ .flags = o*.flags, .alignment = o*.alignment, .size = o*.size, .kind = o*.kind, .rank = o*.rank, .name_end = u32.truncate(names.elems.len), .seen = NEW, .first = NEW };
+    }
+    while names.elems.len % 8 != 0 {
+        try names mut&.append(a, 0);
+    }
+    objects := try a.alloc(Was, l*.objects.len + 1);
+    parts: List(Part) = .{ };
+    try parts mut&.reserve(a, l*.objects.len * 10);
+    seen: u32 = 0;
+    for o: in l*.objects, k: usize in 0.. {
+        objects[k]* = .{ .name = std.hash.bytes(o*.name), .id = l*.ids[k]*, .part = u32.truncate(parts.elems.len), .sym = l*.firsts[k]*, .fdes = l*.fdes[k]* };
+        for s: in o*.sections.elems, n: usize in 0.. {
+            if s*.out == link.NONE {
+                continue;
+            }
+            one := outs[s*.out];
+            if one*.seen == NEW {
+                one*.seen = seen;
+                one*.first = u32.truncate(k);
+                seen += 1;
+            }
+            try parts mut&.append(a, .{ .offset = s*.offset, .size = s*.size, .alignment = s*.alignment, .section = u32.truncate(n), .out = u32.truncate(s*.out) });
+        }
+    }
+    objects[l*.objects.len]* = .{ .name = 0, .id = 0, .part = u32.truncate(parts.elems.len), .sym = l*.firsts[l*.objects.len]*, .fdes = 0 };
+    head := Head{
+        .start = .{ .magic = MAGIC, .file = .{ .dev = 0, .ino = 0, .size = u64.from(program.len), .modified = 0 } },
+        .hash = 0,
+        .symtab_at = u64.from(t*.symtab_at),
+        .symbols = u64.from(t*.symtab / 24),
+        .strtab_at = u64.from(t*.strtab_at),
+        .strtab = u64.from(t*.strtab),
+        .fdes = l*.fde_count,
+        .objects = u32.truncate(objects.len),
+        .parts = u32.truncate(parts.elems.len),
+        .outs = u32.truncate(outs.len),
+        .names = u32.truncate(names.elems.len),
+    };
+    pieces := [std.mem.bytes_of([head]&[..]), std.mem.bytes_of(objects), std.mem.bytes_of(parts.elems), std.mem.bytes_of(outs), names.elems];
+    size: usize = 0;
+    for p: in pieces& {
+        size += p*.len;
+    }
+    bytes := std.mem.mut_bytes_of(try a.alloc(u64, size / u64.size));      // (all of them are words)
+    at: usize = 0;
+    for p: in pieces& {
+        std.mem.copy(bytes[at..], p*);
+        at += p*.len;
+    }
+    waiting = .{ .bytes = bytes };
+    return .ok;
+};
+
+// Whether a record waits for the program to be written.
+waits := proc() -> bool {
+    return waiting != null;
+};
+
+// The program that a record waits for is written: its file, unless it isn't
+// known to be that one.
+written := proc(file: ?in_place.State) {
+    if waiting? => w: {
+        waiting = null;
+        if file? => state: {
+            w.file = state;
+            waiting = w;
+        }
+    }
+};
+
+// The program has its name for good, `path`: the record is kept with it,
+// if nobody else has written to it since.
+settle := proc(a: Allocator, path: *str) -> Result(AllocError) {
+    w := waiting? orelse return .ok;
+    waiting = null;
+    file := w.file? orelse return .ok;
+    now := in_place.state_of(a, path)? orelse return .ok;
+    if now.dev != file.dev or now.ino != file.ino or now.size != file.size or now.modified != file.modified {
+        return .ok;
+    }
+    head := (*mut Head).from(w.bytes.ptr);
+    head*.start.file = now;
+    head*.hash = std.hash.bytes(w.bytes[HASHED..]);
+    kept := (try cache.open(a))? orelse return .ok;
+    name := try name_of(a, now);
+    // over the last one where there is one: a new file in its place would
+    // have to be on the disk at once (its hash tells if another build does
+    // so too)
+    s := std.Stream.blocking();
+    if std.fs.File.open(s, try std.path.join(a, [kept*.dir, KIND, name]&[..]), .{ .read = false, .write = true }).ok => over: {
+        _ = over.write_all(s, w.bytes);
+        over.close(s);
+        return .ok;
+    }
+    kept*.trimmed = true;                // (uptodate.nox writes its entry next, and sees to that)
+    return kept.write(KIND, name, w.bytes);
+};
+
+// The program that was `before` has another name since, `path`: its record
+// stands. (A new name is a change of the file, for the system.)
+follow := proc(a: Allocator, before: ?in_place.State, path: *str) -> Result(AllocError) {
+    was := before? orelse return .ok;
+    now := in_place.state_of(a, path)? orelse return .ok;
+    if now.dev != was.dev or now.ino != was.ino or now.size != was.size or now.modified != was.modified {
+        return .ok;
+    }
+    kept := (try cache.open(a))? orelse return .ok;
+    s := std.Stream.blocking();
+    file := std.fs.File.open(s, try std.path.join(a, [kept*.dir, KIND, try name_of(a, now)]&[..]), .{ .write = true }).ok orelse return .ok;
+    defer file.close(s);
+    start: [1]Start = undefined;
+    bytes := std.mem.mut_bytes_of(start mut&[..]);
+    if file.read(s, bytes).ok => n: and n == bytes.len and start[0].magic == MAGIC and start[0].file == was {
+        start[0].file = now;
+        if file.seek_to(s, 0) == .ok {
+            _ = file.write_all(s, bytes);
+        }
+    }
+    return .ok;
+};
+
+// The folder of the cache the records are in.
+KIND := "links"&;
+
+// What the hash is of: all after it.
+HASHED: usize = Start.size + u64.size;
+
+// The name of the record for `file`, by this compiler.
+name_of := proc(a: Allocator, file: in_place.State) -> Result(AllocError, *[]u8) {
+    buffer: [std.os.path_max + 1]u8;
+    exe: *[]u8 = std.os.exe_path(buffer mut&).ok orelse ""&;
+    compiler := std.hash.bytes(exe);
+    if std.fs.stat(std.Stream.blocking(), exe).ok => st: {
+        compiler = mixed(mixed(compiler, st.size), u64.bitcast(st.modified));
+    }
+    return f"{compiler#016x}{mixed(mixed(1, file.dev), file.ino)#016x}".allocate(a);
+};
+
+// The record for `file`, if there is one and the file is as it was left.
+find := proc(a: Allocator, kept: *cache.Cache, file: in_place.State) -> Result(AllocError, ?Record) {
+    path := try std.path.join(a, [kept*.dir, KIND, try name_of(a, file)]&[..]);
+    bytes: *[]u8 = std.fs.read_file(std.Stream.blocking(), a, path).ok orelse return .{ .ok = null };
+    if bytes.len < Head.size {
+        return .{ .ok = null };
+    }
+    if usize.from(bytes.ptr) % u64.align != 0 {
+        words := try a.alloc(u64, bytes.len / u64.size + 1);
+        placed := std.mem.mut_bytes_of(words)[..bytes.len];
+        std.mem.copy(placed, bytes);
+        bytes = placed;
+    }
+    head := (*Head).from(bytes.ptr);
+    size := Head.size + usize.from(head*.objects) * Was.size + usize.from(head*.parts) * Part.size + usize.from(head*.outs) * Out.size + usize.from(head*.names);
+    if head*.start.magic != MAGIC or head*.start.file != file or bytes.len < size or head*.hash != std.hash.bytes(bytes[HASHED..size]) {
+        return .{ .ok = null };
+    }
+    at := Head.size;
+    objects := ([*]Was).from(bytes[at..].ptr)[0..usize.from(head*.objects)];
+    at += objects.len * Was.size;
+    parts := ([*]Part).from(bytes[at..].ptr)[0..usize.from(head*.parts)];
+    at += parts.len * Part.size;
+    outs := ([*]Out).from(bytes[at..].ptr)[0..usize.from(head*.outs)];
+    at += outs.len * Out.size;
+    return Record{ .head = head, .objects = objects, .parts = parts, .outs = outs, .names = bytes[at..size] };
+};
+
+// ------------------------------------------------------------ linking again
+
+// A name that something changed about: where it was (`old`) and is now
+// (`new`), and which object defines it now. Or one that an object that
+// changed asks for (`old` and `new` null until it is found).
+Name := struct {
+    text: *str,
+    hash: u64,
+    old: ?u64 = null,
+    new: ?u64 = null,
+    owner: usize = NONE,
+    moved: bool = false,         // (`old` and `new` aren't the same)
+    asked: bool = false,         // named by an object that changed or moved
+};
+
+// A part of an object that is the same, elsewhere now than in the last
+// program (`old`: where it was in section `out` of that).
+Shift := struct { object: usize, section: usize, out: usize, old: u64, size: u64 };
+
+// An object that is the same and names (its symbol `sym`) what moved.
+Touch := struct { object: usize, sym: usize, name: usize };
+
+Again := struct {
+    a: Allocator,
+    objects: *[]link.Object,
+    was: Record = undefined,
+    l: *mut link.Linker = undefined,             // the program's
+    before: *mut link.Linker = undefined,        // and the last one's sections
+    old: *mut []u8 = []mut&,                     // its file
+    from: *mut []u32 = []mut&,                   // which object of the last link each has the name of (NEW: none),
+    same: *mut []bool = []mut&,                  // and whether it is the same
+    gone: List(usize) = .{ },                    // those of the last link that are no more
+    shifts: List(Shift) = .{ },
+    touched: List(Touch) = .{ },
+    names: List(Name) = .{ },
+    places: std.HashMap(u64, usize) = .{ },      // their places in `names`, by their hashes
+    phnum: u16 = 0,
+    out: *[]u8 = []&,
+    why: *str = ""&,
+    parts: usize = 0,                            // how many sections of objects were written,
+    applied: usize = 0,                          // and relocations of others applied
+};
+
+Again.no := proc(this: *mut Self, why: *str) -> Result(link.LinkError, bool) {
+    this*.why = why;
+    return .{ .ok = false };
+};
+
+// The program made of `objects`, written over the last one in the file of
+// `place`; null if it has to be linked from nothing (and that file is as it
+// was, or gone).
+again := proc(a: Allocator, objects: *[]link.Object, entry: *str, place: *mut in_place.Place) -> Result(AllocError, ?*[]u8) {
+    file := place.look()? orelse return .{ .ok = null };
+    this := Again{ .a = a, .objects = objects };
+    made: ?*[]u8 = null;
+    if (try open(a, file))? => was: {
+        switch this mut&.run(was, entry, place) {
+            .ok => done: do {
+                if done {
+                    made = this.out;
+                }
+            }
+            .err => e: do {
+                if e.alloc => failure: {
+                    return .{ .err = failure };
+                }
+                this.why = link.message(e);      // (whatever it is, the link from nothing says it)
+            }
+        }
+    } else {
+        this.why = "no record of the last link"&;
+    }
+    if made == null {
+        place.let_go();
+        place.leave();
+    }
+    if std.os.getenv("NOX_LINK_REPORT"&) != null {
+        if made == null {
+            std.eprintln(f"note: linked from nothing: {this.why}");
+        } else {
+            std.eprintln(f"note: linked again: {this.parts} sections of objects written, {this.applied} relocations of others applied");
+        }
+    }
+    return made;
+};
+
+// The record of the last link of `file`.
+open := proc(a: Allocator, file: in_place.State) -> Result(AllocError, ?Record) {
+    kept := (try cache.open(a))? orelse return .{ .ok = null };
+    return find(a, kept, file);
+};
+
+// (`false`: it can't be done, `why` says so. Nothing is written before all
+// that may be in the way was looked at.)
+Again.run := proc(this: *mut Self, was: Record, entry: *str, place: *mut in_place.Place) -> Result(link.LinkError, bool) {
+    a := this*.a;
+    this*.was = was;
+    names := link.Names{ };
+    now := link.Linker{ .a = a, .objects = this*.objects, .names = names mut&, .roomy = true };
+    before := link.Linker{ .a = a, .objects = []&, .names = names mut&, .roomy = true };
+    this*.l = now mut&;
+    this*.before = before mut&;
+    this*.old = place.old(usize.from(was.head*.start.file.size))? orelse return this.no("the last program can't be read"&);
+    if !(try this.pair()) or !(try this.lay_out()) or !(try this.name_all()) or !(try this.look()) {
+        return .{ .ok = false };
+    }
+    try this.find_addresses();
+    phnum := this*.phnum;
+    entry_at := u64.read(this*.old[24..], .little);
+    if this*.places&.get(name_hash(entry))? => k: and this*.names.elems[k]*.moved {
+        entry_at = this*.names.elems[k]*.new? orelse return this.no("nothing to start at"&);
+    }
+    // the symbols: where they are, unless names came, went or are elsewhere
+    // among them
+    symtab: List(u8) = .{ };
+    strtab: List(u8) = .{ };
+    as_they_were := this.same_names();
+    t := try now mut&.tail(usize.from(was.head*.symbols * 24), usize.from(was.head*.strtab), 1, phnum);
+    if !as_they_were or t.symtab_at != usize.from(was.head*.symtab_at) {
+        try this.tables(symtab mut&, strtab mut&);
+        t = try now mut&.tail(symtab.elems.len, strtab.elems.len, 1, phnum);
+    } else {
+        firsts := try a.alloc(u32, this*.objects.len + 1);
+        for k: usize in 0..this*.objects.len {
+            firsts[k]* = was.objects[usize.from(this*.from[k]*)]*.sym if this*.from[k]* != NEW else u32.truncate(was.head*.symbols);
+        }
+        firsts[this*.objects.len]* = u32.truncate(was.head*.symbols);
+        now.firsts = firsts;
+    }
+    // from here on the old program is no more
+    out := place.take(a, t.size)? orelse return this.no("the last program can't be written over"&);
+    try this.write(out, t&);
+    if symtab.elems.len > 0 {
+        end: usize = 0;
+        for o: in now.outs.elems {
+            if o*.kind != link.SHT_NOBITS {
+                end = std.math.max(end, usize.from(o*.offset + o*.size));
+            }
+        }
+        std.mem.set(out[end..t.symtab_at], 0);
+        std.mem.copy(out[t.symtab_at..], symtab.elems);
+        std.mem.copy(out[t.strtab_at..], strtab.elems);
+    } else {
+        this.change_symbols(out, t&);
+    }
+    try now mut&.write_headers(out, t&, entry_at, phnum);
+    this*.out = out;
+    try note(this*.l, out, t&);
+    return .{ .ok = true };
+};
+
+// Which objects are the ones of the last link. (Both links have them in the
+// same order: units.nox.)
+Again.pair := proc(this: *mut Self) -> Result(link.LinkError, bool) {
+    a := this*.a;
+    count := this*.objects.len;
+    was := this*.was.objects;
+    last := was.len - 1;
+    l := this*.l;
+    l*.ids = try a.alloc(u64, count);
+    this*.from = try a.alloc(u32, count);
+    this*.same = try a.alloc(bool, count);
+    most := usize.max if proving() else 8 + last / 4;
+    others: usize = 0;
+    at: usize = 0;
+    for o: in this*.objects, k: usize in 0.. {
+        id := o*.id if o*.id != 0 else id_of(o);
+        l*.ids[k]* = id;
+        name := std.hash.bytes(o*.name);
+        found := at;
+        while found < last and was[found]*.name != name {
+            found += 1;
+        }
+        if found == last {
+            this*.from[k]* = NEW;
+            this*.same[k]* = false;
+            others += 1;
+        } else {
+            for g: in at..found {
+                try this*.gone mut&.append(a, g);
+            }
+            others += found - at;
+            this*.from[k]* = u32.truncate(found);
+            this*.same[k]* = was[found]*.id == id;
+            if !this*.same[k]* {
+                others += 1;
+            }
+            at = found + 1;
+        }
+        if others > most {
+            return this.no("too much is new"&);
+        }
+    }
+    for g: in at..last {
+        try this*.gone mut&.append(a, g);
+    }
+    if others + (last - at) > most {
+        return this.no("too much is new"&);
+    }
+    return .{ .ok = true };
+};
+
+// Where each section of the objects goes, as Linker.place_inputs and
+// Linker.layout have it: those of an object that is the same as the record
+// says, without a look at them.
+Again.lay_out := proc(this: *mut Self) -> Result(link.LinkError, bool) {
+    a := this*.a;
+    l := this*.l;
+    outs := this*.was.outs;
+    start: usize = 0;
+    for o: in outs {
+        name := as_text(this*.was.names[start..usize.from(o*.name_end)]);
+        start = usize.from(o*.name_end);
+        one := link.OutSection{ .name = name, .kind = o*.kind, .flags = o*.flags, .alignment = o*.alignment, .rank = o*.rank, .size = o*.size };
+        try this*.before*.outs mut&.append(a, one);
+        one.size = 0;
+        one.roomy = o*.flags & (link.SHF_ALLOC | link.SHF_WRITE) == link.SHF_ALLOC and !name.eq(".eh_frame"&);
+        one.index = u16.truncate(l*.outs.elems.len + 1);
+        try l*.outs mut&.append(a, one);
+    }
+    alignments := try a.alloc(u64, outs.len);
+    std.mem.set(alignments, 1);
+    seen := try a.alloc(u32, outs.len);
+    std.mem.set(seen, NEW);
+    count: u32 = 0;
+    groups := try link.groups_of(a, this*.objects);
+    fdes := try a.alloc(u32, this*.objects.len);
+    l*.fdes = fdes;
+    for o: in this*.objects, k: usize in 0.. {
+        if this*.same[k]* {
+            w := this*.was.objects[usize.from(this*.from[k]*)..];
+            for p: in this*.was.parts[usize.from(w[0]*.part)..usize.from(w[1]*.part)] {
+                out := usize.from(p*.out);
+                s := o*.sections.elems[usize.from(p*.section)];
+                s*.out = out;
+                l*.outs.elems[out].add(s, groups[k]*);
+                if s*.offset != p*.offset {
+                    try this*.shifts mut&.append(a, .{ .object = k, .section = usize.from(p*.section), .out = out, .old = p*.offset, .size = s*.size });
+                }
+                if seen[out]* == NEW {
+                    if this*.from[k]* != outs[out]*.first or outs[out]*.seen != count {
+                        return this.no("sections in another order"&);
+                    }
+                    seen[out]* = count;
+                    count += 1;
+                }
+                alignments[out]* = std.math.max(alignments[out]*, s*.alignment);
+            }
+            fdes[k]* = w[0]*.fdes;
+            l*.fde_count += u64.from(fdes[k]*);
+            continue;
+        }
+        for s: in o*.sections.elems {
+            if !link.kept(s, false, true) {
+                continue;
+            }
+            for odd: in [".ctors"&, ".dtors"&, ".init_array"&, ".fini_array"&, ".preinit_array"&] {
+                if s*.name.starts_with(odd) {
+                    return this.no("constructors"&);
+                }
+            }
+            out := this.out_of(s)? orelse return this.no("a new kind of section"&);
+            s*.out = out;
+            l*.outs.elems[out].add(s, groups[k]*);
+            if seen[out]* == NEW {
+                if this*.from[k]* != outs[out]*.first or outs[out]*.seen != count {
+                    return this.no("sections in another order"&);
+                }
+                seen[out]* = count;
+                count += 1;
+            }
+            alignments[out]* = std.math.max(alignments[out]*, s*.alignment);
+        }
+        fdes[k]* = try link.fdes_of(a, o);
+        l*.fde_count += u64.from(fdes[k]*);
+    }
+    for o: in l*.outs.elems, k: usize in 0.. {
+        if o*.name.eq(".eh_frame_hdr"&) {
+            l*.hdr_out = k;
+            this*.before*.hdr_out = k;
+            o*.size = 12 + 8 * l*.fde_count;
+            if l*.fde_count == 0 {
+                return this.no("no unwind tables"&);
+            }
+            continue;
+        }
+        if o*.name.eq(".eh_frame"&) {
+            l*.eh_out = k;
+            this*.before*.eh_out = k;
+        }
+        o.end();
+        if seen[k]* == NEW or alignments[k]* != o*.alignment {
+            return this.no("a section less, or one aligned otherwise"&);
+        }
+    }
+    this*.phnum = try l.place_outs();
+    before := this*.before;
+    // (code names thread-local data by how far it is from its end, and debug
+    // information from its start: both stay when all of it moves)
+    if this*.phnum != (try before.place_outs()) or l*.tls_end - l*.tls_start != before*.tls_end - before*.tls_start or l*.tls_alignment != before*.tls_alignment or l*.tls_start % l*.tls_alignment != before*.tls_start % l*.tls_alignment {
+        return this.no("other thread-local data"&);
+    }
+    // what a section of the program that is elsewhere has in it is too
+    some := false;
+    for o: in l*.outs.elems, b: in before*.outs.elems {
+        some = some or o*.addr != b*.addr or o*.offset != b*.offset;
+    }
+    if some {
+        this*.shifts = .{ };
+        for o: in this*.objects, k: usize in 0.. {
+            if !this*.same[k]* {
+                continue;
+            }
+            w := this*.was.objects[usize.from(this*.from[k]*)..];
+            for p: in this*.was.parts[usize.from(w[0]*.part)..usize.from(w[1]*.part)] {
+                out := usize.from(p*.out);
+                x := l*.outs.elems[out];
+                y := before*.outs.elems[out];
+                s := o*.sections.elems[usize.from(p*.section)];
+                if s*.offset != p*.offset or x*.addr != y*.addr or x*.offset != y*.offset {
+                    try this*.shifts mut&.append(a, .{ .object = k, .section = usize.from(p*.section), .out = out, .old = p*.offset, .size = s*.size });
+                }
+            }
+        }
+    }
+    // is it worth it?
+    bytes: u64 = 0;
+    most := try a.alloc(u64, outs.len);
+    std.mem.set(most, 0);
+    for s: in this*.shifts.elems {
+        bytes += s*.size;
+        most[s*.out]* += s*.size;
+    }
+    for o: in this*.objects, k: usize in 0.. {
+        if !this*.same[k]* {
+            for s: in o*.sections.elems {
+                bytes += s*.size if s*.out != link.NONE else 0;
+            }
+        }
+    }
+    if bytes > std.math.max(this*.was.head*.start.file.size, u64.from(in_place.SMALL)) / 4 and !proving() {
+        largest: usize = 0;
+        for size: in most, k: usize in 0.. {
+            if size* > most[largest]* {
+                largest = k;
+            }
+        }
+        return this.no(try f"too much is new or elsewhere ({bytes / 1024} KB, {most[largest]* / 1024} KB of it in {l*.outs.elems[largest]*.name})".allocate(a));
+    }
+    return .{ .ok = true };
+};
+
+// The section of the program that `s` goes to, if there is one just like it.
+Again.out_of := proc(this: *Self, s: *link.Section) -> ?usize {
+    name := link.out_name(s*.name);
+    for o: in this*.l*.outs.elems, k: usize in 0.. {
+        if o*.name.eq(name) {
+            kind := link.SHT_PROGBITS if s*.kind == link.SHT_X86_64_UNWIND else s*.kind;
+            flags := s*.flags & (link.SHF_WRITE | link.SHF_ALLOC | link.SHF_EXECINSTR | link.SHF_TLS | link.SHF_MERGE | link.SHF_STRINGS);
+            return k if kind == o*.kind and flags == o*.flags and s*.flags & link.SHF_COMPRESSED == 0 else null;
+        }
+    }
+    return null;
+};
+
+// The names that are of something else, elsewhere, new or gone, and those
+// that what is written asks for.
+Again.name_all := proc(this: *mut Self) -> Result(link.LinkError, bool) {
+    l := this*.l;
+    for o: in this*.gone.elems {
+        try this.name_before(o*);
+    }
+    for k: usize in 0..this*.objects.len {
+        if !this*.same[k]* and this*.from[k]* != NEW {
+            try this.name_before(usize.from(this*.from[k]*));
+        }
+    }
+    for o: in this*.objects, k: usize in 0.. {
+        if this*.same[k]* {
+            continue;
+        }
+        for s: in o*.syms.elems {
+            if s*.bind == link.STB_LOCAL {
+                if s*.name.len > 0 and s*.section != link.SHN_UNDEF and s*.kind != link.STT_SECTION and s*.kind != link.STT_FILE and !s*.name.starts_with(".L"&) {
+                    return this.no("a symbol of an object's own"&);
+                }
+                continue;
+            }
+            if s*.name.len == 0 {
+                continue;
+            }
+            if s*.bind != link.STB_GLOBAL or s*.kind == link.STT_GNU_IFUNC or s*.section == link.SHN_COMMON {
+                return this.no("a weak symbol, or another unusual one"&);
+            }
+            n := (try this.name(s*.name, link.hash_of(s)))? orelse return this.no("two names with the same hash"&);
+            if s*.section == link.SHN_UNDEF {
+                n*.asked = true;
+            } else if n*.owner != NONE {
+                return this.no("a name defined twice"&);
+            } else if s*.section != link.SHN_ABS and o*.sections.elems[usize.from(s*.section)]*.out == link.NONE {
+                return this.no("a symbol in a section left out"&);
+            } else {
+                n*.owner = k;
+                n*.new = this.own_address(k, s);
+            }
+        }
+    }
+    for shift: in this*.shifts.elems {
+        o := this*.objects[shift*.object];
+        before := this*.before*.outs.elems[shift*.out]*.addr + shift*.old;
+        for s: in o*.syms.elems {
+            if usize.from(s*.section) == shift*.section and s*.bind != link.STB_LOCAL and s*.name.len > 0 {
+                n := (try this.name(s*.name, link.hash_of(s)))? orelse return this.no("two names with the same hash"&);
+                n*.owner = shift*.object;
+                n*.old = before + s*.value;
+                n*.new = this.own_address(shift*.object, s);
+            }
+        }
+        for r: in o*.sections.elems[shift*.section]*.relocs.elems {
+            s := o*.syms.elems[usize.from(r*.sym)];
+            if s*.section == link.SHN_UNDEF and s*.name.len > 0 {
+                n := (try this.name(s*.name, link.hash_of(s)))? orelse return this.no("two names with the same hash"&);
+                n*.asked = true;
+            }
+        }
+    }
+    // (`_end`, `__start_NAME`...)
+    try l.define_specials();
+    try this*.before.define_specials();
+    with it := l*.specials&.iterator() while it mut&.next()? => e: {
+        old := this*.before*.specials&.get(e.key*)? orelse continue;
+        if old != e.value* {
+            n := (try this.name(e.key*, std.math.max(std.hash.bytes(e.key*), link.NO_HASH + 1)))? orelse return this.no("two names with the same hash"&);
+            if n*.owner == NONE {
+                n*.old = old;
+                n*.new = e.value*;
+            }
+        }
+    }
+    for n: in this*.names.elems {
+        n*.moved = (n*.old? orelse 0) != (n*.new? orelse 0) or (n*.old == null) != (n*.new == null);
+    }
+    return .{ .ok = true };
+};
+
+// The names object `o` of the last link defined, where they were.
+Again.name_before := proc(this: *mut Self, o: usize) -> Result(AllocError) {
+    w := this*.was.objects[o..];
+    for k: in usize.from(w[0]*.sym)..usize.from(w[1]*.sym) {
+        e := this.old_symbol(k);
+        value := u64.read(e[8..], .little);
+        if e[4]* & 15 == link.STT_TLS {
+            value += this*.before*.tls_start;
+        }
+        name := this.old_name(k);
+        if (try this.name(name, name_hash(name)))? => n: {
+            n*.old = value;
+        }
+    }
+    return .ok;
+};
+
+// Entry `k` of the last program's symbols, and its name.
+Again.old_symbol := proc(this: *Self, k: usize) -> *[]u8 {
+    return this*.old[usize.from(this*.was.head*.symtab_at) + 24 * k..][..24];
+};
+
+Again.old_name := proc(this: *Self, k: usize) -> *str {
+    at := usize.from(this*.was.head*.strtab_at) + usize.from(u32.read(this.old_symbol(k), .little));
+    rest := this*.old[at..usize.from(this*.was.head*.strtab_at + this*.was.head*.strtab)];
+    return as_text(rest[..rest.index_of_scalar(0)? orelse rest.len]);
+};
+
+name_hash := proc(name: *str) -> u64 {
+    return std.math.max(std.hash.bytes(name), link.NO_HASH + 1);
+};
+
+// Name `text`, of this hash, among `names` (null: another has the same).
+// (Until the next one is added.)
+Again.name := proc(this: *mut Self, text: *str, hash: u64) -> Result(AllocError, ?*mut Name) {
+    known := try this*.places mut&.get_or_put(this*.a, hash);
+    if !known.found_existing {
+        known.value* = this*.names.elems.len;
+        try this*.names mut&.append(this*.a, .{ .text = text, .hash = hash });
+    }
+    n := this*.names.elems[known.value*];
+    return n if n*.text.eq(text) else null;
+};
+
+// The address of symbol `s` of object `k`, which defines it.
+Again.own_address := proc(this: *Self, k: usize, s: *link.Symbol) -> u64 {
+    if s*.section == link.SHN_ABS {
+        return s*.value;
+    }
+    sect := this*.objects[k]*.sections.elems[usize.from(s*.section)];
+    if sect*.out == link.NONE {
+        return 0;
+    }
+    return this*.l*.outs.elems[sect*.out]*.addr + sect*.offset + s*.value;
+};
+
+// Looks through the names of all the objects that are the same: which of
+// them name what moved, and where what the others ask for is.
+Again.look := proc(this: *mut Self) -> Result(link.LinkError, bool) {
+    a := this*.a;
+    // (a bit for each hash's last ones: most names are none of these)
+    words: usize = 64;
+    while words * 4 < this*.names.elems.len {
+        words *= 2;
+    }
+    bits := try a.alloc(u64, words);
+    std.mem.set(bits, 0);
+    for n: in this*.names.elems {
+        bits[usize.truncate(n*.hash >> 6) & (words - 1)]* |= u64.from(1) << u6.truncate(n*.hash);
+    }
+    for o: in this*.objects, k: usize in 0.. {
+        if !this*.same[k]* {
+            continue;
+        }
+        known := o*.hashes.len == o*.syms.elems.len;
+        for i: usize in 0..o*.syms.elems.len {
+            h := o*.hashes[i]* if known else link.hash_of(o*.syms.elems[i]);
+            if h == link.NO_HASH or bits[usize.truncate(h >> 6) & (words - 1)]* >> u6.truncate(h) & 1 == 0 {
+                continue;
+            }
+            at := this*.places&.get(h)? orelse continue;
+            n := this*.names.elems[at];
+            s := o*.syms.elems[i];
+            if !s*.name.eq(n*.text) {
+                return this.no("two names with the same hash"&);
+            }
+            if s*.section == link.SHN_UNDEF {
+                if n*.moved {
+                    n*.asked = true;
+                    try this*.touched mut&.append(a, .{ .object = k, .sym = i, .name = at });
+                }
+                continue;
+            }
+            if n*.owner == k {
+                continue;
+            }
+            if n*.owner != NONE {
+                return this.no("a name defined twice"&);
+            }
+            n*.owner = k;
+            n*.new = this.own_address(k, s);
+        }
+    }
+    for n: in this*.names.elems {
+        if n*.asked and n*.new == null {
+            n*.new = this*.l*.specials&.get(n*.text)? orelse return this.no("a name that nothing defines"&);
+        }
+    }
+    return .{ .ok = true };
+};
+
+// The addresses of the symbols of the objects that something is written
+// of.
+Again.find_addresses := proc(this: *mut Self) -> Result(AllocError) {
+    a := this*.a;
+    all := try a.alloc(*mut []u64, this*.objects.len);
+    for one: in all {
+        one* = []mut&;
+    }
+    for k: usize in 0..this*.objects.len {
+        if !this*.same[k]* {
+            all[k]* = try this.addresses_of(k, true);
+        }
+    }
+    for shift: in this*.shifts.elems {
+        if all[shift*.object]*.len == 0 {
+            all[shift*.object]* = try this.addresses_of(shift*.object, true);
+        }
+    }
+    for t: in this*.touched.elems {
+        if all[t*.object]*.len == 0 {
+            all[t*.object]* = try this.addresses_of(t*.object, false);
+        }
+        all[t*.object]*[t*.sym]* = this*.names.elems[t*.name]*.new? orelse 0;
+    }
+    addresses := try a.alloc(*[]u64, all.len);
+    for one: in all, out: in addresses {
+        out* = one*;
+    }
+    this*.l*.addresses = addresses;
+    return .ok;
+};
+
+// Those of object `k` (`others`: also of the names that others define,
+// where one of them was asked for).
+Again.addresses_of := proc(this: *Self, k: usize, others: bool) -> Result(AllocError, *mut []u64) {
+    o := this*.objects[k];
+    out := try this*.a.alloc(u64, o*.syms.elems.len);
+    known := o*.hashes.len == o*.syms.elems.len;
+    for s: in o*.syms.elems, one: in out, i: usize in 0.. {
+        one* = 0;
+        if s*.section != link.SHN_UNDEF {
+            one* = this.own_address(k, s);
+        } else if others and s*.bind != link.STB_LOCAL and s*.name.len > 0 {
+            if this*.places&.get(o*.hashes[i]* if known else link.hash_of(s))? => at: {
+                one* = this*.names.elems[at]*.new? orelse 0;
+            }
+        }
+    }
+    return out;
+};
+
+// ------------------------------------------------------------ writing it
+
+// Writes what changed of the program's sections into its file `out`.
+Again.write := proc(this: *mut Self, out: *mut []u8, t: *link.Tail) -> Result(link.LinkError) {
+    a := this*.a;
+    l := this*.l;
+    before := this*.before;
+    for o: in l*.outs.elems {
+        if o*.kind != link.SHT_NOBITS {
+            at := usize.from(o*.offset);
+            o*.bytes = out[at..at + usize.from(o*.size)];
+        }
+    }
+    // what is no more where it was, and what was after the sections
+    for g: in this*.gone.elems {
+        this.blank_parts(out, g*, null);
+    }
+    for k: usize in 0..this*.objects.len {
+        if !this*.same[k]* and this*.from[k]* != NEW {
+            this.blank_parts(out, usize.from(this*.from[k]*), this*.objects[k]);
+        }
+    }
+    for s: in this*.shifts.elems {
+        o := before*.outs.elems[s*.out];
+        if o*.kind != link.SHT_NOBITS {
+            blank(out, o*.offset + s*.old, s*.size);
+        }
+    }
+    hdr := l*.outs.elems[l*.hdr_out];
+    old_hdr := before*.outs.elems[before*.hdr_out];
+    if hdr*.offset != old_hdr*.offset {
+        blank(out, old_hdr*.offset, old_hdr*.size);
+    }
+    ended := this*.was.head*.symtab_at;
+    if u64.from(t*.symtab_at) > ended {
+        blank(out, ended, std.math.min(u64.from(t*.symtab_at), this*.was.head*.start.file.size) - ended);
+    }
+    // the sections of the objects that changed, and those elsewhere
+    pieces: List(link.Piece) = .{ };
+    relocs: usize = 0;
+    for o: in this*.objects, k: usize in 0.. {
+        if this*.same[k]* {
+            continue;
+        }
+        for s: in o*.sections.elems {
+            if s*.out != link.NONE {
+                relocs += try this.piece(pieces mut&, k, s);
+            }
+        }
+    }
+    for shift: in this*.shifts.elems {
+        relocs += try this.piece(pieces mut&, shift*.object, this*.objects[shift*.object]*.sections.elems[shift*.section]);
+    }
+    pool := link.crew(relocs);
+    defer link.dismiss(pool);
+    try link.fill(a, pool, pieces.elems, usize.from(l), link.apply_piece&);
+    try this.apply_others();
+    if !(try this.change_table(out)) {
+        try l.write_hdr();
+    }
+    if hdr*.size < old_hdr*.size and hdr*.offset == old_hdr*.offset {
+        blank(out, hdr*.offset + hdr*.size, old_hdr*.size - hdr*.size);
+    }
+    return .ok;
+};
+
+// Zeros in the file, as far as it goes.
+blank := proc(out: *mut []u8, start: u64, size: u64) {
+    if start < u64.from(out.len) {
+        std.mem.set(out[usize.from(start)..usize.from(std.math.min(start + size, u64.from(out.len)))], 0);
+    }
+};
+
+// Zeros where the sections of object `g` of the last link were, but for
+// what `now` writes there.
+Again.blank_parts := proc(this: *Self, out: *mut []u8, g: usize, now: ?*link.Object) {
+    w := this*.was.objects[g..];
+    for p: in this*.was.parts[usize.from(w[0]*.part)..usize.from(w[1]*.part)] {
+        o := this*.before*.outs.elems[usize.from(p*.out)];
+        if o*.kind == link.SHT_NOBITS {
+            continue;
+        }
+        start := o*.offset + p*.offset;
+        size := p*.size;
+        if now? => object: {
+            for s: in object*.sections.elems {
+                if s*.out == usize.from(p*.out) and this*.l*.outs.elems[s*.out]*.offset + s*.offset == start {
+                    less := std.math.min(s*.size, size);
+                    start += less;
+                    size -= less;
+                }
+            }
+        }
+        blank(out, start, size);
+    }
+};
+
+// Adds the pieces of section `s` of object `k`; how many relocations it has.
+Again.piece := proc(this: *mut Self, pieces: *mut List(link.Piece), k: usize, s: *mut link.Section) -> Result(AllocError, usize) {
+    if s*.kind == link.SHT_NOBITS {
+        return 0;
+    }
+    o := this*.l*.outs.elems[s*.out];
+    at := usize.from(s*.offset);
+    try link.split(this*.a, pieces, .{ .object = k, .s = s, .place = o*.bytes[at..at + s*.bytes.len], .addr = o*.addr + s*.offset });
+    this*.parts += 1;
+    return s*.relocs.elems.len;
+};
+
+// Applies the relocations of what stays where it is that name what moved.
+Again.apply_others := proc(this: *mut Self) -> Result(link.LinkError) {
+    a := this*.a;
+    l := this*.l;
+    touch: usize = 0;
+    shift: usize = 0;
+    touched := this*.touched.elems;
+    shifts := this*.shifts.elems;
+    for o: in this*.objects, k: usize in 0.. {
+        first := touch;
+        while touch < touched.len and touched[touch]*.object == k {
+            touch += 1;
+        }
+        mine := shift;
+        while shift < shifts.len and shifts[shift]*.object == k {
+            shift += 1;
+        }
+        if first == touch and mine == shift {
+            continue;
+        }
+        named := try a.alloc(bool, o*.syms.elems.len);
+        std.mem.set(named, false);
+        some := first < touch;
+        for t: in touched[first..touch] {
+            named[t*.sym]* = true;
+        }
+        if mine < shift {
+            for s: in o*.syms.elems, n: in named {
+                for x: in shifts[mine..shift] {
+                    if usize.from(s*.section) == x*.section {
+                        n* = true;
+                        some = true;
+                    }
+                }
+            }
+        }
+        if !some {
+            continue;
+        }
+        for s: in o*.sections.elems, n: usize in 0.. {
+            if s*.out == link.NONE or s*.relocs.elems.len == 0 {
+                continue;
+            }
+            written := false;
+            for x: in shifts[mine..shift] {
+                written = written or x*.section == n;
+            }
+            if written {
+                continue;
+            }
+            out := l*.outs.elems[s*.out];
+            at := usize.from(s*.offset);
+            piece := link.Piece{ .object = k, .s = s, .place = out*.bytes[at..at + s*.bytes.len], .addr = out*.addr + s*.offset };
+            for r: in s*.relocs.elems {
+                if named[usize.from(r*.sym)]* {
+                    try l.apply(a, piece&, r);
+                    this*.applied += 1;
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// The table of the unwinder (`.eh_frame_hdr`): the last one, but for the
+// procedures of what changed. False if it has to be made anew.
+Again.change_table := proc(this: *Self, out: *[]u8) -> Result(link.LinkError, bool) {
+    a := this*.a;
+    l := this*.l;
+    hdr := l*.outs.elems[l*.hdr_out];
+    eh := l*.outs.elems[l*.eh_out];
+    old := this*.before*.outs.elems[l*.eh_out];
+    if this*.shifts.elems.len > 0 or hdr*.addr != this*.before*.outs.elems[l*.hdr_out]*.addr or eh*.addr != old*.addr {
+        return .{ .ok = false };
+    }
+    // where the unwind tables of what changed were, and the entries for the new
+    were: List(u64) = .{ };
+    for g: in this*.gone.elems {
+        try this.tables_were(were mut&, g*);
+    }
+    fresh: List(link.Fde) = .{ };
+    for o: in this*.objects, k: usize in 0.. {
+        if this*.same[k]* {
+            continue;
+        }
+        if this*.from[k]* != NEW {
+            try this.tables_were(were mut&, usize.from(this*.from[k]*));
+        }
+        for s: in o*.sections.elems {
+            if s*.out == l*.eh_out {
+                start := usize.from(s*.offset);
+                try l.fdes_in(start, start + s*.bytes.len, fresh mut&);
+            }
+        }
+    }
+    std.sort.sort_by(fresh.elems, proc(x:, y:) -> {
+        return x.pc < y.pc;
+    });
+    entries := try a.alloc(link.Fde, usize.from(l*.fde_count));
+    count: usize = 0;
+    next: usize = 0;
+    for k: usize in 0..usize.from(this*.was.head*.fdes) {
+        entry := out[usize.from(hdr*.offset) + 12 + 8 * k..];
+        fde := from_table(hdr*.addr, entry[4..]);
+        dropped := false;
+        for x: usize in 0..were.elems.len / 2 {
+            dropped = dropped or fde >= were.elems[2 * x]* and fde < were.elems[2 * x + 1]*;
+        }
+        if dropped {
+            continue;
+        }
+        pc := from_table(hdr*.addr, entry);
+        while next < fresh.elems.len and fresh.elems[next]*.pc <= pc {
+            if fresh.elems[next]*.pc == pc or count == entries.len {
+                return .{ .ok = false };         // (two of one address: the sort's order)
+            }
+            entries[count]* = fresh.elems[next]*;
+            count += 1;
+            next += 1;
+        }
+        if count == entries.len {
+            return .{ .ok = false };
+        }
+        entries[count]* = .{ .pc = pc, .fde = fde };
+        count += 1;
+    }
+    if entries.len - count != fresh.elems.len - next {
+        return .{ .ok = false };
+    }
+    std.mem.copy(entries[count..], fresh.elems[next..]);
+    l.write_table(entries);
+    return .{ .ok = true };
+};
+
+// An address in the unwinder's table, which counts from its start `base`.
+from_table := proc(base: u64, bytes: *[]u8) -> u64 {
+    return u64.wrapping.add(base, u64.bitcast(i64.from(i32.read(bytes, .little))));
+};
+
+// Adds from where to where the unwind tables of object `g` of the last link
+// were.
+Again.tables_were := proc(this: *Self, were: *mut List(u64), g: usize) -> Result(AllocError) {
+    w := this*.was.objects[g..];
+    eh := this*.before*.eh_out;
+    for p: in this*.was.parts[usize.from(w[0]*.part)..usize.from(w[1]*.part)] {
+        if usize.from(p*.out) == eh {
+            start := this*.before*.outs.elems[eh]*.addr + p*.offset;
+            try were.append(this*.a, start);
+            try were.append(this*.a, start + p*.size);
+        }
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ the symbols
+
+// Whether the program's table has symbol `s` of object `k` (Linker.write).
+Again.listed := proc(this: *Self, k: usize, s: *link.Symbol) -> bool {
+    return s*.bind != link.STB_LOCAL and s*.section != link.SHN_UNDEF and s*.name.len > 0 and (s*.section == link.SHN_ABS or this*.objects[k]*.sections.elems[usize.from(s*.section)]*.out != link.NONE);
+};
+
+// Whether all objects define the same names as the ones of the last link
+// did, in the same order.
+Again.same_names := proc(this: *Self) -> bool {
+    for g: in this*.gone.elems {
+        w := this*.was.objects[g*..];
+        if w[0]*.sym != w[1]*.sym {
+            return false;
+        }
+    }
+    for o: in this*.objects, k: usize in 0.. {
+        if this*.same[k]* {
+            continue;
+        }
+        at: usize = 0;
+        end: usize = 0;
+        if this*.from[k]* != NEW {
+            w := this*.was.objects[usize.from(this*.from[k]*)..];
+            at = usize.from(w[0]*.sym);
+            end = usize.from(w[1]*.sym);
+        }
+        for s: in o*.syms.elems {
+            if !this.listed(k, s) {
+                continue;
+            }
+            if at == end or !this.old_name(at).eq(s*.name) {
+                return false;
+            }
+            at += 1;
+        }
+        if at != end {
+            return false;
+        }
+    }
+    return true;
+};
+
+// The program's symbols and their names: those of the objects that stay as
+// they are from the last program, whose file is still that one.
+Again.tables := proc(this: *mut Self, symtab: *mut List(u8), strtab: *mut List(u8)) -> Result(link.LinkError) {
+    a := this*.a;
+    l := this*.l;
+    head := this*.was.head;
+    try symtab.reserve(a, usize.from(head*.symbols * 24) + 4096);
+    try strtab.reserve(a, usize.from(head*.strtab) + 4096);
+    try symtab.append_n(a, 0, 24);
+    try strtab.append(a, 0);
+    firsts := try a.alloc(u32, this*.objects.len + 1);
+    for o: in this*.objects, k: usize in 0.. {
+        firsts[k]* = u32.truncate(symtab*.elems.len / 24);
+        if !this*.same[k]* or l*.addresses[k]*.len > 0 {
+            for s: in o*.syms.elems, n: usize in 0.. {
+                if this.listed(k, s) {
+                    try l.add_symbol(symtab, strtab, k, n);
+                }
+            }
+            continue;
+        }
+        w := this*.was.objects[usize.from(this*.from[k]*)..];
+        first := usize.from(w[0]*.sym);
+        end := usize.from(w[1]*.sym);
+        if first == end {
+            continue;
+        }
+        names_at := usize.from(u32.read(this.old_symbol(first), .little));
+        names_end := usize.from(u32.read(this.old_symbol(end), .little)) if u64.from(end) < head*.symbols else usize.from(head*.strtab);
+        entries := symtab*.elems.len;
+        further := u32.wrapping.sub(u32.truncate(strtab*.elems.len), u32.truncate(names_at));
+        at := usize.from(head*.symtab_at);
+        try symtab.extend(a, this*.old[at + 24 * first..at + 24 * end]);
+        for e: in 0..end - first {
+            place := symtab*.elems[entries + 24 * e..];
+            u32.wrapping.add(u32.read(place, .little), further).write(place, .little);
+        }
+        at = usize.from(head*.strtab_at);
+        try strtab.extend(a, this*.old[at + names_at..at + names_end]);
+    }
+    firsts[this*.objects.len]* = u32.truncate(symtab*.elems.len / 24);
+    l*.firsts = firsts;
+    return .ok;
+};
+
+// Writes the symbols of the objects that changed or are elsewhere, whose
+// names are where they were.
+Again.change_symbols := proc(this: *Self, out: *mut []u8, t: *link.Tail) {
+    l := this*.l;
+    for o: in this*.objects, k: usize in 0.. {
+        if l*.addresses[k]*.len == 0 {
+            continue;
+        }
+        at := usize.from(l*.firsts[k]*);
+        for s: in o*.syms.elems, n: usize in 0.. {
+            if this.listed(k, s) {
+                place := out[t*.symtab_at + 24 * at..];
+                l.write_symbol(place, u32.read(place, .little), k, n);
+                at += 1;
+            }
+        }
+    }
+};
