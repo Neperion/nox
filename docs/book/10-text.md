@@ -184,7 +184,46 @@ test_graphemes := proc() -> Result(Error) {
 
 Cursor movement and deletion in an editor go by clusters, and laying text
 out in a terminal goes by `text_width` (or `grapheme_width` cluster by
-cluster). Tables come from the Unicode Character Database, version
+cluster).
+
+Where a line may end isn't only at spaces: Chinese and Japanese have
+none, a line may end after a hyphen, and never before a comma or between
+`$` and `5`. `unicode.line_breaks` walks the places the rules of UAX #14
+allow, so wrapping text is keeping the last one that fits:
+
+```nox
+std := import("std.nox");
+using std.prelude;
+using std.testing;
+unicode := std.unicode;
+
+// `text` in lines of at most `columns` columns.
+wrap := proc(out: *mut List(u8), a: Allocator, text: *str, columns: usize) -> Result(Error) {
+    line: usize = 0;        // where the line starts,
+    fits: usize = 0;        // and the last place it may end
+    with it := unicode.line_breaks(text) while it mut&.next()? => b: {
+        if fits > line and unicode.text_width(text[line..b.at].trim_end(" "&)) > columns {
+            try out.extend(a, text[line..fits].trim_end(" "&));
+            try out.append(a, '\n');
+            line = fits;
+        }
+        fits = b.at;
+    }
+    try out.extend(a, text[line..]);
+    return .ok;
+};
+
+test_wrap := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    out: List(u8) = .{ };
+    defer out mut&.drop(a);
+    try wrap(out mut&, a, "A well-known price: $5, or 百円です。"&, 10);
+    try expect(out.elems.eq("A well-\nknown\nprice: $5,\nor 百円で\nす。"&));
+    return .ok;
+};
+```
+
+Tables come from the Unicode Character Database, version
 `unicode.VERSION`.
 
 ## `String`: text that grows
