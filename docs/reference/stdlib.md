@@ -137,8 +137,9 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   any value, through its type), `equal(a, b)` (`==` with slices compared
   by contents), `bytes` (as wyhash hashes them: not the same across
   Nox versions), `mix`. `sha256(bytes)` (a `[32]u8`, the same on
-  every machine; `Sha256` to hash in pieces: `update`, `final`) and
-  `hex(digest)` (64 lowercase digits).
+  every machine; `Sha256` to hash in pieces: `update`, `final`; made with
+  the processor's SHA instructions where it has them) and `hex(digest)`
+  (64 lowercase digits).
 
 ## Text
 
@@ -585,6 +586,16 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `fetch_and`, `fetch_or`, `fetch_xor`, `fetch_max`, `fetch_min`; `Order`
   (`builtin.AtomicOrder`), `fence`, `spin_hint`. `testing.allocator` and
   `DebugAllocator` can be shared between threads.
+- `cpu`: what the processor that runs the program can do beyond what every
+  one of its kind can, for a program that is fast on a new one and still
+  runs on an old one: `if cpu.has(.avx2) { sum_avx2(x) } else { sum(x) }`.
+  The faster way is written with inline assembly (`builtin.assemble`).
+  `Feature` has x86-64's (`.sse4_2`, `.popcnt`, `.aes`, `.sha`, `.avx`,
+  `.avx2`, `.fma`, `.f16c`, `.bmi2`, `.avx512f`...) and AArch64's (`.aes`,
+  `.pmull`, `.sha2`, `.crc32`, `.lse`, `.fp16`, `.dotprod`, `.sve`...); all
+  can be asked anywhere, and `has` is `false` for another kind of
+  processor's, for registers the system doesn't save, and where there is
+  no way to ask. The processor is asked once.
 - `jobs`: a job system. `jobs.Pool.start(a, .{ })` starts worker threads
   (one per CPU less one; `.threads = N`), `pool.stop()` waits for the
   queue and ends them. `pool.spawn(group mut&, f, (args...))` queues
@@ -785,7 +796,9 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `write_all`, `close`, `protocol()` (ALPN), `server_name()` (SNI, on a
   server), or `reader`/`writer` adapters. X25519 key exchange (a server
   asks again for it with a HelloRetryRequest), AES-GCM and
-  ChaCha20-Poly1305. Errors are a `tls.TlsError` (alerts, certificate
+  ChaCha20-Poly1305: AES first where the processor has instructions for
+  it, else ChaCha20, and a server takes ChaCha20 for a client that asks
+  for it first. Errors are a `tls.TlsError` (alerts, certificate
   failures, `.truncated` when the peer closes without `close_notify`). No
   TLS 1.2, no RSA server keys, no session resumption yet.
 - `crypto`: hashes, MACs, ciphers and signatures, all in Nox and
@@ -803,7 +816,13 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `timing_safe.equal`/`is_zero`/`select`. AEADs: `ChaCha20Poly1305`,
   `Aes128Gcm`, `Aes256Gcm` (`encrypt(cipher, plain, ad, nonce, key)`
   returns the 16-byte tag; `decrypt` checks it and fails with
-  `AuthenticationError`); AES is bitsliced (no AES-NI yet).
+  `AuthenticationError`). AES-GCM and SHA-256 use the processor's own
+  instructions where it has them (`cpu.has`: `.aes` with `.pclmul` or
+  `.pmull`, `.sha`, `.sha2`), found when the program runs: nothing to ask
+  for and no `--cpu`. Elsewhere, and in a freestanding program, code for
+  any processor makes the same bytes, AES bitsliced (no tables, so its
+  time says nothing about the key either) and about a hundred times as
+  slow.
   `x25519` (key exchange), `ed25519` (sign, verify), `rsa`
   (PKCS #1 v1.5 and PSS verification, 2048 to 4096 bits) and `ecdsa`
   (P-256, P-384: `verify`, and `PrivateKey.sign` with RFC 6979 nonces, in

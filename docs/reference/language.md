@@ -2021,9 +2021,9 @@ declared, so the file is the full list. The rest is ordinary Nox:
   WebAssembly. In machine code (`--backend native`, x86-64) the compiler's
   own assembler writes the text into the procedure: the general
   instructions, a kernel's (`in`, `out`, `cli`, `rdmsr`, `lgdt`, moves of
-  control registers...) and SSE2's; text with others, with data, or that
-  takes the address of its own labels leaves its procedure to the C
-  compiler. Rust's `asm!` and Zig's `asm` do the same with their own
+  control registers...), most of SSE's up to SSE4.2, and those of AES, SHA
+  and `pclmulqdq`; text with others, with data, or that takes the address
+  of its own labels leaves its procedure to the C compiler. Rust's `asm!` and Zig's `asm` do the same with their own
   syntax: this one names registers by struct fields. std's Linux system
   calls are written with it (`std.os.linux.syscall(n, (a, b))`, the text
   of each CPU).
