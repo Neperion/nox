@@ -677,6 +677,14 @@ uint8_t ***nox_windows_environ(void);
 #define NOX_WEAK
 #endif
 
+/* xmm16 to xmm31 among what inline assembly changes: C compilers know them
+   only when they build for AVX-512, and use them for nothing otherwise */
+#if defined(__AVX512F__)
+#define NOX_AVX512_CHANGES(...) , __VA_ARGS__
+#else
+#define NOX_AVX512_CHANGES(...)
+#endif
+
 /* builtin.sqrt: the processor's instruction where it has one, so no C
    library is needed (and no errno); else the C compiler's sqrt */
 #if defined(__GNUC__) && (defined(__x86_64__) || (defined(__i386__) && defined(__SSE2_MATH__)))
