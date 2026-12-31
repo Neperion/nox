@@ -1183,7 +1183,9 @@ its own linker.
 
   The debugger's description of a type (`dwarf.TypeUnit`) says what the
   type is and how it was laid out; of those in kept units, the ones laid
-  out otherwise now are described again (`lower.Moved`).
+  out otherwise now are described again (`lower.Moved`). Which those are
+  is remembered with the other answers, so a change of a struct doesn't
+  have every build after it look at all of them.
 - **What code is made with besides the program.** The files of the
   library, the C headers and what a build looked for count for all its
   kept machine code. A build that reads one more, as an edit imports

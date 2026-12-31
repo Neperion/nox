@@ -8,3 +8,7 @@
   bytes)`). Each began anew while the mistake stayed, and so did the one
   after it was mended: in the compiler's own source these take 14 to 40 ms
   instead of 0.6 s.
+- **A debug build after an edit no longer gets slower once a struct has
+  changed.** From then on each build compared all types described to the
+  debugger with how they were when their modules were last compiled: 119
+  instead of 87 ms for the compiler's own source.
