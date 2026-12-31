@@ -86,11 +86,13 @@ things under way, whatever the number of cores.
 | Many clients or connections, each mostly silent | tasks on `stream.Evented` |
 | The same arithmetic on millions of items, again and again | the graphics card |
 
-All of them have a cost. Measured on four cores: a job costs about 10 µs
-to hand over and a task on `Threaded` about 5, so give each at least ten
-times that to do. A loop of a square root an item was faster in jobs of
-16,384 items from about a million items on, and slower below 100,000. When
-in doubt, time it: `nox build -O safe`, not the debug build.
+All of them have a cost. Measured on four cores: a task on `Threaded` costs
+about 5 µs to hand over and a job queued with `pool.spawn` about 1, so give
+each at least ten times that to do. `pool.each` hands out a part of its loop
+for next to nothing, but waking the workers takes a moment: a loop of a
+square root an item was faster on the pool from about 100,000 items on (80 µs
+of work), and slower with 30,000. When in doubt, time it: `nox build -O
+safe`, not the debug build.
 
 Write the procedure for **one** item first, taking a `Stream` if it waits,
 knowing nothing of the others. The three programs below only differ in what
