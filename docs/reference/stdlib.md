@@ -155,10 +155,12 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   time), `(*mut str).parse` and `(*mut str).from` the same for text that
   may change, `part(start, end)` (a slice that panics unless both ends
   are between code points), `is_boundary(i)`, `trim(chars)`,
-  `trim_start`, `trim_end`, `split(delimiter)` and `tokenize(chars)`
-  (iterators of `*str`), `chars()`, `to_upper_ascii` and
-  `to_lower_ascii` (on a `*mut str`), `parts.concat(a)` and
-  `parts.join(a, separator)` on a `*[]*str`, `a.dupe_str(text)` (a
+  `trim_start`, `trim_end` (white space when no `chars` are given),
+  `split(delimiter)`, `tokenize(chars)` (white space too: the words) and
+  `lines()` (ended by `\n` or `\r\n`), iterators of `*str` whose
+  `collect(a)` puts them all in new memory, `chars()`, `to_upper_ascii`
+  and `to_lower_ascii` (on a `*mut str`), `replace(a, from, to)`,
+  `parts.concat(a)` and `parts.join(a, separator)` on a `*[]*str`, `a.dupe_str(text)` (a
   `*mut str` copy). `(*str).from_unchecked(bytes)` takes bytes as text
   without looking and `text.bytes_unchecked()` gives a `*mut str`'s
   bytes to write: `nox audit` lists both (safety.md, U15).
@@ -170,7 +172,7 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   whitespace around the number is an error), `T.parse_prefix(text)`
   (and `(text, base)` for integers) for the number at the start of a
   text, C's `strtod`/`strtol`: `?(value, bytes used)`, null when there
-  is none or it doesn't fit, `c.digit_value()` on a `u8`. Numbers to text are
+  is none or it doesn't fit, `c.digit_value(16)` on a `u8`. Numbers to text are
   f-strings, and f-strings to text are methods of `Format`
   (`std/io/reader_writer.nox`): `f.allocate(a)` (new memory),
   `f.write_to(buf)` (the start of `buf`, or `.no_space`), `f.len()` (the
@@ -337,19 +339,25 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `fw.writer mut&`, and `reader(s, buffer)` a `File.Reader`
   (`fr.reader mut&`), which must stay in place while used);
   `read_file(s, a, path)`, `write_file(s, path, bytes)`, `delete_file`,
-  `delete_dir`, `make_dir`, `rename`, `stat` (a `Stat`: `kind`, `size`),
+  `delete_dir`, `make_dir`, `make_dirs(s, path)` (with the folders above
+  it; one that is there is fine), `rename`, `copy_file(s, from, to)` (a
+  program stays one), `copy_tree(s, a, from, to)` (a folder with all it
+  holds, into one that may be there), `stat` (a `Stat`: `kind`, `size`),
   `exists`; `Dir.open(s, path)` then `d mut&.next(s)` (an `Entry`: `name`,
   `kind`: `.file`, `.directory`, `.sym_link`, `.other`, `.unknown`) and
   `close(s)`; `walk(s, a, root)`, a `Walker` giving every entry below,
   depth first (`path`, `name`, `kind`, `depth`; `w mut&.skip(s)` right
-  after a directory leaves out what it holds), `drop(s)` at the end;
+  after a directory leaves out what it holds; an error of `next` is about
+  one folder, `w&.current()`, and the next call goes on after it),
+  `drop(s)` at the end;
   `delete_tree(s, a, path)` (a directory and everything in it, never
   following symbolic links). Temporary files: `temp_dir()` (`TMPDIR`, or
   `TEMP` on Windows, else `/tmp`), `TempDir.create(s, a, prefix)` (a new directory with
   a random name: `path`, `join(a, name)`, and `drop(s, a)`, which deletes
   it with its contents) and `TempFile.create(s, a, prefix)` (`file` open
   for writing, `path`, `drop(s, a)` closes and deletes it).
-- `path`: paths as bytes (`*[]u8`), nothing touching the disk: `join(a, parts)`,
+- `path`: paths, nothing touching the disk (the parts of a `*str` are
+  `*str`, those of a `*[]u8` bytes): `join(a, parts)`,
   `basename`, `parent` (null at the top), `extension` (with its dot),
   `stem`, `is_absolute`, `separator`, `is_separator` (`/`, and `\` too on
   Windows).
@@ -497,10 +505,12 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
     on text and give bytes; `str.nox`'s own give text):
     `items.reverse()` (on a `*mut []T`); and, for items that `==`
     compares, `index_of(needle)`, `last_index_of`, `index_of_scalar(value)`,
-    `last_index_of_scalar`, `contains`, `count` (without overlaps),
+    `last_index_of_scalar`, `has(item)` (one item, texts and slices by
+    what they hold: `names.has("nox"&)`), `contains(needle)` (several in a
+    row), `count` (without overlaps), `replace(a, from, to)` (new memory),
     `starts_with`, `ends_with`, `trim(values)`, `trim_start`, `trim_end`,
     `split(delimiter)` and `tokenize(delimiters)` (iterators,
-    `mem.Split(T)` and `mem.Tokens(T)`). A slice of slices has
+    `mem.Split(T)` and `mem.Tokens(T)`, with `collect(a)`). A slice of slices has
     `parts.concat(a)` and `parts.join(a, separator)` (new memory):
     `path.split("/"&)`, `line.trim(" \t"&)`, `names&.join(a, ", "&)`.
 - `heap`: `allocator`, std's own heap and the one to use: pages from the
@@ -754,6 +764,7 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
 - `testing`: `allocator` (`nox test` fails a test that leaves allocations
   unfreed; it sits on a `DebugAllocator`, so double frees panic), `expect`, `expect_equal`, `expect_equal_slices`,
   `expect_equal_strings` (bytes; shown quoted when they are UTF-8),
+  `expect_near(expected, actual, within)` (floats),
   `expect_error`, `fail()` (`x := f()? orelse return fail();`),
   `skip(reason)` (`return skip("needs a network"&);` counts the test as
   skipped), `Failure` (the `test` variant of `std.Error`), `is_test`
@@ -796,6 +807,48 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   values and defaults.
 - `require` (from `lib/builtin.nox`): compile-time guards, see Guards in
   the [language reference](language.md) (the predicates they use are `T.is` and `T.has`).
+
+## Objects of the system
+
+Windows and macOS offer much of what they do as objects, not as C
+functions. These two call their methods by name; every call is written
+out, so nothing is retained, released or looped over behind the program.
+
+- `com`: COM and WinRT objects (Windows), by the interfaces that Windows'
+  C headers describe (`#define INITGUID` in the header you import gives the
+  ids). `start()` (`start_winrt()` for WinRT's classes) and `stop()`, once
+  per thread. `create(T, class&, id&)` makes an object, `query(object, T,
+  id&)` gives another of its interfaces, `release(object)` gives one back
+  (nothing for null). `call(object, "Method", (a, b))` calls a method that
+  answers an HRESULT and returns a `Result(Error)`; `get` returns whatever
+  the method gives (a count, a handle, an HRESULT that says more than
+  failure). The object isn't among the arguments. They convert as in a
+  call: numbers that fit, a `Guid` or a header's `GUID`, `com.none` for
+  NULL. A method the interface doesn't have, a wrong number of arguments
+  (at most 12) and a wrong type are compile errors. `guid("...")` is an id written
+  as the documentation does, worked out while compiling. `factory(T,
+  "Windows.Globalization.Language"&, id&)` is what stands for a WinRT
+  class; `hstring(text)` makes WinRT's text (`drop()`), and `text(h, a)`
+  copies one into a `*mut str`. `Error` holds the HRESULT (`code`):
+  `e&.fmt()` is `0x80004002`, `e.describe()` a few words. It is in `std.Error`.
+- `objc`: Objective-C objects (macOS). `load("AppKit")` opens a framework,
+  `class("NSWindow")` is a class (`find_class` gives null where there is
+  none), and `send(R, object, "sel:with:", (a, b))` sends a message that
+  gives an `R` back (`()` for nothing). Objective-C's headers aren't read:
+  the types are the call's own, a wrong number of arguments (at most 12) is a compile
+  error, and in debug and safe builds a type that isn't the method's stops
+  the program with both types. An `Object` is never nil (nil for an `R` of
+  `Object` stops the program), a `?Object` can be; `objc.none` is nil among
+  the arguments. `string(text)` makes an NSString, `text(s, a)` copies one
+  into a `*mut str`. `retain`, `release`, `autorelease`, and `pool()`
+  (`drop()` it), as in Objective-C. `new_class(parent, "Name")`,
+  `add_method(class, "name:", f&)`, `add_protocol` and `register` make a
+  class whose methods are `proc.callconv(.C)(self: objc.Object, name:
+  objc.Selector, ...)`; `attach(object, data)` and `attached(T, object)`
+  keep an address on an object. `block(data, f&)` is a block, for methods
+  that call back: `f` takes the block first, and `b*.data(T)` is `data`.
+  An Objective-C exception ends the program. A method with a variable
+  number of arguments (`stringWithFormat:`) can't be sent more than those it names.
 
 ## Pages and windows
 
