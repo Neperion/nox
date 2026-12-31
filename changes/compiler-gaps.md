@@ -12,6 +12,8 @@
 - **`f.set(t mut&, v)` works with the fields of a tuple**, and
   `d.get(x&)(...)`, for a method `d` found in `T.decls`, works as
   lib/builtin.nox says.
+- Where `try` can't choose between two variants, the error says that one of
+  your own for that type is taken first.
 - Clearer errors for `x := compl f()`, for a namespace as the result of a
   type function, and for `{x % 60:02}` in an f-string (how a value is shown
   comes after a `#`).
