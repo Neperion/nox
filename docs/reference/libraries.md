@@ -56,9 +56,38 @@ the reader can't see. A library doesn't ask for syntax that would.
     processor does a job better, the same call uses it, and still works
     where it is missing. Tests run both ways and compare.
 
+## Names that people guess
+
+Who comes from another library looks for its words. `guesses.nox`, beside
+`build.nox`, says what the compiler answers when a name isn't there:
+
+```nox
+guesses := [
+    .{ .of = "media", .words = "create_window init", .note = "a window is opened with `win := try media.Window.open(.{ .title = \"Hello\"& });`" },
+    .{ .of = "media.Window", .words = "swap_buffers flip", .note = "a picture is shown by `win mut&.present(pixels, width, height)`" },
+    .{ .of = "media.WindowOptions", .words = "width height", .note = "the size is `.size = [640, 480]`" },
+];
+```
+
+```
+game.nox:9:14: error: '*mut Window' has no method or field 'swapBuffers'
+        win mut&.swapBuffers();
+                 ^
+note: a picture is shown by `win mut&.present(pixels, width, height)`
+```
+
+`of` is a module or a type as a program writes it. `words` are the names
+people look for (capitals and `_` don't matter), a method, a field, a
+variant, a procedure or a type; `[]` stands for `x[i]` and `for` for a loop
+over it. The note says how it is done, best as code to copy. A word is
+looked for in the guesses about that type or module first, then a name
+written nearly the same is, then the word in all the others. The file is
+read when there is an error and never otherwise, and nothing in it changes
+what a program means. Two names for one thing would (point 14).
+
 ## The checks
 
-`tools/library.nox` checks what a program can: points 6, 7, 8 and 10. Run it
+`tools/library.nox` checks what a program can: points 6, 7, 8, 10 and 15. Run it
 with a checkout of Nox beside the library:
 
 ```
@@ -75,6 +104,7 @@ format: ok
 warnings: ok
 imports: ok
 files: ok
+guesses: ok
 ```
 
 | Check | What it wants |
@@ -84,6 +114,7 @@ files: ok
 | `warnings` | `nox check` of every public file finds nothing in the library, for this machine and for each `--target`, and so for the programs of `examples/` on this machine. Warnings in other packages are left to them. A file that needs the C headers of a target that aren't there is said not to be checked for it. |
 | `imports` | No import of an inner file of a package that `build.nox` names |
 | `files` | The files of point 10, and each `LICENSE-...` of the repository named in `THIRD_PARTY.md` |
+| `guesses` | Each word of `guesses.nox`, if there is one, is a name that the library doesn't have, and the compiler answers it with its note. The names in the notes (`media.Window.open`) are there. |
 
 `--skip CHECK` leaves one out, `--nox PROGRAM` is the compiler to use (`nox`
 from the `PATH` unless given), and a folder at the end is the library's, when
