@@ -674,6 +674,13 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `inverse` (null when there is none); `Quat(T)` (x, y, z, w):
   `identity`, `from_axis_angle`, `mul`, `conjugate`, `normalize`,
   `rotate`, `slerp`, `to_mat4`.
+  `math.Complex(T)`: complex numbers of `f32` or `f64`, two floats side by
+  side as in C and NumPy (`re`, `im`, both 0 by default): `polar(size,
+  angle)`, `add`, `sub`, `mul`, `div`, `scale(k)`, `conjugate`, `abs`,
+  `abs_squared`, `angle`, `exp`, `sqrt` (the root whose real part isn't
+  below 0), and `z&.fmt()` for f-strings (`3.0-4.0i`). `abs`, `div`,
+  `sqrt` and `exp` are right for the largest and smallest numbers too,
+  also where a square on the way wouldn't fit.
   `math.big.BigInt`: integers of any size (64-bit limbs and a sign).
   Every operation returns a new value from an allocator, which you
   `drop(a)`: `from(a, n)`, `parse(a, text, base)` (base 0 reads a
