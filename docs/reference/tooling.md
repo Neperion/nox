@@ -1191,6 +1191,11 @@ download into the entry's `.targets`. Downloads go through
 unpacked by `std.archive`: paths with `..` or absolute paths are refused,
 and links become copies of their target.
 
+Beside its `build.nox` a package may have a `guesses.nox`: what the
+compiler answers to a name that the package doesn't have, such as the one
+another language's library has for the same thing
+([Names that people guess](libraries.md#names-that-people-guess)).
+
 What a library for others should have, and the tool that checks it, are in
 [What a Nox library promises](libraries.md).
 

@@ -135,6 +135,7 @@ open document.
 | `check_call.nox` | calls of procedures, methods, builtins (`Checker.intrinsic`), C functions and generic procedures, and their instances |
 | `check_convert.nox` | implicit conversions, each written out as a `convert` node, and their errors |
 | `guesses.nox` | the notes for a name that isn't there: what other languages call a thing and how the library does it (`list.push`, `std.time.now`, `@intCast`; the tables), and the nearest name of the module or type (`Near`: capitals and `_` left out, a letter or two apart). Asked only once an error is certain: nothing here changes what a program means |
+| `library_guesses.nox` | the same for a package: the list in the `guesses.nox` beside its build.nox (docs/reference/libraries.md), read by the first error that asks |
 | `habits.nox` | the notes for the syntax of other languages (`let x = 1;`, `x++`, `fn f() { }`) |
 | `same_name.nox` | the notes for two types that a message writes the same way (`'*Image' to '*Image'`): the files that declare them, and the package that is in the program twice (`Program.taken_twice`) |
 | `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |

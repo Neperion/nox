@@ -560,6 +560,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `reset(.free_all)`, `reset(.retain_capacity)` or
   `reset(.{ .retain_with_limit = n })` frees everything but keeps the
   largest chunk for the next round, `capacity()`),
+  `FallbackAllocator.new(first, second)` (takes from `second` what `first`
+  has no memory for; `fell_back()` is how often),
   `DebugAllocator.new(child)` (panics on double or foreign frees and frees
   of the wrong size; `drop` reports leaks and returns how many, and any
   use after it panics; in debug
