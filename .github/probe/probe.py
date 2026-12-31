@@ -37,33 +37,34 @@ def viewed(i,ahead=False,part=1):
     C.memmove(C.addressof(touch),v,N//part); k.UnmapViewOfFile(v)
 print('PROBE 48 MB read into new memory',ms(fresh),'ms, into used memory',ms(used),', mapped and copied into used memory',ms(viewed),', the same asked for ahead',ms(lambda i:viewed(i,True)),', mapped and an 8th of it copied',ms(lambda i:viewed(i,False,8)),', copied from memory',ms(lambda i:C.memmove(C.addressof(touch),S,N)))
 exe=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'nox-tk.exe'),'rb').read(); M=len(exe); src2=C.create_string_buffer(exe,M); S=C.addressof(src2)
+import subprocess
+S2=C.create_string_buffer(exe,M); X=C.addressof(S2)
+def change(i):      # other bytes in the program's data (its symbols' names, at the end): as after an edit
+    for j in range(200): C.memset(X+M-60000+j*37,65+(i+j)%26,1)
 def newmap(i):
+    change(i)
     if os.path.exists('p.exe'): os.remove('p.exe')
-    h=op('p.exe',R|W,1); m=k.CreateFileMappingW(h,None,4,0,M,None); v=k.MapViewOfFile(m,2,0,0,0); C.memmove(v,S,M); k.UnmapViewOfFile(v); k.CloseHandle(m); k.CloseHandle(h)
+    h=op('p.exe',R|W,1); m=k.CreateFileMappingW(h,None,4,0,M,None); v=k.MapViewOfFile(m,2,0,0,0); C.memmove(v,X,M); k.UnmapViewOfFile(v); k.CloseHandle(m); k.CloseHandle(h)
 def newwrite(i):
+    change(i)
     if os.path.exists('p.exe'): os.remove('p.exe')
-    h=op('p.exe',W,1); k.WriteFile(h,S,M,C.byref(done),None); k.CloseHandle(h)
-steps=[[],[],[]]
-def over(acc):
-    def f(i):
-        a=t(); h=op('p.exe',acc); b=t()
-        for j in range(60): k.SetFilePointerEx(h,(j*7919%4000)*4096,None,0); k.WriteFile(h,S+j*4096+i,4096+100*i,C.byref(done),None)
-        c=t(); k.CloseHandle(h); d=t(); steps[0].append((b-a)*1e3); steps[1].append((c-b)*1e3); steps[2].append((d-c)*1e3)
-    return f
-mid=lambda v:'%.1f'%sorted(v)[len(v)//2]
+    h=op('p.exe',W,1); k.WriteFile(h,X,M,C.byref(done),None); k.CloseHandle(h)
+def overmap(i):
+    change(i); h=op('p.exe',R|W); m=k.CreateFileMappingW(h,None,4,0,M,None); v=k.MapViewOfFile(m,2,0,0,0); C.memmove(v,X,M); k.UnmapViewOfFile(v); k.CloseHandle(m); k.CloseHandle(h)
+def overwrite(i):
+    change(i); h=op('p.exe',W); k.WriteFile(h,X,M,C.byref(done),None); k.CloseHandle(h)
+def overpieces(i):
+    change(i); h=op('p.exe',W)
+    for j in list(range(60))+list(range(M//4096-20,M//4096)): k.SetFilePointerEx(h,j*4096 if j>60 else (j*7919%2000)*4096,None,0); a=(j*4096 if j>60 else (j*7919%2000)*4096); k.WriteFile(h,X+a,4096,C.byref(done),None)
+    k.CloseHandle(h)
+def byrename(i):
+    change(i); open('q.tmp','wb').write(S2.raw[:M]); os.replace('q.tmp','p.exe')
+def start(): r=subprocess.run(['p.exe','version'],capture_output=True); assert r.returncode==0 and b'nox' in r.stdout,(r.returncode,r.stdout,r.stderr)
+mid=lambda v:'%7.1f'%sorted(v)[len(v)//2]
+newwrite(0); start(); start()
 for pause in 0,1.0:
-    def slow(f): return (lambda i:(time.sleep(pause),f(i)))
-    def one(what,f,n=7):
-        v=[]
-        for i in range(n): time.sleep(pause); s=t(); f(i); v.append((t()-s)*1e3)
-        print('PROBE pause',pause,what,mid(v),'ms')
-    one('20 MB program new, mapped',newmap); one('new, written',newwrite)
-    for name,acc in ('written over (opened to write)',W),('written over (opened to read and write)',R|W):
-        for x in steps: x.clear()
-        one('60 pieces of 4 KB '+name,over(acc)); print('PROBE    open',mid(steps[0]),'write',mid(steps[1]),'close',mid(steps[2]))
-    # what the next to open it to run it waits
-    def runs(f):
-        v=[]
-        for i in range(5): f(i); time.sleep(pause); s=t(); h=op('p.exe',R|0x20000000); k.CloseHandle(h); v.append((t()-s)*1e3)
-        return mid(v)
-    print('PROBE pause',pause,'opened to read and run: after new',runs(newwrite),'after written over',runs(over(W)))
+    for name,f in ('new file, mapped',newmap),('new file, written',newwrite),('new file renamed onto it',byrename),('over the old one, mapped',overmap),('over the old one, written',overwrite),('over the old one, 80 pieces',overpieces):
+        a=[];b=[];c=[]
+        for i in range(7):
+            time.sleep(pause); s=t(); f(i); e=t(); time.sleep(pause); e2=t(); start(); g=t(); start(); z=t(); a.append((e-s)*1e3); b.append((g-e2)*1e3); c.append((z-g)*1e3)
+        print('PROBE pause %.0f %-30s write %s ms, first start %s, second start %s'%(pause,name,mid(a),mid(b),mid(c)),flush=True)
