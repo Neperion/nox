@@ -77,14 +77,14 @@ note: a picture is shown by `win mut&.present(pixels, width, height)`
 ```
 
 `of` is a module or a type as a program writes it (`gpu.Buffer(f32)` for all
-the `gpu.Buffer`s). `words` are the names
-people look for (capitals and `_` don't matter), a method, a field, a
-variant, a procedure or a type; `[]` stands for `x[i]` and `for` for a loop
-over it. The note says how it is done, best as code to copy. A word is
-looked for in the guesses about that type or module first, then a name
-written nearly the same is, then the word in all the others. The file is
-read when there is an error and never otherwise, and nothing in it changes
-what a program means. Two names for one thing would (point 14).
+the `gpu.Buffer`s). `words` are the names people look for (capitals and `_`
+don't matter), a method, a field, a variant, a procedure or a type; `[]`
+stands for `x[i]` and `for` for a loop over it. The note says how it is done,
+best as code to copy. A word is looked for in the guesses about that type or
+module first, then a name written nearly the same is, then the word in all the
+others, with the name of what that note is about. The file is read when there
+is an error and never otherwise, and nothing in it changes what a program
+means. Two names for one thing would (point 14).
 
 ## The checks
 
@@ -115,7 +115,7 @@ guesses: ok
 | `warnings` | `nox check` of every public file finds nothing in the library, for this machine and for each `--target`, and so for the programs of `examples/` on this machine. Warnings in other packages are left to them. A file that needs the C headers of a target that aren't there is said not to be checked for it. |
 | `imports` | No import of an inner file of a package that `build.nox` names |
 | `files` | The files of point 10, and each `LICENSE-...` of the repository named in `THIRD_PARTY.md` |
-| `guesses` | Each word of `guesses.nox`, if there is one, is a name that the library doesn't have, and the compiler answers it with its note. The names in the notes (`media.Window.open`) are there. |
+| `guesses` | Each word of `guesses.nox`, if there is one, is a name that the library doesn't have (or a field, for those who call it), and the compiler answers it with its note. The names in the notes (`media.Window.open`, and in code `.poll(` or `.size = `) are there. |
 
 `--skip CHECK` leaves one out, `--nox PROGRAM` is the compiler to use (`nox`
 from the `PATH` unless given), and a folder at the end is the library's, when
