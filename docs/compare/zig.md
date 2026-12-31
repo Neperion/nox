@@ -184,7 +184,7 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 | `export fn` (a C symbol for other languages) | `extern name := proc ...` | = |
 | `callconv(.c)` | `.callconv(.C)`, `.callconv(.winapi)` | = |
 | parameters are immutable; aggregates may be passed by reference | parameters are mutable copies | ≈ |
-| | default argument values, `b: i32 = 1`, and `caller_location()` as one | + |
+| | default argument values known while compiling, `b: i32 = 1`, and `caller_location()` as one | + |
 | `anytype` parameters | generic declarations: `with T: type { f := proc(x: T) -> T { ... }; }` | ≈ |
 | `comptime` parameters | parameters of type `type`, `compl T`, or of a compile-time-only type (`str`, `int`, `proc(...)`, `namespace`) | ≈ |
 | function bodies are compile time only; `*const fn` pointers work at run time | the same: `proc(...)` is compile time only, `*proc(...)` works at run time, and calls through it are `f*(x)` | = |
