@@ -3,7 +3,7 @@ import subprocess,time,sys,os,shutil,statistics as st
 proj,f,N,modes,target=sys.argv[1:6]; bins=sys.argv[6:]; W=os.environ.get('WORK','/tmp/q/wt/mac/altw'); shutil.rmtree(W,ignore_errors=True); os.makedirs(W)
 SRC=os.environ.get('SRC','/tmp/q/wt/mac/wui')
 for x in os.environ.get('DIRS','lib media gpu ui http hello').split(): shutil.copytree(SRC+'/'+x,W+'/'+x,symlinks=True)
-os.chdir(W+'/'+proj); o=open(f,encoding='utf-8').read(); p=o.index('\nmain := proc'); j=o.index('{\n',p)+2; tg=[] if target=='-' else ['--target',target]
+H=W if os.path.exists(W+'/lib') else W+'/'+proj; os.makedirs(H+'/bin',exist_ok=True); bins=[shutil.copy(b,H+'/bin') for b in bins]; os.chdir(W+'/'+proj); o=open(f,encoding='utf-8').read(); p=o.index('\nmain := proc'); j=o.index('{\n',p)+2; tg=[] if target=='-' else ['--target',target]
 for mode in modes.split(','):
     t={b:[] for b in bins}
     for i in range(int(N)+2):
