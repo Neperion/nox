@@ -338,7 +338,9 @@ stands for a vector of that type. Integer arithmetic is checked
 item by item in debug and safe builds, as for single numbers. Comparisons
 give masks, `Vec(N, bool)`, which take `and`, `or` and `!`, and reduce to
 one `bool` with `.all()` and `.any()`; `.sum()`, `.min()` and `.max()`
-reduce numbers. `Vec(N, T).from` converts from an array, a slice of
+reduce numbers. A mask also says how many items are true, `m.count()`, and
+which is the first, `m.first()` (null if none is), and it chooses:
+`(a < b).select(a, b)` has the smaller item of each two. `Vec(N, T).from` converts from an array, a slice of
 exactly N items, or another vector of N items; `v.store(dst)` writes the
 items into a slice of N; `([N]T).from(v)` gives an array. `v[i]` reads or
 writes one item, and so do `v.x`, `v.y`, `v.z` and `v.w` for the first

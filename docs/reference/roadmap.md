@@ -34,8 +34,11 @@ WebAssembly. What is left:
 - Windows programs that call the system directly instead of the C library,
   as Linux programs do (macOS and OpenBSD keep theirs, which is their
   system's interface);
-- AVX and the other instruction sets of `--cpu` in Nox's own machine code
-  (C makes them today), and WebAssembly's vectors;
+- the instruction sets of `--cpu` in Nox's own machine code (C makes them
+  today; procedures that take a proof from `std.cpu` have AVX2's and
+  AVX-512's), and WebAssembly's vectors;
+- loops that read a number only in some of their turns, on vectors (`x if
+  k & 4 != 0 else y` with `x` and `y` from slices), as AVX2's masks allow;
 - debug information for programs on macOS.
 
 **C libraries as packages.** `build.nox` names a project's packages, its
@@ -81,7 +84,9 @@ These have a direction and no final shape.
   loops (`break @blk value`, a loop's `else`).
 - **Hidden work:** operator overloading, implicit dereferencing or
   address-taking, `==` on slices, a `format` method that `f"{x}"` calls on
-  its own (`f"{x&.fmt()}"` asks for it).
+  its own (`f"{x&.fmt()}"` asks for it), a `for` that calls a type's
+  `next` (`while it mut&.next()? => x: { }` shows the call), defaults that
+  run a procedure in the program.
 - **Operators:** wrapping or saturating ones (they are procedures with a
   name), operator methods on `bool`.
 - **In the type system:** immutable locals, packed unions (a bitcast between

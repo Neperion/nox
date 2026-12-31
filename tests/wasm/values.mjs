@@ -31,6 +31,14 @@ assert.equal(e.second(1, 7), 7);
 assert.equal(e.next(41), 42);
 assert.equal(e.below(-5), -6);
 assert.equal(e.top(65535), 0);
+for (const x of [0, -0, 0.5, -0.5, 1.5, 2.5, -2.5, 7.25, -7.75, 8388607.5, 1e300, -Infinity, NaN]) {
+    const even = x % 1 === 0 || x !== x || !isFinite(x) ? x : Math.abs(x % 2) === 0.5 ? Math.trunc(x) : Math.abs(x % 1) === 0.5 ? Math.trunc(x) + Math.sign(x) : Math.round(x);
+    const want = [Math.floor(x), Math.ceil(x), Math.trunc(x), even];
+    for (let way = 0; way < 4; way++) {
+        assert.ok(e.whole(x, way) === want[way] || x !== x && e.whole(x, way) !== e.whole(x, way), `${x} ${way}`);
+        assert.ok(Object.is(e.whole(x, way + 4), Math.fround(want[way])), `${x} f32 ${way}`);
+    }
+}
 assert.equal(e.flipped(0), 1);
 assert.equal(e.flipped(1), 0);
 

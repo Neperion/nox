@@ -1,0 +1,766 @@
+// Products of vectors of i32s whose numbers fit in 16 bits, and sums of
+// them, on x86-64.
+//
+// What every x86-64 processor has for i32s is only the whole product of
+// every second number: seven instructions for four. But the numbers often
+// are ones of 16 bits that were made wider for the product to fit: samples,
+// colours, the coefficients of a picture. For those it has
+// `ir.VecOp.sum_products`: x * y + z * w in one instruction, from pairs of
+// numbers of 16 bits. So a value of this pass is looked at as a sum of
+// terms, each a number that fits in 16 bits times a constant that does, or
+// times another such number:
+//
+//     (a + b) * 2217 + b * -7567    a * 2217 + b * -5350
+//
+// and is made that way where that takes fewer instructions than its own
+// operations, of which others may need some too (`Terms.weigh`). A pair's
+// numbers are put together from the vectors they were widened from, so
+// often nothing is widened any more.
+//
+// Until here a product of i32s is one `ir.VecOp.mul`; the others become
+// what the processor has (`Terms.product`; from AVX2 on it is an
+// instruction). So do those of bytes, and of i64s, which AVX-512 has
+// (`Terms.of_bytes`, `Terms.of_longs`).
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+opt_values := import("opt_values.nox");
+
+export { products }
+
+Val := ir.Val;
+NONE := ir.NONE;
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+// The most terms of one sum.
+MOST: usize = 8;
+// How deep what bounds a number is looked at.
+DEEP: u32 = 12;
+
+// `x` times `y`, or times `factor` if there is no `y`.
+Term := struct { x: Val, y: Val = NONE, factor: i32 = 1 };
+
+Sum := struct {
+    n: usize = 0,                    // (none: it isn't known as one)
+    terms: [MOST]Term = undefined,
+    // instructions it takes: made of its terms (`whole`), or as it is
+    // written, with a share of what others use as well
+    cost: f32 = 0,
+    whole: bool = false,
+};
+
+// What the numbers of a vector are, at least and at most.
+Range := struct { lo: i64, hi: i64 };
+
+Terms := struct {
+    a: Allocator,
+    f: *mut ir.Func,
+    g: *mut Graph,
+    defs: *mut []?ir.Inst,
+    uses: *mut []u32,
+    sums: *mut []u32,                // by value: its place in `list`, plus 1
+    list: List(Sum) = .{ },
+    out: List(ir.Inst) = .{ },       // the block being written again
+    // of this block: what two vectors of numbers of 16 bits gave, which
+    // others need too, and constants
+    pairs: List(Pair) = .{ },
+    constants: List((i64, Val)) = .{ },
+};
+
+// `v` = `op` of the numbers of 16 bits of `x` and `y`.
+Pair := struct { op: ir.VecOp, x: Val, y: Val, v: Val };
+
+// Makes the products of i32s in `g`'s procedure what the processor has, and
+// what cuts them to 16 bits shorter where they fit or were shifted before.
+products := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError) {
+    f := g*.f;
+    some := false;
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            some = some or is_op(i, .mul) or is_op(i, .pack_s) or is_op(i, .pack_u) or multiplies(i, 1) or multiplies(i, 8);
+        }
+    }
+    if !some {
+        return .ok;
+    }
+    n := f*.vals.elems.len;
+    t := Terms{ .a = a, .f = f, .g = g, .defs = try filled(?ir.Inst, a, n, null), .uses = try filled(u32, a, n, 0), .sums = try filled(u32, a, n, 0) };
+    this := t mut&;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for phi: in blk*.phis.elems {
+            for v: in phi*.ins {
+                is_used(t.uses, v);
+            }
+        }
+        for i: in blk*.insts.elems {
+            if i*.dst != NONE {
+                t.defs[ix(i*.dst)]* = i*;
+            }
+            opt_graph.each_use(i, is_used, t.uses);
+        }
+        opt_graph.each_end_use(blk, is_used, t.uses);
+    }
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            try this.weigh(i);
+        }
+    }
+    for b: in g*.order.elems {
+        try this.rewrite(f*.blocks.elems[ix(b*)]);
+    }
+    return opt_values.drop_dead(a, m, g);
+};
+
+is_used := proc(uses: *mut []u32, v: *mut Val) {
+    if v* != NONE {
+        uses[ix(v*)]* += 1;
+    }
+};
+
+// Whether `i` does `op` with vectors of i32s.
+is_op := proc(i: *ir.Inst, op: ir.VecOp) -> bool {
+    return i*.op == .vec and i*.imm == ir.vec_code(op, 4);
+};
+
+// Whether `i` multiplies numbers of `size` bytes.
+multiplies := proc(i: *ir.Inst, size: u32) -> bool {
+    return i*.op == .vec and i*.imm == ir.vec_code(.mul, size);
+};
+
+// ------------------------------------------------------------ what a value is
+
+// What made `v`, if a `vec` did it.
+Terms.vec := proc(this: *Self, v: Val) -> ?ir.Inst {
+    if ix(v) >= this*.defs.len {
+        return null;
+    }
+    d := this*.defs[ix(v)]*? orelse return null;
+    return d if d.op == .vec else null;
+};
+
+// The number that every item of `size` bytes of `v` is, if it is known.
+Terms.every := proc(this: *Self, v: Val, size: u32) -> ?i64 {
+    d := this*.defs[ix(v)]*? orelse return null;
+    if d.op != .splat {
+        return null;
+    }
+    c := this*.defs[ix(d.a)]*? orelse return null;
+    if c.op != .iconst {
+        return null;
+    }
+    w := this*.f.bytes(this*.f.ty(d.a));
+    n := c.imm;
+    if w < size {
+        return n if n == 0 else null;
+    }
+    if size == 2 {
+        low := i16.truncate(n);
+        if w >= 4 and i16.truncate(n >> 16) != low or w == 8 and (i16.truncate(n >> 32) != low or i16.truncate(n >> 48) != low) {
+            return null;
+        }
+        return i64.from(low);
+    }
+    low := i32.truncate(n);
+    if w == 8 and i32.truncate(n >> 32) != low {
+        return null;
+    }
+    return i64.from(low);
+};
+
+// What `v` has numbers of `size` bytes (2 or 4) with a sign from, and to.
+Terms.range := proc(this: *Self, v: Val, size: u32, deep: u32) -> Range {
+    all := Range{ .lo = -0x8000, .hi = 0x7FFF } if size == 2 else Range{ .lo = i32.min, .hi = i32.max };
+    if this.every(v, size)? => n: {
+        return .{ .lo = n, .hi = n };
+    }
+    d := this.vec(v)? orelse return all;
+    if deep > DEEP {
+        return all;
+    }
+    op := ir.vec_op(d&);
+    of := ir.vec_size(d&);
+    much := d.imm2;
+    if (op == .low or op == .high) and 2 * of == size {
+        if of == 1 {
+            return .{ .lo = 0, .hi = 0xFF } if this.every(d.b, 2) == 0 else all;
+        }
+        return this.widened(d&, deep)? orelse all;
+    }
+    if op == .band {
+        for v: in [d.a, d.b] {
+            if this.every(v, size)? => n: and n >= 0 {
+                return .{ .lo = 0, .hi = n };
+            }
+        }
+        return all;
+    }
+    if (op == .low or op == .high or op == .mix) and of >= size {
+        (x:, y:) = (this.range(d.a, size, deep + 1), this.range(d.b, size, deep + 1));
+        return .{ .lo = std.math.min(x.lo, y.lo), .hi = std.math.max(x.hi, y.hi) };
+    }
+    if op == .turn and size == 4 {
+        return this.range(d.a, size, deep + 1);
+    }
+    if of != size {
+        return all;
+    }
+    out := all;
+    if op == .add or op == .sub {
+        (x:, y:) = (this.range(d.a, size, deep + 1), this.range(d.b, size, deep + 1));
+        out = .{ .lo = x.lo + y.lo, .hi = x.hi + y.hi } if op == .add else .{ .lo = x.lo - y.hi, .hi = x.hi - y.lo };
+    } else if op == .sar and much >= 0 and much < 32 {
+        x := this.range(d.a, size, deep + 1);
+        out = .{ .lo = x.lo >> u6.truncate(u64.bitcast(much)), .hi = x.hi >> u6.truncate(u64.bitcast(much)) };
+    } else if op == .shr and much > 0 and much < 32 {
+        out = .{ .lo = 0, .hi = (i64.from(1) << 8 * size) - 1 >> u6.truncate(u64.bitcast(much)) };
+    }
+    return out if out.lo >= all.lo and out.hi <= all.hi else all;
+};
+
+// What the numbers are that `d` makes of 4 bytes from ones of 2: null if
+// that isn't what it does.
+Terms.widened := proc(this: *Self, d: *ir.Inst, deep: u32) -> ?Range {
+    x := this.range(d*.a, 2, deep + 1);
+    if this.every(d*.b, 4) == 0 {
+        return .{ .lo = 0, .hi = 0xFFFF } if x.lo < 0 else x;
+    }
+    // (above each its sign)
+    s := this.vec(d*.b)? orelse return null;
+    if ir.vec_size(s&) != 2 {
+        return null;
+    }
+    op := ir.vec_op(s&);
+    return x if op == .gt and s.b == d*.a and this.every(s.a, 2) == 0 or op == .sar and s.a == d*.a and s.imm2 == 15 else null;
+};
+
+// Whether the numbers of `v` fit in 16 bits, with a sign.
+Terms.fits := proc(this: *Self, v: Val) -> bool {
+    r := this.range(v, 4, 0);
+    return r.lo >= -0x8000 and r.hi <= 0x7FFF;
+};
+
+fits_16 := proc(n: i64) -> bool {
+    return n >= -0x8000 and n <= 0x7FFF;
+};
+
+// ------------------------------------------------------------ sums of terms
+
+// The terms of `v`: of the sum it is, or itself if it fits.
+Terms.terms_of := proc(this: *Self, v: Val) -> ?Sum {
+    if this*.sums[ix(v)]* != 0 {
+        known := this*.list.elems[ix(this*.sums[ix(v)]*) - 1]*;
+        if known.n > 0 {
+            return known;
+        }
+    }
+    if !this.fits(v) {
+        return null;
+    }
+    s := Sum{ .n = 1 };
+    s.terms[0] = .{ .x = v };
+    return s;
+};
+
+// All of `s` times `n`.
+times := proc(s: Sum, n: i64) -> ?Sum {
+    out := s;
+    for t: in out.terms mut&[..s.n] {
+        both := i64.from(t*.factor) * n;
+        if !fits_16(both) or t*.y != NONE and n != 1 {
+            return null;
+        }
+        t*.factor = i32.truncate(both);
+    }
+    return out;
+};
+
+// `x + y`.
+plus := proc(x: Sum, y: Sum) -> ?Sum {
+    out := x;
+    for t: in y.terms&[..y.n] {
+        found := false;
+        for k: usize in 0..out.n {
+            if t*.y == NONE and out.terms[k].y == NONE and out.terms[k].x == t*.x {
+                both := i64.from(out.terms[k].factor) + i64.from(t*.factor);
+                if !fits_16(both) {
+                    return null;
+                }
+                out.terms[k].factor = i32.truncate(both);
+                found = true;
+                break;
+            }
+        }
+        if found {
+            continue;
+        }
+        if out.n == MOST {
+            return null;
+        }
+        // (always in the same order, so that sums of the same numbers have
+        // the same pairs)
+        k := out.n;
+        while k > 0 and out.terms[k - 1].x > t*.x {
+            out.terms[k] = out.terms[k - 1];
+            k -= 1;
+        }
+        out.terms[k] = t*;
+        out.n += 1;
+    }
+    // (without those that cancelled out)
+    n: usize = 0;
+    for k: usize in 0..out.n {
+        if out.terms[k].factor != 0 {
+            out.terms[n] = out.terms[k];
+            n += 1;
+        }
+    }
+    out.n = n;
+    return out if n > 0 else null;
+};
+
+// Notes the terms of what `i` makes, if it is a sum of some, and which way
+// takes less.
+Terms.weigh := proc(this: *mut Self, i: *ir.Inst) -> Result(AllocError) {
+    if i*.op != .vec or ir.vec_size(i) != 4 or this*.f.ty(i*.dst) != .v128 {
+        return .ok;
+    }
+    sum: ?Sum = null;
+    own: f32 = 1;
+    switch ir.vec_op(i) {
+        .add do {
+            if this.terms_of(i*.a)? => x: and this.terms_of(i*.b)? => y: {
+                sum = plus(x, y);
+            }
+        }
+        .sub do {
+            if this.terms_of(i*.b)? => y: {
+                if this.every(i*.a, 4) == 0 {
+                    sum = times(y, -1);
+                } else if this.terms_of(i*.a)? => x: and times(y, -1)? => less: {
+                    sum = plus(x, less);
+                }
+            }
+        }
+        .shl do {
+            if i*.imm2 >= 0 and i*.imm2 < 15 and this.terms_of(i*.a)? => x: {
+                sum = times(x, i64.from(1) << u6.truncate(u64.bitcast(i*.imm2)));
+            }
+        }
+        .mul do {
+            (x:, y:) = (i*.a, i*.b);
+            if this.every(x, 4) != null {
+                (x, y) = (y, x);
+            }
+            own = this.product_cost(x, y);
+            if this.every(y, 4)? => n: {
+                if this.terms_of(x)? => s: {
+                    sum = times(s, n);
+                }
+            } else if this.fits(x) and this.fits(y) {
+                s := Sum{ .n = 1 };
+                s.terms[0] = .{ .x = x, .y = y };
+                sum = s;
+            }
+        }
+        else { return .ok }
+    }
+    as_written := own + this.share(i*.a) + this.share(i*.b);
+    s := sum? orelse Sum{ };
+    s.cost = as_written;
+    s.whole = false;
+    if s.n > 0 {
+        whole := this.whole_cost(s&);
+        if whole < as_written {
+            s.cost = whole;
+            s.whole = true;
+        }
+    }
+    try this*.list mut&.append(this*.a, s);
+    this*.sums[ix(i*.dst)]* = u32.truncate(this*.list.elems.len);
+    return .ok;
+};
+
+// What making `v` costs each of those that use it.
+Terms.share := proc(this: *Self, v: Val) -> f32 {
+    if v == NONE or this*.sums[ix(v)]* == 0 {
+        return 0;
+    }
+    return this*.list.elems[ix(this*.sums[ix(v)]*) - 1]*.cost / f32.from(std.math.max(this*.uses[ix(v)]*, 1));
+};
+
+// How many instructions the product of `x` and `y` takes by itself.
+Terms.product_cost := proc(this: *Self, x: Val, y: Val) -> f32 {
+    if this*.f*.level > 0 {
+        return 2;                            // (one that is two steps)
+    }
+    known := this.every(y, 4);
+    if known? => n: {
+        (few:, _:) = shifts(n);
+        if few > 0 {
+            return f32.from(few);
+        }
+    }
+    if this.without_sign(x, y) != null {
+        return 2;
+    }
+    return 7 if known == null else 6;
+};
+
+// The vectors of numbers of 16 bits without a sign that `x` and `y` were
+// widened from the same way: which half of them (the second NONE: `y` is one
+// such number everywhere).
+Terms.without_sign := proc(this: *Self, x: Val, y: Val) -> ?(ir.VecOp, Val, Val) {
+    c := this.vec(x)? orelse return null;
+    op := ir.vec_op(c&);
+    if op != .low and op != .high or ir.vec_size(c&) != 2 or this.every(c.b, 4) != 0 {
+        return null;
+    }
+    if this.every(y, 4)? => n: {
+        return (op, c.a, NONE) if n >= 0 and n <= 0xFFFF else null;
+    }
+    d := this.vec(y)? orelse return null;
+    if d.imm != c.imm or this.every(d.b, 4) != 0 {
+        return null;
+    }
+    return (op, c.a, d.a);
+};
+
+// How many instructions `s` takes, made of its terms.
+Terms.whole_cost := proc(this: *Self, s: *Sum) -> f32 {
+    sums: u32 = 0;
+    extra: f32 = 0;
+    done: [MOST]bool = [false].repeat(MOST);
+    for k: usize in 0..s*.n {
+        if done[k] {
+            continue;
+        }
+        done[k] = true;
+        sums += 1;
+        if this.partner(s, k, done&)? => j: {
+            done[j] = true;
+            // (what puts the numbers together, others often need too)
+            extra += 0.5 if s*.terms[k].y == NONE else 1.5;
+        } else if s*.terms[k].y != NONE {
+            extra += 1;
+        }
+    }
+    return f32.from(2 * sums - 1) + extra;
+};
+
+// Which other term of `s`, of those not `done`, goes with number `k` in one
+// instruction: one whose numbers were widened the same way.
+Terms.partner := proc(this: *Self, s: *Sum, k: usize, done: *[]bool) -> ?usize {
+    t := s*.terms[k];
+    first: ?usize = null;
+    for j: usize in k + 1..s*.n {
+        u := s*.terms[j];
+        if done[j]* or (t.y == NONE) != (u.y == NONE) or !this.same_way(t.x, u.x) or t.y != NONE and !this.same_way(t.y, u.y) {
+            continue;
+        }
+        if t.y == NONE and (this.found(t.x, u.x) != null or this.found(u.x, t.x) != null) {
+            return j;
+        }
+        first = first? orelse j;
+    }
+    return first;
+};
+
+// Whether `x` and `y` are both the low half of numbers of 16 bits made
+// wider, or both the high half.
+Terms.same_way := proc(this: *Self, x: Val, y: Val) -> bool {
+    c := this.vec(x)? orelse return false;
+    d := this.vec(y)? orelse return false;
+    (one:, two:) = (ir.vec_op(c&), ir.vec_op(d&));
+    if one != two or one != .low and one != .high or ir.vec_size(c&) != 2 or ir.vec_size(d&) != 2 {
+        return false;
+    }
+    return this.widened(c&, 0) != null and this.widened(d&, 0) != null;
+};
+
+// The vector that has those of `x` and `y` in turn, if there is one yet.
+Terms.found := proc(this: *Self, x: Val, y: Val) -> ?Val {
+    c := this.vec(x)? orelse return null;
+    d := this.vec(y)? orelse return null;
+    return this.known(ir.vec_op(c&), c.a, d.a);
+};
+
+Terms.known := proc(this: *Self, op: ir.VecOp, x: Val, y: Val) -> ?Val {
+    for p: in this*.pairs.elems {
+        if p*.op == op and p*.x == x and p*.y == y {
+            return p*.v;
+        }
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ the procedure written again
+
+Terms.rewrite := proc(this: *mut Self, blk: *mut ir.Block) -> Result(AllocError) {
+    this*.pairs = .{ };
+    this*.constants = .{ };
+    this*.out = .{ };
+    any := false;
+    for i: usize in 0..blk*.insts.elems.len {
+        inst := blk*.insts.elems[i];
+        s := this*.sums[ix(inst*.dst)]* if inst*.dst != NONE else 0;
+        whole := s != 0 and this*.list.elems[ix(s) - 1]*.whole;
+        any = (try this.shorter(inst)) or any;
+        if multiplies(inst, 1) or multiplies(inst, 8) and this*.f*.level < 2 {
+            any = true;
+            if multiplies(inst, 1) {
+                try this.of_bytes(inst*.a, inst*.b, inst*.dst);
+            } else {
+                try this.of_longs(inst*.a, inst*.b, inst*.dst);
+            }
+            continue;
+        }
+        if !whole and !(is_op(inst, .mul) and this*.f.ty(inst*.dst) == .v128 and this*.f*.level == 0) {
+            try this*.out mut&.append(this*.a, inst*);
+            continue;
+        }
+        any = true;
+        if whole {
+            try this.summed(this*.list.elems[ix(s) - 1], inst*.dst);
+        } else {
+            try this.product(inst*.a, inst*.b, inst*.dst);
+        }
+    }
+    if any {
+        blk*.insts = this*.out;
+    }
+    return .ok;
+};
+
+// Takes from `i`, if it puts i32s together as numbers of 16 bits, what cuts
+// them to those first where they fit, or were shifted down (`v >> 10`, and
+// then the low half of it). Whether there was any. (Lower.vec_halved makes
+// both.)
+Terms.shorter := proc(this: *mut Self, i: *mut ir.Inst) -> Result(AllocError, bool) {
+    if is_op(i, .pack_u) {
+        x := this.cut(i*.a)? orelse return false;
+        y := this.cut(i*.b)? orelse return false;
+        if this.fits(x) and this.fits(y) {
+            i*.imm = ir.vec_code(.pack_s, 4);
+            i*.a = x;
+            i*.b = y;
+            return true;
+        }
+        return false;
+    }
+    if !is_op(i, .pack_s) {
+        return false;
+    }
+    any := false;
+    for v: in [i*.a mut&, i*.b mut&] {
+        x := this.cut(v*)? orelse continue;
+        if this.fits(x) {
+            v* = x;
+            any = true;
+            continue;
+        }
+        d := this.vec(x)? orelse continue;
+        if is_op(d&, .sar) and d.imm2 > 0 and d.imm2 < 16 {
+            v* = try this.op(.sar, 4, try this.op(.shl, 4, d.a, NONE, 16 - d.imm2), NONE, 16);
+            any = true;
+        }
+    }
+    return any;
+};
+
+// The i32s that `v` has the low halves of, with their sign or without.
+Terms.cut := proc(this: *Self, v: Val) -> ?Val {
+    d := this.vec(v)? orelse return null;
+    if ir.vec_op(d&) == .band {
+        return d.a if this.every(d.b, 4) == 0xFFFF else d.b if this.every(d.a, 4) == 0xFFFF else null;
+    }
+    if !is_op(d&, .sar) or d.imm2 != 16 {
+        return null;
+    }
+    up := this.vec(d.a)? orelse return null;
+    return up.a if is_op(up&, .shl) and up.imm2 == 16 else null;
+};
+
+Terms.op := proc(this: *mut Self, op: ir.VecOp, size: u32, x: Val, y: Val = NONE, much: i64 = 0, dst: Val = NONE) -> Result(AllocError, Val) {
+    to := dst if dst != NONE else try this*.f.val(.v128);
+    try this*.out mut&.append(this*.a, .{ .op = .vec, .dst = to, .imm = ir.vec_code(op, size), .imm2 = much, .a = x, .b = y });
+    return to;
+};
+
+// Four times the 4 bytes that `n` is.
+Terms.constant := proc(this: *mut Self, n0: i64) -> Result(AllocError, Val) {
+    n := i64.from(i32.truncate(n0));
+    for known: in this*.constants.elems {
+        if known*.0 == n {
+            return known*.1;
+        }
+    }
+    c := try this*.f.val(.i32);
+    try this*.out mut&.append(this*.a, .{ .op = .iconst, .dst = c, .imm = n });
+    v := try this*.f.val(.v128);
+    try this*.out mut&.append(this*.a, .{ .op = .splat, .dst = v, .a = c });
+    try this*.constants mut&.append(this*.a, (n, v));
+    return v;
+};
+
+// The numbers of 16 bits that `x` and `y` were widened from, in turn.
+Terms.pair := proc(this: *mut Self, x: Val, y: Val) -> Result(AllocError, Val) {
+    (c:, d:) = (this.vec(x)?, this.vec(y)?);
+    return this.once(ir.vec_op(c&), c.a, d.a);
+};
+
+// `op` of the numbers of 16 bits of `x` and `y`, made once in a block.
+Terms.once := proc(this: *mut Self, op: ir.VecOp, x: Val, y: Val) -> Result(AllocError, Val) {
+    if this.known(op, x, y)? => v: {
+        return v;
+    }
+    v := try this.op(op, 2, x, y);
+    try this*.pairs mut&.append(this*.a, .{ .op = op, .x = x, .y = y, .v = v });
+    return v;
+};
+
+// `dst` = `s`, from its terms.
+Terms.summed := proc(this: *mut Self, s: *Sum, dst: Val) -> Result(AllocError) {
+    parts: [MOST]Val = undefined;
+    n: usize = 0;
+    done: [MOST]bool = [false].repeat(MOST);
+    left := this.count_parts(s);
+    for k: usize in 0..s*.n {
+        if done[k] {
+            continue;
+        }
+        done[k] = true;
+        t := s*.terms[k];
+        to := dst if left == 1 else NONE;
+        if this.partner(s, k, done&)? => j: {
+            done[j] = true;
+            u := s*.terms[j];
+            if t.y == NONE and this.found(u.x, t.x) != null {
+                (t, u) = (u, t);
+            }
+            x := try this.pair(t.x, u.x);
+            y := try this.pair(t.y, u.y) if t.y != NONE else try this.constant(i64.from(i32.bitcast(u32.from(u16.truncate(u32.bitcast(u.factor))) << 16 | u32.from(u16.truncate(u32.bitcast(t.factor))))));
+            parts[n] = try this.op(.sum_products, 2, x, y, 0, to);
+        } else if t.y == NONE {
+            parts[n] = try this.op(.sum_products, 2, t.x, try this.constant(i64.from(t.factor) & 0xFFFF), 0, to);
+        } else {
+            // (nothing above one of the two)
+            (x:, y:) = (t.x, t.y);
+            if this.range(x, 4, 0).lo >= 0 {
+                (x, y) = (y, x);
+            }
+            if this.range(y, 4, 0).lo < 0 {
+                y = try this.op(.band, 8, y, try this.constant(0xFFFF));
+            }
+            parts[n] = try this.op(.sum_products, 2, x, y, 0, to);
+        }
+        n += 1;
+    }
+    total := parts[0];
+    for k: usize in 1..n {
+        total = try this.op(.add, 4, total, parts[k], 0, dst if k + 1 == n else NONE);
+    }
+    return .ok;
+};
+
+// How many instructions `sum_products` are in `s`.
+Terms.count_parts := proc(this: *Self, s: *Sum) -> usize {
+    done: [MOST]bool = [false].repeat(MOST);
+    n: usize = 0;
+    for k: usize in 0..s*.n {
+        if !done[k] {
+            done[k] = true;
+            n += 1;
+            if this.partner(s, k, done&)? => j: {
+                done[j] = true;
+            }
+        }
+    }
+    return n;
+};
+
+// How `n` is made of one or two powers of two: how many instructions a
+// product with it takes that way (0: it isn't), and which: `1 << first`,
+// and plus or minus `1 << second`.
+shifts := proc(n: i64) -> (u32, (u6, u6, bool)) {
+    m := u32.truncate(u64.bitcast(n));
+    if m == 0 {
+        return (0, (0, 0, false));
+    }
+    low := u6.truncate(std.math.ctz(m));
+    if m & m - 1 == 0 {
+        return (1, (low, 0, false));
+    }
+    rest := m & m - 1;
+    if rest & rest - 1 == 0 {
+        return (3 if low > 0 else 2, (u6.truncate(std.math.ctz(rest)), low, false));
+    }
+    up := u64.from(m) + (u64.from(1) << low);
+    if up & up - 1 == 0 and up <= 0x8000_0000 {
+        return (3 if low > 0 else 2, (u6.truncate(std.math.ctz(up)), low, true));
+    }
+    return (0, (0, 0, false));
+};
+
+// `dst` = `x * y`, of bytes: as u16s, every first byte's low half as it is,
+// every second's in its place.
+Terms.of_bytes := proc(this: *mut Self, x0: Val, y0: Val, dst: Val) -> Result(AllocError) {
+    (x:, y:) = (y0, x0) if this.every(x0, 2) != null else (x0, y0);
+    low := try this.constant(0x00FF_00FF);
+    first := try this.op(.band, 8, try this.op(.mul, 2, x, y), low);
+    above: Val = NONE;
+    if this.every(y, 2)? => n: {
+        above = try this.constant((n >> 8 & 0xFF) * 0x1_0001);
+    } else {
+        above = try this.op(.shr, 2, y, NONE, 8);
+    }
+    second := try this.op(.mul, 2, try this.op(.band_not, 8, low, x), above);
+    _ = try this.op(.bor, 8, first, second, 0, dst);
+    return .ok;
+};
+
+// The same of i64s, from the products of their halves.
+Terms.of_longs := proc(this: *mut Self, x: Val, y: Val, dst: Val) -> Result(AllocError) {
+    one := try this.op(.mul_even, 4, try this.op(.shr, 8, x, NONE, 32), y);
+    other := try this.op(.mul_even, 4, x, try this.op(.shr, 8, y, NONE, 32));
+    above := try this.op(.shl, 8, try this.op(.add, 8, one, other), NONE, 32);
+    _ = try this.op(.add, 8, try this.op(.mul_even, 4, x, y), above, 0, dst);
+    return .ok;
+};
+
+// `dst` = `x * y`, of i32s that may be any.
+Terms.product := proc(this: *mut Self, x0: Val, y0: Val, dst: Val) -> Result(AllocError) {
+    (x:, y:) = (x0, y0);
+    if this.every(x, 4) != null {
+        (x, y) = (y, x);
+    }
+    known := this.every(y, 4);
+    if known? => n: {
+        (few:, how:) = shifts(n);
+        (first:, second:, minus:) = how;
+        if few == 1 {
+            _ = try this.op(.shl, 4, x, NONE, i64.from(first), dst);
+            return .ok;
+        }
+        if few > 0 {
+            up := try this.op(.shl, 4, x, NONE, i64.from(first));
+            low := x if second == 0 else try this.op(.shl, 4, x, NONE, i64.from(second));
+            _ = try this.op(.sub if minus else .add, 4, up, low, 0, dst);
+            return .ok;
+        }
+    }
+    if this.without_sign(x, y)? => (op:, p:, q0:) {
+        // (the low halves of the products, and the high ones)
+        q := q0 if q0 != NONE else try this.constant(known? * 0x1_0001);
+        _ = try this.op(op, 2, try this.once(.mul, p, q), try this.once(.mul_high, p, q), 0, dst);
+        return .ok;
+    }
+    // (two whole products at a time: the items 0 and 2, 1 and 3)
+    even := try this.op(.mul_even, 4, x, y);
+    odd := try this.op(.mul_even, 4, try this.op(.shr, 8, x, NONE, 32), y if known != null else try this.op(.shr, 8, y, NONE, 32));
+    _ = try this.op(.low, 4, try this.op(.evens, 4, even, even), try this.op(.evens, 4, odd, odd), 0, dst);
+    return .ok;
+};
