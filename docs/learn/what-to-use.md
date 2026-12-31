@@ -28,10 +28,15 @@ starting a program; the [book](../book/README.md) explains the rest.
 | Memory that all goes at once | `std.heap.ArenaAllocator` | freeing piece by piece |
 | Sorting, searching a sorted list | `std.sort` | |
 | Building text | f-strings: `f"{name}: {n#>6}"`, `.allocate(a)` to keep one | joining pieces |
-| Taking text apart | `split`, `tokenize`, `trim`, `std.ascii.Scanner`, `std.regex` | index arithmetic |
+| Taking text apart | `text.lines()`, `split`, `tokenize`, `trim`, `std.ascii.Scanner`, `std.regex` | index arithmetic |
+| All the parts at once, as a list | `line.split(","&).collect(a)`, after `lines` and `tokenize` too | a loop that appends |
+| Changing or joining text | `text.replace(a, from, to)`, `parts.join(a, ", "&)` | |
+| Is it in the list? | `names.has("nox"&)`, `ports.has(8080)` | a loop with a flag |
 | Numbers from text | `i32.parse(text)`, `f64.parse(text)` | |
 | JSON | `std.json`: into your structs and back, or piece by piece | |
 | Every file under a folder | `std.fs.walk` | |
+| Making folders, copying files and folders | `fs.make_dirs`, `fs.copy_file`, `fs.copy_tree` | running `mkdir` or `cp` |
+| The parts of a path | `std.path`: `parent`, `basename`, `stem`, `extension`, `join` | looking for `/` |
 | Reading or writing a lot | `file.reader(s, buffer)`, `file.writer(s, buffer)` | a call for each line |
 | gzip, zlib, zip and tar | `std.compress`, `std.archive` | |
 | Hashes, signatures, random keys | `std.crypto` (`blake3`, `sha512`...), `std.random.os` | |
@@ -50,7 +55,7 @@ starting a program; the [book](../book/README.md) explains the rest.
 | Text on a picture | `media` (`nox fetch`): fonts | a bitmap font of your own |
 | A window, keyboard, mouse, gamepad | `media` (`nox fetch`) | SDL |
 | Buttons, tables, text fields | `ui` (`nox fetch`) | |
-| Tests, fuzzing | `std.testing`, `nox test`, `nox test --fuzz` | |
+| Tests, fuzzing | `std.testing` (`expect_near` for floats), `nox test`, `nox test --fuzz` | |
 
 ### Adding a library
 
@@ -81,11 +86,13 @@ things under way, whatever the number of cores.
 | Many clients or connections, each mostly silent | tasks on `stream.Evented` |
 | The same arithmetic on millions of items, again and again | the graphics card |
 
-All of them have a cost. Measured on four cores: a job costs about 10 µs
-to hand over and a task on `Threaded` about 5, so give each at least ten
-times that to do. A loop of a square root an item was faster in jobs of
-16,384 items from about a million items on, and slower below 100,000. When
-in doubt, time it: `nox build -O safe`, not the debug build.
+All of them have a cost. Measured on four cores: a task on `Threaded` costs
+about 5 µs to hand over and a job queued with `pool.spawn` about 1, so give
+each at least ten times that to do. `pool.each` hands out a part of its loop
+for next to nothing, but waking the workers takes a moment: a loop of a
+square root an item was faster on the pool from about 100,000 items on (80 µs
+of work), and slower with 30,000. When in doubt, time it: `nox build -O
+safe`, not the debug build.
 
 Write the procedure for **one** item first, taking a `Stream` if it waits,
 knowing nothing of the others. The three programs below only differ in what
@@ -360,7 +367,7 @@ std := import("std.nox");
 using std.prelude;
 
 main := proc() {
-    with it := "red green blue"&.tokenize(" "&) while it mut&.next()? => word: {
+    with it := "red green blue"&.tokenize() while it mut&.next()? => word: {
         println(f"{word}");
     }
 };
