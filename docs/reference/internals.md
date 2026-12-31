@@ -132,6 +132,8 @@ open document.
 | `check_expr.nox` | expressions: names, operators and folding, members, indexing, slices, addresses, literals, `orelse`, f-strings |
 | `check_call.nox` | calls of procedures, methods, builtins (`Checker.intrinsic`), C functions and generic procedures, and their instances |
 | `check_convert.nox` | implicit conversions, each written out as a `convert` node, and their errors |
+| `guesses.nox` | the notes for a name that isn't there: what other languages call a thing and how the library does it (`list.push`, `std.time.now`, `@intCast`; the tables), and the nearest name of the module or type (`Near`: capitals and `_` left out, a letter or two apart). Asked only once an error is certain: nothing here changes what a program means |
+| `habits.nox` | the notes for the syntax of other languages (`let x = 1;`, `x++`, `fn f() { }`) |
 | `same_name.nox` | the notes for two types that a message writes the same way (`'*Image' to '*Image'`): the files that declare them, and the package that is in the program twice (`Program.taken_twice`) |
 | `check_stmt.nox` | statements: declarations, assignments, `if`, `switch`, loops, conditions and `=>`, definite initialization |
 | `after_call.nox` | what a procedure's body tells its callers about memory, read from the syntax: what it frees, what the pointer it returns is into, which fields it changes, whether it reads what a `*mut` parameter points to before it writes it; part of the declaration's key (`pieces.nox`), so an edit of it checks the callers again |
@@ -2677,6 +2679,7 @@ to know:
 | anything in `grammar/*.json` | then `bin/nox run tools/gen_grammar.nox`, which writes `compiler/grammar.nox`, and `bin/nox run tools/editors.nox` for the editor files (the tests check both are up to date) |
 | a syntax node | `compiler/ast.nox` and `parser.nox`; its typed form in `typed.nox` if it needs one; `check_expr.nox` or `check_stmt.nox`; `cgen_expr.nox` or `cgen_stmt.nox`; `ctrun.nox`; and the walkers that must know every node: `lint.nox`, `fmt.nox`, `names.nox`, `tdump.nox`, `audit.nox`, `purple.nox`, `cgen_prog.nox` (`collect_*`) |
 | an error or warning | where it is decided (`check_*.nox`, `lint.nox`, `purple.nox`), plus a test in `tests/errors/` or `tests/warnings/` |
+| a name others would look for | a line in the tables of `guesses.nox`, and one in `GUESSES` of `tests/run.nox`; `tests/compiler/guesses.nox` checks that every name a note gives is in the library |
 | a safety rule | usually `check_flow.nox`; then the [safety catalogue](safety.md) |
 | runtime support code | `compiler/prelude.c` (keep everything `static`; state the program has one of is `NOX_SHARED`, and a function that keeps it is defined under `#if NOX_ONCE`) |
 | library code | the file of its namespace in `lib/std/` (prefer Nox plus `extern` over compiler changes; C functions are declared in `std/libc.nox`; on Linux, a system call goes through `std/os/linux.nox`, in an `if linux { } else { }` whose `else` keeps the C library's way, so Linux code reaches no C header) |
