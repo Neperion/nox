@@ -1331,9 +1331,11 @@ its own linker.
   or other instance (`made.Use`, 0.2 MB of the compiler's 8 MB), and
   `used_at.nox` goes on from there where this check knows no more. Of the
   instances with one message at one place, that is told which the program
-  uses first, as in a check of everything. Only where the record doesn't
-  know the way, or the mistake is a `compile_error`, all is checked
-  (`Options.every`). A body with guards (`require`), which every call asks,
+  uses first, as in a check of everything. One that nothing uses any more
+  after the edit isn't checked again (`Users.unused`). Only where the record
+  doesn't know the way, or a guard that a body begins with fails now, which
+  is an error of each call, all is checked (`Options.every`). A body with
+  guards (`require`), which every call asks,
   counts for the callers as before, and so does one the build ran while
   compiling. An edit
   of `List.append`, of which the compiler has 574 instances, takes 0.16 s to
