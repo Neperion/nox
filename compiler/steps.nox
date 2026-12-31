@@ -1,0 +1,1119 @@
+// The steps of a build.nox (project.nox): Nox programs that make files of
+// the project from others, run before a program that reads those is
+// compiled.
+//
+//   steps := .{
+//       .planets = .{ .run = "tools/planets.nox", .makes = "src/planets.nox" },
+//   };
+//
+// Which steps a build needs: those that make a file the last build of the
+// same command read (uptodate.nox), or, once something changed, one that
+// the program's files import or read (`reached`). What only the check of
+// the program finds it to read (`builtin.read_file` of a name it computes)
+// is looked at after that check: the command runs again if one of those
+// was out of date (`found_late`). A program with an `.out` that something
+// reads is built first in the same way.
+//
+// A step is up to date when nothing changed since it ran, by content: its
+// lines in build.nox, its program (all its files, as an entry of
+// uptodate.nox lists them), what it read, and what it made. The last run
+// left that in the cache, `steps/`. What it read isn't declared: the
+// program is built with `builtin.is_step()` true, where std.os notes what
+// it opens, lists and looks at (lib/std/os.nox, `note`), in a file read
+// here when it is done. std can't see what a program that the step starts
+// reads, nor a C library: `.reads` names that, and what another step or a
+// program makes, for the order.
+//
+// Only the project that is built has steps that run. A package's never do:
+// its files must be there (project.nox who_makes).
+//
+// The compilers this one starts, for the program of a step or for a
+// program that another one reads, are told what they are started for in
+// `--for-step=MAKERS@BUILD.NOX`: the makers under way, first to last, so
+// that a circle is an error and not a chain of processes without an end.
+std := import("std.nox");
+builtin := import("builtin");
+as_text := import("text.nox").as_text;
+using std.prelude;
+cache := import("cache.nox");
+driver := import("driver.nox");
+inputs := import("inputs.nox");
+packages := import("packages.nox");
+project := import("project.nox");
+target := import("target.nox");
+twins := import("twins.nox");
+uptodate := import("uptodate.nox");
+posix := import("posix.nox" if builtin.target.libc and builtin.target.os != .windows else "nowhere.nox");
+win := import("windows.nox" if builtin.target.os == .windows else "nowhere.nox");
+
+export { Steps, Failure, open, told, tell_program, main }
+
+Problem := packages.Problem;
+full := project.full;
+is_within := project.is_within;
+Failure := union { alloc: AllocError, problem: Problem };
+
+// The first line of a step's record.
+RECORD := "nox step 1"&;
+
+// Variables a step may ask for without being run again when they change:
+// where programs and temporary files are, which says nothing of what it
+// makes.
+PLACES := ["PATH"&, "TMPDIR"&, "TEMP"&, "TMP"&];
+
+NOTES := "NOX_STEP_NOTES"&;                          // (as in lib/std/os.nox)
+
+// What makes a file of the project: a step, or a program with an `.out`.
+Maker := struct {
+    step: ?*project.Step = null,
+    program: ?*project.Program = null,
+    outs: *[]*[]u8,                      // what it makes, files or folders (full paths)
+    state: State = .waiting,
+    now: bool = false,                   // run it, up to date or not
+    ran: bool = false,
+    differs: bool = false,               // it ran, and made something else than what was there
+    missed: bool = false,                // ... which was nothing, or not all
+};
+State := union { waiting:, under_way:, done: };
+
+Steps := struct {
+    a: Allocator,
+    project: project.Project,
+    path: *[]u8,                         // build.nox (this and the next in full)
+    root: *[]u8,                         // the project's folder
+    exe: *[]u8,                          // this compiler
+    makers: List(Maker) = .{ },
+    chain: *str = ""&,                   // the makers this compiler works for (`step:planets,program:kernel`), TURN before them if it has that
+    brought: *str = ""&,                 // those done by the one that runs this command again
+    looked: std.HashSet(*[]u8) = .{ },   // files `reached` went through
+    lock: ?std.os.Handle = null,         // take_turn's
+    kept: ?*mut cache.Cache = null,      // what the files looked at are like; none once a step ran
+};
+
+// In the chain: a compiler that waits for this one has its turn (take_turn).
+TURN := "turn";
+
+fail := proc(a: Allocator, text: Format) -> Failure {
+    return .{ .problem = .{ .message = text.allocate(a).ok orelse "out of memory"& } };
+};
+
+here := proc(a: Allocator) -> Result(AllocError, *[]u8) {
+    buffer: [std.os.path_max + 1]u8;
+    cwd: *[]u8 = std.os.current_dir(buffer mut&).ok orelse "."&;
+    return full(a, ""&, cwd);
+};
+
+// What went wrong, in a sentence.
+told := proc(e: Failure) -> *str {
+    switch e {
+        .alloc do { return "out of memory"& }
+        .problem => p: do { return p.message }
+    }
+};
+
+// The makers of the project that `o` builds a program of; null if it has
+// none, or if `o` only looks at a program. (Not in a twin of a compiler,
+// whose steps that one ran.)
+open := proc(a: Allocator, o: driver.Options, asked: project.Asked) -> Result(Failure, ?*mut Steps) {
+    if o.command.eq("check"&) or o.command.eq("audit"&) or twins.me() != null {
+        return .{ .ok = null };
+    }
+    cwd := try here(a);
+    file := try full(a, cwd, o.file?);
+    path := (try packages.find_manifest(a, as_text(file)))? orelse return .{ .ok = null };
+    // (as short in what is told of it as on the command line)
+    p := try project.read(a, project.from(cwd, as_text(try full(a, cwd, path))), ""&);
+    chain := ""&;
+    if o.for_step? => given: {
+        at := given.index_of_scalar('@')? orelse return fail(a, f"--for-step: expected MAKERS@BUILD.NOX");
+        if !(try full(a, cwd, path)).eq(given.part(at + 1, given.len)) {
+            return .{ .ok = null };              // (a package's: its steps never run)
+        }
+        chain = given.part(0, at);
+    } else if asked.program? => program: {
+        chain = try f"program:{program.name}".allocate(a);
+    }
+    s := (try of_project(a, p, chain))? orelse return .{ .ok = null };
+    s*.brought = o.brought? orelse ""&;
+    project.wanted = .{ };
+    return s;
+};
+
+// The makers of `p`, null if there are none.
+of_project := proc(a: Allocator, p: project.Project, chain: *str) -> Result(Failure, ?*mut Steps) {
+    outs: usize = 0;
+    for program: in p.programs.elems {
+        outs += usize.from(program*.out != null);
+    }
+    if p.steps.elems.len + outs == 0 {
+        return .{ .ok = null };
+    }
+    buffer: [std.os.path_max + 1]u8;
+    exe: *[]u8 = std.os.exe_path(buffer mut&).ok orelse return fail(a, f"can't tell where the compiler is");
+    path := try full(a, try here(a), p.path);
+    s := try a.create(Steps);
+    s* = .{ .a = a, .project = p, .path = path, .root = std.path.parent(path)? orelse "/"&, .exe = try a.dupe(exe), .chain = chain };
+    for step: in s*.project.steps.elems {
+        made := try a.alloc(*[]u8, step*.makes.elems.len);
+        for to: in made, one: in step*.makes.elems {
+            to* = try full(a, s*.root, one*);
+        }
+        try s*.makers mut&.append(a, .{ .step = step, .outs = made });
+    }
+    for program: in s*.project.programs.elems {
+        if program*.out? => out: {
+            made := try a.alloc(*[]u8, 1);
+            made[0]* = try full(a, s*.root, out);
+            try s*.makers mut&.append(a, .{ .program = program, .outs = made });
+        }
+    }
+    return s;
+};
+
+// What makes the file (or a file of the folder) at the full path `path`.
+Steps.maker := proc(this: *mut Self, path: *[]u8) -> ?*mut Maker {
+    for m: in this*.makers.elems {
+        for out: in m*.outs {
+            if is_within(path, out*) {
+                return m;
+            }
+        }
+    }
+    return null;
+};
+
+Maker.name := proc(this: *Self) -> *str {
+    if this*.step? => step: {
+        return step*.name;
+    }
+    return this*.program?*.name;
+};
+
+// How the chain writes it.
+Maker.word := proc(this: *Self, a: Allocator) -> Result(AllocError, *str) {
+    return try f"{"step"& if this*.step != null else "program"&}:{this.name()}".allocate(a);
+};
+
+// Whether `words`, separated by commas, has `word`.
+has_word := proc(words: *str, word: *str) -> bool {
+    with all := words.split(","&) while all mut&.next()? => w: {
+        if w.eq(word) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The makers of `files` (as the build in this folder names them) brought up
+// to date.
+Steps.bring_files := proc(this: *mut Self, files: *[]*[]u8) -> Result(Failure) {
+    a := this*.a;
+    cwd := try here(a);
+    for f: in files {
+        if this.maker(try full(a, cwd, f*))? => m: {
+            try this.bring(m);
+        }
+    }
+    return .ok;
+};
+
+// Those of the files that the program `o` builds reaches from its own, as
+// their text has it: brought up to date before those are read.
+Steps.reached := proc(this: *mut Self, o: driver.Options) -> Result(Failure) {
+    a := this*.a;
+    cwd := try here(a);
+    try this.look_into(try full(a, cwd, o.file?));
+    for extra: in o.extra.elems {
+        try this.look_into(try full(a, cwd, extra*));
+    }
+    if o.linker_script? => script: {
+        try this.look_into(try full(a, cwd, script));
+    }
+    return .ok;
+};
+
+// The file at the full path `path`, brought up to date if something makes
+// it, and those it names: `import("x.nox")` and `builtin.read_file("x")` in
+// Nox, `#include "x.h"` in C. (Not the library's or a package's: no file
+// of theirs is beside the one that imports it.)
+Steps.look_into := proc(this: *mut Self, path: *[]u8) -> Result(Failure) {
+    a := this*.a;
+    if !(try this*.looked mut&.insert(a, path)) {
+        return .ok;
+    }
+    if this.maker(path)? => m: {
+        try this.bring(m);
+    }
+    nox := path.ends_with(".nox"&);
+    if !nox and !path.ends_with(".c"&) and !path.ends_with(".h"&) and !path.ends_with(".S"&) {
+        return .ok;
+    }
+    text: *[]u8 = std.fs.read_file(std.Stream.blocking(), a, path).ok orelse return .ok;
+    defer a.free(text);
+    dir := std.path.parent(path)? orelse "."&;
+    for call: in ["import("&, "read_file("&, "#include \""&]& {
+        c_file := call*.starts_with("#"&);
+        if c_file == nox {
+            continue;
+        }
+        at: usize = 0;
+        while text[at..].index_of(call*)? => found: {
+            start := at + found + call*.len;
+            at = start;
+            line_end := start + (text[start..].index_of_scalar('\n')? orelse text.len - start);
+            line_start := start;
+            while line_start > 0 and text[line_start - 1]* != '\n' {
+                line_start -= 1;
+            }
+            if text[line_start..start].index_of("//"&) != null {
+                continue;                            // (in a comment)
+            }
+            rest := text[start..line_end];
+            if c_file {
+                if rest.index_of_scalar('"')? => end: {
+                    try this.look_into(try full(a, dir, rest[..end]));
+                }
+                continue;
+            }
+            // (`import("a.nox" if windows else "b.nox")`: both)
+            pieces := rest.split("\""&);
+            k: usize = 0;
+            while pieces mut&.next()? => piece: {
+                k += 1;
+                if k % 2 == 1 {
+                    if k > 1 and piece.starts_with(")"&) {
+                        break;
+                    }
+                    continue;
+                }
+                if call*.eq("import("&) and !piece.ends_with(".nox"&) and !piece.ends_with(".h"&) {
+                    continue;
+                }
+                try this.look_into(try full(a, dir, piece));
+            }
+        }
+    }
+    return .ok;
+};
+
+// After the check of a program: the files it was found to read, and those
+// it didn't find. Whether one of them isn't what it was then, once what
+// makes them is up to date.
+Steps.found_late := proc(this: *mut Self) -> Result(Failure, bool) {
+    a := this*.a;
+    record := inputs.current()? orelse return false;
+    cwd := try here(a);
+    files: List(*[]u8) = .{ };
+    with all := record*.files&.iterator() while all mut&.next()? => f: {
+        path := try full(a, cwd, f.key*);
+        if this.maker(path) != null {
+            try files mut&.append(a, path);
+        }
+    }
+    try this.bring_files(files.elems);
+    wanted: *[]*[]u8 = project.wanted?.elems;
+    try this.bring_files(wanted);
+    this.end_turn();
+    with all := record*.files&.iterator() while all mut&.next()? => f: {
+        if this.maker(try full(a, cwd, f.key*)) != null and (try hash_of_file(a, f.key*)) != f.value*.hash {
+            return true;
+        }
+    }
+    for path: in wanted {
+        if std.fs.exists(std.Stream.blocking(), path*) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Runs the command `words` (this one's) again, with what `found_late` ran
+// told as done; its exit status.
+Steps.again := proc(this: *mut Self, words: *[]*[]u8) -> Result(Error, u8) {
+    a := this*.a;
+    done: List(u8) = .{ };
+    try done mut&.extend(a, try f"{uptodate.BROUGHT}{this*.brought}".allocate(a));
+    for m: in this*.makers.elems {
+        if m*.ran {
+            try done mut&.extend(a, try f",{try m.word(a)}".allocate(a));
+        }
+    }
+    command: usize = 3 if words[1]*.eq("--cc"&) else 1;
+    argv: List(*[]u8) = .{ };
+    try argv mut&.append(a, this*.exe);
+    try argv mut&.extend(a, words[1..command + 1]);
+    try argv mut&.append(a, done.elems);
+    try argv mut&.extend(a, words[command + 1..]);
+    return run(a, argv.elems, .{ });
+};
+
+run := proc(a: Allocator, argv: *[]*[]u8, options: std.process.SpawnOptions) -> Result(Error, u8) {
+    s := std.Stream.blocking();
+    std.io.flush();
+    child := try std.process.Child.spawn(s, a, argv, options);
+    switch try child mut&.wait(s) {
+        .exited => code: do { return code }
+        .signal => n: do { return u8.truncate(128 + n) }
+        .unknown do { return 1 }
+    }
+};
+
+// `m` brought up to date: what it needs first, then itself, unless nothing
+// changed since it ran last.
+Steps.bring := proc(this: *mut Self, m: *mut Maker) -> Result(Failure) {
+    a := this*.a;
+    if m*.state == .done {
+        return .ok;
+    }
+    word := try m.word(a);
+    if has_word(this*.brought, word) {
+        m*.state = .done;
+        return .ok;
+    }
+    if m*.state == .under_way or has_word(this*.chain, word) {
+        return this.circle(word);
+    }
+    outer := this*.chain;
+    m*.state = .under_way;
+    this*.chain = try f"{outer}{","& if outer.len > 0 else ""&}{word}".allocate(a);
+    if m*.program? => program: {
+        try this.build(m, program);
+    } else {
+        try this.do_step(m, m*.step?);
+    }
+    this*.chain = outer;
+    m*.state = .done;
+    return .ok;
+};
+
+Steps.circle := proc(this: *Self, word: *str) -> Failure {
+    a := this*.a;
+    text: List(u8) = .{ };
+    links: usize = 0;
+    with all := this*.chain.split(","&) while all mut&.next()? => w: {
+        if links > 0 or w.eq(word) {
+            text mut&.extend(a, f"{spoken(a, w)}{", which"& if links > 0 else ""&} needs ".allocate(a).ok orelse ""&).ok orelse break;
+            links += 1;
+        }
+    }
+    return fail(a, f"{this*.project.path}: {text.elems#s}{spoken(a, word)}");
+};
+
+// `step 'planets'` of `step:planets`, `the program 'kernel'` of
+// `program:kernel`.
+spoken := proc(a: Allocator, word: *[]u8) -> *str {
+    colon := word.index_of_scalar(':')? orelse return "a step"&;
+    kind := "step"& if word[..colon].eq("step"&) else "the program"&;
+    return f"{kind} '{word[colon + 1..]#s}'".allocate(a).ok orelse "a step"&;
+};
+
+// The options of a compiler started for the makers under way.
+Steps.for_step := proc(this: *Self) -> Result(AllocError, *str) {
+    turn := this*.lock != null and !has_word(this*.chain, TURN&);
+    return try f"{uptodate.FOR_STEP}{TURN& if turn else ""&}{","& if turn else ""&}{this*.chain}@{this*.path#s}".allocate(this*.a);
+};
+
+// A program that something else reads: what `nox build NAME` does, which
+// knows by itself when there is nothing to do.
+Steps.build := proc(this: *mut Self, m: *mut Maker, program: *project.Program) -> Result(Failure) {
+    a := this*.a;
+    before := try hash_of_file(a, m*.outs[0]*);
+    code := run(a, [this*.exe, "build"&, program*.name, try this.for_step()]&[..], .{ .cwd = this*.root, .stdout = .{ .file = 2 } }).ok orelse 1;
+    if code != 0 {
+        return fail(a, f"the program '{program*.name}' isn't built, which is needed first");
+    }
+    if (try hash_of_file(a, m*.outs[0]*)) != before {
+        m*.ran = true;
+        m*.differs = true;
+        this*.kept = null;
+    }
+    return .ok;
+};
+
+hash_of_file := proc(a: Allocator, path: *[]u8) -> Result(AllocError, ?u64) {
+    bytes: *[]u8 = std.fs.read_file(std.Stream.blocking(), a, path).ok orelse return null;
+    defer a.free(bytes);
+    return std.hash.bytes(bytes);
+};
+
+Steps.do_step := proc(this: *mut Self, m: *mut Maker, step: *project.Step) -> Result(Failure) {
+    a := this*.a;
+    if step*.by_hand {
+        for out: in m*.outs, name: in step*.makes.elems {
+            if !std.fs.exists(std.Stream.blocking(), out*) {
+                return fail(a, f"there is no {name*}: step '{step*.name}' makes it, which is run by hand: `nox step {step*.name}`");
+            }
+        }
+        return .ok;
+    }
+    if !m*.now and try this.up_to_date(m, step) {
+        return .ok;
+    }
+    try this.bring_reads(step);
+    try this.take_turn();
+    if !m*.now and try this.up_to_date(m, step) {
+        return .ok;                                  // (another build did it meanwhile)
+    }
+    return this.run_step(m, step);
+};
+
+// What makes the files `step` names in `.reads`, or files in the folders
+// it names there, brought up to date.
+Steps.bring_reads := proc(this: *mut Self, step: *project.Step) -> Result(Failure) {
+    for name: in step*.reads? orelse return .ok {
+        path := try full(this*.a, this*.root, name*);
+        for m: in this*.makers.elems {
+            for out: in m*.outs {
+                if is_within(path, out*) or is_within(out*, path) {
+                    try this.bring(m);
+                    break;
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// One build at a time runs the steps of a project: the file build.nox is
+// locked until `end_turn`, or this process ends (one that works for another
+// needs no turn: that one has it).
+Steps.take_turn := proc(this: *mut Self) -> Result(Failure) {
+    if this*.lock != null or has_word(this*.chain, TURN&) {
+        return .ok;
+    }
+    h := std.os.open(this*.path, .{ }).ok orelse return .ok;
+    this*.lock = h;
+    if !locked(h, false) {
+        eprintln("waiting for another build that runs a step of this project");
+        _ = locked(h, true);
+    }
+    return .ok;
+};
+
+// Runs `step`, and keeps what it read for the next build.
+Steps.run_step := proc(this: *mut Self, m: *mut Maker, step: *project.Step) -> Result(Failure) {
+    a := this*.a;
+    s := std.Stream.blocking();
+    tool := try this.tool(step);
+    eprintln(f"step {step*.name}: {step*.run}");
+    for out: in m*.outs {
+        if std.path.parent(out*)? => dir: {
+            _ = std.fs.make_dirs(s, dir);
+        }
+    }
+    tmp := std.fs.TempDir.create(s, a, "nox-step-"&).ok orelse return fail(a, f"no temporary folder can be made for step '{step*.name}'");
+    defer tmp mut&.drop(s, a);
+    notes: *[]u8 = try tmp&.join(a, "notes"&);
+    if std.fs.write_file(s, notes, ""&) != .ok {
+        return fail(a, f"can't write {notes#s}");
+    }
+    // (what `.reads` names, as it is before)
+    named: List(u8) = .{ };
+    names: *[]*str = step*.reads? orelse []&;
+    for name: in names {
+        path := try full(a, this*.root, name*);
+        if !std.fs.exists(s, path) {
+            return fail(a, f"{this.place(step)}: step '{step*.name}': `.reads` names {name*}, which isn't there");
+        }
+        try add_files(a, named mut&, path, true);
+    }
+    before := try this.made(m);
+    argv: List(*[]u8) = .{ };
+    try argv mut&.extend(a, [this*.exe, "run"&, try this.for_step(), "--noted"&, tool, "--"&]&[..]);
+    for arg: in step*.args.elems {
+        try argv mut&.append(a, arg*);
+    }
+    options := std.process.SpawnOptions{ .cwd = this*.root, .stdin = .ignore, .stdout = .{ .file = 2 }, .env = [std.os.EnvVar{ .name = NOTES, .value = notes }]&[..] };
+    code := run(a, argv.elems, options).ok orelse return fail(a, f"can't start {this*.exe#s} for step '{step*.name}'");
+    this*.kept = null;
+    m*.ran = true;
+    after := try this.made(m);
+    m*.differs = !after.eq(before);
+    m*.missed = lacks_some(before);
+    text: *[]u8 = std.fs.read_file(s, a, notes).ok orelse ""&;
+    lines := try this.noted(m, step, text);
+    if code != 0 {
+        return fail(a, f"{this.place(step)}: step '{step*.name}' failed (exit status {code})");
+    }
+    for out: in m*.outs, name: in step*.makes.elems {
+        if !std.fs.exists(s, out*) {
+            return fail(a, f"{this.place(step)}: step '{step*.name}' is done, and there is no {name*}, which it is to make (`.makes`)");
+        }
+    }
+    all := lines? orelse return .ok;                 // (run again next time)
+    c := (try cache.open(a))? orelse return .ok;
+    record: List(u8) = .{ };
+    for part: in [try header(a, step), all, named.elems, after, "\nend\n"&]& {
+        try record mut&.extend(a, part*);
+    }
+    try c.write("steps"&, try this.key(step), record.elems);
+    return .ok;
+};
+
+// Where build.nox has `step`.
+Steps.place := proc(this: *Self, step: *project.Step) -> *str {
+    return f"{this*.project.path}:{step*.line}".allocate(this*.a).ok orelse this*.project.path;
+};
+
+// The program of `step`, from the project's folder: a file of it, or
+// (`shaders/pack.nox`) one of the package `shaders`, fetched first.
+Steps.tool := proc(this: *mut Self, step: *project.Step) -> Result(Failure, *[]u8) {
+    a := this*.a;
+    slash := step*.run.index_of_scalar('/')? orelse return step*.run;
+    name := step*.run.part(0, slash);
+    m := try packages.read_manifest(a, this*.project.path, target.host());
+    for d: in m.deps.elems {
+        if d*.name.eq(name) {
+            if std.fs.exists(std.Stream.blocking(), try full(a, this*.root, name)) {
+                return fail(a, f"{this.place(step)}: '{name}' is a package and a folder here: rename one");
+            }
+            dir := try packages.fetch(std.Stream.blocking(), a, m&, d, true);
+            return try full(a, try here(a), try std.path.join(a, [dir, step*.run[slash + 1..]]&[..]));
+        }
+    }
+    return step*.run;
+};
+
+// What std noted of the program of `step`: `WORD SIZE MODIFIED PATH`.
+Noted := struct { word: *[]u8, size: *[]u8, modified: *[]u8, path: *[]u8 };
+
+// The lines of the record of `step` for its program and what that one read,
+// from the notes `text`; null if they can't tell when it is to run again.
+// What the step may not do is an error.
+Steps.noted := proc(this: *mut Self, m: *mut Maker, step: *project.Step, text: *[]u8) -> Result(Failure, ?*[]u8) {
+    a := this*.a;
+    s := std.Stream.blocking();
+    out: List(u8) = .{ };
+    rest := text;
+    sure := false;
+    if rest.starts_with("built "&) {
+        // the entry of the program's build (tell_program)
+        end := rest.index_of_scalar('\n')? orelse return .{ .ok = null };
+        len := usize.parse(rest["built ".len..end]).ok orelse return .{ .ok = null };
+        if end + 1 + len > rest.len {
+            return .{ .ok = null };
+        }
+        try this.add_build(out mut&, rest[end + 1..end + 1 + len]);
+        rest = rest[end + 1 + len..];
+        sure = true;
+    }
+    all: List(Noted) = .{ };
+    written: std.HashSet(*[]u8) = .{ };
+    base := this*.root;
+    with lines := rest.split("\n"&) while lines mut&.next()? => line: {
+        if line.len == 0 {
+            continue;
+        }
+        p := uptodate.parts(line, 3)? orelse return .{ .ok = null };     // (part of a path with a line end in it)
+        word := p.a;
+        if word.eq("cd"&) {
+            base = p.path;
+            continue;
+        }
+        path := p.path;
+        if !word.eq("env"&) and !word.eq("net"&) and !(word.eq("run"&) and path.index_of_scalar('/') == null and path.index_of_scalar('\\') == null) {
+            path = try full(a, base, path);
+        }
+        if word.eq("write"&) {
+            _ = try written mut&.insert(a, path);
+        }
+        try all mut&.append(a, .{ .word = word, .size = p.b, .modified = p.c, .path = path });
+    }
+    told: std.HashSet(*[]u8) = .{ };
+    for n: in all.elems {
+        if !(try told mut&.insert(a, try f"{n*.word#s} {n*.path#s}".allocate(a))) {
+            continue;
+        }
+        if n*.word.eq("net"&) {
+            return fail(a, f"{this.place(step)}: step '{step*.name}' asked for the network, which a step that a build runs can't use: put what it downloads in `deps`, where it has a hash, or run the step by hand (`.by_hand = true`)");
+        }
+        if n*.word.eq("env"&) {
+            place := false;
+            for name: in PLACES& {
+                place = place or name*.eq(n*.path);
+            }
+            if !place {
+                try out mut&.extend(a, try f"env {try value_of(a, n*.path)#s} {n*.path#s}\n".allocate(a));
+            }
+            continue;
+        }
+        if n*.word.eq("run"&) {
+            if step*.reads == null {
+                return fail(a, f"{this.place(step)}: step '{step*.name}' starts another program, {n*.path#s}, and nobody sees what that one reads: name it, files or folders, in `.reads = [\"...\"]` (`[]` if it reads nothing)");
+            }
+            found := (try std.process.find_program(s, a, n*.path))? orelse n*.path;
+            if std.fs.stat(s, found).ok => st: {
+                try out mut&.extend(a, try f"stamp {st.size} {st.modified} {found#s}\n".allocate(a));
+            }
+            continue;
+        }
+        other := this.maker(n*.path);
+        if other? => o: and o == m {
+            continue;                                // (its own)
+        }
+        outside := false;
+        for folder: in ["/proc/"&, "/sys/"&, "/dev/"&] {
+            outside = outside or n*.path.starts_with(folder);
+        }
+        if outside {
+            continue;
+        }
+        now := std.fs.stat(s, n*.path);
+        if n*.word.eq("write"&) {
+            if is_within(n*.path, this*.root) and now == .ok and now.ok.kind == .file {
+                return fail(a, f"{this.place(step)}: step '{step*.name}' also writes {this.short(n*.path)#s}: name it in its `.makes`");
+            }
+            continue;
+        }
+        if written&.contains(n*.path) {
+            continue;                                // (read again what it wrote)
+        }
+        if n*.word.eq("list"&) {
+            for o: in this*.makers.elems {
+                for made: in o*.outs {
+                    if o != m and o.is_run() and (std.path.parent(made*)? orelse ""&).eq(n*.path) and !this.names(step, made*) {
+                        name := this.short(made*);
+                        return fail(a, f"{this.place(step)}: step '{step*.name}' lists {this.short(n*.path)#s}, where {spoken(a, try o.word(a))} makes {name#s}: name it, so that this comes first: `.reads = [\"{name#s}\"]`");
+                    }
+                }
+            }
+            if (try listing(a, n*.path))? => hash: {
+                try out mut&.extend(a, try f"listing {hash#016x} {n*.path#s}\n".allocate(a));
+            } else {
+                try out mut&.extend(a, try f"none {n*.path#s}\n".allocate(a));
+            }
+            continue;
+        }
+        if now == .err {
+            try out mut&.extend(a, try f"none {n*.path#s}\n".allocate(a));
+            sure = sure and n*.size.eq("none"&);
+            continue;
+        }
+        st := now.ok;
+        if st.kind != .file {
+            try out mut&.extend(a, try f"there {n*.path#s}\n".allocate(a));
+            continue;
+        }
+        if n*.word.eq("seen"&) {
+            if other == null {
+                try out mut&.extend(a, try f"sized {st.size} {n*.path#s}\n".allocate(a));
+            }
+            continue;
+        }
+        if other? => o: and o.is_run() and !this.names(step, n*.path) {
+            made := this.short(n*.path);
+            return fail(a, f"{this.place(step)}: step '{step*.name}' reads {made#s}, which {spoken(a, try o.word(a))} makes: name it, so that this comes first: `.reads = [\"{made#s}\"]`");
+        }
+        if u64.parse(n*.size).ok != st.size or i64.parse(n*.modified).ok != st.modified {
+            sure = false;                            // (it changed meanwhile)
+        }
+        try add_file(a, out mut&, n*.path);
+    }
+    return out.elems if sure else null;
+};
+
+// Whether a build runs it.
+Maker.is_run := proc(this: *Self) -> bool {
+    return this*.step == null or !this*.step?*.by_hand;
+};
+
+// `path` as build.nox names it.
+Steps.short := proc(this: *Self, path: *[]u8) -> *[]u8 {
+    if !is_within(path, this*.root) {
+        return path;
+    }
+    return path[this*.root.len + 1..] if path.len > this*.root.len else "the project's folder"&;
+};
+
+// Whether `.reads` of `step` names `path` or a folder it is in.
+Steps.names := proc(this: *Self, step: *project.Step, path: *[]u8) -> bool {
+    for name: in step*.reads? orelse return false {
+        if is_within(path, full(this*.a, this*.root, name*).ok orelse return false) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Adds to a step's record the lines of `entry`, that of the build of its
+// program (uptodate.nox), for what that one depends on. Of build.nox only
+// what isn't a list of programs or steps: those of this step are in the
+// record's first lines.
+Steps.add_build := proc(this: *Self, out: *mut List(u8), entry: *[]u8) -> Result(AllocError) {
+    a := this*.a;
+    with lines := entry.split("\n"&) while lines mut&.next()? => line: {
+        space := line.index_of_scalar(' ')? orelse continue;
+        word := line[..space];
+        if word.eq("said"&) {
+            break;
+        }
+        if word.eq("cc"&) {
+            // `cc HASH SIZE MODIFIED PATH`
+            p := uptodate.parts(line[space + 1..], 1)? orelse continue;
+            try out.extend(a, try f"stamp {p.path#s}\n".allocate(a));
+        } else if word.eq("file"&) and line.ends_with(packages.MANIFEST) and (try full(a, this*.root, (uptodate.parts(line[space + 1..], 2)? orelse continue).path)).eq(this*.path) {
+            try out.extend(a, try f"rest {project.rest_of(a, this*.path)#016x} {this*.path#s}\n".allocate(a));
+        } else if !word.eq("nox"&) and !word.eq("output"&) {
+            try out.extend(a, try f"{line#s}\n".allocate(a));
+        }
+    }
+    return .ok;
+};
+
+// In the compiler that runs the program of a step: what the build of that
+// one depended on, first in the notes the program goes on to write.
+tell_program := proc() {
+    entry := uptodate.entry_text()? orelse return;
+    name := std.os.getenv(NOTES)? orelse return;
+    s := std.Stream.blocking();
+    f := std.fs.File.open(s, name, .{ .read = false, .append = true }).ok orelse return;
+    defer f.close(s);
+    head := f"built {entry.len}\n".allocate(std.heap.allocator).ok orelse return;
+    _ = f.write_all(s, head);
+    _ = f.write_all(s, entry);
+};
+
+// ------------------------------------------------------------ nox step
+
+// `nox step NAME...`: those steps run now. `nox step --check [NAME...]`:
+// those that builds run, or the ones named, run again, and an error if
+// what one makes isn't what was there. `nox step`: which there are.
+main := proc(a: Allocator, words: *[]*str) -> Result(Error, u8) {
+    switch command(a, words) {
+        .ok => code: do { return code }
+        .err => e: do {
+            switch e {
+                .alloc => failure: do { return Error{ .alloc = failure } }
+                .problem => p: do {
+                    eprintln(f"error: {p.message}");
+                    return 1;
+                }
+            }
+        }
+    }
+};
+
+command := proc(a: Allocator, words: *[]*str) -> Result(Failure, u8) {
+    check := false;
+    names: List(*str) = .{ };
+    for w: in words {
+        if w*.eq("--check"&) {
+            check = true;
+        } else if w*.starts_with("-"&) {
+            eprintln("usage: nox step [NAME...] | nox step --check [NAME...]");
+            return 2;
+        } else {
+            try names mut&.append(a, w*);
+        }
+    }
+    where := (try project.above(a))? orelse return fail(a, f"no build.nox here or in a folder above");
+    p := try project.read(a, where.path, where.dir);
+    if p.steps.elems.len == 0 {
+        return fail(a, f"{where.path} has no `steps`");
+    }
+    this := (try of_project(a, p, ""&))?;
+    asked: List(*mut Maker) = .{ };
+    for name: in names.elems {
+        found := false;
+        for m: in this*.makers.elems {
+            if m*.step? => step: and step*.name.eq(name*) {
+                try asked mut&.append(a, m);
+                found = true;
+            }
+        }
+        if !found {
+            return fail(a, f"no step '{name*}' in {where.path}: it has {try this.names_of(a)}");
+        }
+    }
+    if names.elems.len == 0 {
+        for m: in this*.makers.elems {
+            if m*.step? => step: and !(check and step*.by_hand) {
+                try asked mut&.append(a, m);
+            }
+        }
+    }
+    if names.elems.len == 0 and !check {
+        for each: in asked.elems {
+            m := each*;
+            step := m*.step?;
+            state := "run by hand"&;
+            if !step*.by_hand {
+                state = "up to date"& if try this.up_to_date(m, step) else "to run"&;
+            }
+            println(f"{step*.name}: {step*.run} makes {try step*.makes.elems.join(a, ", "&)} ({state})");
+        }
+        return 0;
+    }
+    for each: in asked.elems {
+        m := each*;
+        m*.now = true;
+    }
+    for each: in asked.elems {
+        m := each*;
+        if m*.step?*.by_hand {
+            try this.by_hand(m, m*.step?);
+        } else {
+            try this.bring(m);
+        }
+    }
+    different := false;
+    for each: in asked.elems {
+        m := each*;
+        makes := try m*.step?*.makes.elems.join(a, ", "&);
+        if check and m*.differs {
+            if m*.missed {
+                eprintln(f"error: step '{m.name()}' made {makes}, which wasn't there: commit it, or name the steps to check (`nox step --check NAME`)");
+            } else {
+                eprintln(f"error: step '{m.name()}' made another {makes} than what was there: commit the new one");
+            }
+            different = true;
+        } else {
+            println(f"{makes}: {"made"& if m*.missed else "changed"& if m*.differs else "as before"&}");
+        }
+    }
+    return 1 if different else 0;
+};
+
+Steps.names_of := proc(this: *Self, a: Allocator) -> Result(AllocError, *str) {
+    names: List(*str) = .{ };
+    for step: in this*.project.steps.elems {
+        try names mut&.append(a, step*.name);
+    }
+    return names.elems.join(a, ", "&);
+};
+
+// `nox step NAME` of a step that is run by hand: a program like any other,
+// at the terminal.
+Steps.by_hand := proc(this: *mut Self, m: *mut Maker, step: *project.Step) -> Result(Failure) {
+    a := this*.a;
+    word := try m.word(a);
+    this*.chain = word;
+    m*.state = .under_way;
+    try this.bring_reads(step);
+    try this.take_turn();
+    tool := try this.tool(step);
+    eprintln(f"step {step*.name}: {step*.run}");
+    for out: in m*.outs {
+        if std.path.parent(out*)? => dir: {
+            _ = std.fs.make_dirs(std.Stream.blocking(), dir);
+        }
+    }
+    before := try this.made(m);
+    argv: List(*[]u8) = .{ };
+    try argv mut&.extend(a, [this*.exe, "run"&, try this.for_step(), tool, "--"&]&[..]);
+    for arg: in step*.args.elems {
+        try argv mut&.append(a, arg*);
+    }
+    code := run(a, argv.elems, .{ .cwd = this*.root }).ok orelse return fail(a, f"can't start {this*.exe#s} for step '{step*.name}'");
+    if code != 0 {
+        return fail(a, f"{this.place(step)}: step '{step*.name}' failed (exit status {code})");
+    }
+    for out: in m*.outs, name: in step*.makes.elems {
+        if !std.fs.exists(std.Stream.blocking(), out*) {
+            return fail(a, f"{this.place(step)}: step '{step*.name}' is done, and there is no {name*}, which it is to make (`.makes`)");
+        }
+    }
+    m*.differs = !(try this.made(m)).eq(before);
+    m*.missed = lacks_some(before);
+    m*.state = .done;
+    this*.chain = ""&;
+    return .ok;
+};
+
+// Locks the open file `h`, for this process alone; false if another has it
+// and this one doesn't wait. (Where it can't be locked, no one waits.)
+locked := proc(h: std.os.Handle, wait: bool) -> bool {
+    if builtin.target.os == .windows {
+        // (a byte far behind the file's end: others go on reading the file)
+        at := win.Overlapped{ .at = 0, .at_high = 0x4000_0000 };
+        flags: u32 = 2 if wait else 3;               // LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY
+        return win.LockFileEx(win._get_osfhandle(h), flags, 0, 1, 0, at mut&) != 0 or wait;
+    } else if builtin.target.os == .wasi {
+        return true;                                 // (no locks, and no processes)
+    } else if builtin.target.libc {
+        return posix.flock(h, 2 if wait else 6) == 0 or wait;
+    } else {
+        linux := std.os.linux;                       // LOCK_EX, LOCK_NB
+        how: usize = 2 if wait else 6;
+        while true {
+            r := linux.syscall(linux.SYS.flock, (h, how));
+            e := linux.error_of(r)? orelse return true;
+            if e != 4 { // (EINTR: again)
+                return e != 11;                      // EWOULDBLOCK
+            }
+        }
+    }
+};
+
+// The steps this build needs are done: others may run theirs, while what it
+// built runs (`nox run`).
+Steps.end_turn := proc(this: *mut Self) {
+    if this*.lock? => h: {
+        std.os.close(h);
+        this*.lock = null;
+    }
+};
+
+// The first lines of the record of `step`: what build.nox says of it.
+header := proc(a: Allocator, step: *project.Step) -> Result(AllocError, *[]u8) {
+    out: List(u8) = .{ };
+    try out mut&.extend(a, try f"{RECORD}\nrun {step*.run}\n".allocate(a));
+    for arg: in step*.args.elems {
+        try out mut&.extend(a, try f"arg {arg*.len} {arg*}\n".allocate(a));
+    }
+    for made: in step*.makes.elems {
+        try out mut&.extend(a, try f"makes {made*}\n".allocate(a));
+    }
+    if step*.reads? => names: {
+        try out mut&.extend(a, "reads\n"&);
+        for name: in names {
+            try out mut&.extend(a, try f"reads {name*}\n".allocate(a));
+        }
+    }
+    try out mut&.extend(a, "\n"&);
+    return out.elems;
+};
+
+// The name of the record of `step` in the cache.
+Steps.key := proc(this: *Self, step: *project.Step) -> Result(AllocError, *[]u8) {
+    digest := std.hash.hex(std.hash.sha256(try f"{this*.path#s}\x00{step*.name}".allocate(this*.a)));
+    return try this*.a.dupe(digest&[..]);
+};
+
+// Whether nothing changed since `step` ran last. What makes a file that it
+// read then is brought up to date first.
+Steps.up_to_date := proc(this: *mut Self, m: *mut Maker, step: *project.Step) -> Result(Failure, bool) {
+    a := this*.a;
+    c := (try cache.open(a))? orelse return false;
+    record := try std.path.join(a, [c*.dir, "steps"&, try this.key(step)]&[..]);
+    text: *[]u8 = std.fs.read_file(std.Stream.blocking(), a, record).ok orelse return false;
+    first := try header(a, step);
+    if !text.starts_with(first) or !text.ends_with("\nend\n"&) {
+        return false;
+    }
+    lines := text[first.len..text.len - "end\n".len].split("\n"&);
+    while lines mut&.next()? => line: {
+        path: *[]u8 = ""&;
+        if line.starts_with("file "&) {
+            path = (uptodate.parts(line["file ".len..], 2)? orelse return false).path;
+        } else if line.starts_with("none "&) {
+            path = line["none ".len..];
+        } else if line.starts_with("stamp "&) {
+            path = (uptodate.parts(line["stamp ".len..], 2)? orelse return false).path;
+        } else {
+            continue;
+        }
+        if this.maker(try full(a, this*.root, path))? => other: and other != m {
+            try this.bring(other);
+        }
+    }
+    if this*.kept == null {
+        this*.kept = c;
+    }
+    lines = text[first.len..text.len - "end\n".len].split("\n"&);
+    while lines mut&.next()? => line: {
+        if line.len == 0 {
+            continue;
+        }
+        space := line.index_of_scalar(' ')? orelse return false;
+        if !(try same_as_noted(a, this*.kept?, this*.root, line[..space], line[space + 1..])) {
+            return false;
+        }
+    }
+    cache.used(record);
+    return true;
+};
+
+// Whether what the line `WORD REST` of a record tells of is as it was.
+same_as_noted := proc(a: Allocator, c: *mut cache.Cache, root: *[]u8, word: *[]u8, rest: *[]u8) -> Result(AllocError, bool) {
+    if (try uptodate.unchanged(a, c, word, rest, root))? => same: {
+        return same;
+    }
+    p := uptodate.parts(rest, 1)? orelse return false;
+    if word.eq("listing"&) {
+        return (try listing(a, p.path)) == u64.parse(p.a, 16).ok;
+    }
+    if word.eq("rest"&) {
+        return u64.parse(p.a, 16).ok == project.rest_of(a, p.path);
+    }
+    if word.eq("sized"&) {
+        st := std.fs.stat(std.Stream.blocking(), p.path).ok orelse return false;
+        return st.kind == .file and u64.parse(p.a).ok == st.size;
+    }
+    if word.eq("env"&) {
+        return p.a.eq(try value_of(a, p.path));
+    }
+    return false;
+};
+
+// What a variable's value is told apart by.
+value_of := proc(a: Allocator, name: *[]u8) -> Result(AllocError, *[]u8) {
+    value := std.os.getenv(name)? orelse return "none"&;
+    return try f"{std.hash.bytes(value)#016x}".allocate(a);
+};
+
+// The names in the folder `path`, and which of them are folders, as a hash;
+// null if it isn't there.
+listing := proc(a: Allocator, path: *[]u8) -> Result(AllocError, ?u64) {
+    s := std.Stream.blocking();
+    d := std.fs.Dir.open(s, path).ok orelse return .{ .ok = null };
+    defer d mut&.close(s);
+    names: List(*[]u8) = .{ };
+    while (d mut&.next(s)).ok? => e: {
+        try names mut&.append(a, try f"{e.name#s}{"/"& if e.kind == .directory else ""&}".allocate(a));
+    }
+    std.sort.sort(names.elems);
+    h: u64 = 1;
+    for name: in names.elems {
+        h = std.hash.mix(h ^ std.hash.bytes(name*));
+    }
+    return h;
+};
+
+// Adds to `out` a line for the file at `path`, or for each in the folder,
+// and one for each folder's names if `named`.
+add_files := proc(a: Allocator, out: *mut List(u8), path: *[]u8, named: bool) -> Result(AllocError) {
+    s := std.Stream.blocking();
+    st := std.fs.stat(s, path);
+    if st == .err or st.ok.kind != .directory {
+        return add_file(a, out, path);
+    }
+    if named and (try listing(a, path))? => hash: {
+        try out.extend(a, try f"listing {hash#016x} {path#s}\n".allocate(a));
+    }
+    inside: List(*[]u8) = .{ };
+    d := std.fs.Dir.open(s, path).ok orelse return .ok;
+    while (d mut&.next(s)).ok? => e: {
+        try inside mut&.append(a, try f"{path#s}/{e.name#s}".allocate(a));
+    }
+    d mut&.close(s);
+    std.sort.sort(inside.elems);
+    for one: in inside.elems {
+        try add_files(a, out, one*, named);
+    }
+    return .ok;
+};
+
+add_file := proc(a: Allocator, out: *mut List(u8), path: *[]u8) -> Result(AllocError) {
+    read := std.fs.read_file(std.Stream.blocking(), a, path);
+    if read == .err {
+        return out.extend(a, try f"none {path#s}\n".allocate(a));
+    }
+    bytes: *[]u8 = read.ok;
+    defer a.free(bytes);
+    return out.extend(a, try f"file {bytes.len} {std.hash.bytes(bytes)#016x} {path#s}\n".allocate(a));
+};
+
+// What `m` made, a line for each file.
+Steps.made := proc(this: *Self, m: *Maker) -> Result(AllocError, *[]u8) {
+    out: List(u8) = .{ };
+    for path: in m*.outs {
+        try add_files(this*.a, out mut&, path*, false);
+    }
+    return out.elems;
+};
+
+// Whether one of the files or folders wasn't there when `made` listed them.
+lacks_some := proc(lines: *[]u8) -> bool {
+    return lines.starts_with("none "&) or lines.contains("\nnone "&);
+};

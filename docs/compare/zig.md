@@ -355,7 +355,9 @@ become type properties or library procedures.
 | no prelude: `const std = @import("std");` and full names | the same, plus `using std.prelude;` for the everyday names (`print`, `Error`, `Result`, `Allocator`, ...) | + |
 | `@import("root")`, `std_options` (with a `panic` handler) | `import("root")`; `options := std.Options{ ... };`, exported by the root file | = |
 | entry point `main` | `main`, which may return a `Result` or take `argv` | = |
-| `build.zig` build system | `nox build` / `run` / `test` on one Nox file, plus C and assembly files to link (`nox build main.nox start.s`); no build scripts | … |
+| `build.zig`: a program that describes the build | `build.nox`: a list of programs with their options, and of steps, which is read and never run (`nox build`, `nox build NAME`); the work of a step is an ordinary Nox program | ≈ |
+| `addRunArtifact`, `addOutputFileArg`, `addFileArg`: what a step reads and writes is wired up by hand | `.makes` names what a step writes; the standard library notes what it reads | + |
+| the `build.zig` of a dependency runs on your computer | the steps of a package never run: it comes with what they make | + |
 | `build.zig.zon`, `zig fetch --save` | `build.nox` names the packages, by address and hash or by path; `nox fetch --save NAME URL` | = |
 | `c_int`, `c_long`, ... | `c.int`, `c.long`, ... from `import("c")`, distinct types | ≈ |
 | `zig translate-c` on headers, from the command line or `build.zig` (`@cImport` is gone since 0.17) | `import("stdio.h")`: the header translated into a namespace (functions, variables, structs, unions, enums, typedefs, constant macros); what can't be expressed is an error only when used | = |

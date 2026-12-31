@@ -103,7 +103,7 @@ open document.
 
 | File | Contents |
 |---|---|
-| `nox.nox` | the command line: `build`, `run`, `test`, `c`, `check`, `fmt`, `lsp`, `audit`, `stack`, and the views that print what one stage made (`tokens`, `ast`, `typed`) |
+| `nox.nox` | the command line: `build`, `run`, `test`, `c`, `check`, `fmt`, `lsp`, `audit`, `stack`, `step`, and the views that print what one stage made (`tokens`, `ast`, `typed`) |
 | `memory.nox` | where the compiler's arenas take memory from: std's heap, asking Linux for huge pages (2 MiB) for blocks of 2 MiB or more, which halves the time the kernel spends mapping it; `Notes`, memory that each step of the optimizer takes and gives back, so that the next one writes over what the processor's caches hold already |
 | `ahead.nox` | the memory of the main thread while it checks and builds, on Linux: one large part of the address space, whose pages another thread has the kernel make ready before they are needed |
 | `grammar.nox` | generated from `grammar/*.json` by `tools/gen_grammar.nox` (don't edit): keywords, symbols, operators and their levels, builtin types and their members, the C backend's names, the known targets |
@@ -126,6 +126,8 @@ open document.
 | `packs.nox` | the entries of the cache's `lowered/`, `optimized/` and `texts/`, hundreds for a build from nothing, in a few files: what a process keeps there goes into one new file, a pack, each entry after its name (`to_write`, `Job.write`), and an index says where each is (below) |
 | `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used (one of the library's also with the time it changed last, `settled`), the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
 | `uptodate.nox` | skipping a build that would make what it made before, or a `nox check` that would say what it said: `find` names the build (command line, folder, compiler, target, variables) and looks at what its entry in `builds/` says it depended on; `keep` writes the entry once the build succeeds, with the program of `nox run` and `nox test` beside it |
+| `project.nox` | the `programs` and `steps` of a `build.nox` (tooling.md, "Programs", "Steps"), parsed and never run: `asked` puts a program's options in the place of its name on the command line, `build_all` builds each in a compiler of its own, `who_makes` is the note for a file that isn't there and that a step makes |
+| `steps.nox` | the steps a build needs, run before it: which files something makes (`Maker`: a step, or a program with an `.out`), first of what the last build read (`bring_files`), then of what the program's files name (`reached`), then of what only the check found it to read (`found_late`, after which the command is run `again`). A step's program runs in a compiler started with `--for-step=` and `--noted`; `std.os` notes what it opens in the file `NOX_STEP_NOTES` names (`note`, only where `builtin.is_step()`), and `noted` makes the step's record of it, kept in the cache's `steps/`; `nox step` |
 | **Checking** | |
 | `typed.nox` | the typed form: `Expr` (type, kind, known value, whether it is a place), `Stmt`, `Body`, `Local`, `Global` |
 | `check.nox` | `Checker`: signatures, procedure bodies, globals and constants, blocks and scopes, placeholders for untyped locals, compile-time runs, recovery for `nox check`, notes for editors |

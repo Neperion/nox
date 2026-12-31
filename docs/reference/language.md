@@ -1872,6 +1872,8 @@ declared, so the file is the full list. The rest is ordinary Nox:
   builtin.caller_location()&)`).
 - `compile_time()`: true while code runs at compile time.
 - `is_test()`: true in a program built by `nox test` (`std.testing.is_test`).
+- `is_step()`: true in a program that a step of `build.nox` runs
+  ([tooling.md](tooling.md#steps)).
 - `is_fuzz()`: true in a program built by `nox test --fuzz` (`std.testing.fuzz`
   searches for failing inputs instead of running the ones it has).
 - `compile_error(message: str)`: stops compilation.

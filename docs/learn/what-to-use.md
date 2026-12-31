@@ -51,6 +51,8 @@ starting a program; the [book](../book/README.md) explains the rest.
 | A window, keyboard, mouse, gamepad | `media` (`nox fetch`) | SDL |
 | Buttons, tables, text fields | `ui` (`nox fetch`) | |
 | Tests, fuzzing | `std.testing`, `nox test`, `nox test --fuzz` | |
+| Building several programs, or with options | `programs` in `build.nox`, `nox build` ([tooling](../reference/tooling.md#programs)) | a shell script, a Makefile |
+| Files made from others before a build | `steps` in `build.nox`: a Nox program ([tooling](../reference/tooling.md#steps)) | a script to remember to run |
 
 ### Adding a library
 
