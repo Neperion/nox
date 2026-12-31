@@ -2386,6 +2386,12 @@ comparisons, reductions, printing, conversions and `store` see N items.
   as the mask; one of them may be a single value or an array literal
   (`(v < 0).select(0, v)`). In a kernel it is WGSL's `select`, which takes
   the two the other way around.
+- `mask.pack(v)` is a vector of the items of `v` that the mask chooses, at
+  the front and in their order, and zeros after them. So a loop keeps what a
+  comparison holds for, many at a time and without a question for each:
+  `(v < p).pack(v).store(out[n..n + V.len])`, then `n += (v < p).count()`
+  (what is stored after those is written over by the next). `v` is a vector of
+  as many numbers as the mask has items.
 - `Vec(2, f32){ x, y }` writes one out where nothing gives its type (else
   `[x, y]` does); `Vec(N, T).splat(x)`; `Vec(N, T).from(x)` from an array `[N]T`, a slice
   `*[]T` of exactly N items (checked), or a vector of N other items (each

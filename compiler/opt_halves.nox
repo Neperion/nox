@@ -88,6 +88,9 @@ WRITTEN: u8 = 2;
 // Joins what can be in `g`'s procedure; whether there was anything. With
 // AVX-512 what was joined is joined again, to vectors of 64 bytes.
 join := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError, bool) {
+    if try not_apart(a, g) {
+        try opt_values.drop_dead(a, m, g);
+    }
     any := try join_all(a, m, g, .v128, .v256);
     if any {
         if g*.f*.level > 1 {
@@ -96,7 +99,176 @@ join := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError, b
         try settle(a, m, g);
         try take_out_later(a, g);
     }
+    if try constants(a, g) {
+        try opt_values.drop_dead(a, m, g);
+        return true;
+    }
     return any;
+};
+
+// Has a `join` of both halves of one vector be that vector (lower.nox stores
+// one by its halves, and puts what it reads together again).
+not_apart := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    defs := try filled(?*mut ir.Inst, a, f*.vals.elems.len, null);
+    any := false;
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.dst != NONE {
+                defs[ix(i*.dst)]* = i;
+            }
+            if i*.op != .vec or ir.vec_op(i) != .join {
+                continue;
+            }
+            // (their halves were put together before them)
+            x := defs[ix(source(i*.a, defs))]*? orelse continue;
+            y := defs[ix(source(i*.b, defs))]*? orelse continue;
+            if is_part(x, 0) and is_part(y, 1) and source(x*.a, defs) == source(y*.a, defs) {
+                i* = .{ .op = .mov, .dst = i*.dst, .a = source(x*.a, defs) };
+                any = true;
+            }
+        }
+    }
+    if any {
+        for b: in g*.order.elems {
+            blk := f*.blocks.elems[ix(b*)];
+            for i: in blk*.insts.elems {
+                opt_graph.each_use(i, use_source, defs);
+            }
+            for phi: in blk*.phis.elems {
+                for v: in phi*.ins {
+                    if v* != NONE {
+                        v* = source(v*, defs);
+                    }
+                }
+            }
+            opt_graph.each_end_use(blk, use_source, defs);
+        }
+    }
+    return any;
+};
+
+// What `v` is a copy of.
+source := proc(v0: Val, defs: *[]?*mut ir.Inst) -> Val {
+    v := v0;
+    while defs[ix(v)]*? => d: {
+        if d*.op != .mov {
+            break;
+        }
+        v = d*.a;
+    }
+    return v;
+};
+
+use_source := proc(defs: *mut []?*mut ir.Inst, v: *mut Val) {
+    v* = source(v*, defs);
+};
+
+// Has constants of 32 and 64 bytes whose numbers of 4 bytes are small ones,
+// as the places are that numbers move to and the masks that choose, made
+// larger from 16 bytes of one constant, not put together from two or four.
+constants := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    defs := try filled(?*mut ir.Inst, a, f*.vals.elems.len, null);
+    any := false;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        out: List(ir.Inst) = .{ };
+        made := false;
+        for i: in blk*.insts.elems {
+            if i*.dst != NONE and ix(i*.dst) < defs.len {
+                defs[ix(i*.dst)]* = i;
+            }
+            words: [16]u32 = [0].repeat(16);
+            if i*.op == .vec and ir.vec_op(i) == .join and known(f, i*.dst, defs, words mut&, 0) {
+                n := usize.from(ir.ty_size(f.ty(i*.dst), 8) / 4);
+                if is_small(words&[0..n]) {
+                    bytes: [2]u64 = [0, 0];
+                    for w: in words&[0..n], k: usize in 0.. {
+                        bytes[k / 8] = bytes[k / 8] | u64.from(w* & 0xFF) << u6.truncate(k % 8 * 8);
+                    }
+                    (x:, y:, v:) = (try f.val(.i64), try f.val(.i64), try f.val(.v128));
+                    try out mut&.append(a, .{ .op = .iconst, .dst = x, .imm = i64.bitcast(bytes[0]) });
+                    try out mut&.append(a, .{ .op = .iconst, .dst = y, .imm = i64.bitcast(bytes[1]) });
+                    try out mut&.append(a, .{ .op = .vec, .dst = v, .a = x, .b = y, .imm = ir.vec_code(.pair, 8) });
+                    try out mut&.append(a, .{ .op = .vec, .dst = i*.dst, .a = v, .imm = ir.vec_code(.wide_s, 1), .imm2 = 2 });
+                    made = true;
+                    continue;
+                }
+            }
+            try out mut&.append(a, i*);
+        }
+        if made {
+            any = true;
+            blk*.insts = out;
+            // (they moved)
+            for i: in out.elems {
+                if i*.dst != NONE and ix(i*.dst) < defs.len {
+                    defs[ix(i*.dst)]* = i;
+                }
+            }
+        }
+    }
+    return any;
+};
+
+is_small := proc(words: *[]u32) -> bool {
+    for w: in words {
+        if i32.from(i8.truncate(i32.bitcast(w*))) != i32.bitcast(w*) {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Whether `v` is a constant: its numbers of 4 bytes from `words[at]` on.
+known := proc(f: *ir.Func, v: Val, defs: *[]?*mut ir.Inst, words: *mut [16]u32, at: usize) -> bool {
+    if v == NONE or ix(v) >= defs.len {
+        return false;
+    }
+    d := defs[ix(v)]*? orelse return false;
+    n := usize.from(ir.ty_size(f.ty(v), 8) / 4);
+    if n > 4 {
+        return d*.op == .vec and ir.vec_op(d) == .join and known(f, d*.a, defs, words, at) and known(f, d*.b, defs, words, at + n / 2);
+    }
+    if n < 4 {
+        return false;
+    }
+    (low:, high:) = (d*.a, NONE);
+    if d*.op == .vec and ir.vec_op(d) == .pair {
+        high = d*.b;
+    } else if d*.op != .bits and d*.op != .splat {
+        return false;
+    }
+    x := defs[ix(low)]*? orelse return false;
+    if x*.op != .iconst {
+        return false;
+    }
+    bits := u64.bitcast(x*.imm);
+    size := ir.ty_size(f.ty(low), 8);
+    if size < 8 {
+        bits &= (u64.from(1) << u6.truncate(8 * size)) - 1;
+    }
+    others: u64 = 0;
+    if high != NONE {
+        y := defs[ix(high)]*? orelse return false;
+        if y*.op != .iconst {
+            return false;
+        }
+        others = u64.bitcast(y*.imm);
+    } else if d*.op == .splat {
+        for s: u32 in [1, 2, 4] {
+            if s >= size {
+                bits |= bits << u6.truncate(8 * s);
+            }
+        }
+        others = bits;
+    }
+    words[at]* = u32.truncate(bits);
+    words[at + 1]* = u32.truncate(bits >> 32);
+    words[at + 2]* = u32.truncate(others);
+    words[at + 3]* = u32.truncate(others >> 32);
+    return true;
 };
 
 // Has the halves of a vector that a loop makes, and only what comes after it
@@ -538,7 +710,7 @@ read_by := proc(i: *ir.Inst) -> [3]Val {
 // Whether AVX2 and AVX-512 do `op` in each 16 bytes as SSE2 does.
 in_halves := proc(op: ir.VecOp, size: u32) -> bool {
     switch op {
-        .pair, .join, .half, .across, .fext, .ftrunc do { return false }
+        .pair, .join, .half, .across, .fext, .ftrunc, .turn_by, .front do { return false }
         .s2f, .f2s do { return size == 4 }
         else { return true }
     }
@@ -796,12 +968,15 @@ Wide.weigh := proc(this: *mut Self) -> Result(AllocError) {
                 if this.grown(two*.0, two*.1) != null {
                     // (one instruction instead of two)
                     r* += this.often(d.b) if this.vanishes(two*.0) and this.vanishes(two*.1) else 0;
-                } else if !one {
+                } else if !one and !this.were_one(two*.0, two*.1) {
                     r* -= this.often(d.b if d.b != NONE else 0);
                 }
             }
         }
         (x:, y:) = this.makes(p);
+        if x != NONE and this.put_as_one(x) {
+            r* += this.often(p*.b);
+        }
         if x != NONE and this.only_asked(x) and this.only_asked(y) {
             // (for the bits of both, which are one question then:
             // opt_masks.nox)
@@ -906,6 +1081,9 @@ Wide.read_apart := proc(this: *Self, v: Val, b: u32) -> f32 {
             }
             continue;
         }
+        if this.puts_together(this.inst(r*)) {
+            continue;
+        }
         known := this.pair_at(r*.b, r*.k);
         if known == null or this.is_grown(this.inst(r*)) {
             most = here;
@@ -919,6 +1097,30 @@ Wide.read_apart := proc(this: *Self, v: Val, b: u32) -> f32 {
         }
     }
     return most;
+};
+
+// Whether `i` is a `join` that was there before (lower.nox) of the halves of
+// one pair: the value itself then.
+Wide.puts_together := proc(this: *Self, i: *ir.Inst) -> bool {
+    return i*.op == .vec and ir.vec_op(i) == .join and this.is_half(i*.a) and this.halves(i*.a, i*.b) != null;
+};
+
+// Whether one of those reads `v`, the lower half of a pair.
+Wide.put_as_one := proc(this: *Self, v: Val) -> bool {
+    for r: in this*.readers[ix(this*.start[ix(v)]*)..ix(this*.start[ix(v) + 1]*)] {
+        if !r*.phi and this.puts_together(this.inst(r*)) {
+            return true;
+        }
+    }
+    return false;
+};
+
+// Whether `x` and `y` are the halves of one value that isn't made of halves
+// (they were taken out of it).
+Wide.were_one := proc(this: *Self, x: Val, y: Val) -> bool {
+    lo := this*.insts[ix(x)]*? orelse return false;
+    hi := this*.insts[ix(y)]*? orelse return false;
+    return is_part(lo, 0) and is_part(hi, 1) and lo*.a == hi*.a;
 };
 
 // Whether nothing is done with `v`, or with the halves of it, but asking for
@@ -1124,6 +1326,9 @@ Wide.write := proc(this: *mut Self, b: u32, really: bool) -> Result(AllocError, 
     for j: in this*.joins.elems {
         any = any or j*.b == b;
     }
+    for i: in insts {
+        any = any or this.puts_together(i);
+    }
     if !any {
         return true;
     }
@@ -1186,7 +1391,11 @@ Wide.write_one := proc(this: *mut Self, k: u32, really: bool) -> Result(AllocErr
             return false;
         }
         if really {
-            try this*.out mut&.append(this*.a, i*);
+            if this.puts_together(i) {
+                try this*.out mut&.append(this*.a, .{ .op = .mov, .dst = i*.dst, .a = this.both(i*.a, i*.b) });
+            } else {
+                try this*.out mut&.append(this*.a, i*);
+            }
         }
         this*.state[ix(k)]* = WRITTEN;
         if i*.dst != NONE {
@@ -1320,9 +1529,8 @@ Wide.write_join := proc(this: *mut Self, n: u32, really: bool) -> Result(AllocEr
     }
     // (what an earlier round took apart)
     x := this*.insts[ix(j*.lo)]*;
-    y := this*.insts[ix(j*.hi)]*;
-    if x? => lo: and y? => hi: and is_part(lo, 0) and is_part(hi, 1) and lo*.a == hi*.a {
-        return this*.out mut&.append(this*.a, .{ .op = .mov, .dst = j*.dst, .a = lo*.a });
+    if this.were_one(j*.lo, j*.hi) {
+        return this*.out mut&.append(this*.a, .{ .op = .mov, .dst = j*.dst, .a = x?*.a });
     }
     if this.next_to(j*.lo, j*.hi) {
         i := x?*;
