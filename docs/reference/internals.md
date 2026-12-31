@@ -244,7 +244,7 @@ open document.
 | `link_wasm.nox` | the linker of WebAssembly programs (`program`): the objects of the program (`elf.nox`'s, with relocations of its own) into one module: the numbers of its types, procedures and places in the table, which of them are the same and kept once, what it imports and exports, the data after the stack, the debug information and the names of the procedures |
 | `driver.nox` | `build`, `run`, `test`, `c`, `stack`: options, the C compiler and its flags per mode, extra C and assembly files, libraries, `--lib`/`--shared`, running (with an emulator for another target) |
 | **Tools** | |
-| `repair.nox` | a file with syntax errors: what doesn't parse set aside, the rest checked as usual |
+| `repair.nox` | a file with syntax errors, or with what parses but can't stand (a name declared again, a second `export` list): that set aside, the rest checked as usual |
 | `last_text.nox` | the text of each of the program's files as the last check without an error read it (those of a first check in one pack, an edited file's in `checked/`), and from it the declarations of a file that don't parse now |
 | `diagnose.nox` | the check of one file as `nox check` and `nox lsp` do it: syntax errors, lint warnings (of the program's own files), the checker's errors and warnings, sorted, without duplicates |
 | `is_used.nox` | whether the program uses a procedure with a mistake, told by what each declaration names (`reach.naming`) and the names an earlier check found in pruned branches (`all_used`), when most bodies weren't checked (`diagnose.sure_of_errors`); if it isn't known who uses it, whether a pruned branch may lead to it at all (`never_left_out`) |
@@ -1012,8 +1012,8 @@ its own linker.
   (`Plan.nearer`): the second while mistakes are mended one by one, the
   first once what brought them is taken back. A mistake that is in no body
   (a constant of the wrong type, a method attached to nothing, one of
-  syntax) is put down to its file (`Checker.blamed_files`), and all of that
-  file is checked again; an `extern` that a C header declares otherwise, to
+  syntax, a name declared again: `Program.set_aside`) is put down to its
+  file (`Checker.blamed_files`), and all of that file is checked again; an `extern` that a C header declares otherwise, to
   the bodies that name it (`Checker.blamed`). Only a file that can't be
   loaded leaves nothing. A program that
   uses C only in a file that a computed import names (`import("snd.nox"
