@@ -30,7 +30,7 @@ test_properties := proc() -> Result(Error) {
 ```
 
 Every type has `name`, `size`, `align` and `kind` (a `builtin.TypeKind`:
-`.int`, `.float`, `.struct`, `.union`, `.pointer`, ...). The rest depends
+`.int`, `.float`, `.char`, `.struct`, `.union`, `.pointer`, ...). The rest depends
 on the kind:
 
 | Property | Of | Gives |

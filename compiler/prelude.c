@@ -71,6 +71,9 @@ typedef struct { uint8_t *ptr; size_t len; } nox_str;
    into a `Buffer` of lib/builtin/format.nox, and the values it formats
    (`env`, on the stack of the code that built it). */
 typedef struct { void (*run)(const void *env, void *b); const void *env; } nox_format;
+/* a wide vector as the bytes that calls hand over (levels.nox) */
+typedef struct { char b[32]; } __attribute__((aligned(16))) nox_mem32;
+typedef struct { char b[64]; } __attribute__((aligned(16))) nox_mem64;
 
 /* extern declarations bind to the plain C symbol name, whatever the
    platform's label prefix is (e.g. '_' on some targets). */
@@ -606,6 +609,22 @@ static inline void *nox_own_thread(const void *x) {
 }
 #endif
 
+/* This thread's own global of `size` bytes aligned to `alignment`, on macOS,
+   which aligns what a thread has of its own as `malloc` does, to 16 bytes,
+   whatever `_Alignas` says: `room` has where it is (0 until a thread first
+   asks) and enough bytes after that for it to start at a multiple of
+   `alignment` (NOX_THREAD_ROOM: how many). `first`: the value it starts
+   with (null: zeros). */
+#define NOX_THREAD_ROOM(size, alignment) (((size) + (alignment) + 7) / 8)
+static inline void *nox_thread_at(uint64_t *room, const void *first, size_t size, size_t alignment) {
+    if (room[0] == 0) {
+        uintptr_t at = ((uintptr_t)(room + 1) + alignment - 1) & ~(uintptr_t)(alignment - 1);
+        if (first != NULL) memcpy((void *)at, first, size);
+        room[0] = at;
+    }
+    return (void *)(uintptr_t)room[0];
+}
+
 /* std.libc.environment on Windows: the C runtime's `_environ`, which
    <stdlib.h> spells for the runtime the C compiler links with (the
    Universal C Runtime's `__p__environ()`, msvcrt's `_environ` variable:
@@ -674,6 +693,14 @@ uint8_t ***nox_windows_environ(void);
 #define NOX_WEAK
 #endif
 
+/* xmm16 to xmm31 among what inline assembly changes: C compilers know them
+   only when they build for AVX-512, and use them for nothing otherwise */
+#if defined(__AVX512F__)
+#define NOX_AVX512_CHANGES(...) , __VA_ARGS__
+#else
+#define NOX_AVX512_CHANGES(...)
+#endif
+
 /* builtin.sqrt: the processor's instruction where it has one, so no C
    library is needed (and no errno); else the C compiler's sqrt */
 #if defined(__GNUC__) && (defined(__x86_64__) || (defined(__i386__) && defined(__SSE2_MATH__)))
@@ -691,6 +718,58 @@ static inline NOX_UNUSED float nox_sqrtf(float x) { __asm__("vsqrt.f32 %0, %1" :
 #else
 #define nox_sqrt(x) __builtin_sqrt(x)
 #define nox_sqrtf(x) __builtin_sqrtf(x)
+#endif
+
+/* builtin.floor and the like, where the C compiler has an instruction for
+   them (builtin.has_rounding): nothing calls them elsewhere */
+#if defined(__SSE4_1__) || defined(__aarch64__) || defined(__wasm__)
+#define NOX_ROUNDS true
+#define nox_floor(x) __builtin_floor(x)
+#define nox_floorf(x) __builtin_floorf(x)
+#define nox_ceil(x) __builtin_ceil(x)
+#define nox_ceilf(x) __builtin_ceilf(x)
+#define nox_trunc(x) __builtin_trunc(x)
+#define nox_truncf(x) __builtin_truncf(x)
+#define nox_rint(x) __builtin_rint(x)
+#define nox_rintf(x) __builtin_rintf(x)
+#else
+#define NOX_ROUNDS false
+#define nox_floor(x) (__builtin_trap(), (x))
+#define nox_floorf(x) (__builtin_trap(), (x))
+#define nox_ceil(x) (__builtin_trap(), (x))
+#define nox_ceilf(x) (__builtin_trap(), (x))
+#define nox_trunc(x) (__builtin_trap(), (x))
+#define nox_truncf(x) (__builtin_trap(), (x))
+#define nox_rint(x) (__builtin_trap(), (x))
+#define nox_rintf(x) (__builtin_trap(), (x))
+#endif
+
+/* builtin.fma, where the C compiler has an instruction for both sizes
+   (builtin.has_fma): nothing calls it elsewhere */
+#if defined(__FP_FAST_FMA) && defined(__FP_FAST_FMAF)
+#define NOX_FMA true
+#define nox_fma(x, y, z) __builtin_fma(x, y, z)
+#define nox_fmaf(x, y, z) __builtin_fmaf(x, y, z)
+#else
+#define NOX_FMA false
+#define nox_fma(x, y, z) (__builtin_trap(), (x) + (y) + (z))
+#define nox_fmaf(x, y, z) (__builtin_trap(), (x) + (y) + (z))
+#endif
+
+/* The same for a procedure for AVX2 on Windows, which C compiles as those for
+   every processor (compiler/levels.nox): in functions of their own */
+#if defined(_WIN64) && defined(__x86_64__)
+#define NOX_LEVEL static NOX_UNUSED __attribute__((target("avx2,fma"), noinline))
+NOX_LEVEL double nox_level_fma(double x, double y, double z) { return __builtin_fma(x, y, z); }
+NOX_LEVEL float nox_level_fmaf(float x, float y, float z) { return __builtin_fmaf(x, y, z); }
+NOX_LEVEL double nox_level_floor(double x) { return __builtin_floor(x); }
+NOX_LEVEL float nox_level_floorf(float x) { return __builtin_floorf(x); }
+NOX_LEVEL double nox_level_ceil(double x) { return __builtin_ceil(x); }
+NOX_LEVEL float nox_level_ceilf(float x) { return __builtin_ceilf(x); }
+NOX_LEVEL double nox_level_trunc(double x) { return __builtin_trunc(x); }
+NOX_LEVEL float nox_level_truncf(float x) { return __builtin_truncf(x); }
+NOX_LEVEL double nox_level_rint(double x) { return __builtin_rint(x); }
+NOX_LEVEL float nox_level_rintf(float x) { return __builtin_rintf(x); }
 #endif
 
 /* The prelude's own Linux system calls, for a program without the C

@@ -36,6 +36,10 @@ The address of every page of the documentation is in
   `std.stream.Threaded` for many files. Small work stays plain code.
 - A procedure that waits takes a `Stream`, one that allocates an `Allocator`.
 - An error is returned (`Result(E, T)`, `try`), an absent value is a `?T`.
+- A file made from other files before a build is a step in `build.nox`, a Nox
+  program, and a second program or a build with options has a name there; no
+  Makefile, no shell script
+  ([how](https://neperion.github.io/noxlang/reference/tooling.html#steps)).
 
 ## Before you say it is done
 

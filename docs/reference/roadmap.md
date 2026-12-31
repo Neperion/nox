@@ -34,14 +34,17 @@ WebAssembly. What is left:
 - Windows programs that call the system directly instead of the C library,
   as Linux programs do (macOS and OpenBSD keep theirs, which is their
   system's interface);
-- AVX and the other instruction sets of `--cpu` in Nox's own machine code
-  (C makes them today), and WebAssembly's vectors;
+- the instruction sets of `--cpu` in Nox's own machine code (C makes them
+  today; procedures that take a proof from `std.cpu` have AVX2's and
+  AVX-512's), and WebAssembly's vectors;
+- loops that read a number only in some of their turns, on vectors (`x if
+  k & 4 != 0 else y` with `x` and `y` from slices), as AVX2's masks allow;
 - debug information for programs on macOS.
 
-**A build system in Nox.** `build.nox` names the packages a project uses
-and is never run. A build's own steps are to be written in Nox too, as in
-Zig's `build.zig`, on top of the cache that already keeps what an edit
-didn't change.
+**C libraries as packages.** `build.nox` names a project's packages, its
+programs and the steps that make some of its files. A C library whose
+sources are built with the program, as `zig cc` does for Zig's packages, has
+no such entry yet: its files are named one by one.
 
 **The terminal on macOS and FreeBSD.** `std.term` runs on Linux and Windows.
 

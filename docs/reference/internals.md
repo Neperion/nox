@@ -103,7 +103,7 @@ open document.
 
 | File | Contents |
 |---|---|
-| `nox.nox` | the command line: `build`, `run`, `test`, `c`, `check`, `fmt`, `lsp`, `audit`, `stack`, and the views that print what one stage made (`tokens`, `ast`, `typed`) |
+| `nox.nox` | the command line: `build`, `run`, `test`, `c`, `check`, `fmt`, `lsp`, `audit`, `stack`, `step`, and the views that print what one stage made (`tokens`, `ast`, `typed`) |
 | `memory.nox` | where the compiler's arenas take memory from: std's heap, asking Linux for huge pages (2 MiB) for blocks of 2 MiB or more, which halves the time the kernel spends mapping it; `Notes`, memory that each step of the optimizer takes and gives back, so that the next one writes over what the processor's caches hold already |
 | `ahead.nox` | the memory of the main thread while it checks and builds, on Linux: one large part of the address space, whose pages another thread has the kernel make ready before they are needed |
 | `grammar.nox` | generated from `grammar/*.json` by `tools/gen_grammar.nox` (don't edit): keywords, symbols, operators and their levels, builtin types and their members, the C backend's names, the known targets |
@@ -126,6 +126,8 @@ open document.
 | `packs.nox` | the entries of the cache's `lowered/`, `optimized/` and `texts/`, hundreds for a build from nothing, in a few files: what a process keeps there goes into one new file, a pack, each entry after its name (`to_write`, `Job.write`), and an index says where each is (below) |
 | `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used and the time it changed last (`settled`), the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
 | `uptodate.nox` | skipping a build that would make what it made before, or a `nox check` that would say what it said: `find` names the build (command line, folder, compiler, target, variables) and looks at what its entry in `builds/` says it depended on; `keep` writes the entry once the build succeeds, with the program of `nox run` and `nox test` beside it |
+| `project.nox` | the `programs` and `steps` of a `build.nox` (tooling.md, "Programs", "Steps"), parsed and never run: `asked` puts a program's options in the place of its name on the command line, `build_all` builds each in a compiler of its own, `who_makes` is the note for a file that isn't there and that a step makes |
+| `steps.nox` | the steps a build needs, run before it: which files something makes (`Maker`: a step, or a program with an `.out`), first of what the last build read (`bring_files`), then of what the program's files name (`reached`), then of what only the check found it to read (`found_late`, after which the command is run `again`). A step's program runs in a compiler started with `--for-step=` and `--noted`; `std.os` notes what it opens in the file `NOX_STEP_NOTES` names (`note`, only where `builtin.is_step()`), and `noted` makes the step's record of it, kept in the cache's `steps/`; `nox step` |
 | **Checking** | |
 | `typed.nox` | the typed form: `Expr` (type, kind, known value, whether it is a place), `Stmt`, `Body`, `Local`, `Global` |
 | `check.nox` | `Checker`: signatures, procedure bodies, globals and constants, blocks and scopes, placeholders for untyped locals, compile-time runs, recovery for `nox check`, notes for editors |
@@ -151,6 +153,7 @@ open document.
 | `cgen_expr.nox` | expressions: checked arithmetic, conversions, calls, builtins (`Gen.intrinsic`), f-strings, `try` and `orelse`; what needs statements is a GNU statement expression `({ ... })` |
 | `cgen_stmt.nox` | statements: blocks, loops and `switch` as C blocks; `break` and `continue` run the `defer`s they leave, then jump; those a `return` leaves are at the procedure's end (`write_exits`) |
 | `entries.nox` | tables of procedures (interfaces) whose entries nothing reads: which fields are entries, what reads one, and the procedures held back until something does (`Gen.hold`, `Gen.entry_read`), for both back ends |
+| `levels.nox` | procedures that take a proof from `std.cpu`: the level of a type `On(...)`, what they call compiled again for it (`Gen.at_level`), and wide vectors handed over in memory, whatever each side is compiled for (`Gen.carrier`) |
 | `cgen_units.nox` | the C as several files that compile side by side (`Gen.units`): what goes in which, what each declares, the small file of edited procedures, the tables of places |
 | `crew.nox` | many jobs alike shared out between the cores (`side_by_side`), for `cgen_units.nox` |
 | `deep.nox` | whether the stack has room for one level more of what a program nests (`has_room`): asked by what calls itself for each level, the parser, the checker, the formatter, the editor's names and the C readers |
@@ -190,10 +193,14 @@ open document.
 | `opt_limits.nox` | the limits that every turn of a loop leaves its variables within |
 | `opt_bytes.nox` | copies, fills and comparisons of a few bytes, a number known here, as loads and stores instead of a call |
 | `opt_checks.nox`, `opt_copy.nox` | the checks of a loop done once before it, and a copy of the loop without them; the blocks of a loop copied, for that and for `opt_unroll.nox` |
-| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_win.nox`, `opt_wasm.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; what Windows passes by the address of a copy as that address; what WebAssembly has of its own |
+| `opt_blocks.nox`, `opt_loops.nox`, `opt_vector.nox`, `opt_unroll.nox`, `opt_turns.nox`, `opt_steps.nox`, `opt_memory.nox`, `opt_wide.nox`, `opt_halves.nox`, `opt_win.nox`, `opt_wasm.nox` | blocks joined and branches of known outcome skipped; work moved out of loops; loops over arrays with vectors; loops of a few turns as those turns; last calls to itself as turns; addresses in loops that go up by a constant; loads and stores side by side as one; 128-bit integers as two of 64; two values of 16 bytes as one of 32 for AVX2; what Windows passes by the address of a copy as that address; what WebAssembly has of its own |
 | `opt_unswitch.nox` | what a loop asks each turn though the answer stays the same, or changes only once: asked before it, with a loop for either answer |
 | `opt_outer.nox` | loops that have loops in them, several turns at once on vectors |
 | `opt_lanes.nox`, `opt_parts.nox` | numbers side by side that are each made as the next one, on vectors; loads of several numbers at once that are only taken apart as a load for each, and numbers that are only asked for as a float (or an integer) as one |
+| `opt_after.nox` | what the ways of an `if` store in one place, stored once after them |
+| `opt_weave.nox` | vectors put together from the numbers of others (`shuffle`, a block turned around, bytes of a picture in another order), and stores side by side of such numbers: the fewest instructions that move them all at once |
+| `opt_terms.nox` | products of vectors of 32-bit integers that fit in 16 bits, and sums of them, two products in one instruction; the other products as what the processor has (x86-64) |
+| `opt_masks.nox` | whether anything in a vector's mask holds, or all of it, asked of the vectors at once (x86-64) |
 | `opt_choose.nox` | branches that only choose a value as that choice, without a jump; two branches that ask whether a number is in a range as one |
 | `opt_chains.nox` | many tests of one number, one after another, as a jump table |
 | `opt_unread.nox`, `opt_tails.nox` | writes to locals that nothing reads left out, copies cut down to what is read of them, a local copied into another as that one; with `-O small`, blocks that end alike made to share their end |
@@ -229,7 +236,8 @@ open document.
 | `parts.nox` | what those copies lower handed over module by module (`Teller`), and the build's process taking it as it comes: which procedures wait for a copy (`Coming`) |
 | `units.nox` | a program all in machine code as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
-| `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's, most of SSE's up to SSE4.2, AES's, SHA's and `pclmulqdq`, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object`; the same for AArch64's global assembly |
+| `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's, most of SSE's up to SSE4.2, AES's, SHA's, `pclmulqdq` and those of `asm_vex.nox`, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object`; the same for AArch64's global assembly |
+| `asm_vex.nox` | the table of the instructions of AVX, AVX2, FMA, F16C and AVX-512 for `asm.nox` (`find`): of each form, its prefix, map and opcode, the operands it takes, which processor registers and masks it may name, and how much its memory operand's distance counts by |
 | `asm_a64.nox` | the instructions of AArch64's global assembly for `asm.nox`: `a64_text.nox`'s, and those that name an address (branches, `adrp`, `:lo12:`, `:got:`, `:tprel_hi12:`...) with their relocations |
 | `link.nox` | the linker of Linux programs on x86-64 and AArch64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
 | `link_a64.nox` | AArch64 for `link.nox`: its relocations' values in its instructions, PLT entries, the instructions a Cortex-A53 may run wrongly |
@@ -1436,6 +1444,19 @@ its own linker.
   assembly on each CPU that has one (C's `sqrt` would set `errno` through
   the C library), and the checker folds it with `ctfloat`'s exact
   `Float.sqrt`.
+  `builtin.floor`, `ceil`, `trunc` and `round_even` are `fround`, whose
+  `imm` says which way (`ir.ROUND_*`), or the vector kind of the same name
+  (there `imm2`): `vroundss` and `vroundps` and, for 64 bytes,
+  `vrndscaleps`, AArch64's `frintm`, `frintp`, `frintz` and `frintn`,
+  WebAssembly's `f32.floor` and so on.
+  `builtin.fma` is `fma`, or the vector kind of the same name, and its
+  third operand is what is added: on x86-64 the one of `vfmadd132`, `213`
+  and `231` that writes over the operand whose register the result has
+  (`Gen.fused`), on AArch64 `fmadd` and `fmla`; in C `__builtin_fma`, item
+  by item for a `Vec`, which GCC and Clang put on vectors.
+  `builtin.has_fma` and `has_rounding` are known when a procedure is
+  lowered, and a branch on them is only a jump (`Lower.jump_if`), so the
+  way not taken is never looked at.
 - **Optimized builds.** `-O safe`, `-O fast` and `-O small` keep every
   procedure's intermediate form until the last
   is lowered (`Native.make_later`), then optimize them together, each
@@ -1544,8 +1565,14 @@ its own linker.
   them has a name in the intermediate form, `ir.VecOp`, and each
   processor's instructions for it), as many as are sure to come before
   any of its ways out, a failed bounds check too; the loop as it was does
-  the rest, if there is any. Such a loop may choose between values
-  (`and`, `or` and `else if` become one mask), add up what it reads or
+  the rest, if there is any. In a procedure for a newer processor (see
+  "Levels" below) it does two such vectors of the smallest items a turn
+  (`Vectors.times`), and what is left goes through a loop with one.
+  Before that, what the ways of an `if` store in one place is stored once
+  after them (`opt_after.nox`): a way that stores nothing there stores what
+  was there, if no other thread can see it, as in a `Vec` or a local array.
+  So such a loop may choose between values
+  (`and`, `or` and `else if` become one mask). It may add up what it reads or
   look for the largest, and have items of several sizes: it does as many
   turns at once as its smallest items fit in a vector. What it works out
   of them takes as few bytes as the largest number it can be needs, or
@@ -1612,6 +1639,51 @@ its own linker.
   A `Vec` of 16 bytes is one value from the start (`Lower.by_vectors`),
   and a local that holds one stays in a vector register, though its
   numbers are read, or written one by one (`opt_slots.nox`, `Wide`).
+  A slot also says which 16 bytes of it are a `Vec` by its type
+  (`ir.Slot.vectors`): where a struct of them is only copied and passed,
+  before the calls are replaced by what they do, nothing else tells that
+  its bytes are to move as vectors (`Split.typed_vectors`).
+  Its operators, comparisons and conversions are instructions on all of it
+  where the processor has them (`Lower.vec_binary`, `vec_compare`,
+  `vec_whole`); what it hasn't is written item by item, as a loop if there
+  are eight or more, which may be put on vectors like any other
+  (`Lower.lanes`). Before AVX2 numbers of 8 bytes are compared by their halves
+  (`Lower.vec_eights`). A mask has a byte for each item, so `any` and `all` read
+  it as a few numbers of 8 bytes. On x86-64 `opt_masks.nox` finds those
+  questions and asks the vectors that the mask was made of: one instruction
+  gives the highest bit of each byte (`ir.Op.signs`). `count` and `first`
+  are written as such questions right away (`Lower.of_mask`, instead of what
+  the library says), and `Values.wide_signs` asks them of the numbers as
+  wide as they were compared. `select` makes the bytes as wide as the
+  numbers it chooses from (`Lower.vec_select`), which is what was there
+  before they were bytes (`Values.mask_again`); the smaller of two numbers
+  is one instruction (`Values.least`). Several conditions of the same
+  numbers, such as those of UTF-8, are first put together one vector at a
+  time and only then asked (`Asked.of_same_items`), so that wider vectors
+  stay whole, and take fewer instructions where the constants of two of them
+  can be one (`Values.simpler_vector`).
+  A product of `i32`s stays one `ir.VecOp.mul` until `opt_terms.nox`, which
+  knows what numbers were widened from 16 bits (`Terms.range`) and writes
+  each sum of their products with constants, or with each other, from its
+  terms, if that takes fewer instructions than as it is written
+  (`Terms.weigh`). Products of bytes and of `i64`s are put together there
+  too, from those of 16 and of 32 bits. In safe builds a product also says
+  what is lost of it: all of each is made, and one check asks whether
+  anything is above the low half of one of them
+  (`Lower.vec_checked_product`).
+  A `Vec` that is put together from numbers of others, by `shuffle` or one
+  by one, is found in the finished procedure by where each of its bytes
+  comes from (`opt_weave.nox`): the same is done for stores side by side of
+  numbers from vectors or from memory, however the program says it. The
+  fewest instructions that bring the bytes there are looked for: two
+  vectors' numbers in turn, one's in another order, any bytes from AVX2 on
+  and on AArch64. What is made for one vector costs nothing for the next, so
+  a block of 8 by 8 numbers that two loops turn around takes 24 of them.
+  A vector of memory that `shuffle` takes is loaded whole first, so that
+  this knows that all of it may be; where nothing puts its numbers together
+  in fewer instructions, each is loaded by itself again (`one_by_one`).
+  For that a loop that only moves the numbers of `Vec`s is written out
+  before anything else is tried (`Unroll.moves_only`), also if it is long.
   Three or more small numbers of a local that lie in 4 or 8 bytes, like a
   colour's, are one number where the local is copied far more often than
   one of them is read or written (`Split.together`).
@@ -1683,6 +1755,30 @@ its own linker.
   What making a procedure's machine code takes in memory the next one on
   that thread uses again (`make_some`), so the compiler builds itself in
   1.5 GB.
+- **Levels.** A procedure for a newer processor (`levels.nox`) is a second
+  copy, lowered from the same checked body, whose `ir.Func.level` says what
+  its code may use; one of a higher level is never put into one of a lower.
+  Lowering and the optimizer work on vectors of 16 bytes as in all others,
+  because AVX2 does nearly everything in each half of its registers as SSE2
+  does in all of one; a loop does two or four of its vectors a turn. Only in
+  the end `opt_halves.nox` makes one value of 32 bytes (`ir.Ty.v256`) of two
+  that are made alike: it starts from loads and stores side by side, goes on
+  to what these read and what reads them, through loops too, and keeps what
+  saves more instructions than it takes to put halves together and take them
+  apart. For AVX-512 it then does the same with two of 32 bytes, for one of
+  64 (`ir.Ty.v512`). What isn't the same in each half has steps of its own:
+  numbers made larger, or two vectors made one of smaller numbers. On 64
+  bytes a compare gives a mask, a bit for each number, made a vector again
+  at once: what follows knows only those. The instructions of such a
+  procedure are all written as AVX has them (`Asm.vex`): one written as SSE2
+  has it makes some processors wait after one of 32 bytes. For the same
+  reason a procedure that used those clears their upper halves before it
+  returns or calls (`vzeroupper`, `Gen.upper`). A debug build has the
+  copies and none of the rest. On Windows calls keep `xmm6` to `xmm15`, but
+  nothing above their 16 bytes, so a longer vector that lives on over a call
+  is in memory meanwhile (`Regs.loses`), as one of 16 bytes on AArch64. In C
+  a level's procedure has a `target` attribute, except for Windows
+  (`levels.in_c`).
 - **Optimized builds after an edit.** An optimized program is made of
   units, and a build takes those an edit leaves as they were whole, as a
   debug build does (below). What becomes of an optimized procedure also
