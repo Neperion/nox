@@ -1626,7 +1626,13 @@ its own linker.
   (`Lower.lanes`). A mask has a byte for each item, so `any` and `all` read
   it as a few numbers of 8 bytes. On x86-64 `opt_masks.nox` finds those
   questions and asks the vectors that the mask was made of: one instruction
-  gives the highest bit of each byte (`ir.Op.signs`).
+  gives the highest bit of each byte (`ir.Op.signs`). `count` and `first`
+  are written as such questions right away (`Lower.of_mask`, instead of what
+  the library says), and `Values.wide_signs` asks them of the numbers as
+  wide as they were compared. `select` makes the bytes as wide as the
+  numbers it chooses from (`Lower.vec_select`), which is what was there
+  before they were bytes (`Values.mask_again`); the smaller of two numbers
+  is one instruction (`Values.least`).
   A product of `i32`s stays one `ir.VecOp.mul` until `opt_terms.nox`, which
   knows what numbers were widened from 16 bits (`Terms.range`) and writes
   each sum of their products with constants, or with each other, from its

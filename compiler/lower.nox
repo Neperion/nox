@@ -4433,7 +4433,7 @@ lower_proc := proc(n: *mut Native, g: *mut Gen, named: *mut ProcDef, body: T.Bod
     if n*.counts and cgen.is_silent(body.stmts) and def*.lit*.braces != null {
         try lw.count_run(def*.lit*.braces?*.pos.line, places.CALLED);
     }
-    if !try lw.bit_count(def, body.params) {
+    if !try lw.bit_count(def, body.params) and !try lw.of_mask(def, body.params) {
         try lw.stmts(body.stmts);
     }
     if lw*.open {
@@ -4502,7 +4502,7 @@ Lower.bit_count := proc(this: *mut Self, def: *ProcDef, params: *[]*mut T.Local)
         op = .ctz;
     } else if def*.name.eq("byte_swap"&) {
         op = .bswap;
-    } else if def*.name.eq("pop_count"&) and (this*.n*.m.aarch64 or this*.n*.m.wasm) {
+    } else if def*.name.eq("pop_count"&) and this.counts_bits() {
         op = .pop_count;
     } else if !def*.name.eq("clz"&) {
         return false;
@@ -4547,6 +4547,137 @@ Lower.bit_count := proc(this: *mut Self, def: *ProcDef, params: *[]*mut T.Local)
     }
     try this.ret_value(count if ty == .i32 else try this.op(.trunc, .i32, count));
     return true;
+};
+
+// Whether the processor has an instruction for how many bits are set: x86-64
+// from AVX2 on (std.cpu asks for both together).
+Lower.counts_bits := proc(this: *Self) -> bool {
+    return this*.n*.m.aarch64 or this*.n*.m.wasm or this*.level != .common and this*.n*.m.optimize;
+};
+
+// The body of a mask's `count` and `first` (lib/builtin.nox), for which
+// processors with vectors have instructions: what they make of 16 bytes of
+// it at once is a number of a bit for each item (AArch64: of four), and
+// counting its bits, or the zeros before the first, is all there is to do.
+// (Without an instruction that counts bits the bytes are added up.)
+// False: another procedure, or what the library says is as good.
+Lower.of_mask := proc(this: *mut Self, def: *ProcDef, params: *[]*mut T.Local) -> Result(LowerError, bool) {
+    first := def*.name.ends_with(").first"&);
+    if params.len != 1 or !first and !def*.name.ends_with(").count"&) or !(modules.in_lib(this*.file)? orelse return false).eq("builtin.nox"&) {
+        return false;
+    }
+    t := try this*.g.settle(params[0]**.type_of);
+    v := t*.kind.vec orelse return false;
+    items := u64.from(v.len);
+    arm := this*.n*.m.aarch64;
+    adds := !first and (arm or !this.counts_bits());
+    if v.elem*.kind != .bool or items < 2 or !this*.n*.m.optimize or !this*.n*.m&.has_vectors() {
+        return false;
+    }
+    if (arm or adds) and (items % 16 != 0 or adds and items > 128) {
+        return false;
+    }
+    mask := try this.slot_addr(try this.slot_of(params[0]*));
+    if adds {
+        // (what is true is -1: each taken from 0, then all bytes added up)
+        zeros := try this.op(.splat, .v128, try this.iconst(.i64, 0));
+        all := zeros;
+        for k: u64 in 0..items / 16 {
+            all = try this.vec_op_of(.sub, 1, all, try this.load(.v128, mask, 16 * k));
+        }
+        if !arm {
+            all = try this.vec_op_of(.sum_bytes, 1, all, zeros);
+        }
+        n := try this.op(.add, .i64, try this.op(.bits, .i64, all), try this.op(.bits, .i64, try this.vec_op_of(.down, 1, all, NONE, 8)));
+        if arm {
+            n = try this.op(.shr, .i64, try this.op(.mul, .i64, n, try this.iconst(.i64, 0x0101_0101_0101_0101)), try this.iconst(.i8, 56));
+        }
+        try this.ret_value(n);
+        return true;
+    }
+    // (as many at once as one number has bits for)
+    room := (try this*.g.layout(t)).size;
+    each := std.math.min(room, u64.from(16 if arm else 64));
+    ty: ir.Ty = .i64 if arm or each > 32 else .i32;
+    total: Val = NONE;
+    for turn: u64 in 0..(items + each - 1) / each {
+        from := turn * each;
+        bits: Val = NONE;
+        if arm {
+            bits = try this.op(.bits, .i64, try this.vec_op_of(.down_half, 1, try this.load(.v128, mask, from), NONE, 4));
+        } else {
+            bits = try this.mask_bits(mask, from, room, each);
+            if items - from < each {
+                // (what is after the last item is nobody's)
+                bits = try this.op(.band, ty, bits, try this.iconst(ty, (i64.from(1) << u6.truncate(items - from)) - 1));
+            }
+        }
+        if !first {
+            n := try this.op(.pop_count, ty, bits);
+            total = n if from == 0 else try this.op(.add, ty, total, n);
+            continue;
+        }
+        yes := try this.new_block();
+        next := try this.new_block();
+        this.branch(try this.op(.ne, .i8, bits, try this.iconst(ty, 0)), yes, next);
+        this.place(yes);
+        n := try this.op(.ctz, ty, bits);
+        if arm {
+            n = try this.op(.shr, ty, n, try this.iconst(.i8, 2));
+        } else if ty == .i32 {
+            n = try this.op(.zext, .i64, n);
+        }
+        if from > 0 {
+            n = try this.op(.add, .i64, n, try this.iconst(.i64, i64.from(from)));
+        }
+        try this.ret_value(try this.make_opt(this*.ret, n, true));
+        this*.cur = next;
+        this*.open = true;
+    }
+    if first {
+        try this.ret_value(try this.make_opt(this*.ret, NONE, false));
+    } else {
+        try this.ret_value(total if ty == .i64 else try this.op(.zext, .i64, total));
+    }
+    return true;
+};
+
+// The highest bit of each of the `n` bytes (up to 64) from `from` on of the
+// mask at `at`, which has `room` bytes: an i64 for more than 32.
+Lower.mask_bits := proc(this: *mut Self, at: Val, from: u64, room: u64, n: u64) -> Result(LowerError, Val) {
+    some: [4]Val = [NONE].repeat(4);
+    parts := (n + 15) / 16;
+    for k: u64 in 0..parts {
+        v: Val = NONE;
+        if room > 2 {
+            v = try this.vec_part(at, from / 16 + k, room);
+        } else {
+            v = try this.op(.bits, .v128, try this.op(.zext, .i32, try this.load(.i16, at)));
+        }
+        some[k] = try this*.f.val(.i32);
+        try this.emit(.{ .op = .signs, .dst = some[k], .imm = 1, .a = v });
+    }
+    if n < 16 {
+        return this.op(.band, .i32, some[0], try this.iconst(.i32, (1 << u5.truncate(n)) - 1));
+    }
+    // (two and two: of a wider vector they are one question then,
+    // opt_masks.nox)
+    far: i64 = 16;
+    while parts > 1 {
+        ty: ir.Ty = .i64 if far == 32 else .i32;
+        for k: u64 in 0..parts / 2 {
+            low := some[2 * k];
+            high := some[2 * k + 1];
+            if far == 32 {
+                low = try this.op(.zext, .i64, low);
+                high = try this.op(.zext, .i64, high);
+            }
+            some[k] = try this.op(.bor, ty, low, try this.op(.shl, ty, high, try this.iconst(.i8, far)));
+        }
+        parts /= 2;
+        far *= 2;
+    }
+    return some[0];
 };
 
 // ------------------------------------------------------------ instructions
@@ -10417,6 +10548,67 @@ Lower.vec_binary := proc(this: *mut Self, op: *str, t: Type, vt: Type, xs: Side,
     return out;
 };
 
+// `mask.select(x, y)` (`of`), a vector of type `t`: the bits of `x` where
+// the mask has ones, those of `y` elsewhere.
+Lower.vec_select := proc(this: *mut Self, t: Type, of: *[]*Expr) -> Result(LowerError, Val) {
+    mask := try this.expr(of[0]*);
+    xs := try this.side(of[1]*);
+    ys := try this.side(of[2]*);
+    lane := try this.lane_ty(t);
+    size := u64.from(this.size_of(lane));
+    out := try this.temp(t);
+    if (try this.vec_parts(t))? => n: {
+        room := (try this*.g.layout(t)).size;
+        // (a byte for each item, one after the other)
+        bytes := room / size;
+        each := 16 / size;
+        for k: u64 in 0..n {
+            on: Val = NONE;
+            if bytes >= 4 {
+                on = try this.vec_part(mask, k * each / 16, bytes);
+            } else {
+                on = try this.op(.bits, .v128, try this.op(.zext, .i32, try this.load(.i16, mask)));
+            }
+            // each made as wide as the items: the first half of them, or the
+            // second, twice as wide each time
+            at := k * each % 16;
+            had: u64 = 1;
+            while had < size {
+                half := 8 / had;
+                on = try this.vec_op_of(.low if at < half else .high, u32.truncate(had), on, on);
+                at %= half;
+                had *= 2;
+            }
+            x := try this.side_part(xs, k, room);
+            y := try this.side_part(ys, k, room);
+            r: Val = NONE;
+            if this*.n*.m.aarch64 or this*.level != .common {
+                r = try this*.f.val(.v128);
+                try this.emit(.{ .op = .vec, .dst = r, .imm = ir.vec_code(.pick, 8), .a = x, .b = y, .c = on });
+            } else {
+                r = try this.vec_op_of(.bor, 8, try this.vec_op_of(.band, 8, on, x), try this.vec_op_of(.band_not, 8, on, y));
+            }
+            try this.put_part(out, k, room, r);
+        }
+        return out;
+    }
+    items := try this.lanes(t*.kind.vec.len, false);
+    for k: u64 in 0..items.written {
+        on := try this.op(.ne, .i8, try this.load(.i8, try this.item_at(items, mask, 1), k), try this.iconst(.i8, 0));
+        x := try this.side_item(xs, lane, items, k);
+        to := try this.item_at(items, out, size);
+        try this.store(to, try this.side_item(ys, lane, items, k), k * size);
+        yes := try this.new_block();
+        next := try this.new_block();
+        this.branch(on, yes, next);
+        this.place(yes);
+        try this.store(to, x, k * size);
+        this.place(next);
+    }
+    try this.items_end(items);
+    return out;
+};
+
 // Whether vectors of `lane`s can be compared (Lower.vec_holds): numbers of 8
 // bytes only from AVX2 on.
 Lower.compares := proc(this: *Self, lane: ir.Ty) -> bool {
@@ -11566,6 +11758,9 @@ Lower.intrinsic := proc(this: *mut Self, name: *str, c: *T.Call, t: Type, pos: P
             try this.store(out, try this.load(lane, v, from * size), k * size);
         }
         return out;
+    }
+    if name.eq("select"&) {
+        return this.vec_select(t, c*.args);
     }
     if name.eq("store"&) {
         // `v.store(dst)`: the items into the slice (checked), as

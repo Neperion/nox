@@ -2281,9 +2281,17 @@ comparisons, reductions, printing, conversions and `store` see N items.
   another type is an error, `f32.from(x)` converts it). Integer `+ - * / % << >>`
   and unary `-` are checked per item in debug and safe builds (the panics
   of single numbers); floats take `+ - * /`. `op=` works the same.
-- `== != < <= > >=` give a mask, `Vec(N, bool)`; masks take `and`, `or`,
-  `!`, `.all()` and `.any()`. A mask isn't a `bool`: `if a == b` is an
-  error.
+- `== != < <= > >=` give a mask, `Vec(N, bool)`; masks take `and`, `or`
+  and `!`. A mask isn't a `bool`: `if a == b` is an error.
+- What a mask says is asked with `.all()`, `.any()`, `.count()` (how many
+  items are true, a `usize`) and `.first()` (which is the first that is, a
+  `?usize`: null if none is).
+- `mask.select(x, y)` chooses item by item: a vector of the items of `x`
+  where the mask is true and of `y` where it isn't. Both are made first, as
+  the arguments of any call are. They have the same type, of as many items
+  as the mask; one of them may be a single value or an array literal
+  (`(v < 0).select(0, v)`). In a kernel it is WGSL's `select`, which takes
+  the two the other way around.
 - `Vec(2, f32){ x, y }` writes one out where nothing gives its type (else
   `[x, y]` does); `Vec(N, T).splat(x)`; `Vec(N, T).from(x)` from an array `[N]T`, a slice
   `*[]T` of exactly N items (checked), or a vector of N other items (each
