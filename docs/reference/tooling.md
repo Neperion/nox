@@ -1176,8 +1176,9 @@ imports it, and a native library (one with `.include`, `.lib` or `.link`)
 when a file below its `build.nox` is in the program. So a library may
 name a package that only one of its files needs, and a program that
 doesn't import that file neither downloads nor links it.
-A server that is busy or out of order (429, 500, 502, 503, 504) is asked
-again after one second and after three more.
+When the network is away (no address for the host, a connection refused or
+broken off) or the server busy or out of order (429, 500, 502, 503, 504), it
+is asked again after one second and after three more.
 `check` and `audit` go on when that fails, as the language server does:
 a `build.nox` that can't be read is an error in it (`nox check
 build.nox`) and where its packages are imported.
@@ -1190,6 +1191,11 @@ download into the entry's `.targets`. Downloads go through
 `HTTPS_PROXY`/`HTTP_PROXY` like `std.http.Client`'s. Archives are
 unpacked by `std.archive`: paths with `..` or absolute paths are refused,
 and links become copies of their target.
+
+Beside its `build.nox` a package may have a `guesses.nox`: what the
+compiler answers to a name that the package doesn't have, such as the one
+another language's library has for the same thing
+([Names that people guess](libraries.md#names-that-people-guess)).
 
 What a library for others should have, and the tool that checks it, are in
 [What a Nox library promises](libraries.md).

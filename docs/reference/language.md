@@ -131,7 +131,7 @@ name := value;          // inferred type
 name: Type = value;     // explicit type
 name: Type;             // undefined until assigned (locals only); also `= undefined`
 name:;                  // type taken from the first assignment
-static name: T = v;     // mutable global / persistent local
+static name: T = v;     // mutable global / persistent local (`static name := v;`: of the value's type)
 static.thread n: T = v; // one per thread (C's _Thread_local)
 static.group n: T;      // a GPU kernel's workgroup memory (see GPU kernels); also `= undefined`
 extern name: Type;      // C symbol (extern "lib" name: T; links -llib if used, imports from the module "lib" on wasm32-freestanding)
@@ -799,7 +799,8 @@ matters in one case only:
 - `[x].repeat(n)` and `a.cat(b)` build arrays (and strings) of a length
   known at compile time. The items are evaluated once, then copied:
   `[next()].repeat(4)` calls `next` once.
-- `x.type` is the type of an expression; its properties are listed under
+- `x.type` is the type of an expression, also where the type of a local is
+  written (`last: items.type = [6, 7];`); its properties are listed under
   Reflection below.
 
 ## Statements
@@ -2181,8 +2182,8 @@ does. The tests in `tests/lang/rules.nox` pin each rule.
 
 1. `x := 0` and `x := 1.5` (and `x:;` assigned a number first, and
    `a := [1, 2]`'s elements) give `x` a placeholder of the integer or
-   float family. Locals initialized from each other (`y := x`) share
-   one placeholder.
+   float family. Locals initialized from each other (`y := x`), or
+   swapped (`(x, y) = (y, x)`), share one placeholder.
 2. Its uses decide its type, and they must all agree (Rust's rule): a
    typed variable it is assigned to or from, a parameter, an index
    (`usize`), the other operand of an arithmetic or comparison operator,
