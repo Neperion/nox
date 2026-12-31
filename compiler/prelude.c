@@ -606,6 +606,22 @@ static inline void *nox_own_thread(const void *x) {
 }
 #endif
 
+/* This thread's own global of `size` bytes aligned to `alignment`, on macOS,
+   which aligns what a thread has of its own as `malloc` does, to 16 bytes,
+   whatever `_Alignas` says: `room` has where it is (0 until a thread first
+   asks) and enough bytes after that for it to start at a multiple of
+   `alignment` (NOX_THREAD_ROOM: how many). `first`: the value it starts
+   with (null: zeros). */
+#define NOX_THREAD_ROOM(size, alignment) (((size) + (alignment) + 7) / 8)
+static inline void *nox_thread_at(uint64_t *room, const void *first, size_t size, size_t alignment) {
+    if (room[0] == 0) {
+        uintptr_t at = ((uintptr_t)(room + 1) + alignment - 1) & ~(uintptr_t)(alignment - 1);
+        if (first != NULL) memcpy((void *)at, first, size);
+        room[0] = at;
+    }
+    return (void *)(uintptr_t)room[0];
+}
+
 /* std.libc.environment on Windows: the C runtime's `_environ`, which
    <stdlib.h> spells for the runtime the C compiler links with (the
    Universal C Runtime's `__p__environ()`, msvcrt's `_environ` variable:
