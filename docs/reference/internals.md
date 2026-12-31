@@ -103,7 +103,7 @@ open document.
 
 | File | Contents |
 |---|---|
-| `nox.nox` | the command line: `build`, `run`, `test`, `c`, `check`, `fmt`, `lsp`, `audit`, `stack`, and the views that print what one stage made (`tokens`, `ast`, `typed`) |
+| `nox.nox` | the command line: `build`, `run`, `test`, `c`, `check`, `fmt`, `lsp`, `audit`, `stack`, `step`, and the views that print what one stage made (`tokens`, `ast`, `typed`) |
 | `memory.nox` | where the compiler's arenas take memory from: std's heap, asking Linux for huge pages (2 MiB) for blocks of 2 MiB or more, which halves the time the kernel spends mapping it; `Notes`, memory that each step of the optimizer takes and gives back, so that the next one writes over what the processor's caches hold already |
 | `ahead.nox` | the memory of the main thread while it checks and builds, on Linux: one large part of the address space, whose pages another thread has the kernel make ready before they are needed |
 | `grammar.nox` | generated from `grammar/*.json` by `tools/gen_grammar.nox` (don't edit): keywords, symbols, operators and their levels, builtin types and their members, the C backend's names, the known targets |
@@ -126,6 +126,8 @@ open document.
 | `packs.nox` | the entries of the cache's `lowered/`, `optimized/` and `texts/`, hundreds for a build from nothing, in a few files: what a process keeps there goes into one new file, a pack, each entry after its name (`to_write`, `Job.write`), and an index says where each is (below) |
 | `inputs.nox` | what a build reads, noted once `start` is called: each file with the hash of the bytes used and the time it changed last (`settled`), the files an `import` or the search for a build.nox looked for, the header entries of the cache it took, the libraries of its packages by size and time, and the warnings it wrote |
 | `uptodate.nox` | skipping a build that would make what it made before, or a `nox check` that would say what it said: `find` names the build (command line, folder, compiler, target, variables) and looks at what its entry in `builds/` says it depended on; `keep` writes the entry once the build succeeds, with the program of `nox run` and `nox test` beside it |
+| `project.nox` | the `programs` and `steps` of a `build.nox` (tooling.md, "Programs", "Steps"), parsed and never run: `asked` puts a program's options in the place of its name on the command line, `build_all` builds each in a compiler of its own, `who_makes` is the note for a file that isn't there and that a step makes |
+| `steps.nox` | the steps a build needs, run before it: which files something makes (`Maker`: a step, or a program with an `.out`), first of what the last build read (`bring_files`), then of what the program's files name (`reached`), then of what only the check found it to read (`found_late`, after which the command is run `again`). A step's program runs in a compiler started with `--for-step=` and `--noted`; `std.os` notes what it opens in the file `NOX_STEP_NOTES` names (`note`, only where `builtin.is_step()`), and `noted` makes the step's record of it, kept in the cache's `steps/`; `nox step` |
 | **Checking** | |
 | `typed.nox` | the typed form: `Expr` (type, kind, known value, whether it is a place), `Stmt`, `Body`, `Local`, `Global` |
 | `check.nox` | `Checker`: signatures, procedure bodies, globals and constants, blocks and scopes, placeholders for untyped locals, compile-time runs, recovery for `nox check`, notes for editors |
@@ -234,7 +236,8 @@ open document.
 | `parts.nox` | what those copies lower handed over module by module (`Teller`), and the build's process taking it as it comes: which procedures wait for a copy (`Coming`) |
 | `units.nox` | a program all in machine code as one object per unit (a module's procedures, its instances', the f-strings', the helpers'), each laid out the same whatever order its procedures were lowered in, and one more for the globals' data and the table of procedures (`objects`) |
 | `macho.nox` | the Mach-O relocatable object (macOS on AArch64): `__text`, the data, compact unwinding entries, symbols, relocations |
-| `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's, most of SSE's up to SSE4.2, AES's, SHA's and `pclmulqdq`, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object`; the same for AArch64's global assembly |
+| `asm.nox` | an x86-64 assembler of GNU as's AT&T syntax, for the global assembly (`builtin.assemble`, std's start-up code) of a build that needs no C compiler and for inline assembly in machine code (`x64.nox` `Gen.assembly`): the general instructions, a kernel's, most of SSE's up to SSE4.2, AES's, SHA's, `pclmulqdq` and those of `asm_vex.nox`, the bytes GNU as makes, with the sections, symbols, relocations and the unwind tables of the `.cfi_` directives, as a `link.Object`; the same for AArch64's global assembly |
+| `asm_vex.nox` | the table of the instructions of AVX, AVX2, FMA, F16C and AVX-512 for `asm.nox` (`find`): of each form, its prefix, map and opcode, the operands it takes, which processor registers and masks it may name, and how much its memory operand's distance counts by |
 | `asm_a64.nox` | the instructions of AArch64's global assembly for `asm.nox`: `a64_text.nox`'s, and those that name an address (branches, `adrp`, `:lo12:`, `:got:`, `:tprel_hi12:`...) with their relocations |
 | `link.nox` | the linker of Linux programs on x86-64 and AArch64: reads ELF relocatable objects (`read`) and shared libraries (`read_shared`), lays out their sections in three segments, fills in the relocations (the GOT for the thread-local and `GOTPCREL` ones) and writes the executable with its debug information and symbols, static (`link`) or loaded by the dynamic linker (`link_dynamic`: imports, PLT, copy relocations, symbol versions) |
 | `link_a64.nox` | AArch64 for `link.nox`: its relocations' values in its instructions, PLT entries, the instructions a Cortex-A53 may run wrongly |
@@ -1005,7 +1008,12 @@ its own linker.
   (`reach.naming`, from the record) lead from a procedure to those that
   name it, up to a method, a test, `main`, a value of the top level or one
   known to be used (`is_used.nox`). Only for a procedure that none names
-  are the texts searched.
+  are the texts searched. What isn't used that way, but only by pruned
+  code, or by nothing, is told as `held_errors` does, from the bodies
+  that have its name in their texts and those that have theirs
+  (`diagnose.left_out`): only these are checked, at most 60. A
+  namespace is looked for by its name, and by those of what it has
+  only if it isn't left out.
   Otherwise it looks at what the modules it skipped declare, which may
   name it, and at last checks the bodies too.
   The declarations of a module whose key is the same (types,

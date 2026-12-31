@@ -225,7 +225,7 @@ std := import("std.nox");
 using std.prelude;
 using std.testing;
 
-grade := proc(score: u8) -> u8 {
+grade := proc(score: u8) -> char {
     switch score {
         90..=100 do { return 'A' }
         80..90 do { return 'B' }              // 80 to 89
@@ -235,7 +235,7 @@ grade := proc(score: u8) -> u8 {
     }
 };
 
-kind := proc(c: u8) -> *str {
+kind := proc(c: char) -> *str {
     switch c {
         'a'..='z', 'A'..='Z' do { return "letter"& }
         '0'..='9' do { return "digit"& }

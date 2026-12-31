@@ -38,6 +38,8 @@ the reader can't see. A library doesn't ask for syntax that would.
     `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD_PARTY.md` when
     parts of it come from elsewhere, and a `build.nox` whose `nox_version`
     is the oldest Nox it builds with.
+    If its `build.nox` has [steps](tooling.md#steps), the files they make are
+    in the repository too: they don't run for those who import the package.
 11. **Versions are tagged**, and the changelog names what breaks.
 12. **Speed and limits are public**: timings against the usual C library,
     and a list of what is missing.

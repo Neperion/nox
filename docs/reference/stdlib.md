@@ -151,9 +151,10 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `f"{s.text}"`). `from(a, text)`, `from_utf8(a, bytes)` (bytes from
   outside, checked: a `FromUtf8Error` if they aren't UTF-8), `len()`
   (bytes), `count_chars()`, `append`, `print(a, f)` (an f-string,
-  formatted in place), `append_char`, `insert`, `remove_range`, `pop`,
+  formatted in place), `append_char(a, c)`, `insert`, `remove_range`, `pop`
+  (the last `char`),
   `truncate` (between code points), `clear`, `reserve`, `replace`,
-  `chars()` (an iterator over code points), `to_upper_ascii`,
+  `chars()` (an iterator of `char`s), `to_upper_ascii`,
   `to_lower_ascii`, `clone`, `to_owned_str` (a `*mut str` to free with
   `a.free(text)`), `drop`. Every change keeps the text UTF-8: a position
   that isn't between code points panics, in every build.
@@ -173,7 +174,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `strip_prefix(prefix)` and `strip_suffix(suffix)` (the rest, or null if
   it isn't there), `tokenize(chars)` (white space too: the words) and
   `lines()` (ended by `\n` or `\r\n`), iterators of `*str` whose
-  `collect(a)` puts them all in new memory, `chars()`, `to_upper_ascii`
+  `collect(a)` puts them all in new memory, `chars()` (an iterator of
+  `char`s: U+FFFD for what isn't UTF-8), `to_upper_ascii`
   and `to_lower_ascii` (on a `*mut str`), `replace(a, from, to)`,
   `parts.concat(a)` and `parts.join(a, separator)` on a `*[]*str`, `a.dupe_str(text)` (a
   `*mut str` copy). `(*str).from_unchecked(bytes)` takes bytes as text
@@ -187,7 +189,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   whitespace around the number is an error), `T.parse_prefix(text)`
   (and `(text, base)` for integers) for the number at the start of a
   text, C's `strtod`/`strtol`: `?(value, bytes used)`, null when there
-  is none or it doesn't fit, `c.digit_value(16)` on a `u8`. Numbers to text are
+  is none or it doesn't fit, `c.digit_value(16)` on a `u8` or a `char`
+  (null for what is no digit). Numbers to text are
   f-strings, and f-strings to text are methods of `Format`
   (`std/io/reader_writer.nox`): `f.allocate(a)` (new memory),
   `f.write_to(buf)` (the start of `buf`, or `.no_space`), `f.len()` (the
@@ -208,21 +211,25 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   are), and a small number for each (`intern_id`, `id(text)`,
   `string(id)`), `get`, `count`, `drop(a)`. The copies are kept in blocks
   of 4 KiB, so interning allocates rarely.
-- `unicode`: `utf8_encode`, `utf8_decode`, `utf8_len`, `utf8_validate`,
-  `utf8_count`, `code_points(text)` (an iterator; invalid bytes give
-  U+FFFD), `Utf8Error`. Grapheme clusters (UAX #29): `graphemes(text)`
+- Characters (language.md, "Characters"): `text.chars()`,
+  `c.digit_value(10)`, `c.ascii()` (its byte for `ascii`'s procedures, null
+  when it isn't ASCII), and `unicode`, which takes and gives `char`s.
+- `unicode`: `utf8_encode(c, out)` (how many bytes it wrote), `utf8_decode`
+  (a `Decoded`: `char`, `len`), `utf8_len(c)`, `utf8_validate`,
+  `utf8_count`, `code_points(bytes)` (an iterator of `char`s, `chars()` for
+  bytes that may not be UTF-8: invalid ones give U+FFFD), `Utf8Error`. Grapheme clusters (UAX #29): `graphemes(text)`
   (an iterator of `*[]u8`), `grapheme_end(text, start)`. Where a line
   may be broken (UAX #14, its default rules): `line_breaks(text)`, an
   iterator of `LineBreak` (`at`, the byte the next line starts at, after
   the spaces; `must`, after a line break and at the text's end). It
   allocates nothing. Scripts written without spaces whose words only a
   dictionary knows (Thai, Khmer, Lao, Burmese) break at spaces alone.
-  Terminal columns: `width(cp)` (0, 1 or 2; East Asian ambiguous counts 1),
+  Terminal columns: `width(c)` (0, 1 or 2; East Asian ambiguous counts 1),
   `grapheme_width(cluster)` (an emoji with U+FE0F and a flag take 2) and
   `text_width(text)` (by cluster; controls and tab take 0).
-  `next_case(cp)`: the next code point that is the same letter in another
+  `next_case(c)`: the next character that is the same letter in another
   case, by simple case folding (`k`, `K`, the Kelvin sign `K`, then `k`
-  again; `cp` itself when it has none). `VERSION`: the Unicode version of
+  again; `c` itself when it has none). `VERSION`: the Unicode version of
   the tables (18.0.0, from tools/gen_unicode.nox).
 - `ascii`: byte classes (`is_digit`, `is_hex_digit`, `is_alpha`,
   `is_alnum`, `is_ident_start`, `is_ident`, `is_space`, `is_upper`,
@@ -424,7 +431,7 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   (a panic does too, through `std.panic_cleanup`; `term.restore()` for
   another panic handler). `t&.size()` (`cols`, `rows`); `t mut&.next(s,
   ns)` waits at most `ns` (null: no limit) for an `Event`: `.key`
-  (`Key`: a `Code`, `.char = cp`, `.enter`, `.tab`, `.backspace`,
+  (`Key`: a `Code`, `.char = c`, `.enter`, `.tab`, `.backspace`,
   `.escape`, arrows, `.home`, `.end`, `.page_up`, `.page_down`,
   `.insert`, `.delete`, `.f = n`, and `Mods` `shift`, `alt`, `ctrl`),
   `.mouse` (`Mouse`: `kind` press, release, drag, move, scroll_up,
@@ -682,6 +689,13 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `inverse` (null when there is none); `Quat(T)` (x, y, z, w):
   `identity`, `from_axis_angle`, `mul`, `conjugate`, `normalize`,
   `rotate`, `slerp`, `to_mat4`.
+  `math.Complex(T)`: complex numbers of `f32` or `f64`, two floats side by
+  side as in C and NumPy (`re`, `im`, both 0 by default): `polar(size,
+  angle)`, `add`, `sub`, `mul`, `div`, `scale(k)`, `conjugate`, `abs`,
+  `abs_squared`, `angle`, `exp`, `sqrt` (the root whose real part isn't
+  below 0), and `z&.fmt()` for f-strings (`3.0-4.0i`). `abs`, `div`,
+  `sqrt` and `exp` are right for the largest and smallest numbers too,
+  also where a square on the way wouldn't fit.
   `math.big.BigInt`: integers of any size (64-bit limbs and a sign).
   Every operation returns a new value from an allocator, which you
   `drop(a)`: `from(a, n)`, `parse(a, text, base)` (base 0 reads a
@@ -707,7 +721,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `parse_value(a, text)` (a tree of `Value`s: `.null`, `.bool`,
   `.integer` (an `i64`), `.float`, `.string`, `.array`, `.object` (its
   `Member`s in order; `v.get(key)`)), `parse(T, a, text)` (straight into
-  your own type, by reflection: struct fields by name, missing ones
+  your own type, by reflection: struct fields by name (a `char` from a
+  string of one character), missing ones
   taking their default, unknown ones skipped; unions from their name or
   from `{"variant": payload}`), both a `Parsed(T)` whose `drop()` frees
   everything at once; `stringify(w, value)` and `write(w, value)` (any
@@ -730,7 +745,7 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `read`, ...) is in `std.Error`.
 - `csv`: tables as text (RFC 4180; UTF-8, a mark before it skipped).
   `parse(T, a, text)` reads each row into a struct, the columns found by
-  the names in the first row; a value can be text, a number, a `bool`, a
+  the names in the first row; a value can be text, a `char`, a number, a `bool`, a
   union without payloads, or an optional (null when nothing is there; so
   is a field with a default its default). It gives a `Parsed(T)`: the rows
   in `value`, all freed by `drop()`. `write(w, items)` writes them back,
@@ -769,18 +784,26 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `Problem`: `.truncated`, `.corrupt`, `.unsupported`, `.checksum`,
   `.unsafe_path`, `.too_large`; `.compress`, `.os`, `.alloc`;
   `describe()`).
-- `compress`: DEFLATE decompression and the formats around it:
+- `compress`: DEFLATE, reading and writing, and the formats around it:
   `flate` (raw DEFLATE, RFC 1951), `zlib` (RFC 1950, an Adler-32 check)
   and `gzip` (RFC 1952, a CRC-32 check; members one after the other read
-  as one). Each has `decompress(a, bytes, .{ .max_size = N })` (everything
-  in memory, at most N bytes: 1 GiB unless you say so, since a small file
-  can hold a huge one) and a
-  `Decompressor`: `d.init(input)` over a `*mut io.Reader`, then
-  `d.read(dest)`, or `d.reader(buffer)` to read it as an `io.Reader` (when
-  that fails with `.failed = .input_output`, `d.err` says why). Errors:
-  `flate.Error` (`.corrupt` with a `flate.Corrupt` saying how, `.truncated`,
-  `.checksum`, `.too_large`, `.read`, `.alloc`; small, so `std.Error` holds it), shared by the three. `Adler32` and `Crc32` compute
-  the checksums in pieces (`update`, `value`). No compressor yet.
+  as one). Each has `compress(a, bytes, level)` and `decompress(a, bytes,
+  .{ .max_size = N })` for data in memory: at most N bytes come out (1 GiB
+  unless you say so; more is `.too_large`), since a small file can hold a
+  huge one. The levels are `.fast`, `.default` and `.best`, which takes 5
+  to 30 times as long as `.default` for 3 to 17% less. A `Compressor`
+  writes to a `*mut io.Writer`: `c.init(output, level)`, `c.write(bytes)`
+  as often as you like, then `c.finish()`; `c.flush()` lets who reads the
+  output have all that was written so far, and `c.writer(buffer)` is the
+  compressor as an `io.Writer`. A `Decompressor`: `d.init(input)` over a
+  `*mut io.Reader`, then `d.read(dest)`, or `d.reader(buffer)` to read it
+  as an `io.Reader` (when that fails with `.failed = .input_output`,
+  `d.err` says why). Errors: `flate.Error` (`.corrupt` with a
+  `flate.Corrupt` saying how, `.truncated`, `.checksum`, `.too_large`,
+  `.read`, `.alloc`; small, so `std.Error` holds it), shared by the three.
+  A `Compressor` takes about 500 KB and a `Decompressor` 40 KB: allocate
+  them (`a.create`) or keep them in a `static`. `Adler32` and `Crc32`
+  compute the checksums in pieces (`update`, `value`).
 
 ## The web and cryptography
 
@@ -884,7 +907,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   mean, max, in ms). `Profiler.off()` records nothing and reads no clock.
 - `cli`: `parse(T, a, args)` reads command-line options into a struct,
   by reflection: field `dry_run` is `--dry-run`; `--name value` or
-  `--name=value`; bools are flags (`--no-name` for false); numbers,
+  `--name=value`; bools are flags (`--no-name` for false); numbers, a
+  `char` (`--separator ';'`),
   `*str` (an argument that isn't UTF-8 is an `invalid_value`), `*[]u8`
   (any bytes, for paths), unions without payloads (by variant name) and
   optionals of them; a field without a default and not optional must be

@@ -101,7 +101,11 @@ if [ -z "$from" ] && [ -e "$nox" ]; then
         exit 0
     fi
     say "$nox builds compiler/nox.nox (compiler/ or lib/ changed)"
-    self_build "$nox" || { say "$nox failed to build the compiler"; exit 1; }
+    self_build "$nox" || {
+        say "$nox failed to build the compiler: if it is too old for these sources, start again"
+        say "from the C seed, 'sh bootstrap/build.sh --from seed'"
+        exit 1
+    }
     say "$nox is up to date"
     exit 0
 fi
