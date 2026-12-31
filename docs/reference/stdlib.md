@@ -196,8 +196,13 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
 - `unicode`: `utf8_encode`, `utf8_decode`, `utf8_len`, `utf8_validate`,
   `utf8_count`, `code_points(text)` (an iterator; invalid bytes give
   U+FFFD), `Utf8Error`. Grapheme clusters (UAX #29): `graphemes(text)`
-  (an iterator of `*[]u8`), `grapheme_end(text, start)`. Terminal
-  columns: `width(cp)` (0, 1 or 2; East Asian ambiguous counts 1),
+  (an iterator of `*[]u8`), `grapheme_end(text, start)`. Where a line
+  may be broken (UAX #14, its default rules): `line_breaks(text)`, an
+  iterator of `LineBreak` (`at`, the byte the next line starts at, after
+  the spaces; `must`, after a line break and at the text's end). It
+  allocates nothing. Scripts written without spaces whose words only a
+  dictionary knows (Thai, Khmer, Lao, Burmese) break at spaces alone.
+  Terminal columns: `width(cp)` (0, 1 or 2; East Asian ambiguous counts 1),
   `grapheme_width(cluster)` (an emoji with U+FE0F and a flag take 2) and
   `text_width(text)` (by cluster; controls and tab take 0).
   `next_case(cp)`: the next code point that is the same letter in another
@@ -572,10 +577,14 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `f(args...)` as a job of a `jobs.Group{ }`; `pool.wait(group mut&)`
   returns when all of the group's jobs are done, running queued jobs
   meanwhile (so jobs can spawn jobs and wait for them);
-  `pool.each(count, grain, f, args)` cuts `0..count` into jobs of `grain`
+  `pool.each(count, grain, f, args)` cuts `0..count` into parts of `grain`
   items, `f(start, end, args)`, and waits for them (`args` is one
-  parameter: a slice, a struct, a tuple). The allocator holds
-  each job's arguments and must be safe across threads. Without threads
+  parameter: a slice, a struct, a tuple). `each` takes no memory
+  and hands out a part in a few nanoseconds; the allocator holds the
+  arguments of each job spawned and must be safe across threads. A worker
+  with nothing to do looks for more for some 50 microseconds before it
+  sleeps, so that one short loop after another keeps its workers: loops of
+  50 microseconds are worth sharing. Without threads
   (wasm32, freestanding) the pool has no workers and `spawn` runs the job
   at once.
 - `time`: through a Stream: `timestamp(s)`, `milli_timestamp(s)`,
@@ -807,6 +816,48 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   values and defaults.
 - `require` (from `lib/builtin.nox`): compile-time guards, see Guards in
   the [language reference](language.md) (the predicates they use are `T.is` and `T.has`).
+
+## Objects of the system
+
+Windows and macOS offer much of what they do as objects, not as C
+functions. These two call their methods by name; every call is written
+out, so nothing is retained, released or looped over behind the program.
+
+- `com`: COM and WinRT objects (Windows), by the interfaces that Windows'
+  C headers describe (`#define INITGUID` in the header you import gives the
+  ids). `start()` (`start_winrt()` for WinRT's classes) and `stop()`, once
+  per thread. `create(T, class&, id&)` makes an object, `query(object, T,
+  id&)` gives another of its interfaces, `release(object)` gives one back
+  (nothing for null). `call(object, "Method", (a, b))` calls a method that
+  answers an HRESULT and returns a `Result(Error)`; `get` returns whatever
+  the method gives (a count, a handle, an HRESULT that says more than
+  failure). The object isn't among the arguments. They convert as in a
+  call: numbers that fit, a `Guid` or a header's `GUID`, `com.none` for
+  NULL. A method the interface doesn't have, a wrong number of arguments
+  (at most 12) and a wrong type are compile errors. `guid("...")` is an id written
+  as the documentation does, worked out while compiling. `factory(T,
+  "Windows.Globalization.Language"&, id&)` is what stands for a WinRT
+  class; `hstring(text)` makes WinRT's text (`drop()`), and `text(h, a)`
+  copies one into a `*mut str`. `Error` holds the HRESULT (`code`):
+  `e&.fmt()` is `0x80004002`, `e.describe()` a few words. It is in `std.Error`.
+- `objc`: Objective-C objects (macOS). `load("AppKit")` opens a framework,
+  `class("NSWindow")` is a class (`find_class` gives null where there is
+  none), and `send(R, object, "sel:with:", (a, b))` sends a message that
+  gives an `R` back (`()` for nothing). Objective-C's headers aren't read:
+  the types are the call's own, a wrong number of arguments (at most 12) is a compile
+  error, and in debug and safe builds a type that isn't the method's stops
+  the program with both types. An `Object` is never nil (nil for an `R` of
+  `Object` stops the program), a `?Object` can be; `objc.none` is nil among
+  the arguments. `string(text)` makes an NSString, `text(s, a)` copies one
+  into a `*mut str`. `retain`, `release`, `autorelease`, and `pool()`
+  (`drop()` it), as in Objective-C. `new_class(parent, "Name")`,
+  `add_method(class, "name:", f&)`, `add_protocol` and `register` make a
+  class whose methods are `proc.callconv(.C)(self: objc.Object, name:
+  objc.Selector, ...)`; `attach(object, data)` and `attached(T, object)`
+  keep an address on an object. `block(data, f&)` is a block, for methods
+  that call back: `f` takes the block first, and `b*.data(T)` is `data`.
+  An Objective-C exception ends the program. A method with a variable
+  number of arguments (`stringWithFormat:`) can't be sent more than those it names.
 
 ## Pages and windows
 

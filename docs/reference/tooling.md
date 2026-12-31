@@ -23,6 +23,7 @@ bin/nox fmt   file.nox|dir ...            format in place (--check: only report)
 bin/nox lsp                               the language server for editors (stdin/stdout)
 bin/nox fetch                             download the packages build.nox names (see Packages)
 bin/nox fetch --save NAME URL             add a package to build.nox with its hash (--target T: one target's download)
+bin/nox init [DIR]                        start a program: main.nox, build.nox and AGENTS.md (see below)
 bin/nox setup                             give .nox files the Nox icon for this user (--remove: undo)
 bin/nox install                           install this compiler for this user, on the PATH (--into DIR: the files only)
 bin/nox version                           the release and the system it runs on (also --version)
@@ -160,6 +161,16 @@ On macOS there is nothing to do: `Nox.app`, from the installer, declares
 the type. `nox setup --remove` undoes it, and `nox setup --into DIR`
 writes the two Linux files under `DIR` (a package's `usr/share`)
 without registering anything.
+
+`nox init` starts a program in the current folder, and `nox init DIR` in
+`DIR`, which it makes: `main.nox`, a program that says hello; `build.nox`,
+with the `nox_version` it was made with; and `AGENTS.md`, instructions
+that AI coding tools read by themselves. It tells them what they can't
+know of Nox: to read [what to use for what](../learn/what-to-use.md), where
+the library is, and how to get `media`, `gpu` and `ui`. Add what is special
+about your program, or delete it if no such tool works on it. Files that are
+there already stay as they are, and a folder that has `.nox` files gets no
+`main.nox`, so it can be run in an older project too.
 
 `nox install` installs the compiler that runs it, and its standard
 library, for the current user, so that every project and the editor use
@@ -1031,14 +1042,19 @@ Linux and macOS) and `.link` (libraries to link, `-l`) take a string or
 a list of strings, relative to the package's folder.
 
 `build`, `run`, `test`, `check` and the other commands that compile
-download what is missing before they start (`fetching NAME: URL`).
+download what is missing before they start (`fetching NAME: URL`), and
+only what the program uses: a package when one of the program's files
+imports it, and a native library (one with `.include`, `.lib` or `.link`)
+when a file below its `build.nox` is in the program. So a library may
+name a package that only one of its files needs, and a program that
+doesn't import that file neither downloads nor links it.
 A server that is busy or out of order (429, 500, 502, 503, 504) is asked
 again after one second and after three more.
 `check` and `audit` go on when that fails, as the language server does:
 a `build.nox` that can't be read is an error in it (`nox check
 build.nox`) and where its packages are imported.
-`nox fetch` downloads it without building (`--target T` for another
-system), and `nox fetch --save NAME URL` downloads URL, works out its
+`nox fetch` downloads all that `build.nox` names, used or not, without
+building (`--target T` for another system), and `nox fetch --save NAME URL` downloads URL, works out its
 hash and whether it has one top folder, and writes the entry into
 `build.nox` (creating the file if there is none); for a name already
 there it replaces the URL and the hash. With `--target T` it writes the

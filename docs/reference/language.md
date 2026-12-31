@@ -225,8 +225,10 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   same compile error. Through a pointer, `p* = undefined;` does the same
   to what `p` points to, and when a procedure's body does it to a
   parameter among its own statements (not inside a branch), each call
-  leaves the variable passed as `x mut&` undefined. That is what every
-  `drop` ends with:
+  leaves the variable passed as `x mut&` undefined, unless the body then
+  gives it a whole new value, `p* = value;`, also among its own statements
+  and with no `return` or `try` in between that may skip it. Every `drop`
+  ends with `this* = undefined;`:
 
   ```nox
   list mut&.drop(a);
@@ -268,7 +270,7 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
   Handing a variable to a procedure as `x mut&` may be how it gets a
   value, so that is an error only when the procedure's body reads what the
   pointer points to before it writes any of it (read from the body, up to
-  four calls deep), or ends by making it undefined again (a second
+  four calls deep), or leaves it undefined again (a second
   `drop`). The same goes for a variable that never had a value
   (`list: List(i32); try list mut&.append(a, 1);`).
 
@@ -1372,6 +1374,7 @@ f-strings, which are known at compile time when everything in them is:
   | `enum` constants | `c.int` constants; the enum type is `c.int` |
   | `#define N (4 * 16)`, `#define S "x"` | constants (integers, floats, C strings), computed as C computes them on the target. A string is a `c.str` (`S: c.str = "x";`), its 0 in its type: it passes to a `const char *` as it is, and `S.items()` is its text. Numbers: `(-7 % 3)` is -1, `(0u - 1)` 4294967295, `((unsigned char)300)` 44, function-like macros expanded (`VK_MAKE_API_VERSION(0, 1, 1, 0)`) |
   | `static const` numbers | typed constants: `static const WGPUBufferUsage WGPUBufferUsage_Storage = 0x80;` is `WGPUBufferUsage_Storage: WGPUBufferUsage = 128;` |
+  | `const` structs and arrays of numbers, `static` or not | constants with their value, when every field and item is given: `const GUID IID_IUnknown = { 0, 0, 0, { 0xc0, ... } };` (what Windows' `DEFINE_GUID` writes after `#define INITGUID`) needs no library. Any other is its `extern` declaration, or left out if `static` |
   | `char`, `signed char`, `unsigned char` | `u8`, `i8`, `u8` (as Zig) |
   | `T *`, `const T *`, `void *` | `?[*mut]T`, `?[*]T`, `?[*mut]u8` (C's pointers can be null and point to arrays; `c.void(p)` makes any pointer a `void *`: `[*mut]u8`, or `[*]u8` from a read-only one; back is `(*mut T).from(v)`) |
   | `T (*)(A)` | `?*proc(A) -> T` |
@@ -1393,7 +1396,7 @@ f-strings, which are known at compile time when everything in them is:
   are never variadic, so a Nox program never has one to pass. A pointer to a
   procedure that takes one is `?[*mut]u8`, a plain address, so the struct it is in can be used. `static`
   and `inline` functions are left out, and so is anything else `static`
-  but those numbers. A struct only declared is a `struct.opaque`, and C pointers to it (or to
+  but those numbers, structs and arrays. A struct only declared is a `struct.opaque`, and C pointers to it (or to
   a typedef of it) are single pointers: `DIR *` is `?*mut DIR`. The
   translation is cached; `nox` checks every struct's layout against the C
   compiler's when the C code is compiled.
@@ -1447,6 +1450,29 @@ tests, not libraries; not under `--sanitize`, whose own handlers report
 it; an overflow on a thread started outside `std.thread`, by C code, is
 still a plain crash). `std.panic(msg)` (which, like
 `std.assert`, reports the location of its caller) panics in every mode.
+
+What can only panic doesn't compile, in any build mode, even in a branch
+that may never run: the compiler follows what it knows of each value
+through a procedure, and through the first statements of the ones it
+calls.
+
+```nox
+last := proc(items: *[]i32) -> i32 {
+    return items[items.len]*;       // error: index items.len out of bounds
+};
+
+divide := proc(a: i32, b: i32) -> i32 { return a / b; };
+
+main := proc() {
+    _ = divide(10, 0);              // error: 'divide' always panics here: division by zero
+};
+```
+
+`std.panic(msg)`, `std.unreachable()` and `std.assert(false)` do compile:
+they are there to stop the program. A test that wants to see a check fail
+puts the value in a `static`, which the compiler doesn't follow
+(`static zero: i32 = 0;`, then `10 / zero`). The
+[safety catalogue](safety.md) has what is followed and what isn't (C17).
 
 In `fast` and `small` builds, the checks are gone and breaking those
 rules is undefined behavior, as in Zig: the optimizer may assume it never
@@ -2116,7 +2142,7 @@ A value converts to another type implicitly only when no value is lost.
 | `*(*mut T)` | `*(*T)` | the outer pointer isn't `mut` (one level only) |
 | `(a, b)` tuple | `[2]T` | each element converts |
 | `?*mut T` | `?*T` | always, as for the pointers themselves |
-| `G(..., *mut T, ...)` | `G(..., *T, ...)` | two instances of one generic type (`Result(E, *mut T)` to `Result(E, *T)`, a user's `Pair(*mut A, B)` to `Pair(*A, B)`) whose only difference is pointers held by value losing `mut`, in fields, payloads, optionals, tuples and arrays: the same bits, nothing is called. Never when the type changes behind a `*mut` (`List(*mut T)` keeps its items behind `*mut []T`: a `List(*T)` copy could store a read-only pointer there that the original reads as mutable) |
+| `G(..., *mut T, ...)` | `G(..., *T, ...)` | two instances of one generic type (`Result(E, *mut T)` to `Result(E, *T)`, a user's `Pair(*mut A, B)` to `Pair(*A, B)`) whose only difference is pointers held by value losing `mut`, in fields, payloads, optionals, tuples and arrays: the same bits, nothing is called. A parameter that no field shows counts too: a `Length(.feet)` is no `Length(.metres)`. Never when the type changes behind a `*mut` (`List(*mut T)` keeps its items behind `*mut []T`: a `List(*T)` copy could store a read-only pointer there that the original reads as mutable) |
 | `str` (a literal, `T.name`, a compile-time f-string, `text*`) | `Format` | always: a `Format` that writes the string. Never a `*str` itself: `text*` |
 | a string literal (or a `str` known at compile time) | `c.str` | it has no 0 byte inside; it is then stored with a 0 after it |
 | `Ended(T, s)` | `[*]T` | always (the items, without the promise of an end) |
