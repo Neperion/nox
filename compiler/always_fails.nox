@@ -1,0 +1,3409 @@
+// The checker (compiler/check.nox): operations that can only panic, once
+// the program gets to them. What is known at compile time of an operand
+// itself is an error as it is checked (`x / 0`, `a[5]`); this looks at the
+// checked body once more, in the order it runs, and follows the values of
+// its locals: `x = null; x?`, `u.b` of a union that holds `.a`, `i = 0;
+// n / i`, a slice's length, what a test says of the values in the branch
+// it leads to (`if i >= s.len { return s[i]*; }`), and the first and last
+// turn of a loop that counts (`for i: in 0..=s.len { s[i]* }`).
+//
+// It says nothing unless the operation fails however the program gets
+// there: a value that differs between two paths is unknown where they
+// meet, a variable that a procedure may write is unknown after any call,
+// and a loop's last turn counts only for what every turn runs, in a loop
+// that nothing leaves early. `std.panic`, `std.unreachable` and
+// `std.assert(false)` are how a program says that itself, and compile.
+std := import("std.nox");
+using std.prelude;
+A := import("ast.nox");
+T := import("typed.nox");
+types := import("types.nox");
+decls := import("decls.nox");
+lint := import("lint.nox");
+memory := import("memory.nox");
+modules := import("modules.nox");
+needs_part := import("needs.nox");
+reach := import("reach.nox");
+check := import("check.nox");
+using check;
+export { look }
+
+// An integer: `of` plus so many times each of `terms`, values not known
+// (a loop's counter, the length of a slice). At most MANY of them.
+Num := struct { of: i128, terms: *[]Term = []& };
+Term := struct { times: i128, what: *Unknown };
+MANY: usize = 4;
+
+// A value not known, the same wherever it is named: a loop's counter, or
+// what a local held when it was first asked for. `low` and `high`: it is
+// never below or above (a counter's: in its first and last turn, or the
+// other way round when it counts down).
+Unknown := struct {
+    name: *str,
+    is_len: bool = false,   // the length of `name`
+    order: usize,            // those that `low` and `high` name come before it
+    low: ?Num,
+    high: ?Num,
+    counter: ?*Counter = null,
+};
+
+// A loop that counts, by `body` whether something in it leaves it.
+Counter := struct { body: *[]Stmt, down: bool, leaves: ?bool = null };
+
+// What is known of a value.
+Is := union {
+    any:,
+    num: Num,
+    bool: bool,
+    @"null":,
+    some: *Is,               // an optional that has a value
+    variant: Held,           // of a union
+    parts: Parts,            // a struct's fields, a tuple's elements
+    items: *[]Is,            // of an array or a `Vec`
+    slice: Num,              // the length of a slice
+};
+Held := struct { name: *str, inside: *Is };
+Parts := struct { list: *[]Part, of: ?Type = null };      // of: a literal of that type, which leaves the others to their defaults
+Part := struct { name: *str, is: Is };
+
+ANY: Is = .any;
+NULL: Is = .@"null";
+
+// `local` holds `is` since `at`.
+Fact := struct { local: *Local, is: Is, at: Pos, depth: usize = 0 };
+// `num` is 0 or more, as a test at `at` says.
+Holds := struct { num: Num, at: Pos };
+// A counter whose loop this is in: whether its first turn, and its last,
+// get here.
+Turn := struct { what: *Unknown, first: bool = true, last: bool = true };
+
+State := struct { dead: bool, facts: *mut []Fact, holds: *mut []Holds, turns: *[]Turn };
+
+// A list that states share: it is copied before the first change after one
+// was kept or gone back to (most paths change little of it).
+Shared := proc(T: type) -> type {
+    return struct { elems: *mut []T = std.mem.empty(T), room: usize = 0, kept: bool = false };
+};
+
+with T: type {
+    Shared(T).keep := proc(this: *mut Self) -> *mut []T {
+        this*.kept = true;
+        return this*.elems;
+    };
+
+    Shared(T).back_to := proc(this: *mut Self, elems: *mut []T) {
+        this* = .{ .elems = elems, .kept = true };
+    };
+
+    // To change its items.
+    Shared(T).own := proc(this: *mut Self, a: Allocator, more: usize = 0) -> Result(AllocError) {
+        n := this*.elems.len;
+        if this*.kept or n + more > this*.room {
+            room := std.math.max(n + more, 2 * n + 4) if more > 0 else n;
+            elems := try a.alloc(T, room);
+            std.mem.copy(elems[..n], this*.elems);
+            this* = .{ .elems = elems[..n], .room = room };
+        }
+        return .ok;
+    };
+
+    Shared(T).append := proc(this: *mut Self, a: Allocator, x: T) -> Result(AllocError) {
+        try this.own(a, 1);
+        this*.elems = this*.elems.ptr[0..this*.elems.len + 1];
+        this*.elems[this*.elems.len - 1]* = x;
+        return .ok;
+    };
+
+    // Puts the last one in the place of the `k`th.
+    Shared(T).remove := proc(this: *mut Self, a: Allocator, k: usize) -> Result(AllocError) {
+        try this.own(a);
+        n := this*.elems.len - 1;
+        this*.elems[k]* = this*.elems[n]*;
+        this*.elems = this*.elems[..n];
+        return .ok;
+    };
+}
+
+// Where a `break` or `continue` goes, with what is known at each.
+Goal := struct {
+    label: ?*str,
+    is_loop: bool,
+    blocks: usize,           // how many are around it
+    breaks: List(State) = .{ },
+    continues: List(State) = .{ },
+};
+
+// As many facts and tests as are kept at a time: past them a body only
+// has less said of it.
+MOST: usize = 48;
+
+// What a block runs as it ends; `exits`: Walk.exits where it says so.
+Deferred := struct { what: *T.Defer, exits: usize };
+
+Walk := struct {
+    c: *mut Checker,
+    a: Allocator,
+    dead: bool = false,
+    facts: Shared(Fact) = .{ },
+    holds: Shared(Holds) = .{ },
+    turns: List(Turn) = .{ },
+    goals: List(Goal) = .{ },
+    blocks: List(List(Deferred)) = .{ },
+    // names that closures use, which any call may change
+    closed: lint.Names = .{ },
+    // in a closure: the locals of its own (null: all are)
+    own: ?*mut std.HashMap(*Local, bool) = null,
+    // locals a writable pointer to which was made: a call may change them,
+    // or a write through a pointer
+    lent: List(*Local) = .{ },
+    exits: usize = 0,        // how many paths have left the way the others go
+    made: usize = 0,         // Unknown.order
+    muted: bool = false,
+    off: bool = false,       // `builtin.set_runtime_safety(false)`: what fails here doesn't panic
+    within: ?Within = null,  // the call whose body is looked at (calls)
+};
+
+// Checks the body `stmts` of `def`: `c` has just checked it, without an
+// error. `closes`: it has closures.
+look := proc(c: *mut Checker, params: *[]*mut Local, body: *A.Block, stmts: *[]Stmt, closes: bool, is_closure: bool) -> Result(CheckError) {
+    room := c*.walk_room;
+    if room == null {
+        made := try c*.a.create(std.heap.ArenaAllocator);
+        made* = std.heap.ArenaAllocator.new(memory.allocator);
+        room = made;
+        c*.walk_room = made;
+    }
+    if c*.walks == 0 {
+        room?.reset(.retain_capacity);
+    }
+    c*.walks += 1;
+    defer c*.walks -= 1;
+    w := Walk{ .c = c, .a = room?.allocator() };
+    w.off = !try w mut&.checks_in(c*.def*.scope);
+    own: std.HashMap(*Local, bool) = .{ };
+    if is_closure {
+        w.own = own mut&;
+        for p: in params {
+            try own mut&.put(w.a, p*, true);
+        }
+    }
+    if closes {
+        try lint.nodes(*A.Block, body, proc(n:) -> {
+            if n.kind == .proc_lit {
+                try lint.nodes(Node, n, proc(x:) -> {
+                    if x.kind.name => nm: {
+                        _ = try w.closed mut&.insert(w.a, nm.name);
+                    }
+                    return true;
+                });
+                return false;
+            }
+            return true;
+        });
+    }
+    return w mut&.block(stmts);
+};
+
+// ------------------------------------------------------------ numbers
+
+known := proc(n: i128) -> Num {
+    return Num{ .of = n };
+};
+
+// `x + times * y`, or null where that is too much to follow.
+Walk.plus := proc(this: *Self, x: Num, times: i128, y: Num) -> Result(CheckError, ?Num) {
+    of := i128.checked.add(x.of, scaled(y.of, times)? orelse return null)? orelse return null;
+    if y.terms.len == 0 {
+        return Num{ .of = of, .terms = x.terms };
+    }
+    out: [2 * MANY]Term = undefined;
+    std.mem.copy(out mut&[..x.terms.len], x.terms);
+    n := x.terms.len;
+    for t: in y.terms {
+        more := scaled(t*.times, times)? orelse return null;
+        k: usize = 0;
+        while k < n and out[k].what != t*.what {
+            k += 1;
+        }
+        if k == n {
+            out[n] = .{ .times = more, .what = t*.what };
+            n += 1;
+            continue;
+        }
+        out[k].times = i128.checked.add(out[k].times, more)? orelse return null;
+        if out[k].times == 0 {
+            n -= 1;
+            out[k] = out[n];
+        }
+    }
+    if n > MANY {
+        return null;
+    }
+    return Num{ .of = of, .terms = try this*.a.dupe(out&[..n]) };
+};
+
+scaled := proc(x: i128, times: i128) -> ?i128 {
+    if times == 1 {
+        return x;
+    }
+    if times == -1 {
+        return i128.checked.sub(0, x);
+    }
+    return i128.checked.mul(x, times);
+};
+
+Walk.times := proc(this: *Self, x: Num, k: i128) -> Result(CheckError, ?Num) {
+    return this.plus(known(0), k, x);
+};
+
+// A value `num` is never below, if one is known.
+Walk.at_least := proc(this: *Self, num: Num) -> Result(CheckError, ?i128) {
+    best := try this.lowest(num);
+    if num.terms.len == 0 {
+        return best;
+    }
+    for h: in this*.holds.elems {
+        if !meets(num, h*.num) {
+            continue;
+        }
+        if (try this.plus(num, -1, h*.num))? => rest: and (try this.lowest(rest))? => n: {
+            if best == null or n > best? {
+                best = n;
+            }
+        }
+    }
+    return best;
+};
+
+// Whether a test of `y` may say more of `x` than its own bounds do: they
+// are made of the same, or those bounds are of others.
+meets := proc(x: Num, y: Num) -> bool {
+    for t: in x.terms {
+        if leads_on(t*.what) {
+            return true;
+        }
+        for u: in y.terms {
+            if t*.what == u*.what or leads_on(u*.what) {
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+leads_on := proc(x: *Unknown) -> bool {
+    for end: in [x*.low, x*.high] {
+        if end? => n: and n.terms.len > 0 {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The same by the bounds of what it is made of.
+Walk.lowest := proc(this: *Self, num: Num) -> Result(CheckError, ?i128) {
+    // (most bounds are numbers)
+    total: ?i128 = num.of;
+    for t: in num.terms {
+        bound := (t*.what*.low if t*.times > 0 else t*.what*.high)? orelse return null;
+        if bound.terms.len > 0 {
+            total = null;
+            break;
+        }
+        total = i128.checked.add(total?, scaled(bound.of, t*.times)? orelse return null)? orelse return null;
+    }
+    if total != null {
+        return total;
+    }
+    n := num;
+    while n.terms.len > 0 {
+        t := last_made(n);
+        bound := (t.what*.low if t.times > 0 else t.what*.high)? orelse return null;
+        n = (try this.instead(n, t, bound))? orelse return null;
+    }
+    return n.of;
+};
+
+Walk.at_most := proc(this: *Self, num: Num) -> Result(CheckError, ?i128) {
+    n := (try this.at_least((try this.times(num, -1))? orelse return null))? orelse return null;
+    return -n;
+};
+
+last_made := proc(n: Num) -> Term {
+    best := n.terms[0]*;
+    for t: in n.terms {
+        if t*.what*.order > best.what*.order {
+            best = t*;
+        }
+    }
+    return best;
+};
+
+// `n` with `x` for what its term `t` stands for.
+Walk.instead := proc(this: *Self, n: Num, t: Term, x: Num) -> Result(CheckError, ?Num) {
+    without := (try this.plus(n, -1, .{ .of = 0, .terms = try this*.a.dupe([t]&[..]) }))? orelse return null;
+    return this.plus(without, t.times, x);
+};
+
+// What `num` is in the turn, among those of the loops this is in, that
+// makes it the largest, and which turn that is; null when that turn may
+// not get here.
+Walk.largest := proc(this: *mut Self, num: Num) -> Result(CheckError, ?InTurn) {
+    out := InTurn{ .num = num };
+    while true {
+        found: ?Term = null;
+        for t: in out.num.terms {
+            if t*.what*.counter != null and (found == null or t*.what*.order > found?.what*.order) {
+                found = t*;
+            }
+        }
+        t := found? orelse return out;
+        wants_high := t.times > 0;
+        bound := (t.what*.high if wants_high else t.what*.low)? orelse return null;
+        if !this.gets_here(t.what, wants_high != t.what*.counter?*.down) {
+            return null;
+        }
+        // the other end, and so a turn at all, may depend on another counter
+        for end: in [t.what*.low, t.what*.high]&[..] {
+            for x: in (end*? orelse return null).terms {
+                if x*.what*.counter != null {
+                    return null;
+                }
+            }
+        }
+        out.num = (try this.instead(out.num, t, bound))? orelse return null;
+        when: List(Turned) = .{ };
+        try when mut&.extend(this*.a, out.when);
+        try when mut&.append(this*.a, .{ .what = t.what, .is = bound });
+        out.when = when.elems;
+    }
+};
+
+// `when`: which turns those are.
+InTurn := struct { num: Num, when: *[]Turned = []& };
+Turned := struct { what: *Unknown, is: Num };
+
+// Whether the last turn of the loop of `x` (else the first) gets here.
+Walk.gets_here := proc(this: *Self, x: *Unknown, last: bool) -> bool {
+    for t: in this*.turns.elems {
+        if t*.what == x {
+            if !last {
+                return t*.first;
+            }
+            return t*.last and !leaves_early(x*.counter?);
+        }
+    }
+    return false;
+};
+
+// `num`, if it is below `limit` however the program gets here: at once, or
+// in one of the turns of the loops around.
+Walk.below := proc(this: *mut Self, num: Num, limit: i128) -> Result(CheckError, ?InTurn) {
+    if (try this.at_most(num))? => n: and n < limit {
+        return InTurn{ .num = num };
+    }
+    if num.terms.len == 0 or this*.turns.elems.len == 0 {
+        return null;
+    }
+    found := (try this.largest((try this.times(num, -1))? orelse return null))? orelse return null;
+    if (try this.at_least(found.num))? => n: and n > -limit {
+        return InTurn{ .num = (try this.times(found.num, -1))? orelse return null, .when = found.when };
+    }
+    return null;
+};
+
+Walk.above := proc(this: *mut Self, num: Num, limit: i128) -> Result(CheckError, ?InTurn) {
+    found := (try this.below((try this.times(num, -1))? orelse return null, -limit))? orelse return null;
+    return InTurn{ .num = (try this.times(found.num, -1))? orelse return null, .when = found.when };
+};
+
+// `i - 1`, `s.len`, `2 * i + 3`
+Walk.text := proc(this: *Self, n: Num) -> Result(CheckError, *str) {
+    out := ""&;
+    for t: in n.terms {
+        size := -t*.times if t*.times < 0 else t*.times;
+        one := t*.what*.name;
+        if t*.what*.is_len {
+            one = try f"{one}.len".allocate(this*.a);
+        }
+        if size != 1 {
+            one = try f"{size} * {one}".allocate(this*.a);
+        }
+        if out.len == 0 {
+            out = one if t*.times > 0 else try f"-{one}".allocate(this*.a);
+        } else {
+            sign := "+"& if t*.times > 0 else "-"&;
+            out = try f"{out} {sign} {one}".allocate(this*.a);
+        }
+    }
+    if out.len == 0 {
+        return try f"{n.of}".allocate(this*.a);
+    }
+    if n.of > 0 {
+        return try f"{out} + {n.of}".allocate(this*.a);
+    }
+    if n.of < 0 {
+        return try f"{out} - {-n.of}".allocate(this*.a);
+    }
+    return out;
+};
+
+Walk.unknown := proc(this: *mut Self, name: *str, low: ?Num, high: ?Num, counter: ?*Counter, is_len: bool = false) -> Result(CheckError, *Unknown) {
+    this*.made += 1;
+    x := try this*.a.create(Unknown);
+    x* = .{ .name = name, .is_len = is_len, .order = this*.made, .low = low, .high = high, .counter = counter };
+    return x;
+};
+
+Walk.one := proc(this: *Self, x: *Unknown) -> Result(CheckError, Num) {
+    return Num{ .of = 0, .terms = try this*.a.dupe([Term{ .times = 1, .what = x }]&[..]) };
+};
+
+// ------------------------------------------------------------ paths
+
+Walk.now := proc(this: *mut Self) -> Result(CheckError, State) {
+    return State{
+        .dead = this*.dead,
+        .facts = this*.facts mut&.keep(),
+        .holds = this*.holds mut&.keep(),
+        .turns = try this*.a.dupe(this*.turns.elems),
+    };
+};
+
+Walk.go := proc(this: *mut Self, s: State) -> Result(CheckError) {
+    this*.dead = s.dead;
+    this*.facts mut&.back_to(s.facts);
+    this*.holds mut&.back_to(s.holds);
+    this*.turns mut&.truncate(0);
+    return try this*.turns mut&.extend(this*.a, s.turns);
+};
+
+// What follows may not run: no turn of a loop around it surely does.
+Walk.unsure := proc(this: *mut Self) {
+    for t: in this*.turns.elems {
+        t*.first = false;
+        t*.last = false;
+    }
+};
+
+// After paths that began where the turns were `turns`, `exits` ago: what
+// is known on all of them that go on.
+Walk.join := proc(this: *mut Self, ends: *[]State, turns: *[]Turn, exits: usize) -> Result(CheckError) {
+    first: ?State = null;
+    live: usize = 0;
+    for s: in ends {
+        if !s*.dead {
+            first = first if first != null else s*;
+            live += 1;
+        }
+    }
+    if first == null {
+        this*.dead = true;
+        this*.exits += 1;
+        return .ok;
+    }
+    if live < ends.len {
+        this*.exits += 1;
+    }
+    try this.go(first?);
+    if live > 1 {
+        k: usize = 0;
+        while k < this*.facts.elems.len {
+            f := this*.facts.elems[k];
+            is := f*.is;
+            changed := false;
+            for s: in ends {
+                if s*.dead or s*.facts.ptr == first?.facts.ptr and s*.facts.len == first?.facts.len {
+                    continue;
+                }
+                other := fact_in(s*.facts, f*.local);
+                if !alike(is, other) {
+                    is = try this.either(is, other);
+                    changed = true;
+                }
+            }
+            if is == .any {
+                try this*.facts mut&.remove(this*.a, k);
+                continue;
+            }
+            if changed {
+                try this*.facts mut&.own(this*.a);
+                this*.facts.elems[k]*.is = is;
+            }
+            k += 1;
+        }
+        k = 0;
+        while k < this*.holds.elems.len {
+            h := this*.holds.elems[k];
+            everywhere := true;
+            for s: in ends {
+                everywhere = everywhere and (s*.dead or holds_in(s*.holds, h*.num));
+            }
+            if everywhere {
+                k += 1;
+            } else {
+                try this*.holds mut&.remove(this*.a, k);
+            }
+        }
+    }
+    this*.turns mut&.truncate(0);
+    try this*.turns mut&.extend(this*.a, turns);
+    if this*.exits != exits {
+        this.unsure();
+    }
+    return .ok;
+};
+
+fact_in := proc(list: *[]Fact, l: *Local) -> Is {
+    for f: in list {
+        if f*.local == l {
+            return f*.is;
+        }
+    }
+    return .any;
+};
+
+holds_in := proc(list: *[]Holds, n: Num) -> bool {
+    for h: in list {
+        if same_num(h*.num, n) {
+            return true;
+        }
+    }
+    return false;
+};
+
+same_num := proc(x: Num, y: Num) -> bool {
+    if x.of != y.of or x.terms.len != y.terms.len {
+        return false;
+    }
+    for t: in x.terms {
+        found := false;
+        for u: in y.terms {
+            found = found or t*.what == u*.what and t*.times == u*.times;
+        }
+        if !found {
+            return false;
+        }
+    }
+    return true;
+};
+
+// Whether they are the same at first sight.
+alike := proc(x: Is, y: Is) -> bool {
+    if x.num => n: and y.num => m: {
+        return same_num(n, m);
+    }
+    if x.slice => n: and y.slice => m: {
+        return same_num(n, m);
+    }
+    if x.some => p: and y.some => q: {
+        return p == q;
+    }
+    if x.variant => p: and y.variant => q: {
+        return p.inside == q.inside and p.name.eq(q.name);
+    }
+    if x.parts => p: and y.parts => q: {
+        return p.of == q.of and p.list.ptr == q.list.ptr and p.list.len == q.list.len;
+    }
+    if x.items => p: and y.items => q: {
+        return p.ptr == q.ptr and p.len == q.len;
+    }
+    return x == .@"null" and y == .@"null";
+};
+
+// What is known of a value that is `x` or `y`.
+Walk.either := proc(this: *Self, x: Is, y: Is) -> Result(CheckError, Is) {
+    switch x {
+        .any do { }
+        .num => n: do {
+            if y.num => m: and same_num(n, m) {
+                return x;
+            }
+        }
+        .slice => n: do {
+            if y.slice => m: and same_num(n, m) {
+                return x;
+            }
+        }
+        .bool => b: do {
+            if y.bool => c: and b == c {
+                return x;
+            }
+        }
+        .@"null" do {
+            if y == .@"null" {
+                return x;
+            }
+        }
+        .some => p: do {
+            if y.some => q: {
+                if p == q {
+                    return x;
+                }
+                return Is{ .some = try this.kept(try this.either(p*, q*)) };
+            }
+        }
+        .variant => p: do {
+            if y.variant => q: and p.name.eq(q.name) {
+                if p.inside == q.inside {
+                    return x;
+                }
+                return Is{ .variant = .{ .name = p.name, .inside = try this.kept(try this.either(p.inside*, q.inside*)) } };
+            }
+        }
+        .parts => p: do {
+            if y.parts => q: and p.of == q.of {
+                if p.list.ptr == q.list.ptr and p.list.len == q.list.len {
+                    return x;
+                }
+                out: List(Part) = .{ };
+                for f: in p.list {
+                    other: Is = .any;
+                    for g: in q.list {
+                        if g*.name.eq(f*.name) {
+                            other = g*.is;
+                        }
+                    }
+                    try out mut&.append(this*.a, .{ .name = f*.name, .is = try this.either(f*.is, other) });
+                }
+                if p.of != null {
+                    for g: in q.list {
+                        found := false;
+                        for f: in p.list {
+                            found = found or f*.name.eq(g*.name);
+                        }
+                        if !found {
+                            try out mut&.append(this*.a, .{ .name = g*.name, .is = .any });
+                        }
+                    }
+                }
+                return Is{ .parts = .{ .list = out.elems, .of = p.of } };
+            }
+        }
+        .items => p: do {
+            if y.items => q: and p.len == q.len {
+                if p.ptr == q.ptr {
+                    return x;
+                }
+                out := try this*.a.alloc(Is, p.len);
+                for k: in 0..p.len {
+                    out[k]* = try this.either(p[k]*, q[k]*);
+                }
+                return Is{ .items = out };
+            }
+        }
+    }
+    return .any;
+};
+
+Walk.kept := proc(this: *Self, is: Is) -> Result(CheckError, *Is) {
+    if is == .any {
+        return ANY&;
+    }
+    p := try this*.a.create(Is);
+    p* = is;
+    return p;
+};
+
+// ------------------------------------------------------------ what is known
+
+Walk.follows := proc(this: *Self, l: *Local) -> bool {
+    if this*.closed&.contains(l*.name) {
+        return false;
+    }
+    if this*.own? => own: {
+        return own.contains(l);
+    }
+    return true;
+};
+
+// `l` holds `is` from here on.
+Walk.learn := proc(this: *mut Self, l: *Local, is: Is, at: Pos, depth: usize = 0) -> Result(CheckError) {
+    for f: in this*.facts.elems, k: usize in 0.. {
+        if f*.local == l {
+            if is == .any {
+                try this*.facts mut&.remove(this*.a, k);
+                return .ok;
+            }
+            try this*.facts mut&.own(this*.a);
+            now := this*.facts.elems[k];
+            now*.is = is;
+            now*.at = at;
+            return .ok;
+        }
+    }
+    if is == .any or this*.facts.elems.len >= MOST or !this.follows(l) {
+        return .ok;
+    }
+    return try this*.facts mut&.append(this*.a, .{ .local = l, .is = is, .at = at, .depth = depth });
+};
+
+Walk.fact := proc(this: *Self, l: *Local) -> ?*Fact {
+    for f: in this*.facts.elems {
+        if f*.local == l {
+            return f;
+        }
+    }
+    return null;
+};
+
+// Code that isn't seen here ran, which may write through any pointer.
+Walk.others_ran := proc(this: *mut Self) -> Result(CheckError) {
+    if this*.lent.elems.len == 0 {
+        return .ok;
+    }
+    k: usize = 0;
+    while k < this*.facts.elems.len {
+        if is_among(this*.lent.elems, this*.facts.elems[k]*.local) {
+            try this*.facts mut&.remove(this*.a, k);
+        } else {
+            k += 1;
+        }
+    }
+    return .ok;
+};
+
+is_among := proc(list: *[]*Local, l: *Local) -> bool {
+    for x: in list {
+        if x* == l {
+            return true;
+        }
+    }
+    return false;
+};
+
+// The local a place is, or is a part of, without going through a pointer.
+root_of := proc(e: *Expr) -> ?*mut Local {
+    x := e;
+    while true {
+        switch x*.kind {
+            .local => l: do { return l }
+            .member, .payload => m: do { x = m.value }
+            .unwrap => o: do { x = o }
+            .index => i: do {
+                if !x*.place {
+                    return null;                 // (a pointer to an item)
+                }
+                x = i.target;
+            }
+            .slice => sl: do {
+                if !x*.place {
+                    return null;
+                }
+                x = sl*.target;
+            }
+            else { return null }
+        }
+    }
+};
+
+// A writable pointer to the place `e` goes somewhere.
+Walk.lend := proc(this: *mut Self, e: *Expr) -> Result(CheckError) {
+    l := root_of(e)? orelse return .ok;
+    try this.learn(l, .any, e*.pos);
+    if !is_among(this*.lent.elems, l) {
+        try this*.lent mut&.append(this*.a, l);
+    }
+    return .ok;
+};
+
+// The place `e` was given the value `is`.
+Walk.wrote := proc(this: *mut Self, e: *Expr, is: Is) -> Result(CheckError) {
+    found := root_of(e);
+    if found == null {
+        try this.others_ran();                       // (through a pointer)
+        return .ok;
+    }
+    l := found?;
+    before: Is = .any;
+    if e*.kind == .local {
+        before = is;
+    } else {
+        before = (this.fact(l)? orelse return .ok)*.is;
+        before = try this.changed(before, e, is);
+    }
+    return this.learn(l, before, e*.pos);
+};
+
+// `whole`, what the local of the place `e` holds, once `e` holds `is`.
+Walk.changed := proc(this: *mut Self, whole: Is, e: *Expr, is: Is) -> Result(CheckError, Is) {
+    // from the place to the local, then what each step holds
+    steps: List(*Expr) = .{ };
+    x := e;
+    while x*.kind != .local {
+        try steps mut&.append(this*.a, x);
+        switch x*.kind {
+            .member, .payload => m: do { x = m.value }
+            .unwrap => o: do { x = o }
+            .index => i: do { x = i.target }
+            .slice => sl: do { x = sl*.target }
+            else { return ANY }
+        }
+    }
+    return this.put(whole, steps.elems, is);
+};
+
+Walk.put := proc(this: *mut Self, whole: Is, steps: *[]*Expr, is: Is) -> Result(CheckError, Is) {
+    if steps.len == 0 {
+        return is;
+    }
+    step := steps[steps.len - 1]*;
+    rest := steps[..steps.len - 1];
+    switch step*.kind {
+        .member => m: do {
+            p := whole.parts orelse return ANY;
+            out: List(Part) = .{ };
+            inside: Is = .any;
+            for f: in p.list {
+                if f*.name.eq(m.name) {
+                    inside = f*.is;
+                } else {
+                    try out mut&.append(this*.a, f*);
+                }
+            }
+            try out mut&.append(this*.a, .{ .name = m.name, .is = try this.put(inside, rest, is) });
+            return Is{ .parts = .{ .list = out.elems, .of = p.of } };
+        }
+        .payload => m: do {
+            inside: Is = .any;
+            if whole.variant => v: and v.name.eq(m.name) {
+                inside = v.inside*;
+            }
+            u := settle(m.value*.type_of)*.kind.@"union" orelse return ANY;
+            if u*.raw {
+                return ANY;
+            }
+            return Is{ .variant = .{ .name = m.name, .inside = try this.kept(try this.put(inside, rest, is)) } };
+        }
+        .unwrap do {
+            inside: Is = .any;
+            if whole.some => x: {
+                inside = x*;
+            }
+            return Is{ .some = try this.kept(try this.put(inside, rest, is)) };
+        }
+        .index => i: do {
+            items := whole.items orelse return ANY;
+            n := constant_num((this.quiet_value(i.index)).num orelse return ANY)? orelse return ANY;
+            if n < 0 or n >= i128.from(items.len) {
+                return ANY;
+            }
+            out := try this*.a.dupe(items);
+            k := usize.from(n);
+            out[k]* = try this.put(items[k]*, rest, is);
+            return Is{ .items = out };
+        }
+        else { return ANY }
+    }
+};
+
+constant_num := proc(n: Num) -> ?i128 {
+    return n.of if n.terms.len == 0 else null;
+};
+
+// What is known of `e`, a name or a constant, without looking at what it
+// runs.
+Walk.quiet_value := proc(this: *Self, e: *Expr) -> Is {
+    x := e;
+    while x*.value == null and x*.kind.convert => cv: and cv.how == .number {
+        x = cv.value;
+    }
+    if x*.value? => v: {
+        return constant_of(v);
+    }
+    if x*.kind.local => l: and this.fact(l)? => f: {
+        return f*.is;
+    }
+    return .any;
+};
+
+constant_of := proc(v: decls.Value) -> Is {
+    switch v {
+        .int => n: do { return Is{ .num = known(n.to(i128)? orelse return .any) } }
+        .typed_int => n: do { return Is{ .num = known(n.value.to(i128)? orelse return .any) } }
+        .bool => b: do { return Is{ .bool = b } }
+        .@"null" do { return .@"null" }
+        else { return .any }
+    }
+};
+
+// What the value `e`, known at compile time, is.
+Walk.constant := proc(this: *Self, e: *Expr, v: decls.Value) -> Result(CheckError, Is) {
+    t := settle(e*.type_of);
+    if v == .@"null" {
+        return NULL;
+    }
+    if t*.kind == .opt {
+        return Is{ .some = ANY& };
+    }
+    if t*.kind.@"union" => u: {
+        if u*.raw or u*.open {
+            return ANY;
+        }
+        if v.@"tag" => x: {
+            return Is{ .variant = .{ .name = x.name, .inside = ANY& } };
+        }
+        if v.enum_lit => name: {
+            return Is{ .variant = .{ .name = name, .inside = ANY& } };
+        }
+        return ANY;
+    }
+    if t*.kind.ptr => p: {
+        if v.str => text: and (p.elem*.kind == .str or p.elem*.kind == .unsized) {
+            return Is{ .slice = known(i128.from(text.len)) };
+        }
+        return ANY;
+    }
+    if t*.kind == .int or t*.kind == .bool or t*.kind == .flex or t*.kind == .untyped_int {
+        return constant_of(v);
+    }
+    return ANY;
+};
+
+is_slice := proc(t: Type) -> bool {
+    p := settle(t)*.kind.ptr orelse return false;
+    return p.elem*.kind == .unsized or p.elem*.kind == .str;
+};
+
+// `(low, high)` of an integer type of 64 bits or fewer.
+range_of := proc(t: types.Int) -> ?(i128, i128) {
+    if t.sign_varies or t.bits > 64 {
+        return null;
+    }
+    one: i128 = 1;
+    if t.signed {
+        half := one << u32.from(t.bits - 1);
+        return (-half, half - 1);
+    }
+    return (0, (one << u32.from(t.bits)) - 1);
+};
+
+// The value of `e`, `is` so far, as a number: one of its own from here on,
+// if it is a local that nothing is known of.
+Walk.num_of := proc(this: *mut Self, e: *Expr, is: Is) -> Result(CheckError, ?Num) {
+    if is.num => n: {
+        return n;
+    }
+    x := e;
+    while x*.kind.convert => cv: and cv.how == .number {
+        x = cv.value;
+    }
+    if is != .any {
+        return null;
+    }
+    if x*.kind.local => l: and this.follows(l) {
+        (low:, high:) = range_of((try this*.c.settled(l*.type_of))*.kind.int orelse return null)? orelse return null;
+        n := try this.one(try this.unknown(l*.name, known(low), known(high), null));
+        try this.learn(l, .{ .num = n }, x*.pos);
+        return n if this.fact(l) != null else null;
+    }
+    if x*.kind.len => s: {
+        return this.length(s, .any);
+    }
+    return null;
+};
+
+LONGEST: i128 = (1 << 63) - 1;
+
+// The length of the slice `e`, `is` so far: one of its own from here on,
+// if it is a local that nothing is known of.
+Walk.length := proc(this: *mut Self, e: *Expr, is: Is) -> Result(CheckError, ?Num) {
+    if is.slice => n: {
+        return n;
+    }
+    x := e;
+    while x*.kind.convert => cv: and cv.how == .ptr {
+        x = cv.value;
+    }
+    t := settle(x*.type_of);
+    if t*.kind.array => arr: {
+        return known(i128.from(arr.len));
+    }
+    if t*.kind.ptr => p: and p.elem*.kind.array => arr: {
+        return known(i128.from(arr.len));
+    }
+    if !is_slice(t) {
+        return null;
+    }
+    if x*.kind.local => l: and this.follows(l) {
+        if this.fact(l)? => f: {
+            return f*.is.slice orelse return null;
+        }
+        n := try this.one(try this.unknown(l*.name, known(0), known(LONGEST), null, true));
+        try this.learn(l, .{ .slice = n }, x*.pos);
+        return n if this.fact(l) != null else null;
+    }
+    return null;
+};
+
+// ------------------------------------------------------------ errors
+
+Walk.report := proc(this: *mut Self, pos: Pos, text: *str, notes: *[]*str = []&) -> Result(CheckError) {
+    if this*.muted {
+        return .ok;
+    }
+    // (kept past this walk: Checker.walk_room isn't)
+    a := this*.c*.a;
+    list: List(*str) = .{ };
+    said := text;
+    at := pos;
+    if this*.within? => w: {
+        try list mut&.append(a, try f"{w.note}".allocate(a));
+        said = try f"'{w.name}' always panics here{": "& if text.len > 0 else ""&}{text}".allocate(a);
+        at = w.pos;
+    } else {
+        said = try f"{text}".allocate(a);
+    }
+    for note: in notes {
+        try list mut&.append(a, try f"{note*}".allocate(a));
+    }
+    failure := this*.c.fail(at, said, list.elems);
+    if !(try this*.c.kept(failure)) {
+        return failure;
+    }
+    return .ok;
+};
+
+// Where what is known of the place `e` comes from.
+Walk.since := proc(this: *mut Self, e: *Expr, what: *str) -> Result(CheckError, *[]*str) {
+    none: *[]*str = []&;
+    l := root_of(e)? orelse return none;
+    f := this.fact(l)? orelse return none;
+    return try this*.c.note1(try f"{what} from {try this*.c.location(f*.at)} on".allocate(this*.a));
+};
+
+// The place `e`, as written.
+Walk.name := proc(this: *Self, e: *Expr) -> Result(CheckError, *str) {
+    switch e*.kind {
+        .local => l: do { return l*.name }
+        .global => g: do { return g*.name }
+        .member, .payload, .is_variant => m: do { return try f"{try this.name(m.value)}.{m.name}".allocate(this*.a) }
+        .deref => p: do { return try f"{try this.name(p)}*".allocate(this*.a) }
+        .unwrap => x: do { return try f"{try this.name(x)}?".allocate(this*.a) }
+        .index => i: do { return try f"{try this.name(i.target)}[..]".allocate(this*.a) }
+        .convert => cv: do { return this.name(cv.value) }
+        else { return "it"& }
+    }
+};
+
+Walk.when := proc(this: *Self, when: *[]Turned) -> Result(CheckError, *str) {
+    out := ""&;
+    for t: in when {
+        out = try f"{out}{", when"& if out.len == 0 else " and"&} '{t*.what*.name}' is {try this.text(t*.is)}".allocate(this*.a);
+    }
+    return out;
+};
+
+// The value `n` of `e`, a `t`, has to be one.
+Walk.fits_in := proc(this: *mut Self, n: Num, t: Type, pos: Pos, converts: bool) -> Result(CheckError, bool) {
+    ti := (try this*.c.settled(t))*.kind.int orelse return true;
+    (low:, high:) = range_of(ti)? orelse return true;
+    found := try this.above(n, high);
+    is_high := found != null;
+    if found == null {
+        found = try this.below(n, low);
+    }
+    x := found? orelse return true;
+    value := try this.text(x.num);
+    if x.num.terms.len > 0 and (try this.at_least(x.num) if is_high else try this.at_most(x.num))? => bound: {
+        value = try f"{value} ({bound} {"or more"& if is_high else "or less"&})".allocate(this*.a);
+    }
+    over := try this.plus(n, 1, known(-high - 1)) if is_high else try this.plus(known(low - 1), -1, n);
+    notes := try this.tested(over?);
+    range := try this*.c.int_range(ti);
+    name := try f"{(try this*.c.settled(t)).name()}".allocate(this*.a);
+    written := try this.text(n);
+    shown := value if x.when.len == 0 or written.eq(value) else try f"{written} = {value}".allocate(this*.a);
+    when := try this.when(x.when);
+    if converts {
+        try this.report(pos, try f"value {shown} does not fit in '{name}' ({range}){when}; use {name}.truncate(x) to keep the low bits".allocate(this*.a), notes);
+    } else {
+        try this.report(pos, try f"integer overflow: {shown} does not fit in '{name}' ({range}){when}".allocate(this*.a), notes);
+    }
+    return false;
+};
+
+// Whether an index may be in bounds; reports one that can't.
+Walk.in_bounds := proc(this: *mut Self, index: Num, len: Num, what: *str, pos: Pos) -> Result(CheckError, bool) {
+    over := (try this.plus(index, -1, len))? orelse return true;
+    x := (try this.above(over, -1))? orelse return true;
+    at := index;
+    size := len;
+    if x.when.len > 0 {
+        // the index in that turn
+        at = (try this.largest(over))?.num;
+        at = (try this.plus(at, 1, len))? orelse return true;
+    }
+    when := try this.when(x.when);
+    try this.report(pos, try f"index {try this.text(at)} out of bounds for {what} of length {try this.text(size)}{when}".allocate(this*.a), try this.tested(over));
+    return false;
+};
+
+// Whether `low..end` may be a range of a slice as long as `len`; reports
+// one that can't. (Null: not known.)
+Walk.in_range := proc(this: *mut Self, low: ?Num, end: ?Num, len: ?Num, what: *str, pos: Pos) -> Result(CheckError, bool) {
+    // end <= len, low <= end
+    for pair: in [(end, len), (low, end)]&[..] {
+        (x:, y:) = pair*;
+        if x == null or y == null {
+            continue;
+        }
+        over := (try this.plus(x?, -1, y?))? orelse continue;
+        if (try this.above(over, 0))? => bad: {
+            a := try this.text(low?) if low != null else ".."&;
+            b := try this.text(end?) if end != null else ""&;
+            size := try f" of length {try this.text(len?)}".allocate(this*.a) if len != null else ""&;
+            try this.report(pos, try f"range {a}..{b} out of bounds for {what}{size}{try this.when(bad.when)}".allocate(this*.a), try this.tested(over));
+            return false;
+        }
+    }
+    return true;
+};
+
+// The test that says `n`, which isn't known, is 0 or more.
+Walk.tested := proc(this: *mut Self, n: Num) -> Result(CheckError, *[]*str) {
+    none: *[]*str = []&;
+    if n.terms.len == 0 {
+        return none;
+    }
+    for h: in this*.holds.elems {
+        if (try this.plus(n, -1, h*.num))? => rest: and rest.terms.len == 0 and rest.of >= 0 {
+            return try this*.c.note1(try f"the test at {try this*.c.location(h*.at)} lets nothing else get here".allocate(this*.a));
+        }
+    }
+    return none;
+};
+
+// ------------------------------------------------------------ tests
+
+// Goes on as if `e` were `truth`.
+Walk.suppose := proc(this: *mut Self, e: *Expr, truth: bool) -> Result(CheckError) {
+    if this*.dead {
+        return .ok;
+    }
+    if e*.value? => v: {
+        if v.bool => b: and b != truth {
+            this*.dead = true;
+        }
+        return .ok;
+    }
+    switch e*.kind {
+        .unary => u: do {
+            if u.op.eq("!"&) {
+                return this.suppose(u.operand, !truth);
+            }
+        }
+        .binary => b: do {
+            if b.op.eq("and"&) or b.op.eq("or"&) {
+                if b.op.eq("and"&) == truth {
+                    try this.suppose(b.left, truth);
+                    return this.suppose(b.right, truth);
+                }
+                return .ok;
+            }
+            return this.compared(b, truth, e*.pos);
+        }
+        .local => l: do { return this.learn(l, .{ .bool = truth }, e*.pos) }
+        .is_variant => m: do {
+            if truth {
+                return this.is_now(m.value, .{ .variant = .{ .name = m.name, .inside = ANY& } }, e*.pos);
+            }
+        }
+        .matches => f: do { return this.gave(f, truth, e*.pos) }
+        else { }
+    }
+    return .ok;
+};
+
+// What `f` looks in gave a value, or didn't.
+Walk.gave := proc(this: *mut Self, f: *T.Fallible, truth: bool, pos: Pos) -> Result(CheckError) {
+    switch f*.how {
+        .optional do {
+            is: Is = .@"null";
+            if truth {
+                is = .{ .some = ANY& };
+            }
+            return this.is_now(f*.subject, is, pos);
+        }
+        .variant => name: do {
+            if truth {
+                return this.is_now(f*.subject, .{ .variant = .{ .name = name, .inside = ANY& } }, pos);
+            }
+        }
+        .item do { }
+    }
+    return .ok;
+};
+
+// The place `e` was found to be `is`: a local, or a part of one that
+// something is known of. (What was known of it already stays.)
+Walk.is_now := proc(this: *mut Self, e: *Expr, is: Is, pos: Pos) -> Result(CheckError) {
+    l := root_of(e)? orelse return .ok;
+    if settle(e*.type_of)*.kind.@"union" => u: and u*.raw {
+        return .ok;
+    }
+    before := try this.value_at(e);
+    if before != .any {
+        return .ok;
+    }
+    if e*.kind == .local {
+        return this.learn(l, is, pos);
+    }
+    whole: Is = .any;
+    if this.fact(l)? => f: {
+        whole = f*.is;
+    }
+    if whole == .any {
+        // (a field of a struct nothing is known of)
+        whole = try this.nothing_known(l*.type_of);
+    }
+    return this.learn(l, try this.changed(whole, e, is), pos);
+};
+
+Walk.nothing_known := proc(this: *Self, t: Type) -> Result(CheckError, Is) {
+    if settle(t)*.kind == .@"struct" or settle(t)*.kind == .tuple {
+        return Is{ .parts = .{ .list = []& } };
+    }
+    return ANY;
+};
+
+// What is known of the place `e`, without looking at what it runs.
+Walk.value_at := proc(this: *Self, e: *Expr) -> Result(CheckError, Is) {
+    switch e*.kind {
+        .member => m: do { return part_of(try this.value_at(m.value), m.name) }
+        .payload => m: do {
+            if (try this.value_at(m.value)).variant => v: and v.name.eq(m.name) {
+                return v.inside*;
+            }
+        }
+        .unwrap => x: do {
+            if (try this.value_at(x)).some => v: {
+                return v*;
+            }
+        }
+        .local => l: do {
+            if this.fact(l)? => f: {
+                return f*.is;
+            }
+        }
+        else { }
+    }
+    return ANY;
+};
+
+part_of := proc(whole: Is, name: *str) -> Is {
+    p := whole.parts orelse return .any;
+    for f: in p.list {
+        if f*.name.eq(name) {
+            return f*.is;
+        }
+    }
+    return .any;
+};
+
+// `x < y` was found to be `truth`.
+Walk.compared := proc(this: *mut Self, b: T.Binary, truth: bool, pos: Pos) -> Result(CheckError) {
+    equal := b.op.eq("=="&) and truth or b.op.eq("!="&) and !truth;
+    if b.op.eq("=="&) or b.op.eq("!="&) {
+        for pair: in [(b.left, b.right), (b.right, b.left)]&[..] {
+            (x:, y:) = pair*;
+            if settle(x*.type_of)*.kind == .opt and is_null(y) {
+                is: Is = .{ .some = ANY& };
+                if equal {
+                    is = .@"null";
+                }
+                return this.is_now(x, is, pos);
+            }
+        }
+        if !equal {
+            return .ok;
+        }
+    }
+    if !is_whole(b.left) or !is_whole(b.right) {
+        return .ok;
+    }
+    x := (try this.num_of(b.left, try this.again(b.left)))? orelse return .ok;
+    y := (try this.num_of(b.right, try this.again(b.right)))? orelse return .ok;
+    over := (try this.plus(x, -1, y))? orelse return .ok;          // x - y
+    under := (try this.times(over, -1))? orelse return .ok;
+    if equal {
+        try this.hold(over, pos);
+        return this.hold(under, pos);
+    }
+    op := b.op if truth else opposite(b.op);
+    if op.eq("<"&) {
+        return this.hold((try this.plus(under, 1, known(-1)))? orelse return .ok, pos);
+    }
+    if op.eq("<="&) {
+        return this.hold(under, pos);
+    }
+    if op.eq(">"&) {
+        return this.hold((try this.plus(over, 1, known(-1)))? orelse return .ok, pos);
+    }
+    if op.eq(">="&) {
+        return this.hold(over, pos);
+    }
+    return .ok;
+};
+
+opposite := proc(op: *str) -> *str {
+    if op.eq("<"&) {
+        return ">="&;
+    }
+    if op.eq("<="&) {
+        return ">"&;
+    }
+    if op.eq(">"&) {
+        return "<="&;
+    }
+    return "<"&;
+};
+
+Walk.hold := proc(this: *mut Self, n: Num, at: Pos) -> Result(CheckError) {
+    if n.terms.len == 0 or this*.holds.elems.len >= MOST or holds_in(this*.holds.elems, n) {
+        return .ok;
+    }
+    return try this*.holds mut&.append(this*.a, .{ .num = n, .at = at });
+};
+
+is_null := proc(e: *Expr) -> bool {
+    if e*.value? => v: {
+        return v == .@"null";
+    }
+    if e*.kind.convert => cv: {
+        return cv.how == .@"null";
+    }
+    return false;
+};
+
+is_whole := proc(e: *Expr) -> bool {
+    k := settle(e*.type_of)*.kind;
+    if k.flex => f: {
+        return !f*.is_float;
+    }
+    return k == .int or k == .untyped_int;
+};
+
+// The value of `e`, which was looked at already.
+Walk.again := proc(this: *mut Self, e: *Expr) -> Result(CheckError, Is) {
+    muted := this*.muted;
+    this*.muted = true;
+    defer this*.muted = muted;
+    if !is_plain(e) {
+        return ANY;
+    }
+    return this.value(e);
+};
+
+// Whether finding `e` runs nothing but reads and sums.
+is_plain := proc(e: *Expr) -> bool {
+    if e*.value != null {
+        return true;
+    }
+    switch e*.kind {
+        .constant, .local do { return true }
+        .member, .payload => m: do { return is_plain(m.value) }
+        .len, .deref, .unwrap => x: do { return is_plain(x) }
+        .convert => cv: do { return cv.how == .number and is_plain(cv.value) }
+        .unary => u: do { return is_plain(u.operand) }
+        .binary => b: do { return is_plain(b.left) and is_plain(b.right) and !b.op.eq("and"&) and !b.op.eq("or"&) }
+        else { return false }
+    }
+};
+
+// `[]&`, as a field's default often is.
+is_empty := proc(e: *Expr) -> bool {
+    x := e*.kind.address orelse e;
+    t := settle(x*.type_of)*.kind.array orelse return false;
+    return t.len == 0;
+};
+
+// ------------------------------------------------------------ statements
+
+Walk.block := proc(this: *mut Self, stmts: *[]Stmt) -> Result(CheckError) {
+    off := this*.off;
+    defer this*.off = off;
+    try this*.blocks mut&.append(this*.a, .{ });
+    for s: in stmts {
+        if this*.dead {
+            break;
+        }
+        try this.stmt(s);
+    }
+    depth := this*.blocks.elems.len;
+    defers := this*.blocks mut&.pop()?.elems;
+    if !this*.dead {
+        for i: in 0..defers.len by -1 { // (not `in defers by -1`: the seed doesn't know it)
+            d := defers[i]*.what;
+            // (a block left elsewhere too runs it with other values)
+            muted := this*.muted;
+            this*.muted = muted or this*.exits != defers[i]*.exits;
+            defer this*.muted = muted;
+            if d*.label == null {
+                try this.block(d*.body);
+                continue;
+            }
+            // (it may be cancelled)
+            turns := try this*.a.dupe(this*.turns.elems);
+            exits := this*.exits;
+            before := try this.now();
+            this.unsure();
+            try this.block(d*.body);
+            try this.join([before, try this.now()]&, turns, exits);
+        }
+    }
+    k: usize = 0;
+    while k < this*.facts.elems.len {
+        if this*.facts.elems[k]*.depth == depth {
+            try this*.facts mut&.remove(this*.a, k);     // (a local of this block)
+        } else {
+            k += 1;
+        }
+    }
+    return .ok;
+};
+
+Walk.stmt := proc(this: *mut Self, s: *Stmt) -> Result(CheckError) {
+    switch s* {
+        .local => d: do {
+            l := d.local;
+            if this*.own? => own: {
+                try own.put(this*.a, l, true);
+            }
+            is := ANY;
+            if d.value? => v: {
+                is = try this.value(v);
+                if l*.known != null and is != .parts and is != .variant and is != .some and is != .items {
+                    is = .any;                   // (each read of it has its value)
+                }
+            }
+            return this.learn(l, is, l*.pos, this*.blocks.elems.len);
+        }
+        .assign => asg: do { return this.assign(asg) }
+        .expr => e: do {
+            _ = try this.value(e);
+            return .ok;
+        }
+        .block => list: do { return this.block(list) }
+        .labeled => x: do {
+            turns := try this*.a.dupe(this*.turns.elems);
+            exits := this*.exits;
+            try this.enter(x*.label, false);
+            try this.block(x*.body);
+            goal := this*.goals mut&.pop()?;
+            try goal.breaks mut&.append(this*.a, try this.now());
+            return this.join(goal.breaks.elems, turns, exits);
+        }
+        .@"if" => i: do {
+            turns := try this*.a.dupe(this*.turns.elems);
+            exits := this*.exits;
+            fails := try this.conds(i*.conds);
+            if fails.len == 0 {
+                return this.block(i*.then);      // (they always hold)
+            }
+            if this*.dead {
+                try this.join_quietly(fails);    // (one never does)
+                return this.block(i*.else_);
+            }
+            try this.block(i*.then);
+            then := try this.now();
+            try this.join_quietly(fails);
+            try this.block(i*.else_);
+            return this.join([then, try this.now()]&, turns, exits);
+        }
+        .@"while" => x: do { return this.while_loop(x) }
+        .loop => x: do { return this.for_loop(x) }
+        .unrolled => x: do {
+            turns := try this*.a.dupe(this*.turns.elems);
+            exits := this*.exits;
+            try this.enter(x*.label, true);
+            for step: in x*.steps {
+                try this.block(step*);
+                goal := this*.goals.elems[this*.goals.elems.len - 1];
+                ends := goal*.continues;
+                goal*.continues = .{ };
+                try ends mut&.append(this*.a, try this.now());
+                try this.join(ends.elems, turns, exits);
+                if this*.dead {
+                    break;
+                }
+            }
+            goal := this*.goals mut&.pop()?;
+            try goal.breaks mut&.append(this*.a, try this.now());
+            return this.join(goal.breaks.elems, turns, exits);
+        }
+        .@"switch" => sw: do { return this.switched(sw) }
+        .destructure => d: do {
+            is := try this.value(d*.value);
+            for x: in d*.targets, k: usize in 0.. {
+                part: Is = .any;
+                if is.parts => p: and k < p.list.len and p.of == null {
+                    part = p.list[k]*.is;
+                }
+                switch x* {
+                    .ignore do { }
+                    .local => l: do {
+                        if this*.own? => own: {
+                            try own.put(this*.a, l, true);
+                        }
+                        try this.learn(l, part, l*.pos, this*.blocks.elems.len);
+                    }
+                    .place => e: do {
+                        try this.on_the_way(e);
+                        try this.wrote(e, part);
+                    }
+                }
+            }
+            return .ok;
+        }
+        .@"return" => r: do {
+            if r.value? => v: {
+                _ = try this.value(v);
+            }
+            this.leave();
+            return .ok;
+        }
+        .@"break" => label: do { return this.jump(label, true) }
+        .@"continue" => label: do { return this.jump(label, false) }
+        .@"defer" => d: do { return try this*.blocks.elems[this*.blocks.elems.len - 1]* mut&.append(this*.a, .{ .what = d, .exits = this*.exits }) }
+        .again => x: do {
+            _ = try this.value(x*.value);
+            this.leave();                        // (goes on in another arm)
+            return .ok;
+        }
+        .cancel do { return .ok }
+    }
+};
+
+// Goes on where one of these paths left off: which one isn't known, and
+// it isn't the way every turn goes.
+Walk.join_quietly := proc(this: *mut Self, ends: *[]State) -> Result(CheckError) {
+    turns := ends[0]*.turns;
+    exits := this*.exits;
+    try this.join(ends, turns, exits);
+    this*.exits = exits;
+    return .ok;
+};
+
+Walk.enter := proc(this: *mut Self, label: ?*str, is_loop: bool) -> Result(CheckError) {
+    return try this*.goals mut&.append(this*.a, .{ .label = label, .is_loop = is_loop, .blocks = this*.blocks.elems.len });
+};
+
+Walk.jump := proc(this: *mut Self, label: ?*str, breaks: bool) -> Result(CheckError) {
+    for i: in 0..this*.goals.elems.len by -1 {
+        g := this*.goals.elems[i];
+        if label? => name: {
+            if g*.label == null or !g*.label?.eq(name) {
+                continue;
+            }
+        } else if !g*.is_loop {
+            continue;
+        }
+        // what the blocks it leaves defer runs
+        for n: in g*.blocks..this*.blocks.elems.len {
+            for d: in this*.blocks.elems[n]*.elems {
+                try this.forget_written(d*.what*.body);
+            }
+        }
+        try (g*.breaks mut& if breaks else g*.continues mut&).append(this*.a, try this.now());
+        break;
+    }
+    this.leave();
+    return .ok;
+};
+
+// This path goes elsewhere than to what follows.
+Walk.leave := proc(this: *mut Self) {
+    this*.dead = true;
+    this*.exits += 1;
+};
+
+Walk.assign := proc(this: *mut Self, asg: T.Assign) -> Result(CheckError) {
+    if asg.target == asg.value {
+        _ = try this.value(asg.value);           // (`_ = f();`)
+        return .ok;
+    }
+    is := try this.value(asg.value);
+    if !asg.op.eq("="&) {
+        op := asg.op.part(0, asg.op.len - 1);
+        before := try this.value(asg.target);
+        t := try this*.c.settled(asg.target*.type_of);
+        is = try this.computed(op, asg.target, before, asg.value, is, t, asg.target*.pos);
+        return this.wrote(asg.target, is);
+    }
+    try this.on_the_way(asg.target);
+    return this.wrote(asg.target, is);
+};
+
+// The tests `list` of an `if` or a `while`, all of which must hold: goes
+// on where they do, and gives the paths on which one doesn't (none: they
+// always hold).
+Walk.conds := proc(this: *mut Self, list: *[]T.Cond) -> Result(CheckError, *[]State) {
+    fails: List(State) = .{ };
+    for c: in list {
+        if this*.dead {
+            break;
+        }
+        found: Found = .{ };
+        switch c* {
+            .expr => e: do { found.truth = truth_of(try this.value(e)) }
+            .bind => f: do { found = try this.look_in(f) }
+        }
+        if found.truth? => holds: and !holds {
+            try fails mut&.append(this*.a, try this.now());
+            this*.dead = true;
+            break;
+        }
+        if found.truth == null {
+            this.unsure();
+            before := try this.now();
+            switch c* {
+                .expr => e: do { try this.suppose(e, false) }
+                .bind => f: do { try this.gave(f, false, f*.subject*.pos) }
+            }
+            if !this*.dead {
+                try fails mut&.append(this*.a, try this.now());
+            }
+            try this.go(before);
+            switch c* {
+                .expr => e: do { try this.suppose(e, true) }
+                .bind => f: do { try this.gave(f, true, f*.subject*.pos) }
+            }
+        }
+        if c*.bind => f: {
+            try this.capture(f, found.inside);
+        }
+    }
+    return fails.elems;
+};
+
+// What `?`, `orelse` and `=>` find: whether there is a value, if that is
+// known, and what is known of it.
+Found := struct { truth: ?bool = null, inside: Is = .any };
+
+Walk.look_in := proc(this: *mut Self, f: *T.Fallible) -> Result(CheckError, Found) {
+    is := try this.value(f*.subject);
+    switch f*.how {
+        .optional do {
+            if is == .@"null" {
+                return Found{ .truth = false };
+            }
+            if is.some => x: {
+                return Found{ .truth = true, .inside = x* };
+            }
+        }
+        .variant => name: do {
+            if is.variant => v: {
+                if !v.name.eq(name) {
+                    return Found{ .truth = false };
+                }
+                return Found{ .truth = true, .inside = v.inside* };
+            }
+        }
+        .item do {
+            i := f*.index? orelse return Found{ };
+            index := (try this.value(i)).num orelse return Found{ };
+            len := (try this.length(f*.subject, is))? orelse return Found{ };
+            over := (try this.plus(index, -1, len))? orelse return Found{ };
+            if (try this.at_least(over))? => n: and n >= 0 {
+                return Found{ .truth = false };
+            }
+            if (try this.at_most(over))? => n: and n < 0 {
+                return Found{ .truth = true };
+            }
+        }
+    }
+    return Found{ };
+};
+
+// The names `f` gives its value to have it.
+Walk.capture := proc(this: *mut Self, f: *T.Fallible, inside: Is) -> Result(CheckError) {
+    is := inside;
+    if f*.by_ref or f*.converted != null {
+        is = .any;
+    }
+    if f*.by_ref {
+        try this.lend(f*.subject);
+    }
+    if f*.capture? => l: {
+        try this.declare(l, is, this*.blocks.elems.len + 1);
+    }
+    if f*.assign? => asg: {
+        try this.on_the_way(asg*.target);
+        try this.wrote(asg*.target, ANY);
+    }
+    if f*.unpack? => d: {
+        for x: in d*.targets {
+            switch x* {
+                .ignore do { }
+                .local => l: do { try this.declare(l, ANY, 0) }
+                .place => e: do { try this.wrote(e, ANY) }
+            }
+        }
+    }
+    return .ok;
+};
+
+Walk.declare := proc(this: *mut Self, l: *mut Local, is: Is, depth: usize) -> Result(CheckError) {
+    if this*.own? => own: {
+        try own.put(this*.a, l, true);
+    }
+    return this.learn(l, is, l*.pos, depth);
+};
+
+Walk.switched := proc(this: *mut Self, sw: *T.Switch) -> Result(CheckError) {
+    turns := try this*.a.dupe(this*.turns.elems);
+    exits := this*.exits;
+    is := try this.value(sw*.subject);
+    again := sw*.label != null;
+    if again {
+        // `continue @sw v`: an arm runs after another, on another value
+        for arm: in sw*.arms {
+            try this.forget_written(arm*.body);
+        }
+        try this.others_ran();
+        is = .any;
+    }
+    try this.enter(sw*.label? orelse "a switch"&, false);
+    // the arm that a value known picks
+    picked: ?usize = null;
+    if is != .any {
+        for arm: in sw*.arms, k: usize in 0.. {
+            fits_arm: ?bool = arm*.patterns.len == 0;
+            for p: in arm*.patterns {
+                one := this.matches(is, p*);
+                if one == null {
+                    fits_arm = null;
+                    break;
+                }
+                fits_arm = fits_arm? or one?;
+            }
+            if fits_arm == null {
+                break;
+            }
+            if fits_arm? {
+                picked = k;
+                break;
+            }
+        }
+    }
+    from := try this.now();
+    for arm: in sw*.arms, k: usize in 0.. {
+        if picked? => n: and n != k {
+            continue;
+        }
+        try this.go(from);
+        if picked == null {
+            this.unsure();
+        }
+        inside: Is = .any;
+        if arm*.patterns.len == 1 and !again {
+            switch arm*.patterns[0]* {
+                .variant => name: do {
+                    if is.variant => v: and v.name.eq(name) {
+                        inside = v.inside*;
+                    }
+                    try this.is_now(sw*.subject, .{ .variant = .{ .name = name, .inside = ANY& } }, sw*.subject*.pos);
+                }
+                .value => e: do {
+                    if is_whole(sw*.subject) {
+                        try this.compared(.{ .op = "=="&, .left = sw*.subject, .right = e }, true, e*.pos);
+                    }
+                }
+                .range do { }
+            }
+        }
+        if arm*.capture? => l: {
+            if sw*.by_ref or arm*.by_ref {
+                try this.lend(sw*.subject);
+                inside = .any;
+            }
+            try this.declare(l, inside, this*.blocks.elems.len + 1);
+        }
+        try this.block(arm*.body);
+        try this*.goals.elems[this*.goals.elems.len - 1]*.breaks mut&.append(this*.a, try this.now());
+    }
+    goal := this*.goals mut&.pop()?;
+    return this.join(goal.breaks.elems, turns, exits);
+};
+
+// Whether a value that is `is` is one of the pattern `p`, if that is known.
+Walk.matches := proc(this: *Self, is: Is, p: T.Pattern) -> ?bool {
+    switch p {
+        .variant => name: do {
+            v := is.variant orelse return null;
+            return v.name.eq(name);
+        }
+        .value => e: do {
+            x := e*.value? orelse return null;
+            if is.num => n: and constant_of(x).num => m: and n.terms.len == 0 {
+                return n.of == m.of;
+            }
+            if is.bool => b: and x.bool => c: {
+                return b == c;
+            }
+            if is == .@"null" and x == .@"null" {
+                return true;
+            }
+            return null;
+        }
+        .range do { return null }
+    }
+};
+
+// ------------------------------------------------------------ loops
+
+Walk.while_loop := proc(this: *mut Self, x: *T.While) -> Result(CheckError) {
+    turns := try this*.a.dupe(this*.turns.elems);
+    exits := this*.exits;
+    if (try this.counted(x))? => c: {
+        try this.turning(x*.body);
+        return this.counting(c.local, c.what, x*.body, x*.label, turns, exits);
+    }
+    try this.turning(x*.body);
+    for c: in x*.conds {
+        if c*.bind => f: and f*.capture? => l: {
+            try this.learn(l, ANY, l*.pos);
+        }
+    }
+    this.unsure();                               // (it may not run)
+    fails := try this.conds(x*.conds);
+    try this.enter(x*.label, true);
+    try this.block(x*.body);
+    goal := this*.goals mut&.pop()?;
+    ends: List(State) = .{ };
+    try ends mut&.extend(this*.a, fails);
+    try ends mut&.extend(this*.a, goal.breaks.elems);
+    return this.join(ends.elems, turns, exits);
+};
+
+// What is known at the start of a loop is so in each of its turns.
+Walk.turning := proc(this: *mut Self, body: *[]Stmt) -> Result(CheckError) {
+    try this.forget_written(body);
+    try this.others_ran();
+    return .ok;
+};
+
+// A loop that `local` counts (null: nothing names its counter).
+Walk.counting := proc(this: *mut Self, local: ?*mut Local, what: *Unknown, body: *[]Stmt, label: ?*str, turns: *[]Turn, exits: usize) -> Result(CheckError) {
+    // does it take the same turns in each turn of the loops around it?
+    for t: in this*.turns.elems {
+        if !fixed_since(what, t*.what) {
+            t*.first = false;
+            t*.last = false;
+        }
+    }
+    entry := try this.now();
+    try this*.turns mut&.append(this*.a, .{ .what = what });
+    if local? => l: {
+        try this.learn(l, .{ .num = try this.one(what) }, l*.pos, 0);
+    }
+    try this.enter(label, true);
+    try this.block(body);
+    goal := this*.goals mut&.pop()?;
+    ends: List(State) = .{ };
+    try ends mut&.append(this*.a, entry);
+    try ends mut&.extend(this*.a, goal.breaks.elems);
+    try this.join(ends.elems, turns, exits);
+    if local? => l: {
+        try this.learn(l, ANY, l*.pos);
+    }
+    return .ok;
+};
+
+// Whether the ends of the counter `x` are the same in each turn of `outer`.
+fixed_since := proc(x: *Unknown, outer: *Unknown) -> bool {
+    for end: in [x*.low, x*.high]&[..] {
+        for t: in (end*? orelse return false).terms {
+            if t*.what*.order >= outer*.order or t*.what*.counter != null {
+                return false;
+            }
+        }
+    }
+    return true;
+};
+
+Walk.for_loop := proc(this: *mut Self, x: *T.Loop) -> Result(CheckError) {
+    turns := try this*.a.dupe(this*.turns.elems);
+    exits := this*.exits;
+    // how many turns, by the shortest of what it goes over
+    count: ?Num = null;
+    known_all := true;
+    starts := try this*.a.alloc(?Num, x*.items.len);
+    for item: in x*.items, k: usize in 0.. {
+        starts[k]* = null;
+        is := try this.value(item*.over);
+        n: ?Num = null;
+        if item*.is_range {
+            start := try this.num_of(item*.over, is);
+            starts[k]* = start;
+            if item*.end? => e: {
+                end := try this.num_of(e, try this.value(e));
+                if start != null and end != null {
+                    if item*.step < 0 {
+                        // from `over`, the high bound, down to `end`
+                        starts[k]* = end;
+                        n = try this.plus(start?, -1, end?);
+                    } else {
+                        n = try this.plus(end?, -1, start?);
+                    }
+                    if n != null and item*.inclusive {
+                        n = try this.plus(n?, 1, known(1));
+                    }
+                }
+            } else {
+                continue;                        // (`0..`: as many as the others)
+            }
+        } else {
+            n = try this.length(item*.over, is);
+        }
+        if n != null and item*.step != 1 and item*.step != -1 {
+            n = passed(n?, item*.step);
+        }
+        if n == null {
+            known_all = false;
+        } else if count? => c: {
+            less := try this.plus(n?, -1, c);
+            if less != null and (try this.at_most(less?)) != null and (try this.at_most(less?))? <= 0 {
+                count = n;
+            } else if less == null or (try this.at_least(less?)) == null or (try this.at_least(less?))? < 0 {
+                known_all = false;
+            }
+        } else {
+            count = n;
+        }
+    }
+    try this.turning(x*.body);
+    high: ?Num = null;
+    if count != null and known_all {
+        high = try this.plus(count?, 1, known(-1));
+    }
+    if high? => h: and h.terms.len == 0 and h.of < 0 {
+        return .ok;                              // (no turn)
+    }
+    down := false;
+    named: ?usize = null;
+    for item: in x*.items, k: usize in 0.. {
+        l := item*.local? orelse continue;
+        if this*.own? => own: {
+            try own.put(this*.a, l, true);
+        }
+        try this.learn(l, ANY, l*.pos);
+        if named == null and item*.is_range and starts[k]* != null and !this*.c*.flow.assigned&.contains(l*.name) {
+            named = k;
+            down = item*.step < 0;
+        }
+    }
+    body := try this*.a.create(Counter);
+    body* = .{ .body = x*.body, .down = down };
+    if named? => k: {
+        item := x*.items[k];
+        l := item*.local?;
+        low := starts[k]*?;
+        size: i128 = i128.from(item*.step if item*.step > 0 else -item*.step);
+        if item*.step < 0 and size > 1 {
+            // (its last value isn't the low bound: not followed)
+            high = null;
+        }
+        top: ?Num = null;
+        if high? => h: {
+            top = try this.plus(low, size, h);
+        }
+        what := try this.unknown(l*.name, low, top, body);
+        return this.counting(l, what, x*.body, x*.label, turns, exits);
+    }
+    what := try this.unknown("_"&, known(0), high, body);
+    return this.counting(null, what, x*.body, x*.label, turns, exits);
+};
+
+// The turns over `n` items `by step`.
+passed := proc(n: Num, step: i64) -> ?Num {
+    if n.terms.len > 0 {
+        return null;
+    }
+    if n.of <= 0 {
+        return known(0);
+    }
+    return known((n.of - 1) / i128.from(step if step > 0 else -step) + 1);
+};
+
+Counted := struct { local: *mut Local, what: *Unknown };
+
+// `i := 0; while i < n { ...; i += 1; }`, `i` counting on in one place, a
+// statement of the body itself: its counter.
+Walk.counted := proc(this: *mut Self, x: *T.While) -> Result(CheckError, ?Counted) {
+    if x*.conds.len != 1 {
+        return null;
+    }
+    e := x*.conds[0]*.expr orelse return null;
+    b := e*.kind.binary orelse return null;
+    if e*.value != null or !is_whole(b.left) {
+        return null;
+    }
+    l := b.left*.kind.local orelse return null;
+    if !this.follows(l) or is_among(this*.lent.elems, l) {
+        return null;
+    }
+    start := (this.fact(l)? orelse return null)*.is.num orelse return null;
+    step: ?i128 = null;
+    for s: in x*.body {
+        asg := s*.assign orelse continue;
+        if asg.target*.kind.local => t: and t == l {
+            if step != null {
+                return null;
+            }
+            k := constant_num(this.quiet_value(asg.value).num orelse return null)? orelse return null;
+            if asg.op.eq("+="&) {
+                step = k;
+            } else if asg.op.eq("-="&) {
+                step = -k;
+            } else {
+                return null;
+            }
+        }
+    }
+    k := step? orelse return null;
+    seek := Seek{ .a = this*.a, .target = l };
+    try seek mut&.block(x*.body);
+    if seek.hits != 1 or seek.turned or k == 0 {
+        return null;
+    }
+    if !is_plain(b.right) {
+        return null;
+    }
+    // the bound, the same in each turn
+    if b.right*.value == null {
+        bound := b.right;
+        while bound*.kind.convert => cv: and cv.how == .number {
+            bound = cv.value;
+        }
+        if bound*.kind.len => s: {
+            bound = s;
+        }
+        of := bound*.kind.local orelse return null;
+        still := Seek{ .a = this*.a, .target = of };
+        try still mut&.block(x*.body);
+        if still.hits > 0 or is_among(this*.lent.elems, of) {
+            return null;
+        }
+    }
+    end := (try this.num_of(b.right, try this.again(b.right)))? orelse return null;
+    low := start;
+    high: ?Num = null;
+    if k > 0 {
+        if b.op.eq("<"&) {
+            high = try this.plus(end, 1, known(-1));
+        } else if b.op.eq("<="&) {
+            high = end;
+        } else {
+            return null;
+        }
+    } else {
+        high = start;
+        low = end;
+        if b.op.eq(">"&) {
+            low = (try this.plus(end, 1, known(1)))? orelse return null;
+        } else if !b.op.eq(">="&) {
+            return null;
+        }
+    }
+    span := (try this.plus(high? orelse return null, -1, low))? orelse return null;
+    if k != 1 and k != -1 {
+        // the last value it has in the loop
+        n := constant_num(span)? orelse return null;
+        size := k if k > 0 else -k;
+        if n < 0 or n % size != 0 {
+            return null;
+        }
+    }
+    if span.terms.len == 0 and span.of < 0 {
+        return null;
+    }
+    body := try this*.a.create(Counter);
+    body* = .{ .body = x*.body, .down = k < 0 };
+    return Counted{ .local = l, .what = try this.unknown(l*.name, low, high, body) };
+};
+
+leaves_early := proc(c: *Counter) -> bool {
+    seek := Seek{ .a = std.heap.allocator };
+    failed := seek mut&.block(c*.body);
+    return failed != .ok or seek.leaves;
+};
+
+// Forgets what is known of the locals that `body` writes.
+Walk.forget_written := proc(this: *mut Self, body: *[]Stmt) -> Result(CheckError) {
+    if this*.facts.elems.len == 0 {
+        return .ok;
+    }
+    seek := Seek{ .a = this*.a };
+    try seek mut&.block(body);
+    k: usize = 0;
+    while k < this*.facts.elems.len {
+        if is_among(seek.written.elems, this*.facts.elems[k]*.local) {
+            try this*.facts mut&.remove(this*.a, k);
+        } else {
+            k += 1;
+        }
+    }
+    return .ok;
+};
+
+// What statements do, without following them: the locals they write or
+// make a writable pointer to, and whether they may go on elsewhere than
+// after the loop's turn they are.
+Seek := struct {
+    a: Allocator,
+    target: ?*Local = null,          // `hits` counts the writes of this one only, and `written` isn't filled
+    hits: usize = 0,
+    written: List(*Local) = .{ },
+    leaves: bool = false,
+    turned: bool = false,            // a `continue`
+    loops: usize = 0,
+    labels: List(*str) = .{ },
+};
+
+Seek.writes := proc(this: *mut Self, e: *Expr) -> Result(AllocError) {
+    l := root_of(e)? orelse return .ok;
+    if this*.target? => t: {
+        this*.hits += 1 if t == l else 0;
+        return .ok;
+    }
+    if !is_among(this*.written.elems, l) {
+        try this*.written mut&.append(this*.a, l);
+    }
+    return .ok;
+};
+
+Seek.block := proc(this: *mut Self, list: *[]Stmt) -> Result(AllocError) {
+    for s: in list {
+        try this.stmt(s);
+    }
+    return .ok;
+};
+
+Seek.inside := proc(this: *mut Self, list: *[]Stmt, label: ?*str, is_loop: bool) -> Result(AllocError) {
+    if label? => name: {
+        try this*.labels mut&.append(this*.a, name);
+    }
+    this*.loops += 1 if is_loop else 0;
+    try this.block(list);
+    this*.loops -= 1 if is_loop else 0;
+    if label != null {
+        _ = this*.labels mut&.pop();
+    }
+    return .ok;
+};
+
+Seek.goes := proc(this: *mut Self, label: ?*str, breaks: bool) {
+    if !breaks {
+        this*.turned = true;
+    }
+    if label? => name: {
+        for x: in this*.labels.elems {
+            if x*.eq(name) {
+                return;
+            }
+        }
+        this*.leaves = true;
+        return;
+    }
+    if breaks and this*.loops == 0 {
+        this*.leaves = true;
+    }
+};
+
+Seek.stmt := proc(this: *mut Self, s: *Stmt) -> Result(AllocError) {
+    switch s* {
+        .local => d: do {
+            if d.value? => v: {
+                return this.expr(v);
+            }
+            return .ok;
+        }
+        .assign => asg: do {
+            try this.expr(asg.value);
+            if asg.target != asg.value {
+                try this.expr(asg.target);
+                try this.writes(asg.target);
+            }
+            return .ok;
+        }
+        .expr => e: do { return this.expr(e) }
+        .block => list: do { return this.block(list) }
+        .labeled => x: do { return this.inside(x*.body, x*.label, false) }
+        .@"if" => i: do {
+            try this.conds(i*.conds);
+            try this.block(i*.then);
+            return this.block(i*.else_);
+        }
+        .@"while" => x: do {
+            try this.conds(x*.conds);
+            return this.inside(x*.body, x*.label, true);
+        }
+        .loop => x: do {
+            for item: in x*.items {
+                try this.expr(item*.over);
+                if item*.end? => e: {
+                    try this.expr(e);
+                }
+            }
+            return this.inside(x*.body, x*.label, true);
+        }
+        .unrolled => x: do {
+            for step: in x*.steps {
+                try this.inside(step*, x*.label, true);
+            }
+            return .ok;
+        }
+        .@"switch" => sw: do {
+            try this.expr(sw*.subject);
+            for arm: in sw*.arms {
+                if sw*.by_ref or arm*.by_ref {
+                    try this.writes(sw*.subject);
+                }
+                try this.inside(arm*.body, sw*.label, false);
+            }
+            return .ok;
+        }
+        .destructure => d: do {
+            try this.expr(d*.value);
+            for x: in d*.targets {
+                if x*.place => e: {
+                    try this.expr(e);
+                    try this.writes(e);
+                }
+            }
+            return .ok;
+        }
+        .@"return" => r: do {
+            this*.leaves = true;
+            if r.value? => v: {
+                return this.expr(v);
+            }
+            return .ok;
+        }
+        .@"break" => label: do {
+            this.goes(label, true);
+            return .ok;
+        }
+        .@"continue" => label: do {
+            this.goes(label, false);
+            return .ok;
+        }
+        .@"defer" => d: do { return this.block(d*.body) }
+        .again => x: do { return this.expr(x*.value) }
+        .cancel do { return .ok }
+    }
+};
+
+Seek.conds := proc(this: *mut Self, list: *[]T.Cond) -> Result(AllocError) {
+    for c: in list {
+        switch c* {
+            .expr => e: do { try this.expr(e) }
+            .bind => f: do { try this.fallible(f) }
+        }
+    }
+    return .ok;
+};
+
+Seek.fallible := proc(this: *mut Self, f: *T.Fallible) -> Result(AllocError) {
+    try this.expr(f*.subject);
+    if f*.by_ref {
+        try this.writes(f*.subject);
+    }
+    if f*.index? => i: {
+        try this.expr(i);
+    }
+    if f*.assign? => asg: {
+        try this.writes(asg*.target);
+    }
+    if f*.unpack? => d: {
+        for x: in d*.targets {
+            if x*.place => e: {
+                try this.writes(e);
+            }
+        }
+    }
+    return .ok;
+};
+
+Seek.expr := proc(this: *mut Self, e: *Expr) -> Result(AllocError) {
+    switch e*.kind {
+        .constant, .@"undefined", .local, .global do { return .ok }
+        .unary => u: do { return this.expr(u.operand) }
+        .binary => b: do {
+            try this.expr(b.left);
+            return this.expr(b.right);
+        }
+        .convert => cv: do { return this.expr(cv.value) }
+        .call => c: do {
+            if c*.callee.pointer => p: {
+                try this.expr(p);
+            }
+            for x: in c*.args {
+                try this.expr(x*);
+            }
+            if settle(e*.type_of)*.kind == .never {
+                this*.leaves = true;
+            }
+            return .ok;
+        }
+        .member, .payload, .is_variant => m: do { return this.expr(m.value) }
+        .@"try" => x: do {
+            this*.leaves = true;
+            return this.expr(x);
+        }
+        .len, .@"tag", .deref, .unwrap => x: do { return this.expr(x) }
+        .ptr_of, .address => x: do {
+            if writable(e) {
+                try this.writes(x);
+            }
+            return this.expr(x);
+        }
+        .index => i: do {
+            try this.expr(i.target);
+            return this.expr(i.index);
+        }
+        .slice => sl: do {
+            try this.expr(sl*.target);
+            if sl*.lo? => x: {
+                try this.expr(x);
+            }
+            if sl*.hi? => x: {
+                try this.expr(x);
+            }
+            return .ok;
+        }
+        .literal, .anon => items: do {
+            for it: in items {
+                try this.expr(it*.value);
+            }
+            return .ok;
+        }
+        .array_anon, .tuple_anon => items: do {
+            for x: in items {
+                try this.expr(x*);
+            }
+            return .ok;
+        }
+        .format => parts: do {
+            for p: in parts {
+                if p*.value => v: {
+                    try this.expr(v.value);
+                }
+            }
+            return .ok;
+        }
+        .or_else => o: do {
+            try this.fallible(o*.value);
+            return this.expr(o*.default);
+        }
+        .if_expr => i: do {
+            try this.expr(i*.cond);
+            try this.expr(i*.then);
+            return this.expr(i*.else_);
+        }
+        .matches => f: do { return this.fallible(f) }
+        .exit => s: do { return this.stmt(s) }
+    }
+};
+
+writable := proc(e: *Expr) -> bool {
+    t := settle(e*.type_of);
+    if t*.kind.ptr => p: {
+        return p.is_mut;
+    }
+    p := t*.kind.many_ptr orelse return false;
+    return p.is_mut;
+};
+
+// ------------------------------------------------------------ expressions
+
+// What finding the place `e`, to be written, reads.
+Walk.on_the_way := proc(this: *mut Self, e: *Expr) -> Result(CheckError) {
+    switch e*.kind {
+        .member => m: do { return this.on_the_way(m.value) }
+        .payload => m: do { return this.on_the_way(m.value) }       // (writing it makes it that variant)
+        .local, .global do { return .ok }
+        else {
+            _ = try this.value(e);
+            return .ok;
+        }
+    }
+};
+
+// Looks at what `e` runs, and gives what is known of its value.
+Walk.value := proc(this: *mut Self, e: *Expr) -> Result(CheckError, Is) {
+    if this*.dead {
+        return ANY;
+    }
+    if e*.value? => v: {
+        return this.constant(e, v);
+    }
+    switch e*.kind {
+        .constant, .@"undefined", .global do { return ANY }
+        .local => l: do {
+            f := this.fact(l)? orelse return ANY;
+            return f*.is;
+        }
+        .member => m: do { return this.field(try this.value(m.value), m.name, m.value*.pos) }
+        .payload => m: do { return this.payload(m, e) }
+        .is_variant => m: do {
+            v := (try this.value(m.value)).variant orelse return ANY;
+            return Is{ .bool = v.name.eq(m.name) };
+        }
+        .len => x: do {
+            n := (try this.length(x, try this.value(x)))? orelse return ANY;
+            return Is{ .num = n };
+        }
+        .@"tag" => x: do {
+            v := (try this.value(x)).variant orelse return ANY;
+            return Is{ .variant = .{ .name = v.name, .inside = ANY& } };
+        }
+        .ptr_of => x: do {
+            _ = try this.value(x);
+            if writable(e) and x*.place {
+                try this.lend(x);
+            }
+            return ANY;
+        }
+        .deref => p: do {
+            _ = try this.value(p);
+            return ANY;
+        }
+        .address => x: do {
+            if x*.value? => v: and v.str => text: and is_slice(e*.type_of) {
+                return Is{ .slice = known(i128.from(text.len)) };
+            }
+            is := try this.value(x);
+            if writable(e) {
+                try this.lend(x);
+            }
+            return is if x*.kind == .slice and is_slice(e*.type_of) else ANY;
+        }
+        .unary => u: do { return this.unary(u, e) }
+        .binary => b: do { return this.binary(b, e) }
+        .convert => cv: do { return this.converted(cv, e) }
+        .call => c: do { return this.call(c, e) }
+        .index => i: do { return this.index(i, e) }
+        .slice => sl: do { return this.slice(sl, e) }
+        .unwrap => x: do {
+            is := try this.value(x);
+            if is.some => v: {
+                return v*;
+            }
+            if this*.off {
+                return ANY;
+            }
+            if is == .@"null" {
+                name := try this.name(x);
+                try this.report(e*.pos, try f"'{name}' is null here: `{name}?` always panics".allocate(this*.a), try this.since(x, "it is null"&));
+                this*.dead = true;
+                return ANY;
+            }
+            try this.is_now(x, .{ .some = ANY& }, e*.pos);
+            return ANY;
+        }
+        .literal => items: do { return this.literal(items, e) }
+        .anon => items: do {
+            for it: in items {
+                _ = try this.value(it*.value);
+            }
+            return ANY;
+        }
+        .array_anon, .tuple_anon => items: do {
+            for x: in items {
+                _ = try this.value(x*);
+            }
+            return ANY;
+        }
+        .format => parts: do {
+            for p: in parts {
+                if p*.value => v: {
+                    _ = try this.value(v.value);
+                }
+            }
+            return ANY;
+        }
+        .@"try" => x: do {
+            is := try this.value(x);
+            this*.exits += 1;
+            this.unsure();
+            if is.variant => v: and v.name.eq("ok"&) {
+                return v.inside*;
+            }
+            return ANY;
+        }
+        .or_else => o: do {
+            found := try this.look_in(o*.value);
+            if found.truth? => there: {
+                if !there {
+                    return this.value(o*.default);
+                }
+                try this.capture(o*.value, found.inside);
+                return found.inside if o*.value*.converted == null and !o*.value*.by_ref else ANY;
+            }
+            return this.fork(.{ .looks = o*.value }, null, o*.default);
+        }
+        .if_expr => i: do {
+            if (try this.value(i*.cond)).bool => b: {
+                return this.value(i*.then if b else i*.else_);
+            }
+            return this.fork(.{ .tests = i*.cond }, i*.then, i*.else_);
+        }
+        .matches => f: do {
+            found := try this.look_in(f);
+            try this.capture(f, ANY);
+            if found.truth? => there: {
+                return Is{ .bool = there };
+            }
+            return ANY;
+        }
+        .exit => s: do {
+            try this.stmt(s);
+            return ANY;
+        }
+    }
+};
+
+Fork := union { tests: *Expr, looks: *T.Fallible };
+
+// `then` where `on` holds, else `other`.
+Walk.fork := proc(this: *mut Self, on: Fork, then: ?*Expr, other: *Expr) -> Result(CheckError, Is) {
+    turns := try this*.a.dupe(this*.turns.elems);
+    exits := this*.exits;
+    this.unsure();
+    from := try this.now();
+    x: Is = .any;
+    switch on {
+        .tests => e: do { try this.suppose(e, true) }
+        .looks => f: do {
+            try this.gave(f, true, f*.subject*.pos);
+            try this.capture(f, ANY);
+        }
+    }
+    if then? => e: {
+        x = try this.value(e);
+    }
+    first := try this.now();
+    try this.go(from);
+    switch on {
+        .tests => e: do { try this.suppose(e, false) }
+        .looks => f: do { try this.gave(f, false, f*.subject*.pos) }
+    }
+    y := try this.value(other);
+    second := try this.now();
+    try this.join([first, second]&, turns, exits);
+    if first.dead {
+        return y;
+    }
+    return x if second.dead else try this.either(x, y);
+};
+
+Walk.field := proc(this: *mut Self, whole: Is, name: *str, pos: Pos) -> Result(CheckError, Is) {
+    p := whole.parts orelse return ANY;
+    for f: in p.list {
+        if f*.name.eq(name) {
+            return f*.is;
+        }
+    }
+    t := p.of? orelse return ANY;
+    st := t*.kind.@"struct" orelse return ANY;
+    for f: in st*.fields, k: usize in 0.. {
+        if f*.name.eq(name) and f*.has_default {
+            // left out of the literal: its default, a constant
+            muted := this*.muted;
+            this*.muted = true;
+            defer this*.muted = muted;
+            e := try this*.c.field_default(t, k, f*.type_of, pos);
+            inside := e;
+            while inside*.value == null and inside*.kind.convert => cv: {
+                inside = cv.value;
+            }
+            if inside*.kind.call => c: and c*.callee.@"proc" => def: and is_std(def, "empty"&, "std/mem.nox"&) {
+                return Is{ .slice = known(0) };      // `std.mem.empty(T)`
+            }
+            return this.value(e) if is_plain(inside) or is_empty(inside) else ANY;
+        }
+    }
+    return ANY;
+};
+
+Walk.payload := proc(this: *mut Self, m: T.Member, e: *Expr) -> Result(CheckError, Is) {
+    is := try this.value(m.value);
+    u := settle(m.value*.type_of)*.kind.@"union" orelse return ANY;
+    if u*.raw or this*.off {
+        return ANY;
+    }
+    if is.variant => v: {
+        if v.name.eq(m.name) {
+            return v.inside*;
+        }
+        name := try this.name(m.value);
+        try this.report(e*.pos, try f"'{name}' holds '.{v.name}' here: `{name}.{m.name}` always panics".allocate(this*.a), try this.since(m.value, try f"it holds '.{v.name}'".allocate(this*.a)));
+        this*.dead = true;
+        return ANY;
+    }
+    try this.is_now(m.value, .{ .variant = .{ .name = m.name, .inside = ANY& } }, e*.pos);
+    return ANY;
+};
+
+// As many items as an array may have for each to be followed.
+SMALL: usize = 16;
+
+Walk.literal := proc(this: *mut Self, items: *[]T.Item, e: *Expr) -> Result(CheckError, Is) {
+    t := settle(e*.type_of);
+    follows := t*.kind == .@"struct" or t*.kind == .tuple or (t*.kind == .array or t*.kind == .vec) and items.len <= SMALL;
+    values: List(Is) = .{ };
+    for it: in items {
+        if !follows and it*.value*.value != null {
+            continue;
+        }
+        is := try this.value(it*.value);
+        if follows {
+            try values mut&.append(this*.a, is);
+        }
+    }
+    if !follows {
+        return ANY;
+    }
+    if t*.kind == .array or t*.kind == .vec {
+        return Is{ .items = values.elems };
+    }
+    out: List(Part) = .{ };
+    if t*.kind.@"struct" => st: {
+        for it: in items, k: usize in 0.. {
+            name := it*.name? orelse st*.fields[k]*.name;
+            try out mut&.append(this*.a, .{ .name = name, .is = values.elems[k]* });
+        }
+        return Is{ .parts = .{ .list = out.elems, .of = t } };
+    }
+    for is: in values.elems, k: usize in 0.. {
+        try out mut&.append(this*.a, .{ .name = try f"{k}".allocate(this*.a), .is = is* });
+    }
+    return Is{ .parts = .{ .list = out.elems } };
+};
+
+truth_of := proc(is: Is) -> ?bool {
+    return is.bool orelse return null;
+};
+
+Walk.unary := proc(this: *mut Self, u: T.Unary, e: *Expr) -> Result(CheckError, Is) {
+    is := try this.value(u.operand);
+    if u.op.eq("!"&) {
+        b := is.bool orelse return ANY;
+        return Is{ .bool = !b };
+    }
+    if !u.op.eq("-"&) or !is_whole(e) or this*.off {
+        return ANY;
+    }
+    n := (try this.times((try this.num_of(u.operand, is))? orelse return ANY, -1))? orelse return ANY;
+    return Is{ .num = n } if try this.fits_in(n, e*.type_of, e*.pos, false) else ANY;
+};
+
+Walk.binary := proc(this: *mut Self, b: T.Binary, e: *Expr) -> Result(CheckError, Is) {
+    is := try this.value(b.left);
+    if b.op.eq("and"&) or b.op.eq("or"&) {
+        if is.bool => l: {
+            if l == b.op.eq("or"&) {
+                return is;
+            }
+            return this.value(b.right);
+        }
+        turns := try this*.a.dupe(this*.turns.elems);
+        exits := this*.exits;
+        this.unsure();
+        from := try this.now();
+        try this.suppose(b.left, b.op.eq("and"&));
+        right := try this.value(b.right);
+        try this.join([from, try this.now()]&, turns, exits);
+        if right.bool => r: and r == b.op.eq("or"&) {
+            return right;
+        }
+        return ANY;
+    }
+    y := try this.value(b.right);
+    if b.op.eq("=="&) or b.op.eq("!="&) {
+        if is == .@"null" and y == .@"null" {
+            return Is{ .bool = b.op.eq("=="&) };
+        }
+        if is == .@"null" and y == .some or is == .some and y == .@"null" {
+            return Is{ .bool = b.op.eq("!="&) };
+        }
+        if is.bool => l: and y.bool => r: {
+            return Is{ .bool = (l == r) == b.op.eq("=="&) };
+        }
+    }
+    if is_whole(b.left) and is_whole(b.right) and (b.op.eq("=="&) or b.op.eq("!="&) or is_order(b.op)) {
+        return this.order(b, is, y);
+    }
+    return this.computed(b.op, b.left, is, b.right, y, try this*.c.settled(e*.type_of), e*.pos);
+};
+
+is_order := proc(op: *str) -> bool {
+    return op.eq("<"&) or op.eq("<="&) or op.eq(">"&) or op.eq(">="&);
+};
+
+Walk.order := proc(this: *mut Self, b: T.Binary, left: Is, right: Is) -> Result(CheckError, Is) {
+    x := (try this.num_of(b.left, left))? orelse return ANY;
+    y := (try this.num_of(b.right, right))? orelse return ANY;
+    return this.compare(b.op, x, y);
+};
+
+// `x op y`, a comparison.
+Walk.compare := proc(this: *mut Self, op: *str, x: Num, y: Num) -> Result(CheckError, Is) {
+    d := (try this.plus(x, -1, y))? orelse return ANY;
+    low := try this.at_least(d);
+    high := try this.at_most(d);
+    above := low != null and low? > 0;           // x > y
+    below := high != null and high? < 0;
+    not_below := low != null and low? >= 0;
+    not_above := high != null and high? <= 0;
+    if op.eq("<"&) and (below or not_below) {
+        return Is{ .bool = below };
+    }
+    if op.eq(">="&) and (below or not_below) {
+        return Is{ .bool = not_below };
+    }
+    if op.eq(">"&) and (above or not_above) {
+        return Is{ .bool = above };
+    }
+    if op.eq("<="&) and (above or not_above) {
+        return Is{ .bool = not_above };
+    }
+    if op.eq("=="&) or op.eq("!="&) {
+        if above or below {
+            return Is{ .bool = op.eq("!="&) };
+        }
+        if not_above and not_below {
+            return Is{ .bool = op.eq("=="&) };
+        }
+    }
+    return ANY;
+};
+
+// `x op y`, a `t`: a sum, a quotient, a shift.
+Walk.computed := proc(this: *mut Self, op: *str, left: *Expr, x: Is, right: *Expr, y: Is, t: Type, pos: Pos) -> Result(CheckError, Is) {
+    if t*.kind.vec => v: {
+        a := x.items orelse return ANY;
+        b := y.items orelse return ANY;
+        if (try this*.c.settled(v.elem))*.kind != .int {
+            return ANY;
+        }
+        out: List(Is) = .{ };
+        for p: in a, q: in b {
+            is: Is = .any;
+            if p*.num => m: and q*.num => n: {
+                is = try this.sum(op, m, n, v.elem, pos);
+            } else if q*.num => n: {
+                is = try this.sum(op, null, n, v.elem, pos);
+            }
+            if this*.dead {
+                return ANY;
+            }
+            try out mut&.append(this*.a, is);
+        }
+        return Is{ .items = out.elems };
+    }
+    if t*.kind != .int {
+        return ANY;
+    }
+    m := try this.num_of(left, x);
+    n := (try this.num_of(right, y))? orelse return ANY;
+    return this.sum(op, m, n, t, pos);
+};
+
+Walk.sum := proc(this: *mut Self, op: *str, left: ?Num, y: Num, t: Type, pos: Pos) -> Result(CheckError, Is) {
+    if this*.off {
+        return ANY;
+    }
+    if op.eq("/"&) or op.eq("%"&) {
+        if try this.is_zero(y, pos) {
+            this*.dead = true;
+            return ANY;
+        }
+        a := constant_num(left? orelse return ANY)? orelse return ANY;
+        b := constant_num(y)? orelse return ANY;
+        n := known(a / b if op.eq("/"&) else a % b);
+        return Is{ .num = n } if try this.fits_in(n, t, pos, false) else ANY;
+    }
+    if op.eq("<<"&) or op.eq(">>"&) {
+        this*.dead = !try this.shifts_by(y, t, pos);
+        return ANY;
+    }
+    x := left? orelse return ANY;
+    n: ?Num = null;
+    if op.eq("+"&) {
+        n = try this.plus(x, 1, y);
+    } else if op.eq("-"&) {
+        n = try this.plus(x, -1, y);
+    } else if op.eq("*"&) {
+        if constant_num(y)? => k: {
+            n = try this.times(x, k);
+        } else if constant_num(x)? => k: {
+            n = try this.times(y, k);
+        }
+    }
+    r := n? orelse return ANY;
+    if !try this.fits_in(r, t, pos, false) {
+        this*.dead = true;
+        return ANY;
+    }
+    return Is{ .num = r };
+};
+
+// Whether a `t` may be shifted by `y`; reports one that can't.
+Walk.shifts_by := proc(this: *mut Self, y: Num, t: Type, pos: Pos) -> Result(CheckError, bool) {
+    bits := t*.kind.int orelse return true;
+    found := try this.above(y, i128.from(bits.bits) - 1);
+    if found == null {
+        found = try this.below(y, 0);
+    }
+    bad := found? orelse return true;
+    when := try this.when(bad.when);
+    try this.report(pos, try f"shift amount {try this.text(bad.num)} is out of range for '{t.name()}' (0..{bits.bits - 1}){when}".allocate(this*.a), try this.tested(y));
+    return false;
+};
+
+Walk.is_zero := proc(this: *mut Self, y: Num, pos: Pos) -> Result(CheckError, bool) {
+    low := (try this.at_least(y))? orelse return false;
+    high := (try this.at_most(y))? orelse return false;
+    if low == 0 and high == 0 {
+        try this.report(pos, "division by zero"&, try this.tested((try this.times(y, -1))? orelse return true));
+        return true;
+    }
+    // the first or the last turn of a loop
+    if y.terms.len == 1 and y.terms[0]*.what*.counter != null {
+        for turned: in [try this.largest(y), try this.largest((try this.times(y, -1))? orelse return false)]&[..] {
+            if turned*? => x: and x.num.terms.len == 0 and x.num.of == 0 {
+                try this.report(pos, try f"division by zero{try this.when(x.when)}".allocate(this*.a));
+                return true;
+            }
+        }
+    }
+    return false;
+};
+
+Walk.converted := proc(this: *mut Self, cv: T.Convert, e: *Expr) -> Result(CheckError, Is) {
+    is := try this.value(cv.value);
+    t := try this*.c.settled(e*.type_of);
+    switch cv.how {
+        .number do { return is if t*.kind == .int else ANY }
+        .wrap do { return Is{ .some = try this.kept(is) } }
+        .@"null" do { return NULL }
+        .ptr do { return is if is == .slice and is_slice(t) else ANY }
+        .slice => n: do { return Is{ .slice = known(i128.from(n)) } if is_slice(t) else ANY }
+        .variant => name: do {
+            u := t*.kind.@"union" orelse return ANY;
+            return ANY if u*.raw or u*.open else Is{ .variant = .{ .name = name, .inside = try this.kept(is) } };
+        }
+        .explicit do {
+            if t*.kind != .int or !is_whole(cv.value) or this*.off {
+                return ANY;
+            }
+            n := (try this.num_of(cv.value, is))? orelse return ANY;
+            if !try this.fits_in(n, t, e*.pos, true) {
+                this*.dead = true;
+                return ANY;
+            }
+            return Is{ .num = n };
+        }
+        .splat do {
+            v := t*.kind.vec orelse return ANY;
+            if is == .any or v.len > u64.from(SMALL) {
+                return ANY;
+            }
+            out := try this*.a.alloc(Is, usize.from(v.len));
+            for x: in out {
+                x* = is;
+            }
+            return Is{ .items = out };
+        }
+        else { return ANY }
+    }
+};
+
+Walk.index := proc(this: *mut Self, i: T.Index, e: *Expr) -> Result(CheckError, Is) {
+    is := try this.value(i.target);
+    at := try this.value(i.index);
+    t := settle(i.target*.type_of);
+    what := "a slice"&;
+    len: ?Num = null;
+    if this*.off {
+        return ANY;
+    }
+    if t*.kind.array => arr: {
+        what = "an array"&;
+        len = known(i128.from(arr.len));
+    } else if t*.kind.vec => v: {
+        what = "a vector"&;
+        len = known(i128.from(v.len));
+    } else if t*.kind.ptr => p: {
+        if p.elem*.kind.array => arr: {
+            what = "an array"&;
+            len = known(i128.from(arr.len));
+        } else if p.elem*.kind == .str {
+            what = "a string"&;
+        }
+    } else {
+        return ANY;
+    }
+    if i.index*.value != null and len != null {
+        // (looked at already)
+    } else {
+        index := (try this.num_of(i.index, at))? orelse return ANY;
+        if len == null {
+            if index.terms.len == 0 and is == .any and this*.holds.elems.len == 0 {
+                return ANY;                      // (`s[0]`)
+            }
+            len = try this.length(i.target, is);
+        }
+        if !try this.in_bounds(index, len? orelse return ANY, what, e*.pos) {
+            this*.dead = true;
+            return ANY;
+        }
+        at = .{ .num = index };
+    }
+    items := is.items orelse return ANY;
+    k := constant_num(at.num orelse return ANY)? orelse return ANY;
+    if e*.type_of == t or k < 0 or k >= i128.from(items.len) or t*.kind.ptr => _ {
+        return ANY;
+    }
+    return items[usize.from(k)]*;
+};
+
+Walk.slice := proc(this: *mut Self, sl: *T.Slice, e: *Expr) -> Result(CheckError, Is) {
+    is := try this.value(sl*.target);
+    low: ?Num = known(0);
+    high: ?Num = null;
+    if sl*.lo? => x: {
+        low = try this.num_of(x, try this.value(x));
+    }
+    if sl*.hi? => x: {
+        high = try this.num_of(x, try this.value(x));
+        if high != null and sl*.inclusive {
+            high = try this.plus(high?, 1, known(1));
+        }
+    }
+    if this*.off {
+        return ANY;
+    }
+    len := try this.length(sl*.target, is);
+    end := high if sl*.hi != null else len;
+    if settle(sl*.target*.type_of)*.kind == .many_ptr {
+        len = null;
+    }
+    array := settle(sl*.target*.type_of)*.kind == .array;
+    if !try this.in_range(low, end, len, "an array"& if array else "a slice"&, e*.pos) {
+        this*.dead = true;
+        return ANY;
+    }
+    if low == null or end == null {
+        return ANY;
+    }
+    return Is{ .slice = (try this.plus(end?, -1, low?))? orelse return ANY };
+};
+
+Walk.call := proc(this: *mut Self, c: *T.Call, e: *Expr) -> Result(CheckError, Is) {
+    if c*.callee.pointer => p: {
+        _ = try this.value(p);
+    }
+    def := c*.callee.@"proc" orelse null;
+    given := try this*.a.alloc(Is, c*.args.len);
+    held := try this*.a.alloc(Is, c*.args.len);      // what is known of what each points to
+    any := false;
+    for x: in c*.args, k: usize in 0.. {
+        held[k]* = ANY;
+        if x**.kind.address => at: {
+            held[k]* = try this.value_at(at);
+        }
+        is := try this.value(x*);
+        if x**.value? => v: and v == .bool {
+            is = .any;                               // (`check(false)` says so itself)
+        }
+        given[k]* = is;
+        any = any or is != .any or held[k]* != .any;
+    }
+    if this*.dead {
+        return ANY;
+    }
+    if def? => d: and any and !this*.muted and !is_std(d, "assert"&) and try this.panics_in(d, c*.args, given, held, e*.pos) {
+        this*.dead = true;
+        return ANY;
+    }
+    if c*.callee.intrinsic => name: {
+        if name.eq("set_runtime_safety"&) and c*.args.len == 1 and c*.args[0]**.value? => v: and v.bool => on: {
+            this*.off = !on;                         // (until the block ends)
+        }
+    } else if !(c*.callee.arith => _) {
+        try this.others_ran();
+    }
+    if def? => d: and is_std(d, "assert"&) and c*.args.len > 0 {
+        ok := c*.args[0]*;
+        if given[0]*.bool => b: and !b {
+            if ok*.kind != .constant {
+                try this.report(ok*.pos, "this assertion always fails"&, try this.asserted(ok));
+            }
+            this*.dead = true;
+            return ANY;
+        }
+        try this.suppose(ok, true);
+    }
+    if settle(e*.type_of)*.kind == .never {
+        this.leave();
+    }
+    return ANY;
+};
+
+// What is known of the numbers an assertion compares.
+Walk.asserted := proc(this: *mut Self, e: *Expr) -> Result(CheckError, *[]*str) {
+    none: *[]*str = []&;
+    b := e*.kind.binary orelse return none;
+    for x: in [b.left, b.right]&[..] {
+        if x**.value == null and is_plain(x*) and (try this.again(x*)).num => n: and n.terms.len == 0 {
+            return try this*.c.note1(try f"'{try this.name(x*)}' is {n.of} here".allocate(this*.a));
+        }
+    }
+    return none;
+};
+
+// Whether `def` is std's `name`, by the file that declares it.
+is_std := proc(def: *decls.ProcDef, name: *str, file: *str = "std.nox"&) -> bool {
+    if !def*.name.eq(name) {
+        return false;
+    }
+    m := decls.scope_module(def*.scope)? orelse return false;
+    return (modules.in_lib(m*.path)? orelse return false).eq(file);
+};
+
+// ------------------------------------------------------------ calls
+
+// What a report in a call says it is of.
+Within := struct { name: *str, pos: Pos, note: *str };
+
+// A call of `def` whose body is looked at (needs.nox): what is known of
+// each argument, and of what it points to; `index`: which parameter each
+// argument is.
+Called := struct { def: *ProcDef, args: *[]*Expr, index: *[]usize, given: *[]Is, held: *[]Is };
+
+Called.argument := proc(this: *Self, param: usize) -> ?usize {
+    for at: in this*.index, k: usize in 0.. {
+        if at* == param and k < this*.args.len {
+            return k;
+        }
+    }
+    return null;
+};
+
+// Whether the file of `scope` has run-time checks (`builtin.
+// set_runtime_safety(b);` at its top level).
+Walk.checks_in := proc(this: *mut Self, scope: *mut modules.Scope) -> Result(CheckError, bool) {
+    m := decls.scope_module(scope)? orelse return true;
+    on := try this*.c.file_is_safe(m);
+    if !on {
+        // (what isn't said here may be, once that changes)
+        try this*.c.types().look_needs(reach.checks_id(m*.path));
+    }
+    return on;
+};
+
+// Whether a call of `def` with these arguments can only panic, by what its
+// body does first; reports it.
+Walk.panics_in := proc(this: *mut Self, def: *mut ProcDef, args: *[]*Expr, given: *[]Is, held: *[]Is, pos: Pos) -> Result(CheckError, bool) {
+    path := decls.module_path(def*.scope);
+    if modules.in_lib(path) == null {
+        // (an edit of its body may change the answer)
+        try this*.c.types().look_needs(reach.asks_id(path, def*.owner, def*.name));
+    }
+    list: *[]needs_part.Need = []&;
+    if this*.c*.needs&.get(def)? => known_: {
+        list = known_;
+    } else {
+        list = try needs_part.needs(this*.c*.a, def*.lit);
+        try this*.c*.needs mut&.put(this*.c*.a, def, list);
+    }
+    if list.len == 0 {
+        return false;
+    }
+    q := Called{ .def = def, .args = args, .index = (try this*.c.signature(def)).index, .given = given, .held = held };
+    checked := try this.checks_in(def*.scope);
+    for n: in list {
+        reached := n*.does == .asserts or n*.does == .panics or n*.checked? orelse checked;
+        for c: in n*.conds {
+            if !reached {
+                break;
+            }
+            reached = c*.truth == (truth_of(try this.found(q&, c*.test))? orelse !c*.truth);
+        }
+        if !reached {
+            continue;
+        }
+        if try this.fails(q&, n, pos) {
+            return true;
+        }
+    }
+    return false;
+};
+
+Walk.fails := proc(this: *mut Self, q: *Called, n: *needs_part.Need, pos: Pos) -> Result(CheckError, bool) {
+    // (first whether it does, then again to say so)
+    muted := this*.muted;
+    this*.muted = true;
+    fails := try this.fails_at(q, n, pos);
+    this*.muted = muted;
+    if !fails {
+        return false;
+    }
+    this*.within = .{ .name = q*.def*.name, .pos = pos, .note = try this.with(q, n) };
+    _ = try this.fails_at(q, n, pos);
+    this*.within = null;
+    return true;
+};
+
+Walk.fails_at := proc(this: *mut Self, q: *Called, n: *needs_part.Need, pos: Pos) -> Result(CheckError, bool) {
+    switch n*.does {
+        .divides => x: do {
+            y := (try this.number(q, x))? orelse return false;
+            if (try this.type_at(q, x)) == null {
+                return false;                    // (a literal: its own check says it)
+            }
+            return this.is_zero(y, pos);
+        }
+        .computes => x: do {
+            y := (try this.number(q, x))? orelse return false;
+            t := (try this.type_at(q, x))? orelse return false;
+            return !try this.fits_in(y, t, pos, x*.what == .as);
+        }
+        .shifts => s: do {
+            y := (try this.number(q, s.count))? orelse return false;
+            t := (try this.type_at(q, s.x))? orelse return false;
+            return !try this.shifts_by(y, t, pos);
+        }
+        .indexes => i: do {
+            at := (try this.number(q, i.index))? orelse return false;
+            len := (try this.long(q, i.target))? orelse return false;
+            return !try this.in_bounds(at, len, try this.kind_of(q, i.target), pos);
+        }
+        .slices => s: do {
+            low: ?Num = known(0);
+            if s.lo? => x: {
+                low = try this.number(q, x);
+            }
+            len := try this.long(q, s.target);
+            end := len;
+            if s.hi? => x: {
+                end = try this.number(q, x);
+                if s.inclusive and end != null {
+                    end = try this.plus(end?, 1, known(1));
+                }
+            }
+            return !try this.in_range(low, end, len, try this.kind_of(q, s.target), pos);
+        }
+        .unwraps => x: do {
+            if (try this.found(q, x)) != .@"null" {
+                return false;
+            }
+            try this.report(pos, try f"`{try needs_part.show(this*.a, x)}?` of null".allocate(this*.a));
+            return true;
+        }
+        .asserts => x: do {
+            truth := truth_of(try this.found(q, x))? orelse return false;
+            if truth or !this.calls_std(q*.def, n*.call?, "assert"&) {
+                return false;
+            }
+            try this.report(pos, try f"it asserts `{try needs_part.show(this*.a, x)}`".allocate(this*.a));
+            return true;
+        }
+        .panics do {
+            if !this.calls_std(q*.def, n*.call?, "panic"&) and !this.calls_std(q*.def, n*.call?, "unreachable"&) {
+                return false;
+            }
+            try this.report(pos, panic_text(n*.node));
+            return true;
+        }
+    }
+};
+
+// What `std.panic("text")` says, if that is written out.
+panic_text := proc(n: A.Node) -> *str {
+    c := n.kind.call orelse return ""&;
+    if c*.args.len == 0 {
+        return ""&;
+    }
+    x := c*.args[0]*;
+    if x.kind.addr_of => ad: {
+        x = ad*.target;
+    }
+    text := x.kind.str_lit orelse return ""&;
+    return (*str).from_unchecked(text.value) if std.unicode.utf8_valid_up_to(text.value) == text.value.len else ""&;
+};
+
+// Whether the name `n`, where `def` is written, is std's `name`.
+Walk.calls_std := proc(this: *mut Self, def: *ProcDef, n: A.Node, name: *str) -> bool {
+    v := this*.c*.d.eval_value(n, def*.scope).ok orelse return false;
+    found := v.@"proc" orelse return false;
+    return is_std(found, name);
+};
+
+// Where the panic of `n` is, and what the call gave it.
+Walk.with := proc(this: *mut Self, q: *Called, n: *needs_part.Need) -> Result(CheckError, *str) {
+    m := decls.scope_module(q*.def*.scope)? orelse return ""&;
+    out := try f"at {modules.shown(m*.path)}:{n*.node.pos.line}:{n*.node.pos.col}".allocate(this*.a);
+    list: List(*needs_part.Ex) = .{ };
+    switch n*.does {
+        .divides, .computes, .unwraps, .asserts => x: do { try needs_part.params_in(this*.a, x, list mut&) }
+        .shifts => s: do { try needs_part.params_in(this*.a, s.count, list mut&) }
+        .indexes => i: do { try needs_part.params_in(this*.a, i.index, list mut&) }
+        .slices => s: do {
+            for x: in [s.lo, s.hi]&[..] {
+                if x*? => e: {
+                    try needs_part.params_in(this*.a, e, list mut&);
+                }
+            }
+        }
+        .panics do {
+            for c: in n*.conds {
+                try needs_part.params_in(this*.a, c*.test, list mut&);
+            }
+        }
+    }
+    some := false;
+    for x: in list.elems {
+        value := "null"&;
+        if (try this.found(q, x*)) != .@"null" {
+            value = try this.text((try this.number(q, x*))? orelse continue);
+        }
+        name := try needs_part.show(this*.a, x*);
+        if !name.eq(value) {
+            out = try f"{out}{" and "& if some else ", with "&}{name} = {value}".allocate(this*.a);
+            some = true;
+        }
+    }
+    return out;
+};
+
+// What is known of the value `e` of the body, as this call has it.
+Walk.found := proc(this: *mut Self, q: *Called, e: *needs_part.Ex) -> Result(CheckError, Is) {
+    switch e*.what {
+        .unknown do { return ANY }
+        .int => n: do { return Is{ .num = known(n) } }
+        .@"null" do { return NULL }
+        .given => g: do { return q*.given[q.argument(g.k)? orelse return ANY]* }
+        .at => x: do {
+            g := x*.what.given orelse return ANY;
+            return q*.held[q.argument(g.k)? orelse return ANY]*;
+        }
+        .field => f: do {
+            if f.name.eq("len"&) and (try this.long(q, f.of))? => n: {
+                return Is{ .num = n };
+            }
+            return this.field(try this.found(q, f.of), f.name, q*.args[0]**.pos);
+        }
+        .inside => x: do { return (((try this.found(q, x)).some orelse return ANY)*) }
+        .is => f: do {
+            v := (try this.found(q, f.of)).variant orelse return ANY;
+            return Is{ .bool = v.name.eq(f.name) };
+        }
+        .not => x: do { return Is{ .bool = !(truth_of(try this.found(q, x))? orelse return ANY) } }
+        .as => f: do { return Is{ .num = (try this.number(q, f.of))? orelse return ANY } }
+        .sum => s: do {
+            if s.op.eq("and"&) or s.op.eq("or"&) {
+                x := truth_of(try this.found(q, s.x));
+                y := truth_of(try this.found(q, s.y));
+                ends := s.op.eq("or"&);
+                if x == ends or y == ends {
+                    return Is{ .bool = ends };
+                }
+                return Is{ .bool = !ends } if x != null and y != null else ANY;
+            }
+            if s.op.eq("=="&) or s.op.eq("!="&) {
+                x := try this.found(q, s.x);
+                y := try this.found(q, s.y);
+                if (x == .@"null" or x == .some) and (y == .@"null" or y == .some) and (x == .@"null" or y == .@"null") {
+                    return Is{ .bool = (x == .@"null" and y == .@"null") == s.op.eq("=="&) };
+                }
+            }
+            x := (try this.number(q, s.x))? orelse return ANY;
+            y := (try this.number(q, s.y))? orelse return ANY;
+            if s.op.eq("=="&) or s.op.eq("!="&) or is_order(s.op) {
+                return this.compare(s.op, x, y);
+            }
+            n: ?Num = null;
+            if s.op.eq("+"&) {
+                n = try this.plus(x, 1, y);
+            } else if s.op.eq("-"&) {
+                n = try this.plus(x, -1, y);
+            } else {
+                k := constant_num(y)? orelse return ANY;
+                if s.op.eq("*"&) {
+                    n = try this.times(x, k);
+                } else if k != 0 and constant_num(x)? => m: {
+                    n = known(m / k if s.op.eq("/"&) else m % k);
+                }
+            }
+            return Is{ .num = n? orelse return ANY };
+        }
+    }
+};
+
+// The same as an integer, one not known if need be.
+Walk.number := proc(this: *mut Self, q: *Called, e: *needs_part.Ex) -> Result(CheckError, ?Num) {
+    if e*.what.given => g: {
+        k := q.argument(g.k)? orelse return null;
+        return this.num_of(q*.args[k]*, q*.given[k]*);
+    }
+    return (try this.found(q, e)).num orelse null;
+};
+
+// The length of the slice or array `e`.
+Walk.long := proc(this: *mut Self, q: *Called, e: *needs_part.Ex) -> Result(CheckError, ?Num) {
+    if e*.what.given => g: {
+        k := q.argument(g.k)? orelse return null;
+        return this.length(q*.args[k]*, q*.given[k]*);
+    }
+    if (try this.found(q, e)).slice => n: {
+        return n;
+    }
+    return null;
+};
+
+// `an array`, `a string`, `a slice`
+Walk.kind_of := proc(this: *mut Self, q: *Called, e: *needs_part.Ex) -> Result(CheckError, *str) {
+    t := (try this.type_at(q, e))? orelse return "a slice"&;
+    if t*.kind.ptr => p: {
+        t = settle(p.elem);
+    }
+    if t*.kind == .array {
+        return "an array"&;
+    }
+    return "a string"& if t*.kind == .str else "a slice"&;
+};
+
+// The type of the value `e` of the body; null for a literal's, or if that
+// isn't known.
+Walk.type_at := proc(this: *mut Self, q: *Called, e: *needs_part.Ex) -> Result(CheckError, ?Type) {
+    switch e*.what {
+        .unknown, .int, .@"null", .is, .not do { return null }
+        .given => g: do { return try this*.c.settled(q*.args[q.argument(g.k)? orelse return null]**.type_of) }
+        .at => x: do {
+            p := ((try this.type_at(q, x))? orelse return null)*.kind.ptr orelse return null;
+            return settle(p.elem);
+        }
+        .field => f: do {
+            t := (try this.type_at(q, f.of))? orelse return null;
+            if f.name.eq("len"&) and t*.kind != .@"struct" {
+                return try this*.c.types().builtin("usize"&);
+            }
+            return this*.c.field_at(t, [f.name]&[..]);
+        }
+        .inside => x: do {
+            of := ((try this.type_at(q, x))? orelse return null)*.kind.opt orelse return null;
+            return settle(of);
+        }
+        .as => f: do { return try this*.c.types().builtin(f.name) }
+        .sum => s: do {
+            left := try this.type_at(q, s.x);
+            return left if left != null else this.type_at(q, s.y);
+        }
+    }
+};
