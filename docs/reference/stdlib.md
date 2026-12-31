@@ -679,6 +679,13 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `inverse` (null when there is none); `Quat(T)` (x, y, z, w):
   `identity`, `from_axis_angle`, `mul`, `conjugate`, `normalize`,
   `rotate`, `slerp`, `to_mat4`.
+  `math.Complex(T)`: complex numbers of `f32` or `f64`, two floats side by
+  side as in C and NumPy (`re`, `im`, both 0 by default): `polar(size,
+  angle)`, `add`, `sub`, `mul`, `div`, `scale(k)`, `conjugate`, `abs`,
+  `abs_squared`, `angle`, `exp`, `sqrt` (the root whose real part isn't
+  below 0), and `z&.fmt()` for f-strings (`3.0-4.0i`). `abs`, `div`,
+  `sqrt` and `exp` are right for the largest and smallest numbers too,
+  also where a square on the way wouldn't fit.
   `math.big.BigInt`: integers of any size (64-bit limbs and a sign).
   Every operation returns a new value from an allocator, which you
   `drop(a)`: `from(a, n)`, `parse(a, text, base)` (base 0 reads a
@@ -765,18 +772,26 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `Problem`: `.truncated`, `.corrupt`, `.unsupported`, `.checksum`,
   `.unsafe_path`, `.too_large`; `.compress`, `.os`, `.alloc`;
   `describe()`).
-- `compress`: DEFLATE decompression and the formats around it:
+- `compress`: DEFLATE, reading and writing, and the formats around it:
   `flate` (raw DEFLATE, RFC 1951), `zlib` (RFC 1950, an Adler-32 check)
   and `gzip` (RFC 1952, a CRC-32 check; members one after the other read
-  as one). Each has `decompress(a, bytes, .{ .max_size = N })` (everything
-  in memory, at most N bytes: 1 GiB unless you say so, since a small file
-  can hold a huge one) and a
-  `Decompressor`: `d.init(input)` over a `*mut io.Reader`, then
-  `d.read(dest)`, or `d.reader(buffer)` to read it as an `io.Reader` (when
-  that fails with `.failed = .input_output`, `d.err` says why). Errors:
-  `flate.Error` (`.corrupt` with a `flate.Corrupt` saying how, `.truncated`,
-  `.checksum`, `.too_large`, `.read`, `.alloc`; small, so `std.Error` holds it), shared by the three. `Adler32` and `Crc32` compute
-  the checksums in pieces (`update`, `value`). No compressor yet.
+  as one). Each has `compress(a, bytes, level)` and `decompress(a, bytes,
+  .{ .max_size = N })` for data in memory: at most N bytes come out (1 GiB
+  unless you say so; more is `.too_large`), since a small file can hold a
+  huge one. The levels are `.fast`, `.default` and `.best`, which takes 5
+  to 30 times as long as `.default` for 3 to 17% less. A `Compressor`
+  writes to a `*mut io.Writer`: `c.init(output, level)`, `c.write(bytes)`
+  as often as you like, then `c.finish()`; `c.flush()` lets who reads the
+  output have all that was written so far, and `c.writer(buffer)` is the
+  compressor as an `io.Writer`. A `Decompressor`: `d.init(input)` over a
+  `*mut io.Reader`, then `d.read(dest)`, or `d.reader(buffer)` to read it
+  as an `io.Reader` (when that fails with `.failed = .input_output`,
+  `d.err` says why). Errors: `flate.Error` (`.corrupt` with a
+  `flate.Corrupt` saying how, `.truncated`, `.checksum`, `.too_large`,
+  `.read`, `.alloc`; small, so `std.Error` holds it), shared by the three.
+  A `Compressor` takes about 500 KB and a `Decompressor` 40 KB: allocate
+  them (`a.create`) or keep them in a `static`. `Adler32` and `Crc32`
+  compute the checksums in pieces (`update`, `value`).
 
 ## The web and cryptography
 
