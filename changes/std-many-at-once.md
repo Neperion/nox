@@ -13,9 +13,10 @@
 - **CRC-32 with the processor's instructions for it**, on x86-64 and AArch64:
   25 GB/s instead of 2 (gzip, ZIP and PNG; `std.compress.Crc32`). Nox's own
   assembler knows AArch64's `crc32b` to `crc32cx`.
-- **`fs.copy_file` lets Linux copy.** Where the file system can, both files
-  share their bytes until one is changed: 256 MB take 11 microseconds, not
-  96 to 161 milliseconds, on Btrfs and XFS. Elsewhere the bytes no longer go
+- **`fs.copy_file` lets Linux and macOS copy.** Where the file system can, both
+  files share their bytes until one is changed: 256 MB take 11 microseconds,
+  not 96 to 161 milliseconds, on Btrfs and XFS. On macOS so does a new file,
+  on its own file system, APFS. Elsewhere on Linux the bytes no longer go
   through the program: a quarter faster on ext4.
 - **`v.shuffle(...)` takes places that are worked out.** Any array known at
   compile time will do, also what a procedure gives for it, so a generic

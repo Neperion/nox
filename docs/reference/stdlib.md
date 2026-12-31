@@ -362,8 +362,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `append_file(s, path, bytes)` (at its end), `delete_file`,
   `delete_dir`, `make_dir`, `make_dirs(s, path)` (with the folders above
   it; one that is there is fine), `rename`, `copy_file(s, from, to)` (a
-  program stays one; Linux does it by itself, in no time where the file
-  system lets both files share their bytes), `copy_tree(s, a, from, to)` (a folder with all it
+  program stays one; Linux does it by itself, and macOS for a new file: in
+  no time where the file system lets both files share their bytes), `copy_tree(s, a, from, to)` (a folder with all it
   holds, into one that may be there), `stat` (a `Stat`: `kind`, `size`),
   `exists`; `Dir.open(s, path)` then `d mut&.next(s)` (an `Entry`: `name`,
   `kind`: `.file`, `.directory`, `.sym_link`, `.other`, `.unknown`) and
