@@ -66,6 +66,7 @@ were tried with stage 0 on 2026-12-08 or 09, or with stage 1 on 2026-12-12.
 | R12 | Reaching the end of a procedure that must return a value | compile error where the compiler sees it, panic otherwise |
 | R13 | Stack overflow, or a read or write of memory the program doesn't have (a bad pointer from U7, a stale one from U2) | `stack overflow`, `segmentation fault at address 0x...`, after flushing what was printed. Programs and tests; overflows on the main thread, on threads `std.thread` started, and on `Evented` tasks' fiber stacks on POSIX (each has a guard page); not under `--sanitize` (its handlers report it) |
 | R14 | Bytes taken as text that aren't UTF-8: `(*str).from(bytes)`, `(*mut str).from`, `text.part(lo, hi)` cutting a character in two (`String`'s own edits check in every build) | `(*str).from: byte 0x.. at index N isn't UTF-8`, `str.part(lo, hi): the range cuts a character in two` (constant bytes: `str.from` and literals are compile errors) |
+| R15 | `char.from(n)` with a number that is no character's (a surrogate, or above 10FFFF) | `no Unicode character has this number` (a constant is a compile error; `char.new(n)` gives null) |
 
 ## 2. Caught at compile time, but only the certain cases
 

@@ -40,7 +40,7 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 |---|---|---|
 | a literal is a pointer to a null-terminated array, `*const [N:0]u8` | a literal is a `str` value (compile time only); `"hi"&` is a `*str`, and it converts to `[N]u8` | ≈ |
 | sentinel (`0`) after every literal | no promise of a terminator, except for a literal converted to `c.str` (`Ended(u8, 0)`, stored with its 0); a `[*]u8` for C is `"hi\x00"&.ptr` | ≈ |
-| code point literals `'💯'` are `comptime_int` | the same (an `int`) | = |
+| code point literals `'💯'` are `comptime_int`, code points `u21` | a type for them, `char`, that is never an invalid one; a literal is a `char`, or a number where one is wanted | + |
 | escapes `\n \r \t \\ \' \" \xNN \u{N}` | the same, plus `\0` and `\{ \}` (for f-strings) | = |
 | multiline strings, lines starting with `\\` | none | − |
 | | raw strings `` `C:\path` `` (no escapes) | + |
@@ -355,7 +355,9 @@ become type properties or library procedures.
 | no prelude: `const std = @import("std");` and full names | the same, plus `using std.prelude;` for the everyday names (`print`, `Error`, `Result`, `Allocator`, ...) | + |
 | `@import("root")`, `std_options` (with a `panic` handler) | `import("root")`; `options := std.Options{ ... };`, exported by the root file | = |
 | entry point `main` | `main`, which may return a `Result` or take `argv` | = |
-| `build.zig` build system | `nox build` / `run` / `test` on one Nox file, plus C and assembly files to link (`nox build main.nox start.s`); no build scripts | … |
+| `build.zig`: a program that describes the build | `build.nox`: a list of programs with their options, and of steps, which is read and never run (`nox build`, `nox build NAME`); the work of a step is an ordinary Nox program | ≈ |
+| `addRunArtifact`, `addOutputFileArg`, `addFileArg`: what a step reads and writes is wired up by hand | `.makes` names what a step writes; the standard library notes what it reads | + |
+| the `build.zig` of a dependency runs on your computer | the steps of a package never run: it comes with what they make | + |
 | `build.zig.zon`, `zig fetch --save` | `build.nox` names the packages, by address and hash or by path; `nox fetch --save NAME URL` | = |
 | `c_int`, `c_long`, ... | `c.int`, `c.long`, ... from `import("c")`, distinct types | ≈ |
 | `zig translate-c` on headers, from the command line or `build.zig` (`@cImport` is gone since 0.17) | `import("stdio.h")`: the header translated into a namespace (functions, variables, structs, unions, enums, typedefs, constant macros); what can't be expressed is an error only when used | = |

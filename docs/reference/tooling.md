@@ -23,6 +23,10 @@ bin/nox fmt   file.nox|dir ...            format in place (--check: only report)
 bin/nox lsp                               the language server for editors (stdin/stdout)
 bin/nox fetch                             download the packages build.nox names (see Packages)
 bin/nox fetch --save NAME URL             add a package to build.nox with its hash (--target T: one target's download)
+bin/nox build                             every program that build.nox names (see Programs)
+bin/nox build NAME                        the one of that name (run, test, check... take one too)
+bin/nox step                              the steps of build.nox (see Steps); step NAME runs one now
+bin/nox step --check                      run them again; fail if a made file changes (for CI)
 bin/nox init [DIR]                        start a program: main.nox, build.nox and AGENTS.md (see below)
 bin/nox setup                             give .nox files the Nox icon for this user (--remove: undo)
 bin/nox install                           install this compiler for this user, on the PATH (--into DIR: the files only)
@@ -563,7 +567,9 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   so after an edit only that procedure is optimized again, and those it
   could be inlined into: the compiler is then built in 1.1 s. On x86-64,
   arithmetic on several numbers at once is SSE2's, as every such
-  processor has it: for AVX, `--cpu x86-64-v3` (or `native`), through C.
+  processor has it: for AVX2 there are procedures that take a proof from
+  `std.cpu` (on Linux; [Procedures for newer processors](language.md#procedures-for-newer-processors)),
+  or `--cpu x86-64-v3` (or `native`) for all of the program, through C.
   The machine code is made on every core once the procedures are
   lowered. A debug build of the compiler (80,000 lines) takes 2.7 s this
   way on four cores, and 14 s through C. `NOX_NATIVE_REPORT=1` prints
@@ -974,6 +980,128 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   `.o`, `.a`) are compiled and linked in, and `-l NAME` links a C library
   (`nox build main.nox glue.c -l SDL2`).
 
+## Programs
+
+A `build.nox` beside a program, or in a folder above it, says how the
+project is built. The compiler reads it as written and never runs it. A
+project of one file and no packages needs none. `programs` names what the
+project makes, with the options each is built with:
+
+```nox
+programs := .{
+    .orbits = .{ .main = "src/main.nox" },
+    .kernel = .{
+        .main = "src/kernel.nox",
+        .target = "x86_64-freestanding",
+        .linker_script = "src/kernel.ld",
+        .cflags = "-mno-red-zone",
+        .out = "build/kernel.elf",
+    },
+};
+```
+
+`nox build kernel`, `nox run orbits`, `nox test orbits` and `nox check
+kernel` then work from any folder of the project: the name stands for its
+`.main` and its options. `nox build` alone builds every program, and says at
+the end which it couldn't. Options on the command line are added to those
+of `build.nox` and win over them (`nox build orbits -O fast`). A file still
+works as it did (`nox build src/main.nox`): it takes nothing from
+`programs`.
+
+A program is `.main` and any of these, each the option of the same meaning:
+
+| Setting | Option | |
+|---|---|---|
+| `.target` | `--target` | |
+| `.cpu` | `--cpu` | |
+| `.mode` | `-O` | not for `nox test`, whose tests are run with every check |
+| `.linker_script` | `-T` | |
+| `.cflags` | `--cflag` | a string or a list of them |
+| `.link` | `-l` | a string or a list |
+| `.files` | C, assembly and object files to link | a string or a list |
+| `.library` | `"static"`: `--lib`, `"shared"`: `--shared` | only for `nox build` |
+| `.out` | `-o` | only for `nox build`; the folder is made. Without it: the program's name, beside `build.nox` |
+| `.js` | `--js` | only for `nox build` |
+
+There are no conditions and no variables in the list: a program for two
+systems is two programs, or one built with `--target`.
+
+## Steps
+
+A **step** is a Nox program that makes files of the project from others: a
+table from a data file, a page from templates, packed images. `build.nox`
+says which program and what it makes:
+
+```nox
+steps := .{
+    .planets = .{ .run = "tools/planets.nox", .makes = "src/planets.nox" },
+};
+```
+
+`tools/planets.nox` is an ordinary program (`nox run tools/planets.nox` runs
+it by itself), and nothing about it is special: it reads files and writes
+others with `std.fs`, and what it can do, the language can.
+
+A build runs a step when it comes to a file the step makes and something
+isn't what it was when the step last ran: the step's program, its `.args`,
+a file it read, or the file it made. All are compared by content, so
+touching a file runs nothing. The build says so (`step planets:
+tools/planets.nox`), and a step that fails stops it. A step whose files
+nothing in the program reads doesn't run. A project without steps is built
+in the same time as before.
+
+What a step reads need not be listed: the standard library notes every file
+that the step's program opens, every folder it lists and every environment
+variable it asks for. It can't see everything, and then the step stops with an error
+that says what to write in `.reads`, files or folders:
+
+- a step that **starts another program** (`std.process`) names what that one
+  reads (`.reads = []` if it's nothing);
+- a step that reads what **another step or a program makes** names it, so
+  that the other comes first;
+- a step that reads files through a **C library** has to name them. This is
+  the one case that no error tells you of.
+
+The settings of a step:
+
+| Setting | |
+|---|---|
+| `.run` | the Nox program, from the project's folder. It runs there too, whatever folder the build was started in. |
+| `.args` | its arguments, a string or a list |
+| `.makes` | the files it writes, or folders that it fills: a string or a list. They are in the project's folder, and each has one maker. |
+| `.reads` | what the library can't see that it reads (above) |
+| `.by_hand` | `true`: no build runs it, only `nox step NAME`. For a step that needs the network, a device or a file of your computer. |
+
+A step that a build runs has no terminal input and can't use the network
+through `std`: what it would download belongs in `deps`, where it has a hash.
+It isn't told the target or the mode of the build, so what it makes is the
+same for all of them; a program that wants two tables makes both and picks
+one with an `if` on `builtin.target`. `builtin.is_step()` is true in a
+program that runs as a step.
+
+What a step makes is written into the project like any file. Keep it in git
+if others are to build the project without running the step, or if it's
+good to see its changes in a review; leave it out if it's large and quickly
+made. For files in git, `nox step --check` in CI runs the steps again
+and fails when one makes something else than what is there. `nox step` alone
+lists the steps and whether each is up to date, and `nox step NAME` runs
+one now, up to date or not.
+
+**Only your own steps run.** The steps of a package that you import never
+do, and no option makes them: a package must come with the files its steps
+make (`nox step --check` in the package's CI makes sure of that), and an
+error says so if one is missing. A package can offer a tool for your
+own list: with `shaders` in `deps`, `.run = "shaders/tools/pack.nox"` runs
+that file of it, because you wrote so. Nor do `nox check`, `nox fetch` and
+the editor run any step: where a made file is missing, their error names
+the step that makes it.
+
+A program that another reads (`.reads` of a step, or `builtin.read_file` of
+its `.out`) is built first in the same way: a kernel that carries a user
+program, a server that carries a page. Two steps, or programs, that need
+each other are an error. When two builds of a project run at
+once, one waits while the other runs a step.
+
 ## Packages
 
 A program imports a package by a bare name, `gpu := import("gpu");`,
@@ -981,7 +1109,7 @@ and the nearest `build.nox` above the importing file says what that name
 is, in a constant `deps` (read by the compiler as written, never run):
 
 ```nox
-nox_version := "0.1.0-dev.1";
+nox_version := "0.1.0-dev.2";
 deps := .{
     .gpu = .{ .url = "https://example.org/gpu-0.1.tar.gz", .hash = "sha256-9f2c...", .strip = 1 },
     .shapes = .{ .path = "../shapes" },
@@ -1073,8 +1201,9 @@ Protocol over standard input and output, so any editor with an LSP client
 can use it. It gives errors and warnings as you type: the same ones,
 at the same lines, as `nox check FILE` prints for that file (the errors
 of a file it imports are shown on the first line, with their place; that
-file's warnings show when it is open). A `build.nox` is read as a list of
-packages by both, so `deps` is never "unused". Semantic highlighting, go to definition,
+file's warnings show when it is open). A `build.nox` is read as what it is
+by both, so `deps`, `programs` and `steps` are never "unused", and a program
+or a step whose file isn't there is an error. Semantic highlighting, go to definition,
 references, hover (types and compile-time values), outline, completion,
 rename, formatting, signature help inside a call, quick fixes for the
 explicit `&`, `mut&` and `*` Nox asks for (and `_` for an unused name),

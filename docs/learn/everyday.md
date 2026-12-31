@@ -132,7 +132,7 @@ test_characters := proc() -> Result(Error) {
     text := "naïve"&;
     try expect_equal(6, text.len);             // bytes
     n := 0;
-    last: u32 = 0;
+    last: char = ' ';
     with it := text.chars() while it mut&.next()? => c: {
         n += 1;
         last = c;

@@ -99,7 +99,8 @@ a `*[]u8`, its bytes; the other way takes a check, `(*str).parse(bytes)`
 (an error when they aren't UTF-8) or `(*str).from(bytes)` (a panic). Like
 an integer literal, a string literal takes the type its place asks for:
 `str`, `[]u8`, a byte array (`[5]u8`, `[.]u8`) or a C string. Character
-literals are Unicode code points.
+literals are Unicode code points: a `char` (`c := 'é'`), or a number where
+one is wanted (`text[1]* == 'e'`). `text.chars()` walks a text's `char`s.
 
 From here on, examples start with `using std.prelude;`, which brings the
 names nearly every program uses (`print`, `println`, `panic`, `assert`,

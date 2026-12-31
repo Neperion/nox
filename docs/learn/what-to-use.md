@@ -47,6 +47,8 @@ starting a program; the [book](../book/README.md) explains the rest.
 | An id nobody else has | `std.uuid` | |
 | Dates and time zones | `std.time` | |
 | Running another program | `std.process.run` | C's `system` |
+| Building several programs, or with options | `programs` in `build.nox`, `nox build` ([tooling](../reference/tooling.md#programs)) | a shell script, a Makefile |
+| Files made from others before a build | `steps` in `build.nox`: a Nox program ([tooling](../reference/tooling.md#steps)) | a script to remember to run |
 | Fetching a web page | `std.http.Client` | running `curl` |
 | Answering HTTP | `std.net`, `std.http.parse_request` and `BodyReader` | |
 | Ctrl+C | `std.signal` | |
