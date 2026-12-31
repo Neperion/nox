@@ -126,8 +126,10 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `priority` and `item`), `len()`, `clear`, `drop`. Priorities are compared
   with `<`, or their `order` method (texts).
 - `sort`: `sort` (by `<`, or `a.order(b)` for types without `<`, so
-  text and bytes too), `sort_by(items, less_than)` (introsort, not
-  stable, no allocation), `stable_sort(a, items)` and
+  text and bytes too; numbers many at a time on processors with AVX2 or
+  AVX-512, and floats in one order everywhere: -0 before 0, those that are no
+  number at the end), `sort_by(items, less_than)` (introsort, not
+  stable, no allocation), `stable_sort(a, items)` (integers need no room) and
   `stable_sort_by(a, items, less_than)` (merge sort, `O(n log n)`, equal
   items keep their order; it needs `n / 2` items of room, from `a`),
   `insertion_sort_by` (stable, for short slices), `is_sorted`,
