@@ -5,3 +5,7 @@
   `win mut&.present(pixels, width, height)`". std's own list worked that way
   already. `tools/library.nox` has a new check, `guesses`, that each word is
   answered and that the names in the notes are there.
+- **A method without its call is told so.** (#NNN) `x.finish` said that `x`
+  has no field `finish`; now it adds "`finish` is a method, which has to be
+  called: `.finish(...)`". Through a pointer, `p.finish` asked for
+  `p*.finish`, which has none either.

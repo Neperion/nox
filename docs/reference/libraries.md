@@ -76,7 +76,8 @@ game.nox:9:14: error: '*mut Window' has no method or field 'swapBuffers'
 note: a picture is shown by `win mut&.present(pixels, width, height)`
 ```
 
-`of` is a module or a type as a program writes it. `words` are the names
+`of` is a module or a type as a program writes it (`gpu.Buffer(f32)` for all
+the `gpu.Buffer`s). `words` are the names
 people look for (capitals and `_` don't matter), a method, a field, a
 variant, a procedure or a type; `[]` stands for `x[i]` and `for` for a loop
 over it. The note says how it is done, best as code to copy. A word is
