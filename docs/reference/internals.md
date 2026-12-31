@@ -174,7 +174,7 @@ open document.
 | `outline.nox` | where the bodies of a library file's procedures are, told by its lines before it is lexed, for a build that no record tells (`bodies`) |
 | `lint_kept.nox` | what the lint found of a file, by its declarations, so that after an edit it reads only what the edit changed: what its top level names, and of each procedure that nothing was said of its text's hash, the names it reads and where its body is (`write`, `find`) |
 | `kept_data.nox` | the data of a program's globals, kept in the cache's `checked/` for the next build of the same program (`open`, `Data.save`), which takes that of a global whose value can't have changed instead of working it out (`lower.Native.kept_global`) |
-| `units_ahead.nox` | what the last build of a program used after its check, read on other threads while the next one checks: the units of machine code it kept, and the C headers its lowering asked for |
+| `units_ahead.nox` | what the last build of a program used after its check, read on other threads while the next one checks: the units of machine code it kept, the C headers its lowering asked for, and the program's unchanged files that something looked into |
 | `lean.nox` | what a procedure that isn't optimized does twice, left out before its registers are given (`lean`): copies to temporaries only passed or returned, zeros written over at once |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame, and which temporaries share one there (`share`); not for optimized code, which `opt_regs.nox` does |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention or Windows' |
@@ -1223,9 +1223,14 @@ its own linker.
   global of the library reads, a procedure it runs) is as it was. The
   key doesn't say how large a struct of the program is: a global that
   holds one is only taken if no field of any changed
-  (`kept_data.Global.open`). Not kept: one with the address of a
-  procedure or of another global, a thread's, one in a section of its
-  own. The C such a build compiles declares a global or a type of the
+  (`kept_data.Global.open`). The addresses in it are kept by what they
+  are of (`kept_data.Address`): a text, the items of a slice, another
+  global by its module and name, a procedure as the units name each
+  other's. So the file that declares a table of procedures isn't parsed
+  either, and an entry of the table that nothing reads holds its
+  procedure back again (`entries.Told`: by what the struct is, since
+  no type is looked up for it). Not kept: one in a section of its own, or
+  with the address of memory that a run while compiling made. The C such a build compiles declares a global or a type of the
   program only if it names it (`cgen_prog.Gen.make_global`).
 - **Checking apart.** A check with at least 256 KiB of source in the
   modules whose bodies it can't skip (a first one, or after a change to
@@ -1927,7 +1932,11 @@ its own linker.
   is written twice: an entry's name and what is in it say all that it was
   made from, so any that is there whole is right, and a build that misses
   a record another is just writing, or finds a pack cut short or gone, only
-  makes something again. A pack goes when later builds have kept each of its
+  makes something again. Each entry begins at a multiple of 8 bytes: the
+  long lists in a unit (its relocations, which types its debug
+  information names) are there as they are in memory, and on Linux and
+  macOS, where packs are mapped, a build uses them where they lie
+  (`reuse.read_items`). A pack goes when later builds have kept each of its
   entries anew (`finish`, at the end of a build) or when none was used
   for five days, and the daily look for old entries writes an index without
   the records that count no more (`clear`).
@@ -1954,7 +1963,9 @@ its own linker.
   starts, the threads that parsed the files read the units on that list
   (`units_ahead.start`: their graphs and objects), and when one is
   needed only whether what its procedures see is as it was is left to
-  ask (`whole.open`). Whether the headers the program imports changed (each
+  ask (`whole.open`). The program's own files that wait to be asked for
+  (`Program.fill`) are on the list too: the threads parse those first
+  (`Program.all_come`). Whether the headers the program imports changed (each
   is made of others, which the cache's entry names by size and time) those
   threads look at first, all at once (`Cache.headers_ahead`). A unit or a header no thread has begun is read
   where it is needed (`modules.Job`). The C headers of the record are
