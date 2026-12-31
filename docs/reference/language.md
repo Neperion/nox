@@ -131,7 +131,7 @@ name := value;          // inferred type
 name: Type = value;     // explicit type
 name: Type;             // undefined until assigned (locals only); also `= undefined`
 name:;                  // type taken from the first assignment
-static name: T = v;     // mutable global / persistent local
+static name: T = v;     // mutable global / persistent local (`static name := v;`: of the value's type)
 static.thread n: T = v; // one per thread (C's _Thread_local)
 static.group n: T;      // a GPU kernel's workgroup memory (see GPU kernels); also `= undefined`
 extern name: Type;      // C symbol (extern "lib" name: T; links -llib if used, imports from the module "lib" on wasm32-freestanding)
