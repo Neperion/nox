@@ -1471,7 +1471,9 @@ main := proc() {
 `std.panic(msg)`, `std.unreachable()` and `std.assert(false)` do compile:
 they are there to stop the program. A test that wants to see a check fail
 puts the value in a `static`, which the compiler doesn't follow
-(`static zero: i32 = 0;`, then `10 / zero`). The
+(`static zero: i32 = 0;`, then `10 / zero`). In generic code it is an
+error if every instance would fail, or if one surely gets there: a loop
+that never runs for `N` = 1 is none. The
 [safety catalogue](safety.md) has what is followed and what isn't (C17).
 
 In `fast` and `small` builds, the checks are gone and breaking those
