@@ -1461,6 +1461,29 @@ it; an overflow on a thread started outside `std.thread`, by C code, is
 still a plain crash). `std.panic(msg)` (which, like
 `std.assert`, reports the location of its caller) panics in every mode.
 
+What can only panic doesn't compile, in any build mode, even in a branch
+that may never run: the compiler follows what it knows of each value
+through a procedure, and through the first statements of the ones it
+calls.
+
+```nox
+last := proc(items: *[]i32) -> i32 {
+    return items[items.len]*;       // error: index items.len out of bounds
+};
+
+divide := proc(a: i32, b: i32) -> i32 { return a / b; };
+
+main := proc() {
+    _ = divide(10, 0);              // error: 'divide' always panics here: division by zero
+};
+```
+
+`std.panic(msg)`, `std.unreachable()` and `std.assert(false)` do compile:
+they are there to stop the program. A test that wants to see a check fail
+puts the value in a `static`, which the compiler doesn't follow
+(`static zero: i32 = 0;`, then `10 / zero`). The
+[safety catalogue](safety.md) has what is followed and what isn't (C17).
+
 In `fast` and `small` builds, the checks are gone and breaking those
 rules is undefined behavior, as in Zig: the optimizer may assume it never
 happens. `builtin.set_runtime_safety(enabled)` turns the checks on or off
@@ -2129,7 +2152,7 @@ A value converts to another type implicitly only when no value is lost.
 | `*(*mut T)` | `*(*T)` | the outer pointer isn't `mut` (one level only) |
 | `(a, b)` tuple | `[2]T` | each element converts |
 | `?*mut T` | `?*T` | always, as for the pointers themselves |
-| `G(..., *mut T, ...)` | `G(..., *T, ...)` | two instances of one generic type (`Result(E, *mut T)` to `Result(E, *T)`, a user's `Pair(*mut A, B)` to `Pair(*A, B)`) whose only difference is pointers held by value losing `mut`, in fields, payloads, optionals, tuples and arrays: the same bits, nothing is called. Never when the type changes behind a `*mut` (`List(*mut T)` keeps its items behind `*mut []T`: a `List(*T)` copy could store a read-only pointer there that the original reads as mutable) |
+| `G(..., *mut T, ...)` | `G(..., *T, ...)` | two instances of one generic type (`Result(E, *mut T)` to `Result(E, *T)`, a user's `Pair(*mut A, B)` to `Pair(*A, B)`) whose only difference is pointers held by value losing `mut`, in fields, payloads, optionals, tuples and arrays: the same bits, nothing is called. A parameter that no field shows counts too: a `Length(.feet)` is no `Length(.metres)`. Never when the type changes behind a `*mut` (`List(*mut T)` keeps its items behind `*mut []T`: a `List(*T)` copy could store a read-only pointer there that the original reads as mutable) |
 | `str` (a literal, `T.name`, a compile-time f-string, `text*`) | `Format` | always: a `Format` that writes the string. Never a `*str` itself: `text*` |
 | a string literal (or a `str` known at compile time) | `c.str` | it has no 0 byte inside; it is then stored with a 0 after it |
 | `Ended(T, s)` | `[*]T` | always (the items, without the promise of an end) |
