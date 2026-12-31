@@ -1,5 +1,7 @@
-- **A call's result is right beside many numbers in vector registers.** In
-  optimized builds for x86-64, a procedure that kept whole numbers of 8 bytes
-  in vector registers over a call (the parts of a tuple of floats, say) could
-  then read one of them in place of the call's result, and take the wrong way
-  of an `if`. They come back without going through the result's register now.
+- **Whole numbers beside many floats are right in optimized builds.** A whole
+  number of 8 bytes whose bits are read as a float (a part of a tuple or an
+  optional of floats, say) may be kept in a vector register. On x86-64 a
+  procedure that kept one over a call could then read it in place of the
+  call's result, and take the wrong way of an `if`. On AArch64 such a number
+  was never put into its register, so the program went on with what was there
+  before.
