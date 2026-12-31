@@ -116,7 +116,29 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `key` and `value` pointers), `clear`, `clone`, `drop`.
 - `HashSet(T)`: a `HashMap(T, ())`: `insert` (true if it was new),
   `contains`, `get` (the stored value equal to it), `remove`, `count`,
-  `iterator()` (pointers to the values), `clear`, `clone`, `drop`.
+  `iterator()` (pointers to the values), `clear`, `clone`, `drop`. Two
+  sets: `add_all(a, other)` (then it holds what either held),
+  `keep_only(other)` (what both held), `remove_all(other)`,
+  `contains_all(other)`, `intersects(other)` (whether they share a value).
+- `SortedMap(K, V)`: a table in the order of its keys, a B-tree. The calls
+  of `HashMap`, and `first`, `last`, `at_or_after(key)`,
+  `at_or_before(key)` (an entry: `key` and `value` pointers, or null),
+  `iterator()` (from the lowest key up), `iterator_from(key)`,
+  `pop_first` and `pop` (the last) take an entry out. Keys are compared with
+  `<`, or their `order` method (texts, by their bytes); a NaN comes after
+  all numbers. Finding
+  a key among ten takes as long as in a `HashMap`, among a hundred twice as
+  long, among a million nine times: it is for tables whose order is asked
+  for. Entries move when others come and go, so an entry's pointers hold
+  until the next change.
+- `SortedSet(T)`: a `SortedMap(T, ())`, with the calls of `HashSet` and
+  `first`, `last`, `at_or_after`, `at_or_before`, `iterator_from`,
+  `pop_first`, `pop`.
+- `BitSet`: a set of numbers from 0 on, one bit each: the calls of
+  `SortedSet` but `pop_first`, `pop` and `get` (numbers come by value, not
+  as pointers), `first_missing()` (the lowest number not in it),
+  `reserve(a, n)` (room for the numbers below `n`). Its memory goes up to the
+  highest number: 125 KB for a million.
 - `Queue(T)`: items that wait their turn, in a ring, quick at both ends:
   `append`, `pop_first` (the one that waited longest), `prepend`, `pop`
   (the last), `first`, `last`, `at(i)` (a pointer), `iterator()`

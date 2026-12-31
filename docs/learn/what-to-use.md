@@ -26,6 +26,9 @@ starting a program; the [book](../book/README.md) explains the rest.
 |---|---|---|
 | Command-line options, `--help` | `std.cli`: a struct, one field an option | a loop over the arguments |
 | A growable list, text, a table, a set | `List(T)`, `String`, `HashMap(K, V)`, `HashSet(T)` | your own |
+| A table or a set in order: the nearest key, all from here to there | `std.SortedMap(K, V)`, `std.SortedSet(T)` | sorting a list after each change |
+| Many small numbers seen or not, the lowest free one | `std.BitSet` | a list of `bool` |
+| What two sets share, or not | `set mut&.keep_only(other&)`, `remove_all`, `add_all`, `contains_all` | a loop with `contains` |
 | Memory that all goes at once | `std.heap.ArenaAllocator` | freeing piece by piece |
 | Sorting, searching a sorted list | `std.sort` | |
 | First in, first out; the most urgent first | `std.Queue(T)`, `std.PriorityQueue(P, T)` | a list you take the first from |

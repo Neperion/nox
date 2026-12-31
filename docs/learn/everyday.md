@@ -276,7 +276,8 @@ test_random := proc() -> Result(Error) {
 ## Lists and tables
 
 `List` grows, `HashMap` finds a value by its key, `HashSet` knows what it
-has seen. A plain loop does the rest: there is no hidden work in `for`.
+has seen, `SortedMap` keeps its keys in order. A plain loop does the rest:
+there is no hidden work in `for`.
 
 ```nox
 std := import("std.nox");
@@ -457,6 +458,36 @@ test_unique := proc() -> Result(Error) {
         }
     }
     return expect_equal_slices([3, 1, 2]&, once.elems);
+};
+
+// What two sets share
+test_both := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    mine: HashSet(*str) = .{ };
+    defer mine mut&.drop(a);
+    yours: HashSet(*str) = .{ };
+    defer yours mut&.drop(a);
+    for word: in ["tea"&, "bread"&, "jam"&] { _ = try mine mut&.insert(a, word) }
+    for word: in ["jam"&, "milk"&, "tea"&] { _ = try yours mut&.insert(a, word) }
+    mine mut&.keep_only(yours&);
+    return expect(mine&.count() == 2 and mine&.contains("jam"&) and !mine&.contains("bread"&));
+};
+
+// A table in order: what comes next, and all from here to there
+test_in_order := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    trains: std.SortedMap(u32, *str) = .{ };           // by the time they leave
+    defer trains mut&.drop(a);
+    try trains mut&.put(a, 1815, "Lyon"&);
+    try trains mut&.put(a, 905, "Lille"&);
+    try trains mut&.put(a, 1130, "Nantes"&);
+    try expect_equal_strings("Nantes"&, trains&.at_or_after(1000)?.value*);
+    afternoon: u32 = 0;
+    with it := trains&.iterator_from(1200) while it mut&.next()? => e: {
+        if e.key* >= 2400 { break }
+        afternoon += 1;
+    }
+    return expect(afternoon == 1 and trains&.first()?.key* == 905);
 };
 
 // Groups: the people of each decade

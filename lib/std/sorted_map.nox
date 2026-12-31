@@ -1,0 +1,770 @@
+// `SortedMap(K, V)`: keys to values as in `HashMap`, with the keys in order.
+// Going through it gives the lowest key first, and it finds the nearest key
+// to one that isn't there. `SortedSet(T)` is the same for values alone.
+//
+//   prices: SortedMap(u64, f64) = .{ };           // by time
+//   defer prices mut&.drop(a);
+//   try prices mut&.put(a, time, 1.25);
+//   if prices&.at_or_before(noon)? => e: { ... e.value* ... }     // the price at noon
+//   with it := prices&.iterator_from(noon) while it mut&.next()? => e: { ... }
+//
+// Keys are compared with `<` or their `order` method (numbers, text, types
+// of your own that have one). Where the order doesn't matter, `HashMap` is
+// quicker. As with every container, the allocator is passed to each call that
+// may allocate, and the map doesn't own what keys and values point to.
+
+export { SortedMap, SortedSet, Iterator, SetIterator }
+
+std := import("../std.nox");
+builtin := import("builtin");
+mem := import("mem.nox");
+sort := import("sort.nox");
+hash_map := import("hash_map.nox");
+
+Result := std.Result;
+Allocator := mem.Allocator;
+AllocError := mem.AllocError;
+Entry := hash_map.Entry;
+GetOrPut := hash_map.GetOrPut;
+require := builtin.require;
+
+// A B-tree: the entries are in nodes of up to MOST, in order, and between
+// any two entries of a node hangs another node with all the keys between
+// them. All leaves are equally far from the root, and every node but the
+// root holds at least LEAST entries, so a million entries are at most seven
+// nodes away.
+MOST: usize = 15;
+LEAST: usize = 7;
+
+// A table from `K` to `V` in the order of `K`. An empty one is `.{ }`.
+SortedMap := proc(K: type, V: type) -> type {
+    require(K.supports(.order) or K.is.comparable(), "a SortedMap compares its keys with `<` or their `order` method");
+    return struct {
+        count: usize = 0,                        // how many entries it holds
+        root: ?*mut Node(K, V) = null,
+        height: usize = 0,                       // how far the leaves are from the root
+        spare: ?*mut Node(K, V) = null,          // nodes that hold nothing now, linked by `above`
+    };
+};
+
+Node := proc(K: type, V: type) -> type {
+    return struct {
+        above: ?*mut Node(K, V),                 // the node it hangs from
+        below: ?*mut [MOST + 1]*mut Node(K, V),  // those that hang from it: leaves don't look at it
+        count: usize,
+        keys: [MOST]K,
+        values: [MOST]V,
+    };
+};
+
+// Where an entry is, or would be: entry `i` of a node that is `level` above
+// the leaves.
+Place := proc(K: type, V: type) -> type {
+    return struct { node: *mut Node(K, V), i: usize, level: usize };
+};
+
+// What `seek` found: entry `i` of a node, and whether that has the very key.
+Found := struct { i: usize, same: bool };
+
+// The upper half of a node that was full, and the entry between it and the
+// lower half.
+Half := proc(K: type, V: type) -> type {
+    return struct { key: K, value: V, node: *mut Node(K, V) };
+};
+
+// An entry that `pop_first` or `pop` took out.
+Taken := proc(K: type, V: type) -> type {
+    return struct { key: K, value: V };
+};
+
+// Goes through the entries in the order of their keys.
+Iterator := proc(K: type, V: type) -> type {
+    return struct { at: ?Place(K, V) };
+};
+
+with K: type {
+    // Whether key `x` comes before `y`. A NaN, which is neither below nor
+    // above any number, comes after all of them.
+    before := proc(x: K, y: K) -> bool {
+        if K.is.float() {
+            return x < y or (y != y and x == x);
+        } else {
+            return sort.before(x, y);
+        }
+    };
+}
+
+with K: type, V: type {
+    // The first entry of `node` whose key doesn't come before `key`. One after
+    // another: the processor reads ahead, which with texts is worth more than
+    // the comparisons a search by halves would save.
+    seek := proc(node: *mut Node(K, V), key: K) -> Found {
+        i: usize = 0;
+        if K.supports(.order) {
+            while i < node*.count and before(node*.keys[i], key) {
+                i += 1;
+            }
+            return .{ .i = i, .same = i < node*.count and !before(key, node*.keys[i]) };
+        }
+        while i < node*.count {
+            order := key.order(node*.keys[i]);
+            if order != .greater {
+                return .{ .i = i, .same = order == .equal };
+            }
+            i += 1;
+        }
+        return .{ .i = i, .same = false };
+    };
+
+    entry := proc(p: Place(K, V)) -> Entry(K, V) {
+        return .{ .key = p.node*.keys[p.i]&, .value = p.node*.values[p.i] mut& };
+    };
+
+    // The node that hangs before entry `i`.
+    child := proc(node: *mut Node(K, V), i: usize) -> *mut Node(K, V) {
+        return (node*.below? orelse std.unreachable())*[i];
+    };
+
+    // Hangs `node` from `parent`, before entry `i`.
+    hang := proc(parent: *mut Node(K, V), i: usize, node: *mut Node(K, V)) {
+        (parent*.below? orelse std.unreachable())*[i] = node;
+        node*.above = parent;
+    };
+
+    // Which of the nodes that hang from `parent` is `node`.
+    order_in := proc(parent: *mut Node(K, V), node: *mut Node(K, V)) -> usize {
+        i: usize = 0;
+        while child(parent, i) != node {
+            i += 1;
+        }
+        return i;
+    };
+
+    // The place of `key`, or null.
+    SortedMap(K, V).find := proc(this: *Self, key: K) -> ?Place(K, V) {
+        node := this*.root? orelse return null;
+        level := this*.height;
+        while true {
+            found := seek(node, key);
+            if found.same {
+                return Place(K, V){ .node = node, .i = found.i, .level = level };
+            }
+            if level == 0 {
+                return null;
+            }
+            node = child(node, found.i);
+            level -= 1;
+        }
+    };
+
+    // The value of `key`, or null.
+    SortedMap(K, V).get := proc(this: *Self, key: K) -> ?V {
+        p := this.find(key)? orelse return null;
+        return p.node*.values[p.i];
+    };
+
+    // Where the value of `key` is, to change it in place.
+    SortedMap(K, V).get_ptr := proc(this: *Self, key: K) -> ?*mut V {
+        p := this.find(key)? orelse return null;
+        return p.node*.values[p.i] mut&;
+    };
+
+    // Whether there is an entry for `key`.
+    SortedMap(K, V).contains := proc(this: *Self, key: K) -> bool {
+        return this.find(key) != null;
+    };
+
+    // The entry with the lowest key, or null.
+    SortedMap(K, V).first := proc(this: *Self) -> ?Entry(K, V) {
+        return entry(this.lowest()? orelse return null);
+    };
+
+    SortedMap(K, V).lowest := proc(this: *Self) -> ?Place(K, V) {
+        if this*.count == 0 {
+            return null;
+        }
+        node := this*.root? orelse return null;
+        for _ in 0..this*.height {
+            node = child(node, 0);
+        }
+        return Place(K, V){ .node = node, .i = 0, .level = 0 };
+    };
+
+    // The entry with the highest key, or null.
+    SortedMap(K, V).last := proc(this: *Self) -> ?Entry(K, V) {
+        return entry(this.highest()? orelse return null);
+    };
+
+    SortedMap(K, V).highest := proc(this: *Self) -> ?Place(K, V) {
+        if this*.count == 0 {
+            return null;
+        }
+        node := this*.root? orelse return null;
+        for _ in 0..this*.height {
+            node = child(node, node*.count);
+        }
+        return Place(K, V){ .node = node, .i = node*.count - 1, .level = 0 };
+    };
+
+    // The entry of `key`, or of the next key after it; null if there is none.
+    SortedMap(K, V).at_or_after := proc(this: *Self, key: K) -> ?Entry(K, V) {
+        return entry(this.from_key(key)? orelse return null);
+    };
+
+    SortedMap(K, V).from_key := proc(this: *Self, key: K) -> ?Place(K, V) {
+        node := this*.root? orelse return null;
+        level := this*.height;
+        best: ?Place(K, V) = null;
+        while true {
+            found := seek(node, key);
+            if found.i < node*.count {
+                best = Place(K, V){ .node = node, .i = found.i, .level = level };
+            }
+            if level == 0 or found.same {
+                return best;
+            }
+            node = child(node, found.i);
+            level -= 1;
+        }
+    };
+
+    // The entry of `key`, or of the last key before it; null if there is none.
+    SortedMap(K, V).at_or_before := proc(this: *Self, key: K) -> ?Entry(K, V) {
+        node := this*.root? orelse return null;
+        level := this*.height;
+        best: ?Entry(K, V) = null;
+        while true {
+            found := seek(node, key);
+            if found.same {
+                return entry(Place(K, V){ .node = node, .i = found.i, .level = level });
+            }
+            if found.i > 0 {
+                best = entry(Place(K, V){ .node = node, .i = found.i - 1, .level = level });
+            }
+            if level == 0 {
+                return best;
+            }
+            node = child(node, found.i);
+            level -= 1;
+        }
+    };
+
+    // The entries, the lowest key first:
+    // `with it := map&.iterator() while it mut&.next()? => e: { ... e.key* ... e.value* ... }`.
+    // Don't add or remove entries meanwhile.
+    SortedMap(K, V).iterator := proc(this: *Self) -> Iterator(K, V) {
+        return .{ .at = this.lowest() };
+    };
+
+    // The entries from `key` on (or from the next key after it):
+    // `with it := map&.iterator_from(10) while it mut&.next()? => e: { if e.key* >= 20 { break } ... }`.
+    SortedMap(K, V).iterator_from := proc(this: *Self, key: K) -> Iterator(K, V) {
+        return .{ .at = this.from_key(key) };
+    };
+
+    // The next entry; null after the last one.
+    Iterator(K, V).next := proc(this: *mut Self) -> ?Entry(K, V) {
+        p := this*.at? orelse return null;
+        out := entry(p);
+        p.i += 1;
+        while p.level > 0 {
+            p = Place(K, V){ .node = child(p.node, p.i), .i = 0, .level = p.level - 1 };
+        }
+        while p.i == p.node*.count {
+            if p.node*.above == null {
+                this*.at = null;                 // (that was the last of the root)
+                return out;
+            }
+            parent := p.node*.above? orelse std.unreachable();
+            p = Place(K, V){ .node = parent, .i = order_in(parent, p.node), .level = p.level + 1 };
+        }
+        this*.at = p;
+        return out;
+    };
+
+    // Sets the value of `key`, adding the entry or replacing its value.
+    SortedMap(K, V).put := proc(this: *mut Self, a: Allocator, key: K, value: V) -> Result(AllocError) {
+        r := try this.get_or_put(a, key);
+        r.value* = value;
+        return .ok;
+    };
+
+    // The value of `key`, adding the entry (with an undefined value) when it
+    // isn't there:
+    //   r := try totals mut&.get_or_put(a, day);
+    //   if !r.found_existing { r.value* = 0 }
+    //   r.value* += 1;
+    SortedMap(K, V).get_or_put := proc(this: *mut Self, a: Allocator, key: K) -> Result(AllocError, GetOrPut(K, V)) {
+        if this*.root == null {
+            try this.make_spares(a, 1);
+            this*.root = this.take_spare();
+            this*.height = 0;
+        }
+        node := this*.root? orelse std.unreachable();
+        found := seek(node, key);
+        for _ in 0..this*.height {
+            if found.same {
+                break;
+            }
+            node = child(node, found.i);
+            found = seek(node, key);
+        }
+        i := found.i;
+        if found.same {
+            return .{ .key = node*.keys[i]&, .value = node*.values[i] mut&, .found_existing = true };
+        }
+        if node*.count == MOST {
+            // each full node above is split in two as well, and a full root
+            // hangs from a new one: first the memory, so that nothing has
+            // changed when there is none
+            needed: usize = 1;
+            above := node*.above;
+            while above? => n: and n*.count == MOST {
+                needed += 1;
+                above = n*.above;
+            }
+            try this.make_spares(a, needed + usize.from(above == null));
+            half := this.split(node, 0);
+            this.raise(node, half);
+            if i > LEAST {
+                node = half.node;
+                i -= LEAST + 1;
+            }
+        }
+        open_at(node, i);
+        node*.keys[i] = key;
+        this*.count += 1;
+        return .{ .key = node*.keys[i]&, .value = node*.values[i] mut&, .found_existing = false };
+    };
+
+    // Makes room for an entry at place `i`: those from there on move by one.
+    open_at := proc(node: *mut Node(K, V), i: usize) {
+        for k: in i..node*.count by -1 {
+            node*.keys[k + 1] = node*.keys[k];
+            node*.values[k + 1] = node*.values[k];
+        }
+        node*.count += 1;
+    };
+
+    // Takes entry `i` out: those after it move by one.
+    close_at := proc(node: *mut Node(K, V), i: usize) {
+        for k: in i + 1..node*.count {
+            node*.keys[k - 1] = node*.keys[k];
+            node*.values[k - 1] = node*.values[k];
+        }
+        node*.count -= 1;
+    };
+
+    // Splits a full node in two: the upper half goes to a new node.
+    SortedMap(K, V).split := proc(this: *mut Self, node: *mut Node(K, V), level: usize) -> Half(K, V) {
+        upper := this.take_spare();
+        for k: in LEAST + 1..MOST {
+            upper*.keys[k - LEAST - 1] = node*.keys[k];
+            upper*.values[k - LEAST - 1] = node*.values[k];
+        }
+        if level > 0 {
+            for k: in LEAST + 1..=MOST {
+                hang(upper, k - LEAST - 1, child(node, k));
+            }
+        }
+        node*.count = LEAST;
+        upper*.count = MOST - LEAST - 1;
+        return .{ .key = node*.keys[LEAST], .value = node*.values[LEAST], .node = upper };
+    };
+
+    // Hangs `half`, which `split` made of `node`, beside it. That may fill the
+    // node above, which is split in the same way.
+    SortedMap(K, V).raise := proc(this: *mut Self, node: *mut Node(K, V), half: Half(K, V)) {
+        level: usize = 1;
+        while true {
+            if node*.above == null {
+                top := this.take_spare();
+                hang(top, 0, node);
+                this*.root = top;
+                this*.height = level;
+            }
+            parent := node*.above? orelse std.unreachable();
+            i := order_in(parent, node);
+            node = parent;
+            next: ?Half(K, V) = null;
+            if parent*.count == MOST {
+                other := this.split(parent, level);
+                next = other;
+                if i > LEAST {
+                    parent = other.node;
+                    i -= LEAST + 1;
+                }
+            }
+            open_at(parent, i);
+            parent*.keys[i] = half.key;
+            parent*.values[i] = half.value;
+            for k: in i + 1..parent*.count by -1 {
+                hang(parent, k + 1, child(parent, k));
+            }
+            hang(parent, i + 1, half.node);
+            half = next? orelse return;
+            level += 1;
+        }
+    };
+
+    // Removes `key`; returns its value, or null if it wasn't there. The memory
+    // is kept for the entries that come next.
+    SortedMap(K, V).remove := proc(this: *mut Self, key: K) -> ?V {
+        return this.take(this.find(key)? orelse return null).value;
+    };
+
+    // Takes out the entry with the lowest key; null if there is none.
+    SortedMap(K, V).pop_first := proc(this: *mut Self) -> ?Taken(K, V) {
+        return this.take(this.lowest()? orelse return null);
+    };
+
+    // Takes out the entry with the highest key; null if there is none.
+    SortedMap(K, V).pop := proc(this: *mut Self) -> ?Taken(K, V) {
+        return this.take(this.highest()? orelse return null);
+    };
+
+    SortedMap(K, V).take := proc(this: *mut Self, p: Place(K, V)) -> Taken(K, V) {
+        taken: Taken(K, V) = .{ .key = p.node*.keys[p.i], .value = p.node*.values[p.i] };
+        node := p.node;
+        if p.level == 0 {
+            close_at(node, p.i);
+        } else {
+            // the last entry before it, which is in a leaf, takes its place
+            node = child(node, p.i);
+            for _ in 1..p.level {
+                node = child(node, node*.count);
+            }
+            node*.count -= 1;
+            p.node*.keys[p.i] = node*.keys[node*.count];
+            p.node*.values[p.i] = node*.values[node*.count];
+        }
+        this*.count -= 1;
+        this.refill(node);
+        return taken;
+    };
+
+    // Gives `node`, a leaf that has lost an entry, as many as it needs, from
+    // the node beside it or by joining the two, which takes an entry from the
+    // node above.
+    SortedMap(K, V).refill := proc(this: *mut Self, node: *mut Node(K, V)) {
+        level: usize = 0;
+        while node*.count < LEAST {
+            if node*.above == null {
+                if node*.count == 0 and level > 0 {
+                    top := child(node, 0);
+                    top*.above = null;
+                    this*.root = top;
+                    this*.height -= 1;
+                    this.keep(node);
+                }
+                return;
+            }
+            parent := node*.above? orelse std.unreachable();
+            i := order_in(parent, node);
+            left := child(parent, i - 1) if i > 0 else node;
+            right := child(parent, i + 1) if i < parent*.count else node;
+            if left*.count > LEAST {
+                if level > 0 {
+                    for k: in 0..=node*.count by -1 {
+                        hang(node, k + 1, child(node, k));
+                    }
+                    hang(node, 0, child(left, left*.count));
+                }
+                open_at(node, 0);
+                left*.count -= 1;
+                node*.keys[0] = parent*.keys[i - 1];
+                node*.values[0] = parent*.values[i - 1];
+                parent*.keys[i - 1] = left*.keys[left*.count];
+                parent*.values[i - 1] = left*.values[left*.count];
+                return;
+            }
+            if right*.count > LEAST {
+                node*.keys[node*.count] = parent*.keys[i];
+                node*.values[node*.count] = parent*.values[i];
+                node*.count += 1;
+                parent*.keys[i] = right*.keys[0];
+                parent*.values[i] = right*.values[0];
+                if level > 0 {
+                    hang(node, node*.count, child(right, 0));
+                    for k: in 1..=right*.count {
+                        hang(right, k - 1, child(right, k));
+                    }
+                }
+                close_at(right, 0);
+                return;
+            }
+            if i > 0 {
+                right = node;
+                i -= 1;
+            } else {
+                left = node;
+            }
+            // `left`, entry `i` of the node above, and `right`
+            n := left*.count;
+            left*.keys[n] = parent*.keys[i];
+            left*.values[n] = parent*.values[i];
+            for k: in 0..right*.count {
+                left*.keys[n + 1 + k] = right*.keys[k];
+                left*.values[n + 1 + k] = right*.values[k];
+            }
+            if level > 0 {
+                for k: in 0..=right*.count {
+                    hang(left, n + 1 + k, child(right, k));
+                }
+            }
+            left*.count = n + 1 + right*.count;
+            for k: in i + 2..=parent*.count {
+                hang(parent, k - 1, child(parent, k));
+            }
+            close_at(parent, i);
+            this.keep(right);
+            node = parent;
+            level += 1;
+        }
+    };
+
+    // Sees to it that there are `n` spare nodes, of which all but the first
+    // can have others hang from them.
+    SortedMap(K, V).make_spares := proc(this: *mut Self, a: Allocator, n: usize) -> Result(AllocError) {
+        at := this*.spare mut&;
+        for k: in 0..n {
+            if at* == null {
+                new := try a.create(Node(K, V));
+                new*.above = null;
+                new*.below = null;
+                new*.count = 0;
+                at* = new;
+            }
+            node := at*? orelse std.unreachable();
+            if k > 0 and node*.below == null {
+                node*.below = try a.create([MOST + 1]*mut Node(K, V));
+            }
+            at = node*.above mut&;
+        }
+        return .ok;
+    };
+
+    SortedMap(K, V).take_spare := proc(this: *mut Self) -> *mut Node(K, V) {
+        node := this*.spare? orelse std.unreachable();
+        this*.spare = node*.above;
+        node*.above = null;
+        return node;
+    };
+
+    // Keeps a node that holds nothing any more for later.
+    SortedMap(K, V).keep := proc(this: *mut Self, node: *mut Node(K, V)) {
+        node*.count = 0;
+        node*.above = this*.spare;
+        this*.spare = node;
+    };
+
+    // Removes every entry, keeping the memory.
+    SortedMap(K, V).clear := proc(this: *mut Self) {
+        if this*.root? => root: {
+            this.keep_all_below(root, this*.height);
+        }
+        this*.root = null;
+        this*.height = 0;
+        this*.count = 0;
+    };
+
+    SortedMap(K, V).keep_all_below := proc(this: *mut Self, node: *mut Node(K, V), level: usize) {
+        if level > 0 {
+            for i: in 0..=node*.count {
+                this.keep_all_below(child(node, i), level - 1);
+            }
+        }
+        this.keep(node);
+    };
+
+    // Frees the memory (not what keys and values point to).
+    SortedMap(K, V).drop := proc(this: *mut Self, a: Allocator) {
+        this.clear();
+        while this*.spare? => node: {
+            this*.spare = node*.above;
+            if node*.below? => below: {
+                a.destroy(below);
+            }
+            a.destroy(node);
+        }
+        this* = undefined;
+    };
+
+    // A copy of the map in new memory.
+    SortedMap(K, V).clone := proc(this: *Self, a: Allocator) -> Result(AllocError, SortedMap(K, V)) {
+        copy: SortedMap(K, V) = .{ };
+        @undo defer copy mut&.drop(a);
+        with it := this.iterator() while it mut&.next()? => e: {
+            try copy mut&.put(a, e.key*, e.value*);
+        }
+        break @undo;
+        return copy;
+    };
+}
+
+// A set of `T` that keeps its values in order. An empty one is `.{ }`.
+SortedSet := proc(T: type) -> type {
+    return struct {
+        map: SortedMap(T, ()) = .{ },
+    };
+};
+
+// Goes through the values in order.
+SetIterator := proc(T: type) -> type {
+    return struct { inner: Iterator(T, ()) };
+};
+
+with T: type {
+    // Frees the memory (not what the values point to).
+    SortedSet(T).drop := proc(this: *mut Self, a: Allocator) {
+        this*.map mut&.drop(a);
+        this* = undefined;
+    };
+
+    // Removes every value, keeping the memory.
+    SortedSet(T).clear := proc(this: *mut Self) {
+        this*.map mut&.clear();
+    };
+
+    // How many values it holds.
+    SortedSet(T).count := proc(this: *Self) -> usize {
+        return this*.map.count;
+    };
+
+    // Whether `value` is in the set.
+    SortedSet(T).contains := proc(this: *Self, value: T) -> bool {
+        return this*.map&.contains(value);
+    };
+
+    // The value held that is equal to `value` (a string held by the set,
+    // for one with the same contents), or null.
+    SortedSet(T).get := proc(this: *Self, value: T) -> ?*T {
+        p := this*.map&.find(value)? orelse return null;
+        return p.node*.keys[p.i]&;
+    };
+
+    // Adds `value`; true if it wasn't there yet.
+    SortedSet(T).insert := proc(this: *mut Self, a: Allocator, value: T) -> Result(AllocError, bool) {
+        r := try this*.map mut&.get_or_put(a, value);
+        return !r.found_existing;
+    };
+
+    // Removes `value`; true if it was there.
+    SortedSet(T).remove := proc(this: *mut Self, value: T) -> bool {
+        return this*.map mut&.remove(value) != null;
+    };
+
+    // Takes out the lowest value; null if there is none.
+    SortedSet(T).pop_first := proc(this: *mut Self) -> ?T {
+        return (this*.map mut&.pop_first()? orelse return null).key;
+    };
+
+    // Takes out the highest value; null if there is none.
+    SortedSet(T).pop := proc(this: *mut Self) -> ?T {
+        return (this*.map mut&.pop()? orelse return null).key;
+    };
+
+    // The lowest value, or null.
+    SortedSet(T).first := proc(this: *Self) -> ?*T {
+        e := this*.map&.first()? orelse return null;
+        return e.key;
+    };
+
+    // The highest value, or null.
+    SortedSet(T).last := proc(this: *Self) -> ?*T {
+        e := this*.map&.last()? orelse return null;
+        return e.key;
+    };
+
+    // `value`, or the next one after it that the set holds; null if there is
+    // none.
+    SortedSet(T).at_or_after := proc(this: *Self, value: T) -> ?*T {
+        e := this*.map&.at_or_after(value)? orelse return null;
+        return e.key;
+    };
+
+    // `value`, or the last one before it that the set holds; null if there is
+    // none.
+    SortedSet(T).at_or_before := proc(this: *Self, value: T) -> ?*T {
+        e := this*.map&.at_or_before(value)? orelse return null;
+        return e.key;
+    };
+
+    // The values, the lowest first:
+    // `with it := set&.iterator() while it mut&.next()? => v: { ... v* ... }`
+    SortedSet(T).iterator := proc(this: *Self) -> SetIterator(T) {
+        return .{ .inner = this*.map&.iterator() };
+    };
+
+    // The values from `value` on.
+    SortedSet(T).iterator_from := proc(this: *Self, value: T) -> SetIterator(T) {
+        return .{ .inner = this*.map&.iterator_from(value) };
+    };
+
+    // The next value; null after the last one.
+    SetIterator(T).next := proc(this: *mut Self) -> ?*T {
+        e := this*.inner mut&.next()? orelse return null;
+        return e.key;
+    };
+
+    // A copy of the set in new memory.
+    SortedSet(T).clone := proc(this: *Self, a: Allocator) -> Result(AllocError, SortedSet(T)) {
+        return .{ .map = try this*.map&.clone(a) };
+    };
+
+    // Adds every value of `other`: then it holds what either held.
+    SortedSet(T).add_all := proc(this: *mut Self, a: Allocator, other: *SortedSet(T)) -> Result(AllocError) {
+        with it := other.iterator() while it mut&.next()? => v: {
+            _ = try this.insert(a, v*);
+        }
+        return .ok;
+    };
+
+    // Removes every value of `other`.
+    SortedSet(T).remove_all := proc(this: *mut Self, other: *SortedSet(T)) {
+        if other == this {
+            this.clear();
+            return;
+        }
+        with it := other.iterator() while it mut&.next()? => v: {
+            _ = this.remove(v*);
+        }
+    };
+
+    // Removes the values that `other` doesn't have: then it holds what both
+    // held.
+    SortedSet(T).keep_only := proc(this: *mut Self, other: *SortedSet(T)) {
+        at := this.first();
+        while at? => v: {
+            value := v*;
+            if other.contains(value) {
+                it := this.iterator_from(value);
+                _ = it mut&.next();
+                at = it mut&.next();
+            } else {
+                _ = this.remove(value);
+                at = this.at_or_after(value);
+            }
+        }
+    };
+
+    // Whether it holds every value of `other`.
+    SortedSet(T).contains_all := proc(this: *Self, other: *SortedSet(T)) -> bool {
+        with it := other.iterator() while it mut&.next()? => v: {
+            if !this.contains(v*) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Whether some value is in both.
+    SortedSet(T).intersects := proc(this: *Self, other: *SortedSet(T)) -> bool {
+        with it := other.iterator() while it mut&.next()? => v: {
+            if this.contains(v*) {
+                return true;
+            }
+        }
+        return false;
+    };
+}
