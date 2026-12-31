@@ -196,8 +196,13 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
 - `unicode`: `utf8_encode`, `utf8_decode`, `utf8_len`, `utf8_validate`,
   `utf8_count`, `code_points(text)` (an iterator; invalid bytes give
   U+FFFD), `Utf8Error`. Grapheme clusters (UAX #29): `graphemes(text)`
-  (an iterator of `*[]u8`), `grapheme_end(text, start)`. Terminal
-  columns: `width(cp)` (0, 1 or 2; East Asian ambiguous counts 1),
+  (an iterator of `*[]u8`), `grapheme_end(text, start)`. Where a line
+  may be broken (UAX #14, its default rules): `line_breaks(text)`, an
+  iterator of `LineBreak` (`at`, the byte the next line starts at, after
+  the spaces; `must`, after a line break and at the text's end). It
+  allocates nothing. Scripts written without spaces whose words only a
+  dictionary knows (Thai, Khmer, Lao, Burmese) break at spaces alone.
+  Terminal columns: `width(cp)` (0, 1 or 2; East Asian ambiguous counts 1),
   `grapheme_width(cluster)` (an emoji with U+FE0F and a flag take 2) and
   `text_width(text)` (by cluster; controls and tab take 0).
   `next_case(cp)`: the next code point that is the same letter in another
