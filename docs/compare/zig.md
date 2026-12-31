@@ -40,7 +40,7 @@ its exact rules; the [design decisions](decisions.md) list the reasons behind th
 |---|---|---|
 | a literal is a pointer to a null-terminated array, `*const [N:0]u8` | a literal is a `str` value (compile time only); `"hi"&` is a `*str`, and it converts to `[N]u8` | ≈ |
 | sentinel (`0`) after every literal | no promise of a terminator, except for a literal converted to `c.str` (`Ended(u8, 0)`, stored with its 0); a `[*]u8` for C is `"hi\x00"&.ptr` | ≈ |
-| code point literals `'💯'` are `comptime_int` | the same (an `int`) | = |
+| code point literals `'💯'` are `comptime_int`, code points `u21` | a type for them, `char`, that is never an invalid one; a literal is a `char`, or a number where one is wanted | + |
 | escapes `\n \r \t \\ \' \" \xNN \u{N}` | the same, plus `\0` and `\{ \}` (for f-strings) | = |
 | multiline strings, lines starting with `\\` | none | − |
 | | raw strings `` `C:\path` `` (no escapes) | + |

@@ -18,8 +18,9 @@ code, or to C (GNU C11) for gcc or Clang; the rules are the same.
 - Labels: `@name` and string labels `@@"Some label"`.
 - Integers: `98222`, `0xff`, `0o755`, `0b1010`, with `_` between digits.
 - Floats: `1.5`, `123.0e+77`, `1e9`, hex floats `0x103.70p-5`.
-- Characters: `'a'`, `'💯'`, `'\x65'`, `'\u{1f4a9}'`. Their value is the
-  Unicode code point (an `int`, a compile-time integer).
+- Characters: `'a'`, `'💯'`, `'\x65'`, `'\u{1f4a9}'`: one Unicode code
+  point. A `char` where one is expected or nothing says otherwise, a number
+  where a number is (see [Characters](#characters)).
 - Strings: `"text"` with escapes `\n \r \t \\ \' \" \{ \} \0 \xNN \u{N}`.
   `\u{N}` must be a character (up to 10FFFF, not a surrogate).
   Raw strings: `` `C:\path` `` -- no escapes; a doubled backtick is one backtick.
@@ -382,6 +383,7 @@ static b: linksection(".dma") T = undefined;  // a global in a linker section
 | `i8`..`i128`, `u8`..`u128`, `iN`/`uN` | integers (odd widths are stored in the next C type) |
 | `isize`, `usize` | pointer-sized integers |
 | `int` | compile-time integers only: the type of integer literals and of constants computed from them |
+| `char` | a character: one Unicode code point, 4 bytes (`?char` too). Not a number (see [Characters](#characters)) |
 | `str` | text: bytes that are valid UTF-8, the type of string literals (compile time only; `*str` is a runtime string, and also a read-only `*[]u8`; see [Text and bytes](#text-and-bytes)) |
 | `f16`, `f32`, `f64`, `f80`, `f128` | floats; `f16` exists everywhere, each operation rounded to `f16` (C's `_Float16`, or its 16 bits computed in `f32` where the C compiler has none: Clang 18 on wasm32; a `Vec` of them needs `_Float16`); `f80` is the x87's format (C's `long double` on x86) and `f128` IEEE quad (`__float128` on x86, a quad `long double` on AArch64 and RISC-V Linux and on WebAssembly); both exist on every target, and where the C compiler has no such float (`f80` off x86; `f128` on macOS and Windows on Arm, 32-bit Arm and RISC-V) the generated C keeps their bits and calls std/start/compiler_rt_64.nox for their arithmetic, comparisons and conversions, correctly rounded (decided 2026-12-14). `i128`/`u128` exist on every target too (in two 64-bit halves where the C compiler has no 128-bit integer, as GCC on 32-bit processors). Untyped float constants (literals and what is folded from them) are exact while folded and have `f128` precision (like Zig's `comptime_float`); a constant too large for its type is an error, and `f32` arithmetic at compile time is rounded to `f32` like at run time |
 | `bool`, `()` | booleans, the unit type |
@@ -436,8 +438,8 @@ pointers are what code passes around:
   and slicing are about bytes whatever they point into: `text[i]` is a
   `*u8`, `text[a..b]` a `*[]u8`; `text.part(a, b)` is the same range as
   text, checked to fall between characters (a panic in `debug` and `safe`
-  builds). `for` over text gives its bytes; `text.chars()` its code
-  points.
+  builds). `for` over text gives its bytes; `text.chars()` its
+  characters, each a `char`.
 - **Bytes are text only through a check**: `(*str).parse(bytes)` returns
   the text or a `Utf8Error`; `(*str).from(bytes)` panics in `debug` and
   `safe` builds when they aren't UTF-8, naming the first bad byte;
@@ -475,6 +477,39 @@ globals); fields it leaves out count with their defaults. Any other
 literal (`[x, y]&`, `[1, 2] mut&`) is a temporary of the procedure, kept
 until it returns: returning its address is a compile error (see
 Lifetimes under Statements).
+
+### Characters
+
+A `char` is one Unicode code point, 0 to 10FFFF without the surrogates
+(D800 to DFFF), which are no characters. It takes 4 bytes, and so does a
+`?char`: null is a number no character has. What a reader sees as one
+character can be several (`é` typed as `e` and an accent, a flag):
+`std.unicode.graphemes` walks those.
+
+- **A literal takes the type its place asks for**, as an integer or a
+  string literal does: `c: char = 'a'`, `b: u8 = 'a'` (an error for `'€'`,
+  whose number is larger), `n: u32 = 'é'`. Beside another value it is
+  of that value's type, so `text[0]* == 'a'` compares two `u8`s and
+  `b - '0'` is a `u8`. With nothing asking, it is a `char`: `x := 'a'`.
+- **A `char` isn't a number.** It compares (`==`, `<` and the rest, by code
+  point) with other `char`s and character literals; `switch` takes
+  characters and ranges of them (`'a'..='z'`). Arithmetic is an error, on
+  `c - '0'` too: the value of a digit is `c.digit_value(10)`, null when `c`
+  is none.
+- **Conversions are written out.** `u32.from(c)` is its number (`u8.from(c)`
+  is checked, as from any larger integer). `char.from(n)` is the
+  character with a number: a compile error for a constant that is no
+  character's, a panic at run time in debug and safe builds. `char.new(n)`
+  gives null instead. An integer never becomes a `char` by itself, and a
+  `u8` of some text is a character only when it is ASCII: walk the text's
+  characters with `text.chars()`.
+- **Printed**, a `char` is the character: `f"{c}"`. `{c#x}` and `{c#d}` are
+  its number, `{c#?}` the literal (`'\n'`), which is also how a list or a
+  struct shows one.
+- A range in a `for` counts, so it is of integers: `for b: u8 in 'a'..='z'`,
+  or `for n: u32 in 'α'..='ω'` with `char.from(n)`.
+
+`c.char`, C's, is an 8-bit integer and no relation.
 
 ### Zero-sized types
 
@@ -1193,7 +1228,7 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
   used for a type that has that member.
 - Type introspection for constraints:
   - `T.kind`: a `builtin.TypeKind` (a union declared in `lib/builtin.nox`):
-    `.int`, `.float`, `.bool`, `.void`, `.pointer`, `.slice`,
+    `.int`, `.float`, `.bool`, `.char`, `.void`, `.pointer`, `.slice`,
     `.many_pointer`, `.array`, `.vector`, `.unsized` (`[]T`, as in `str`),
     `.optional`, `.struct`, `.union`, `.tuple`, `.proc`, or `.comptime` for
     the types that only exist at compile time (`type`, `namespace`, `int`).
@@ -2031,8 +2066,9 @@ too; `0` pads numbers with zeros; `_` separates digit groups (`1_234_567`,
 by 4 in hex, binary and octal: `7fff_ffff`). The type is one of
 `d x X b o c e f g a A s ? p`: `s` prints bytes (`*[]u8`, `[N]u8`) as text; `a`/`A` writes a float in hexadecimal, exactly
 (`0x1.8p+0`, C's `%a`); `x`/`b`/`o` with a width are zero padded and print
-negative numbers with a sign (`-2a`); `c` prints an integer as a character;
-`?` quotes strings; a trailing `#` adds the `0x` / `0b` / `0o` prefix.
+negative numbers with a sign (`-2a`); `c` prints an integer as a character
+(a `char` prints as one without it);
+`?` quotes strings and characters; a trailing `#` adds the `0x` / `0b` / `0o` prefix.
 `f"{n#^+9.2f}"` is Python's `f"{n:^+9.2f}"`.
 What a value prints: a slice prints what it points to (a `*str` its text,
 `[1, 2]` for a `*[]i32`, `[104, 105]` for a `*[]u8`: bytes are numbers
@@ -2109,7 +2145,8 @@ does. The tests in `tests/lang/rules.nox` pin each rule.
    write `i64.from(x)`). Compile-time values (`x + 1`) adapt to `x`.
 3. A placeholder never meets the other family: `x := 1; y: f64 = x;` is an
    error (an integer local isn't a float), like `n := 2.0; i := 3; n * i`.
-4. Nothing binding it: integers are `i32`, floats `f64`. The initializer
+4. Nothing binding it: integers are `i32`, floats `f64`, characters (`x := 'a'`)
+   `char`. The initializer
    must fit that type (`x := 1 << 40` is an error).
 5. The type is the procedure's, not the line's: `x.type` before the use
    that binds `x` already gives the bound type.
@@ -2145,6 +2182,7 @@ A value converts to another type implicitly only when no value is lost.
 | `G(..., *mut T, ...)` | `G(..., *T, ...)` | two instances of one generic type (`Result(E, *mut T)` to `Result(E, *T)`, a user's `Pair(*mut A, B)` to `Pair(*A, B)`) whose only difference is pointers held by value losing `mut`, in fields, payloads, optionals, tuples and arrays: the same bits, nothing is called. A parameter that no field shows counts too: a `Length(.feet)` is no `Length(.metres)`. Never when the type changes behind a `*mut` (`List(*mut T)` keeps its items behind `*mut []T`: a `List(*T)` copy could store a read-only pointer there that the original reads as mutable) |
 | `str` (a literal, `T.name`, a compile-time f-string, `text*`) | `Format` | always: a `Format` that writes the string. Never a `*str` itself: `text*` |
 | a string literal (or a `str` known at compile time) | `c.str` | it has no 0 byte inside; it is then stored with a 0 after it |
+| a character literal | `char`, an integer type | always, and when its number fits; never the other way: a number isn't a `char` ([Characters](#characters)) |
 | `Ended(T, s)` | `[*]T` | always (the items, without the promise of an end) |
 | a number known at compile time | `NonZero(T)`, `NonMax(T)`, `NonNan(T)` | it converts to `T` and isn't the value the type goes without; other values need `X.from(v)` or `X.new(v)` |
 | `Never` (`return`, `std.panic`, ...) | anything | always |
@@ -2239,7 +2277,8 @@ a builtin property (`size`, `align`, `name`, `min`, ...), then a variant. So
   default is `undefined` (`buf: [64]u8 = undefined`: nothing writes its
   bytes until the program does); a `struct.packed`, a `union.raw` and
   floats have none. `NonZero(T)` has 0, `NonMax(T)`
-  `T.max`, `NonNan(T)` the NaNs with the sign bit clear, `Ended(T, s)` 0
+  `T.max`, `NonNan(T)` the NaNs with the sign bit clear, a `char` the
+  numbers from 110000 (hexadecimal) up, `Ended(T, s)` 0
   (a pointer).
 - When `T` has a niche, `?T` is `T`'s size and `null` is the niche's first
   value: `?bool`, `??bool` and `?union { a:, b: }` are 1 byte,

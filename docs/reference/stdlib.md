@@ -139,9 +139,10 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `f"{s.text}"`). `from(a, text)`, `from_utf8(a, bytes)` (bytes from
   outside, checked: a `FromUtf8Error` if they aren't UTF-8), `len()`
   (bytes), `count_chars()`, `append`, `print(a, f)` (an f-string,
-  formatted in place), `append_char`, `insert`, `remove_range`, `pop`,
+  formatted in place), `append_char(a, c)`, `insert`, `remove_range`, `pop`
+  (the last `char`),
   `truncate` (between code points), `clear`, `reserve`, `replace`,
-  `chars()` (an iterator over code points), `to_upper_ascii`,
+  `chars()` (an iterator of `char`s), `to_upper_ascii`,
   `to_lower_ascii`, `clone`, `to_owned_str` (a `*mut str` to free with
   `a.free(text)`), `drop`. Every change keeps the text UTF-8: a position
   that isn't between code points panics, in every build.
@@ -158,7 +159,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `trim_start`, `trim_end` (white space when no `chars` are given),
   `split(delimiter)`, `tokenize(chars)` (white space too: the words) and
   `lines()` (ended by `\n` or `\r\n`), iterators of `*str` whose
-  `collect(a)` puts them all in new memory, `chars()`, `to_upper_ascii`
+  `collect(a)` puts them all in new memory, `chars()` (an iterator of
+  `char`s: U+FFFD for what isn't UTF-8), `to_upper_ascii`
   and `to_lower_ascii` (on a `*mut str`), `replace(a, from, to)`,
   `parts.concat(a)` and `parts.join(a, separator)` on a `*[]*str`, `a.dupe_str(text)` (a
   `*mut str` copy). `(*str).from_unchecked(bytes)` takes bytes as text
@@ -172,7 +174,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   whitespace around the number is an error), `T.parse_prefix(text)`
   (and `(text, base)` for integers) for the number at the start of a
   text, C's `strtod`/`strtol`: `?(value, bytes used)`, null when there
-  is none or it doesn't fit, `c.digit_value(16)` on a `u8`. Numbers to text are
+  is none or it doesn't fit, `c.digit_value(16)` on a `u8` or a `char`
+  (null for what is no digit). Numbers to text are
   f-strings, and f-strings to text are methods of `Format`
   (`std/io/reader_writer.nox`): `f.allocate(a)` (new memory),
   `f.write_to(buf)` (the start of `buf`, or `.no_space`), `f.len()` (the
@@ -193,21 +196,25 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   are), and a small number for each (`intern_id`, `id(text)`,
   `string(id)`), `get`, `count`, `drop(a)`. The copies are kept in blocks
   of 4 KiB, so interning allocates rarely.
-- `unicode`: `utf8_encode`, `utf8_decode`, `utf8_len`, `utf8_validate`,
-  `utf8_count`, `code_points(text)` (an iterator; invalid bytes give
-  U+FFFD), `Utf8Error`. Grapheme clusters (UAX #29): `graphemes(text)`
+- Characters (language.md, "Characters"): `text.chars()`,
+  `c.digit_value(10)`, `c.ascii()` (its byte for `ascii`'s procedures, null
+  when it isn't ASCII), and `unicode`, which takes and gives `char`s.
+- `unicode`: `utf8_encode(c, out)` (how many bytes it wrote), `utf8_decode`
+  (a `Decoded`: `char`, `len`), `utf8_len(c)`, `utf8_validate`,
+  `utf8_count`, `code_points(bytes)` (an iterator of `char`s, `chars()` for
+  bytes that may not be UTF-8: invalid ones give U+FFFD), `Utf8Error`. Grapheme clusters (UAX #29): `graphemes(text)`
   (an iterator of `*[]u8`), `grapheme_end(text, start)`. Where a line
   may be broken (UAX #14, its default rules): `line_breaks(text)`, an
   iterator of `LineBreak` (`at`, the byte the next line starts at, after
   the spaces; `must`, after a line break and at the text's end). It
   allocates nothing. Scripts written without spaces whose words only a
   dictionary knows (Thai, Khmer, Lao, Burmese) break at spaces alone.
-  Terminal columns: `width(cp)` (0, 1 or 2; East Asian ambiguous counts 1),
+  Terminal columns: `width(c)` (0, 1 or 2; East Asian ambiguous counts 1),
   `grapheme_width(cluster)` (an emoji with U+FE0F and a flag take 2) and
   `text_width(text)` (by cluster; controls and tab take 0).
-  `next_case(cp)`: the next code point that is the same letter in another
+  `next_case(c)`: the next character that is the same letter in another
   case, by simple case folding (`k`, `K`, the Kelvin sign `K`, then `k`
-  again; `cp` itself when it has none). `VERSION`: the Unicode version of
+  again; `c` itself when it has none). `VERSION`: the Unicode version of
   the tables (18.0.0, from tools/gen_unicode.nox).
 - `ascii`: byte classes (`is_digit`, `is_hex_digit`, `is_alpha`,
   `is_alnum`, `is_ident_start`, `is_ident`, `is_space`, `is_upper`,
@@ -407,7 +414,7 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   (a panic does too, through `std.panic_cleanup`; `term.restore()` for
   another panic handler). `t&.size()` (`cols`, `rows`); `t mut&.next(s,
   ns)` waits at most `ns` (null: no limit) for an `Event`: `.key`
-  (`Key`: a `Code`, `.char = cp`, `.enter`, `.tab`, `.backspace`,
+  (`Key`: a `Code`, `.char = c`, `.enter`, `.tab`, `.backspace`,
   `.escape`, arrows, `.home`, `.end`, `.page_up`, `.page_down`,
   `.insert`, `.delete`, `.f = n`, and `Mods` `shift`, `alt`, `ctrl`),
   `.mouse` (`Mouse`: `kind` press, release, drag, move, scroll_up,
@@ -674,7 +681,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `parse_value(a, text)` (a tree of `Value`s: `.null`, `.bool`,
   `.integer` (an `i64`), `.float`, `.string`, `.array`, `.object` (its
   `Member`s in order; `v.get(key)`)), `parse(T, a, text)` (straight into
-  your own type, by reflection: struct fields by name, missing ones
+  your own type, by reflection: struct fields by name (a `char` from a
+  string of one character), missing ones
   taking their default, unknown ones skipped; unions from their name or
   from `{"variant": payload}`), both a `Parsed(T)` whose `drop()` frees
   everything at once; `stringify(w, value)` and `write(w, value)` (any
@@ -805,7 +813,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   mean, max, in ms). `Profiler.off()` records nothing and reads no clock.
 - `cli`: `parse(T, a, args)` reads command-line options into a struct,
   by reflection: field `dry_run` is `--dry-run`; `--name value` or
-  `--name=value`; bools are flags (`--no-name` for false); numbers,
+  `--name=value`; bools are flags (`--no-name` for false); numbers, a
+  `char` (`--separator ';'`),
   `*str` (an argument that isn't UTF-8 is an `invalid_value`), `*[]u8`
   (any bytes, for paths), unions without payloads (by variant name) and
   optionals of them; a field without a default and not optional must be

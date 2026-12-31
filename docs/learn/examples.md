@@ -91,5 +91,4 @@ or in a built-in sample:
   an explicit `flush`. Forgetting the flush is a classic; try it.
 
 Try: print only the words that aren't all ASCII (the sample has none; add
-some). `std.unicode.code_points` walks a `*str` by
-code point.
+some). `word.chars()` walks a `*str` by character.

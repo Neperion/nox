@@ -122,10 +122,10 @@ code that keeps them UTF-8 itself (also listed by `nox audit`).
 
 ## Characters and UTF-8
 
-A character literal (`'a'`, `'é'`, `'💯'`) is the character's Unicode
-**code point**, an integer. A `*str` holds the UTF-8 *encoding*: one
-byte per ASCII character, two to four for the rest. So `.len` counts
-bytes, and indexing gives bytes:
+A `char` is one character: a Unicode **code point**, in 4 bytes. A `*str`
+holds the UTF-8 *encoding*: one byte per ASCII character, two to four for
+the rest. So `.len` counts bytes, indexing gives bytes (`u8`), and
+`chars()` gives the characters:
 
 ```nox
 std := import("std.nox");
@@ -137,23 +137,60 @@ test_utf8 := proc() -> Result(Error) {
     word := "naïve"&;
     try expect(word.len == 6);                   // ï takes two bytes
     try expect(try unicode.utf8_count(word) == 5);   // five code points
-    letters: [5]u32;
+    letters: [5]char;
     n: usize = 0;
-    with it := unicode.code_points(word) while it mut&.next()? => cp: {
-        letters[n] = cp;
+    with it := word.chars() while it mut&.next()? => c: {
+        letters[n] = c;
         n += 1;
     }
-    try expect(letters[2] == 'ï' and u32.from('ï') == 0xef);
+    try expect(letters[2] == 'ï' and word[0]* == 'n');
     buf: [4]u8;
-    len := try unicode.utf8_encode('💯', buf mut&);  // a code point back to bytes
-    try expect(len == 4);
+    try expect(unicode.utf8_encode('💯', buf mut&) == 4);  // a character's bytes
     return .ok;
 };
 ```
 
-`std.unicode` validates and decodes UTF-8 (`utf8_validate`,
-`utf8_decode`, `utf8_count`), encodes code points (`utf8_encode`), and
-iterates over them (`code_points`), turning invalid bytes into U+FFFD.
+A literal is what its place asks for: `'n'` is a `u8` beside `word[0]*` and
+a `char` beside `letters[2]`; `x := 'n'` is a `char`. A `char` isn't a
+number, though. It compares and goes through a `switch`, but `c + 1` is an
+error; its number is `u32.from(c)`, and back, `char.from(n)` (which panics
+when no character has that number) or `char.new(n)` (null then):
+
+```nox
+std := import("std.nox");
+using std.prelude;
+using std.testing;
+
+// the sum of the digits in a text, whatever else is there
+digit_sum := proc(text: *str) -> u32 {
+    sum: u32 = 0;
+    with it := text.chars() while it mut&.next()? => c: {
+        sum += u32.from(c.digit_value(10)? orelse 0);
+    }
+    return sum;
+};
+
+next_letter := proc(c: char) -> char {
+    switch c {
+        'z' do { return 'a' }
+        'a'..'z' do { return char.from(u32.from(c) + 1) }
+        else { return c }
+    }
+};
+
+test_char := proc() -> Result(Error) {
+    try expect(digit_sum("n° 42, 3 €"&) == 9);
+    try expect(next_letter('c') == 'd' and next_letter('é') == 'é');
+    try expect(char.new(0xe9)? == 'é' and char.new(0xd800) == null);
+    c := 'é';
+    try expect(f"{c} {c#x}"&.eq("é e9"&));         // the character, its number
+    return .ok;
+};
+```
+
+For bytes that may not be UTF-8, `std.unicode` validates and decodes
+(`utf8_validate`, `utf8_decode`, `utf8_count`) and walks what is there
+(`code_points`), turning invalid bytes into U+FFFD.
 
 What a reader sees as one character can take several code points: an
 `e` and a combining accent, a flag (two regional indicators), a family
@@ -258,7 +295,7 @@ test_string := proc() -> Result(Error) {
 Its methods: `from`, `from_utf8` (bytes from outside, checked), `len`
 (bytes), `count_chars`, `append`, `append_char`, `print` (an f-string,
 below), `insert`, `remove_range`, `pop`, `truncate`, `clear`, `reserve`,
-`replace`, `chars` (an iterator over code points), `to_upper_ascii`,
+`replace`, `chars` (an iterator of `char`s), `to_upper_ascii`,
 `to_lower_ascii`, `clone`, `to_owned_str`, `drop`. Searching and
 comparing are the text's own (`s.text.index_of(...)`,
 `s.text.starts_with(...)`). Like every container, it takes the allocator
