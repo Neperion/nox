@@ -175,6 +175,7 @@ open document.
 | `lint_kept.nox` | what the lint found of a file, by its declarations, so that after an edit it reads only what the edit changed: what its top level names, and of each procedure that nothing was said of its text's hash, the names it reads and where its body is (`write`, `find`) |
 | `kept_data.nox` | the data of a program's globals, kept in the cache's `checked/` for the next build of the same program (`open`, `Data.save`), which takes that of a global whose value can't have changed instead of working it out (`lower.Native.kept_global`) |
 | `units_ahead.nox` | what the last build of a program used after its check, read on other threads while the next one checks: the units of machine code it kept, and the C headers its lowering asked for |
+| `lean.nox` | what a procedure that isn't optimized does twice, left out before its registers are given (`lean`): copies to temporaries only passed or returned, zeros written over at once |
 | `regalloc.nox` | where each value of a procedure lives (`plan`): constants and the addresses of slots and symbols are made where they are used, the others get a register by linear scan over their live ranges, or a place in the frame, and which temporaries share one there (`share`); not for optimized code, which `opt_regs.nox` does |
 | `x64.nox` | the intermediate form to x86-64 machine code, with the System V calling convention or Windows' |
 | `x64_asm.nox` | an x86-64 assembler: the instructions `x64.nox` uses, labels, relocations, the rows of the line table |
@@ -816,9 +817,20 @@ its own linker.
   other is written (`regalloc.share`; a variable has its own,
   `Slot.own`, where a debugger finds it), and the places reached most
   for their size are nearest to `rbp` (`Gen.nearest`), where an
-  instruction names them with 1 byte and not 4. A copy goes 8 bytes at
-  a time: one load of 16 bytes waits when two stores wrote them just
-  before.
+  instruction names them with 1 byte and not 4. A copy of less than 32
+  bytes goes 8 bytes at a time: one load of 16 bytes waits when two
+  stores wrote them just before. Before all that `lean.nox` takes out
+  what lowering does twice: it writes each value into memory of its own,
+  so that nothing changes it until it is used, and `lean` reads one that
+  is only passed, returned or copied on where it was copied from, if no
+  instruction in between may write there (`Lean.writes`: a call may
+  write to every place whose address was given away, `Slot.shared`). A
+  text (its address and its length) put together for one argument goes
+  into its registers right away (`ir.Arg.vals`), and memory that is
+  written whole isn't filled with zeros first. A load used once, by the
+  comparison or the sum after it, is part of that instruction
+  (`Gen.folds`), and one of what was just stored takes it from the
+  register, on the same line of the source (`x64_asm.Stored`).
 - **On every core.** Lowering is one thread's work: it asks the
   checker's types and the C backend's names, which change as it goes.
   Making the machine code of a lowered procedure needs only its

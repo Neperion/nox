@@ -57,14 +57,15 @@ binaries included.
 By David Blackman and Sebastiano Vigna; their reference code is dedicated
 to the public domain (CC0). Credited, no notice required.
 
-## Unicode Character Database (lib/std/unicode/tables.nox, tests/std/testdata/GraphemeBreakTest.txt)
+## Unicode Character Database (lib/std/unicode/tables.nox, tests/std/testdata/GraphemeBreakTest.txt and LineBreakTest.txt)
 
-`std.unicode`'s width and grapheme tables are written by
-tools/gen_unicode.nox from the Unicode Character Database
-(https://www.unicode.org/Public/18.0.0/ucd/), and GraphemeBreakTest.txt
-is its test file, unchanged. The data is under the Unicode License v3
+`std.unicode`'s tables of widths, graphemes and line breaks are written
+by tools/gen_unicode.nox from the Unicode Character Database
+(https://www.unicode.org/Public/18.0.0/ucd/). GraphemeBreakTest.txt is
+its test file, unchanged, and LineBreakTest.txt its test file without
+the comments that explain each line. The data is under the Unicode License v3
 (Copyright © 1991-2026 Unicode, Inc.; the text is in
 `lib/std/unicode/LICENSE-unicode`): free to use, copy, modify and
 distribute, provided the notice goes with copies or appears in their
-documentation. Programs that use `width`, `text_width` or `graphemes`
-contain these tables, so the notice should travel with them.
+documentation. Programs that use `width`, `text_width`, `graphemes`
+or `line_breaks` contain these tables, so the notice should travel with them.
