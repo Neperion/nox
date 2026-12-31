@@ -10,6 +10,9 @@
   once, whatever their size: 5 to 9 times faster in long slices, a sixth
   faster for numbers of 8 bytes. UTF-8 and base64 take
   AVX2 or AVX-512 where the processor that the program runs on has them.
+- **CRC-32 with the processor's instructions for it**, on x86-64 and AArch64:
+  25 GB/s instead of 2 (gzip, ZIP and PNG; `std.compress.Crc32`). Nox's own
+  assembler knows AArch64's `crc32b` to `crc32cx`.
 - **`fs.copy_file` lets Linux copy.** Where the file system can, both files
   share their bytes until one is changed: 256 MB take 11 microseconds, not
   96 to 161 milliseconds, on Btrfs and XFS. Elsewhere the bytes no longer go
