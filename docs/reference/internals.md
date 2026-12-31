@@ -1195,6 +1195,15 @@ its own linker.
   out otherwise now are described again (`lower.Moved`). Which those are
   is remembered with the other answers, so a change of a struct doesn't
   have every build after it look at all of them.
+
+  And the ones laid out as they were are there for the modules that are
+  made again. What an edited module has a variable or a pointer for leads
+  to hundreds of types in as many files, of which the build may have read
+  none: so a struct or union at the top level of a file whose fields
+  nothing asked for yet is only named at first (`Native.debug_type_later`),
+  and once the kept units are known, taken from one of these with all that
+  it names there (`Native.find_types`, `dwarf.Kept`). What none of them
+  describes is described then.
 - **What code is made with besides the program.** The files of the
   library, the C headers and what a build looked for count for all its
   kept machine code. A build that reads one more, as an edit imports
@@ -2164,6 +2173,16 @@ its own linker.
   those that the last check or build asked for meanwhile (`Program.come_ahead`). While a mistake stays in
   another file they wait too: whether it is told hangs on what the program
   names, which the record and the texts tell (`is_used.nox`, `Own.passed`).
+
+  Laying out a type needs the fields of the types in it by value, not of
+  those it points to (`Decls.complete`): of these it only counts whether
+  they take room, since a pointer to a struct with nothing in it has no
+  bits, and the text of one field mostly says so (`Types.is_zero_sized`,
+  `decls.takes_room`). A struct asked for that while its own fields are
+  worked out was reached through its own pointers, and does. The check of
+  a declaration also looks at the types it names, for mistakes in what a
+  type function made, but not at those at the top level of a file, whose
+  own check tells of them (`Decls.complete_named`).
 
 - **Attached declarations placed when named.** Of a file that comes from
   the cache, `T.name := ..` isn't attached to its type until something
