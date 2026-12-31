@@ -1,0 +1,599 @@
+// Whether anything in a mask of vectors holds, or all of it: `(a == b).any()`
+// and `(a == b).all()`, on x86-64.
+//
+// `any` reads a mask, a byte for each item, eight bytes at a time and puts
+// them together with `|`; `all` does with `&` (lib/builtin.nox). Where the
+// mask is in vector registers, those are taken out one after the other, two
+// for each. But the processor gives one bit for each byte of a vector at once
+// (`ir.Op.signs`), and puts vectors together before that. So where a number is
+// asked for being 0 (or all ones), and is made of all parts of such vectors,
+// they are asked themselves.
+//
+// Vectors made one of smaller numbers (a mask of f32s is one of bytes that
+// way) have what both had: so those are asked instead.
+std := import("std.nox");
+using std.prelude;
+ir := import("ir.nox");
+opt_graph := import("opt_graph.nox");
+opt_values := import("opt_values.nox");
+
+export { ask, ask_wide }
+
+Val := ir.Val;
+NONE := ir.NONE;
+Graph := opt_graph.Graph;
+ix := opt_graph.ix;
+filled := opt_graph.filled;
+
+// The most vectors one question is put together of.
+MOST: usize = 32;
+// How deep what makes a mask is looked at.
+DEEP: u32 = 12;
+
+// What a number that is asked is made of: which bytes (a bit for each) of
+// which vectors.
+Parts := struct {
+    list: [MOST]Val = [NONE].repeat(MOST),
+    bytes: [MOST]u16 = [0].repeat(MOST),
+    n: usize = 0,
+};
+
+Asked := struct {
+    f: *mut ir.Func,
+    defs: *mut []?ir.Inst,
+    uses: *mut []u32,
+};
+
+// Has the masks in `g`'s procedure asked at once; whether there were any.
+ask := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    some := false;
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            some = some or i*.op == .vec and ir.says(ir.vec_op(i));
+        }
+    }
+    if !some {
+        return false;
+    }
+    this := try look(a, g);
+    any := false;
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        out: List(ir.Inst) = .{ };
+        for i: usize in 0..blk*.insts.elems.len {
+            inst := blk*.insts.elems[i]*;
+            if inst.op == .eq or inst.op == .ne {
+                if this&.question(inst)? => parts: {
+                    if out.elems.len == 0 {
+                        try out mut&.extend(a, blk*.insts.elems[..i]);
+                    }
+                    all := this&.constant(inst.b)? != 0;
+                    clear := this&.tops(parts mut&);
+                    if clear {
+                        all = !all;
+                    }
+                    v := try together(this&, a, out mut&, parts, all);
+                    bits := try f.val(.i32);
+                    try out mut&.append(a, .{ .op = .signs, .dst = bits, .imm = 1, .a = v });
+                    asked := i64.from(parts.bytes[0]);
+                    if asked != 0xFFFF {
+                        // (not what fills the vector up)
+                        some_of := try f.val(.i32);
+                        which := try f.val(.i32);
+                        try out mut&.append(a, .{ .op = .iconst, .dst = which, .imm = asked });
+                        try out mut&.append(a, .{ .op = .band, .dst = some_of, .a = bits, .b = which });
+                        bits = some_of;
+                    }
+                    n := try f.val(.i32);
+                    try out mut&.append(a, .{ .op = .iconst, .dst = n, .imm = asked if all else 0 });
+                    inst.a = bits;
+                    inst.b = n;
+                    any = true;
+                }
+            }
+            if out.elems.len > 0 {
+                try out mut&.append(a, inst);
+            }
+        }
+        if out.elems.len > 0 {
+            blk*.insts = out;
+        }
+    }
+    if any {
+        try opt_values.drop_dead(a, m, g);
+    }
+    return any;
+};
+
+look := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, Asked) {
+    f := g*.f;
+    n := f*.vals.elems.len;
+    this := Asked{ .f = f, .defs = try filled(?ir.Inst, a, n, null), .uses = try filled(u32, a, n, 0) };
+    for b: in g*.order.elems {
+        blk := f*.blocks.elems[ix(b*)];
+        for phi: in blk*.phis.elems {
+            for v: in phi*.ins {
+                is_used(this.uses, v);
+            }
+        }
+        for i: in blk*.insts.elems {
+            if i*.dst != NONE {
+                this.defs[ix(i*.dst)]* = i*;
+            }
+            opt_graph.each_use(i, is_used, this.uses);
+        }
+        opt_graph.each_end_use(blk, is_used, this.uses);
+    }
+    return this;
+};
+
+is_used := proc(uses: *mut []u32, v: *mut Val) {
+    if v* != NONE {
+        uses[ix(v*)]* += 1;
+    }
+};
+
+Asked.constant := proc(this: *Self, v: Val) -> ?i64 {
+    d := this*.defs[ix(v)]*? orelse return null;
+    if d.op != .iconst {
+        return null;
+    }
+    return d.imm;
+};
+
+// What `i` asks, if it is whether something in whole masks holds, or all.
+Asked.question := proc(this: *Self, i: ir.Inst) -> ?Parts {
+    n := this.constant(i.b)? orelse return null;
+    ty := this*.f.ty(i.a);
+    if ty != .i32 and ty != .i64 {
+        return null;
+    }
+    all := n == -1 or ty == .i32 and u32.truncate(u64.bitcast(n)) == u32.max;
+    parts := Parts{ };
+    d := this*.defs[ix(i.a)]*? orelse return null;
+    some := this.constant(d.b)? orelse 0 if d.op == .band else 0;
+    if some != 0 {
+        // (only the first of the bytes: `some` has ones in those)
+        all = n == some;
+        x := this*.defs[ix(d.a)]*? orelse return null;
+        if n != 0 and !all or x.op != .bits or this*.f.ty(x.a) != .v128 or !this.vector(parts mut&, x.a, bytes_of(some)? orelse return null, all, 0) {
+            return null;
+        }
+    } else if n != 0 and !all or !this.collect(parts mut&, i.a, .band if all else .bor, 0) {
+        return null;
+    }
+    for b: in parts.bytes[..parts.n] {
+        if b != parts.bytes[0] {
+            return null;
+        }
+    }
+    return parts if parts.n > 0 else null;
+};
+
+// A bit for each byte of `n` that is ones; null if any isn't, nor zeros.
+bytes_of := proc(n: i64) -> ?u16 {
+    out: u16 = 0;
+    for k: u4 in 0..8 {
+        b := u8.truncate(u64.bitcast(n >> 8 * u6.from(k)));
+        if b != 0 and b != 0xFF {
+            return null;
+        }
+        out |= u16.from(b & 1) << k;
+    }
+    return out;
+};
+
+// Puts the vectors that number `v` is made of, by `op`, into `parts`.
+Asked.collect := proc(this: *Self, parts: *mut Parts, v: Val, op: ir.Op, deep: u32) -> bool {
+    d := this*.defs[ix(v)]*? orelse return false;
+    if d.op == op and this*.uses[ix(v)]* == 1 and deep < 2 * DEEP {
+        return this.collect(parts, d.a, op, deep + 1) and this.collect(parts, d.b, op, deep + 1);
+    }
+    bytes: u16 = 0xFF if this*.f.ty(v) == .i64 else 0xF;
+    if d.op == .band and op == .bor {
+        // (some of its bytes)
+        bytes &= bytes_of(this.constant(d.b)? orelse return false)? orelse return false;
+        d = this*.defs[ix(d.a)]*? orelse return false;
+    }
+    if d.op != .bits or this*.f.ty(d.a) != .v128 {
+        return false;
+    }
+    return this.vector(parts, d.a, bytes, op == .band, 0);
+};
+
+// The same for `bytes` of vector `v` (`all`: put together by `&`, else by
+// `|`).
+Asked.vector := proc(this: *Self, parts: *mut Parts, v: Val, bytes: u16, all: bool, deep: u32) -> bool {
+    if deep > 4 * DEEP or bytes == 0 {
+        return bytes == 0;
+    }
+    d := this*.defs[ix(v)]*? orelse return false;
+    if d.op == .splat {
+        // (what a loop that puts them together starts with)
+        return this.constant(d.a) == (-1 if all else 0);
+    }
+    if d.op != .vec {
+        return false;
+    }
+    op := ir.vec_op(d&);
+    size := ir.vec_size(d&);
+    if op == .turn and size == 4 {
+        // (which four bytes each four are)
+        from: u16 = 0;
+        for k: u4 in 0..4 {
+            here := bytes >> 4 * k & 0xF;
+            from |= here << 4 * u4.truncate(u64.bitcast(d.imm2) >> 2 * u6.from(k) & 3);
+        }
+        return this.vector(parts, d.a, from, all, deep + 1);
+    }
+    if op == (.band if all else .bor) {
+        return this.vector(parts, d.a, bytes, all, deep + 1) and this.vector(parts, d.b, bytes, all, deep + 1);
+    }
+    if op == .down and d.imm2 < 16 and u32.from(bytes) << u5.truncate(u64.bitcast(d.imm2)) <= 0xFFFF {
+        return this.vector(parts, d.a, bytes << u4.truncate(u64.bitcast(d.imm2)), all, deep + 1);
+    }
+    if (op == .pack_s or op == .evens and size == 4) and this.is_mask(v, 0) {
+        return this.vector(parts, d.a, doubled(bytes & 0xFF), all, deep + 1) and this.vector(parts, d.b, doubled(bytes >> 8), all, deep + 1);
+    }
+    if !this.is_mask(v, 0) {
+        return false;
+    }
+    for x: in parts*.list[..parts*.n], b: in parts*.bytes[..parts*.n] mut& {
+        if x == v {
+            b* |= bytes;
+            return true;
+        }
+    }
+    if parts*.n == MOST {
+        return false;
+    }
+    parts*.list[parts*.n] = v;
+    parts*.bytes[parts*.n] = bytes;
+    parts*.n += 1;
+    return true;
+};
+
+// Two bits for each of the eight of `bytes`.
+doubled := proc(bytes: u16) -> u16 {
+    out: u16 = 0;
+    for k: u4 in 0..8 {
+        out |= (bytes >> k & 1) * 3 << 2 * k;
+    }
+    return out;
+};
+
+// Whether each byte of vector `v` is zeros or ones, as all of those of the
+// number it is a part of are.
+Asked.is_mask := proc(this: *Self, v: Val, deep: u32) -> bool {
+    d := this*.defs[ix(v)]*? orelse return false;
+    if d.op == .splat {
+        n := this.constant(d.a)? orelse return false;
+        return n == 0 or n == -1;
+    }
+    if d.op != .vec or deep > DEEP {
+        return false;
+    }
+    switch ir.vec_op(d&) {
+        .eq, .gt, .feq, .fne, .flt, .fle do { return true }
+        .band, .bor, .bxor, .band_not, .pack_s, .evens do { return this.is_mask(d.a, deep + 1) and this.is_mask(d.b, deep + 1) }
+        .turn do { return this.is_mask(d.a, deep + 1) }
+        else { return false }
+    }
+};
+
+// Has `parts` that are whether numbers of one byte are below 0 be those bytes,
+// if all are: which have their highest bit set is what is asked of them. True
+// if it is which don't (`x < 0x80` of bytes without a sign, which is asked as
+// `0 > x ^ 0x80`).
+Asked.tops := proc(this: *Self, parts: *mut Parts) -> bool {
+    list := parts*.list;
+    clear := 0;
+    for v: in list mut&[..parts*.n] {
+        d := this*.defs[ix(v*)]*? orelse return false;
+        if d.op != .vec or ir.vec_op(d&) != .gt or ir.vec_size(d&) != 1 or this.all_over(d.a) != 0 {
+            return false;
+        }
+        v* = d.b;
+        x := this*.defs[ix(d.b)]*? orelse continue;
+        if x.op == .vec and ir.vec_op(x&) == .bxor and this.all_over(x.b) == -128 {
+            v* = x.a;
+            clear += 1;
+        }
+    }
+    if clear != 0 and clear != parts*.n {
+        return false;
+    }
+    parts*.list = list;
+    return clear > 0;
+};
+
+// The number that vector `v` has everywhere, one byte of it.
+Asked.all_over := proc(this: *Self, v: Val) -> ?i64 {
+    d := this*.defs[ix(v)]*? orelse return null;
+    if d.op != .splat {
+        return null;
+    }
+    n := this.constant(d.a)? orelse return null;
+    return n if n == 0 or this*.f.ty(d.a) == .i8 else null;
+};
+
+// How many of `parts` in a row are asked of the same items, if the next ones
+// are the same questions about the next items, and so on: 1 if they aren't.
+Asked.of_same_items := proc(this: *Self, parts: Parts) -> usize {
+    shapes: [MOST]Shape = [.{ }].repeat(MOST);
+    for v: in parts.list&[..parts.n], s: in shapes mut& {
+        this.shape(s, v*);
+    }
+    for each: usize in 1..parts.n {
+        if parts.n % each != 0 {
+            continue;
+        }
+        far := shapes[0]&.until(shapes&[each]);
+        alike := far != null and far? != 0;
+        for k: usize in 0..parts.n - each {
+            alike = alike and shapes[k]&.until(shapes&[k + each]) == far;
+        }
+        if alike {
+            return each;
+        }
+    }
+    return 1;
+};
+
+// What a vector is made of, but for which items it is about.
+Shape := struct {
+    is: u64 = 0,
+    loads: i64 = 0,                  // so many come from memory
+    at: i64 = 0,                     // from where: all of their offsets together
+    more: u32 = 64,                  // so many more instructions are looked at
+};
+
+// How much further on in memory `other` is, which is made as this one is.
+Shape.until := proc(this: *Self, other: *Self) -> ?i64 {
+    far := i64.wrapping.sub(other*.at, this*.at);
+    if this*.is != other*.is or this*.loads == 0 or far % this*.loads != 0 {
+        return null;
+    }
+    return far / this*.loads;
+};
+
+mixed := proc(is: u64, what: u64) -> u64 {
+    return u64.wrapping.mul(is ^ is >> 29 ^ what, 0x9e37_79b9_7f4a_7c15);
+};
+
+Asked.shape := proc(this: *Self, s: *mut Shape, v: Val) {
+    if v == NONE {
+        s*.is = mixed(s*.is, 0);
+        return;
+    }
+    known := this*.defs[ix(v)]*;
+    if known == null {
+        s*.is = mixed(s*.is, u64.from(v));
+        return;
+    }
+    d := known?;
+    s*.is = mixed(s*.is, u64.from(ir.Op.tag_of(d.op)));
+    if d.op == .load {
+        s*.loads += 1;
+        s*.at = i64.wrapping.add(s*.at, d.imm);
+        return;
+    }
+    if s*.more == 0 or d.op != .vec and d.op != .splat {
+        s*.is = mixed(s*.is, u64.from(v));
+        return;
+    }
+    s*.is = mixed(mixed(s*.is, u64.bitcast(d.imm)), u64.bitcast(d.imm2));
+    s*.more -= 1;
+    this.shape(s, d.a);
+    this.shape(s, d.b);
+    this.shape(s, d.c);
+};
+
+// All of `parts` as one vector: what one of them has, or (`all`) what all
+// have. First what is asked of the same items, one after the other, so that
+// few have to be kept at a time. Then those of all items, each with the one
+// half of them further on: what is next to each other in memory is still so
+// then, which opt_halves.nox makes one of.
+together := proc(this: *Asked, a: Allocator, out: *mut List(ir.Inst), parts: Parts, all: bool) -> Result(AllocError, Val) {
+    list := parts.list;
+    each := this.of_same_items(parts);
+    n := parts.n / each;
+    for k: usize in 0..n {
+        list[k] = parts.list[k * each];
+        for next: in parts.list&[k * each + 1..(k + 1) * each] {
+            v := try this*.f.val(.v128);
+            op := ir.Inst{ .op = .vec, .dst = v, .imm = ir.vec_code(.band if all else .bor, 8), .a = list[k], .b = next* };
+            // (right after the later of the two)
+            at := out*.elems.len;
+            for i: usize in 0..out*.elems.len by -1 {
+                if out*.elems[i]*.dst == op.a or out*.elems[i]*.dst == op.b {
+                    at = i + 1;
+                    break;
+                }
+            }
+            try out.insert(a, at, op);
+            list[k] = v;
+        }
+    }
+    while n > 1 {
+        half := n + 1 >> 1;
+        for k: usize in 0..n - half {
+            v := try this*.f.val(.v128);
+            try out.append(a, .{ .op = .vec, .dst = v, .imm = ir.vec_code(.band if all else .bor, 8), .a = list[k], .b = list[k + half] });
+            list[k] = v;
+        }
+        n = half;
+    }
+    return list[0];
+};
+
+// The same once two vectors, or four, are one (opt_halves.nox): what both
+// halves of it have together is what it has.
+ask_wide := proc(a: Allocator, m: *ir.Module, g: *mut Graph) -> Result(AllocError) {
+    f := g*.f;
+    wider := try bits_wide(a, g);
+    q := try made(a, g);
+    for i: in q.list {
+        all := q.defs[ix(i**.b)]*?*.imm != 0;
+        signs := q.defs[ix(i**.a)]*?;
+        if q.uses[ix(i**.a)]* > 1 or signs*.imm != 1 {
+            continue;                        // (which they are is asked too)
+        }
+        while whole_of(signs*.a, .band if all else .bor, q.defs)? => v: {
+            signs*.a = v;
+            wider = true;
+        }
+        if all {
+            q.defs[ix(i**.b)]*?*.imm = every(f.bytes(f.ty(signs*.a)));
+        }
+        if f.ty(signs*.a) == .v512 {
+            f*.vals.elems[ix(i**.a)]* = .i64;
+            f*.vals.elems[ix(i**.b)]* = .i64;
+        }
+    }
+    if !wider {
+        return .ok;
+    }
+    try opt_values.drop_dead(a, m, g);
+    // (of 64 bytes, the processor has the answer as bits before it makes a
+    // vector of them)
+    q = try made(a, g);
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.op != .signs or i*.b != NONE or f.ty(i*.a) != .v512 and i*.imm != 2 {
+                continue;
+            }
+            d := q.defs[ix(i*.a)]*? orelse continue;
+            if d*.op == .vec and ir.says(ir.vec_op(d)) and q.uses[ix(d*.dst)]* == 1 and i64.from(ir.vec_size(d)) == i*.imm {
+                i*.a = d*.a;
+                i*.b = d*.b;
+                i*.imm = d*.imm;
+            }
+        }
+    }
+    for i: in q.list {
+        signs := q.defs[ix(i**.a)]*?;
+        d := q.defs[ix(signs*.a)]*? orelse continue;
+        if signs*.b != NONE or q.uses[ix(i**.a)]* > 1 or signs*.imm != 1 or f.ty(signs*.a) != .v512 or d*.op != .vec or !ir.says(ir.vec_op(d)) or q.uses[ix(d*.dst)]* > 1 {
+            continue;
+        }
+        signs*.a = d*.a;
+        signs*.b = d*.b;
+        signs*.imm = d*.imm;
+        n := q.defs[ix(i**.b)]*?;
+        if n*.imm != 0 {
+            n*.imm = every(64 / ir.vec_size(d));
+        }
+    }
+    return opt_values.drop_dead(a, m, g);
+};
+
+// The bits of the numbers of a mask, which `count` and `first` ask for, are
+// put together of those of 16 bytes each (Lower.of_mask): those of the two
+// halves of a vector are one question now. Whether there were any.
+bits_wide := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, bool) {
+    f := g*.f;
+    any := false;
+    defs := (try made(a, g)).defs;
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.op == .signs and i*.b == NONE and i*.imm == 1 and f*.level > 1 {
+                // (of numbers of 2 bytes, packed to one: with AVX-512 there is
+                // an instruction for them as they were)
+                d := defs[ix(i*.a)]*? orelse continue;
+                if d*.op != .vec or ir.vec_op(d) != .pack_s or ir.vec_size(d) != 2 or f.ty(d*.dst) != .v128 and d*.imm2 == 0 {
+                    continue;
+                }
+                if halves_of(d*.a, d*.b, defs)? => v: {
+                    i*.a = v;
+                    i*.imm = 2;
+                    any = true;
+                }
+            } else if i*.op == .bor {
+                x := signs_in(i*.a, defs)? orelse continue;
+                up := defs[ix(i*.b)]*? orelse continue;
+                if up*.op != .shl {
+                    continue;
+                }
+                y := signs_in(up*.a, defs)? orelse continue;
+                n := defs[ix(up*.b)]*? orelse continue;
+                bits := f.bytes(f.ty(x*.a)) / ir.vec_size(x);
+                if n*.op != .iconst or n*.imm != i64.from(bits) or x*.imm != y*.imm or (f.ty(i*.dst) == .i64) != (bits == 32) {
+                    continue;
+                }
+                if halves_of(x*.a, y*.a, defs)? => v: {
+                    i* = .{ .op = .signs, .dst = i*.dst, .imm = x*.imm, .a = v };
+                    any = true;
+                }
+            }
+        }
+    }
+    return any;
+};
+
+// The question for bits that `v` is the answer to.
+signs_in := proc(v: Val, defs: *[]?*mut ir.Inst) -> ?*ir.Inst {
+    d := defs[ix(v)]*? orelse return null;
+    if d*.op == .zext {
+        d = defs[ix(d*.a)]*? orelse return null;
+    }
+    return d if d*.op == .signs and d*.b == NONE else null;
+};
+
+// `n` bits that are set.
+every := proc(n: u32) -> i64 {
+    return -1 if n >= 64 else (i64.from(1) << u6.truncate(n)) - 1;
+};
+
+// The questions `ask` made, and what makes each value and how often it is
+// used.
+Made := struct { list: *[]*mut ir.Inst, defs: *mut []?*mut ir.Inst, uses: *mut []u32 };
+
+made := proc(a: Allocator, g: *mut Graph) -> Result(AllocError, Made) {
+    f := g*.f;
+    n := f*.vals.elems.len;
+    q := Made{ .list = std.mem.empty(*mut ir.Inst), .defs = try filled(?*mut ir.Inst, a, n, null), .uses = try filled(u32, a, n, 0) };
+    list: List(*mut ir.Inst) = .{ };
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.dst != NONE {
+                q.defs[ix(i*.dst)]* = i;
+            }
+            opt_graph.each_use(i, is_used, q.uses);
+        }
+    }
+    for b: in g*.order.elems {
+        for i: in f*.blocks.elems[ix(b*)]*.insts.elems {
+            if i*.op != .eq and i*.op != .ne {
+                continue;
+            }
+            x := q.defs[ix(i*.a)]*? orelse continue;
+            y := q.defs[ix(i*.b)]*? orelse continue;
+            if x*.op == .signs and y*.op == .iconst and q.uses[ix(i*.b)]* == 1 {
+                try list mut&.append(a, i);
+            }
+        }
+    }
+    q.list = list.elems;
+    return q;
+};
+
+// The vector that `v` is both halves of, put together by `op`.
+whole_of := proc(v: Val, op: ir.VecOp, defs: *[]?*mut ir.Inst) -> ?Val {
+    d := defs[ix(v)]*? orelse return null;
+    if d*.op != .vec or ir.vec_op(d) != op {
+        return null;
+    }
+    return halves_of(d*.a, d*.b, defs)? orelse halves_of(d*.b, d*.a, defs);
+};
+
+// The vector that `low` is the first half of and `high` the second.
+halves_of := proc(low: Val, high: Val, defs: *[]?*mut ir.Inst) -> ?Val {
+    x := defs[ix(low)]*? orelse return null;
+    y := defs[ix(high)]*? orelse return null;
+    if x*.op != .vec or y*.op != .vec or ir.vec_op(x) != .half or ir.vec_op(y) != .half or x*.a != y*.a or x*.imm2 != 0 or y*.imm2 != 1 {
+        return null;
+    }
+    return x*.a;
+};

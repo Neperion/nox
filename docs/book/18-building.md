@@ -19,6 +19,52 @@ bin/nox c     main.nox -o out.c   the generated C
 C and assembly files given after the Nox file are compiled and linked in
 (`nox build main.nox glue.c start.s`), and `-l NAME` links a C library.
 
+## A project: `build.nox`
+
+Once a project has more than one program, or options you'd rather not type
+again, write them in `build.nox`, in the project's folder:
+
+<!-- fragment -->
+```nox
+programs := .{
+    .orbits = .{ .main = "src/main.nox", .out = "build/orbits" },
+    .page = .{ .main = "src/page.nox", .target = "wasm32-freestanding", .mode = "small", .out = "build/page.wasm" },
+};
+```
+
+`nox build` builds them all, `nox build page` one of them, and `nox run
+orbits` works from any folder of the project. The file is a list, and
+nothing in it is ever run: you can read what a build does.
+
+Some of a program's files are made by another program: a table worked out
+from a data file, say. That is a **step**, and its work is written in Nox:
+
+<!-- fragment -->
+```nox
+steps := .{
+    .planets = .{ .run = "tools/planets.nox", .makes = "src/planets.nox" },
+};
+```
+
+`src/main.nox` imports `planets.nox` like any file. A build runs
+`tools/planets.nox` first if `src/planets.nox` isn't there, or if anything
+it was made from has changed since: the tool itself, or a file it read. You
+don't list those files, since the standard library notes what the tool opens.
+Edit `data/planets.csv`, type `nox run orbits`, and you see:
+
+```text
+step planets: tools/planets.nox
+Mercury: 0.39 au
+...
+```
+
+`nox step --check` runs every step again and fails if one makes something
+else than what is there, which is for continuous integration. The steps of
+a package you import never run on your computer. The
+[tooling reference](../reference/tooling.md#steps) has the details, and
+[its next part](../reference/tooling.md#packages) the packages, which are
+named in the same file.
+
 ## Build modes
 
 `-O MODE` chooses one of four modes, Zig's:
@@ -145,8 +191,10 @@ top-level procedure named `test...` that takes no parameters:
 
 `std.testing` has `expect`, `expect_equal`, `expect_equal_slices`,
 `expect_equal_strings`, `expect_error`, the testing allocator, and
-`is_test()`, true in a test build. To test out-of-memory paths, wrap the
-testing allocator in a `std.heap.FailingAllocator`.
+`is_test()`, true in a test build. `std.testing.run_out_of_memory(work)`
+runs a procedure that takes an allocator again and again, each time with
+memory for one allocation more, until there is enough: whichever one
+fails, it must return an error that says so, and free what it had taken.
 
 `std.testing.fuzz(target, options)` tests a procedure that takes bytes on
 many inputs: `nox test` runs it on its seeds and on the inputs kept in

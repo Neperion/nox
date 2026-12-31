@@ -15,7 +15,7 @@
 // protection look through it, if nobody ran it yet, for longer than all of
 // the build takes. The room on the disk is taken when the file is mapped.
 
-export { Place, changed_places }
+export { Place, State, SMALL, small, changed_places, state_of, stamp }
 
 std := import("std.nox");
 builtin := import("builtin");
@@ -30,6 +30,12 @@ on_windows := builtin.target.os == .windows and usize.bits == 64;
 // Smaller programs are written in no time.
 SMALL: usize = 1 << 20;
 
+// What counts as one: NOX_LINK_LEAST says another size, for tests.
+small := proc() -> usize {
+    text := std.os.getenv("NOX_LINK_LEAST"&)? orelse return SMALL;
+    return usize.parse(text).ok orelse SMALL;
+};
+
 // The file systems where writing to a mapped file is quick, and where a
 // block once given out is there to be written to again: ext2 to ext4,
 // XFS, tmpfs. (A write to a mapped page the disk has no room for ends the
@@ -39,13 +45,19 @@ GOOD := [u32.from(0xEF53), 0x58465342, 0x01021994];
 // Where a program goes that is being linked: `path`'s file.
 Place := struct {
     path: *str,
-    least: usize = SMALL,            // smaller programs aren't written this way
+    least: ?usize = null,            // smaller programs aren't written this way (null: `small`)
     names: ?Names = null,            // while its file is taken
     fd: c.int = -1,
     bytes: *mut []u8 = []mut&,       // the file's
     file: ?std.fs.File = null,       // (Windows) the file, and its bytes in memory
     mapped: ?std.os.MutMapped = null,
+    timed: bool = false,             // the file gets a time of its own when it is done (`stamp`)
+    state: ?State = null,            // and then this is what it was given
 };
+
+// A file as the system tells it from others and from what it was: when it
+// was written last, and when anything of it changed last (0: not known).
+State := struct.ordered { dev: u64, ino: u64, size: u64, modified: i64, changed: i64 = 0 };
 
 // The program's name and that of the file while it is written, for the
 // system (each ends with a zero byte).
@@ -55,7 +67,7 @@ Names := struct { own: *str, other: *str };
 // can't be done this way, and nothing has happened then (or the old
 // program is gone, as it is when a new file is written).
 Place.room := proc(this: *mut Self, a: Allocator, size: usize) -> ?*mut []u8 {
-    if size < this*.least {
+    if size < (this*.least? orelse small()) {
         return null;
     }
     return this.new_file(size) if on_windows else this.map(a, size);
@@ -70,6 +82,9 @@ Place.done := proc(this: *mut Self) -> bool {
     }
     names := this*.names? orelse return false;
     if here {
+        if this*.timed {
+            this*.state = stamp(this*.fd);
+        }
         if !failed(linux.syscall(SYS.fchmod, (usize.from(this*.fd), usize.from(0o755)))) and !failed(linux.renameat(linux.AT_FDCWD, names.other.ptr, linux.AT_FDCWD, names.own.ptr)) {
             this*.names = null;
             this.close();
@@ -150,48 +165,143 @@ Place.close_new := proc(this: *mut Self, whole: bool) {
 };
 
 Place.map := proc(this: *mut Self, a: Allocator, size: usize) -> ?*mut []u8 {
-    if here {
-        own := f"{this*.path}\0".allocate(a).ok orelse return null;
-        other := f"{this*.path}.{linux.getpid()}\0".allocate(a).ok orelse return null;
-        file := linux.openat(linux.AT_FDCWD, own.ptr, linux.O.RDWR | linux.O.CLOEXEC | linux.O.NOFOLLOW, 0);
-        if failed(file) {
-            return null; // (none there, or it runs)
-        }
-        fd := c.int.from(file);
-        inode := inode_to_write(fd)? orelse return refused(fd);
-        if failed(linux.renameat(linux.AT_FDCWD, own.ptr, linux.AT_FDCWD, other.ptr)) {
-            return refused(fd);
-        }
-        about: linux.Statx = undefined;
-        if failed(linux.statx(linux.AT_FDCWD, other.ptr, 0, linux.STATX_BASIC_STATS, about mut&)) or about.ino != inode {
-            // (another build has put its program there since)
-            _ = linux.renameat(linux.AT_FDCWD, other.ptr, linux.AT_FDCWD, own.ptr);
-            return refused(fd);
-        }
-        this*.names = .{ .own = own, .other = other };
-        this*.fd = fd;
-        // (a write by the kernel's own hand first: it takes the rights the file
-        // may have beyond its mode, as a new file has none)
-        first: [1]u8 = [0x7F];
-        if linux.syscall(SYS.pwrite64, (file, usize.from(first&), usize.from(1), usize.from(0))) == 1 and !failed(linux.syscall(SYS.ftruncate, (file, size))) and !failed(linux.syscall(SYS.fallocate, (file, usize.from(0), usize.from(0), size))) {
-            at := linux.mmap(0, size, linux.PROT.READ | linux.PROT.WRITE, linux.MAP.SHARED, fd, 0);
-            if !failed(at) {
-                this*.bytes = ([*mut]u8).from(at)[0..size];
-                return this*.bytes;
-            }
-        }
-        this.leave();
+    if this.look() == null {
         return null;
+    }
+    return this.take(a, size);
+};
+
+// The old program, opened to be written over (Linux); null if it can't be.
+// Nothing happens to it before `take`: `let_go` leaves it as it is.
+Place.look := proc(this: *mut Self) -> ?State {
+    if here {
+        buffer: [std.os.path_max + 1]u8;
+        if this*.path.len >= buffer.len {
+            return null;
+        }
+        std.mem.copy(buffer mut&[..], this*.path);
+        buffer[this*.path.len] = 0;
+        file := linux.openat(linux.AT_FDCWD, buffer&[..].ptr, linux.O.RDWR | linux.O.CLOEXEC | linux.O.NOFOLLOW, 0);
+        if failed(file) {
+            return null;                 // (none there, or it runs)
+        }
+        this*.fd = c.int.from(file);
+        if to_write(this*.fd)? => state: {
+            return state;
+        }
+        this.let_go();
     }
     return null;
 };
 
-// Leaves the file `fd` as it is.
-refused := proc(fd: c.int) -> ?*mut []u8 {
+// The bytes of the old program, `size` of them (after `look`): to read
+// them, and to change them once `take` has said so.
+Place.old := proc(this: *mut Self, size: usize) -> ?*mut []u8 {
     if here {
-        _ = linux.close(fd);
+        at := linux.mmap(0, size, linux.PROT.READ | linux.PROT.WRITE, linux.MAP.SHARED, this*.fd, 0);
+        if !failed(at) {
+            this*.bytes = ([*mut]u8).from(at)[0..size];
+            return this*.bytes;
+        }
     }
     return null;
+};
+
+// Gives the old program (after `look`) another name while it is written,
+// and `size` bytes: these. Null if that can't be: then it is as it was, or
+// gone.
+Place.take := proc(this: *mut Self, a: Allocator, size: usize) -> ?*mut []u8 {
+    if here {
+        file := usize.from(this*.fd);
+        state := to_write(this*.fd)? orelse return this.not_taken();
+        own := f"{this*.path}\0".allocate(a).ok orelse return this.not_taken();
+        other := f"{this*.path}.{linux.getpid()}\0".allocate(a).ok orelse return this.not_taken();
+        if failed(linux.renameat(linux.AT_FDCWD, own.ptr, linux.AT_FDCWD, other.ptr)) {
+            return this.not_taken();
+        }
+        about: linux.Statx = undefined;
+        if failed(linux.statx(linux.AT_FDCWD, other.ptr, 0, linux.STATX_BASIC_STATS, about mut&)) or about.ino != state.ino {
+            // (another build has put its program there since)
+            _ = linux.renameat(linux.AT_FDCWD, other.ptr, linux.AT_FDCWD, own.ptr);
+            return this.not_taken();
+        }
+        this*.names = .{ .own = own, .other = other };
+        // (a write by the kernel's own hand first: it takes the rights the file
+        // may have beyond its mode, as a new file has none)
+        first: [1]u8 = [0x7F];
+        if linux.syscall(SYS.pwrite64, (file, usize.from(first&), usize.from(1), usize.from(0))) == 1 {
+            if this*.bytes.len == size and state.size == u64.from(size) {
+                return this*.bytes;
+            }
+            if this*.bytes.len > 0 {
+                _ = linux.munmap(usize.from(this*.bytes.ptr), this*.bytes.len);
+                this*.bytes = []mut&;
+            }
+            if !failed(linux.syscall(SYS.ftruncate, (file, size))) and !failed(linux.syscall(SYS.fallocate, (file, usize.from(0), usize.from(0), size))) and this.old(size)? => bytes: {
+                return bytes;
+            }
+        }
+        this.leave();
+    }
+    return null;
+};
+
+// Leaves the old program as it is.
+Place.let_go := proc(this: *mut Self) {
+    if this*.fd != -1 {
+        this.close();
+    }
+};
+
+Place.not_taken := proc(this: *mut Self) -> ?*mut []u8 {
+    this.let_go();
+    return null;
+};
+
+// Gives the open file `fd` the time it is now, to the nanosecond, which no
+// other write of it or of another file gives: that and the file, as `state_of`
+// says it from then on until something else writes to it.
+stamp := proc(fd: std.os.Handle) -> ?State {
+    if here {
+        now := std.Stream.blocking().now(.real);
+        if now % 1_000_000_000 == 0 {
+            now += 1;                    // (a time in whole seconds tells less: uptodate.nox)
+        }
+        at := linux.Timespec{ .seconds = now / 1_000_000_000, .nanoseconds = now % 1_000_000_000 };
+        times := [at, at];
+        if !failed(linux.syscall(SYS.utimensat, (usize.from(c.int.from(fd)), usize.from(0), usize.from(times&), usize.from(0)))) {
+            about: linux.Statx = undefined;
+            empty := "\0"&;
+            if !failed(linux.statx(c.int.from(fd), empty.ptr, AT_EMPTY_PATH, linux.STATX_BASIC_STATS, about mut&)) {
+                state := state_from(about&);
+                state.changed = 0;       // (its name and mode are still to change)
+                return state if state.modified == now else null;
+            }
+        }
+    }
+    return null;
+};
+
+// The state of the file at `path` (Linux).
+state_of := proc(a: Allocator, path: *str) -> ?State {
+    if here {
+        z := f"{path}\0".allocate(a).ok orelse return null;
+        about: linux.Statx = undefined;
+        if !failed(linux.statx(linux.AT_FDCWD, z.ptr, 0, linux.STATX_BASIC_STATS, about mut&)) {
+            return state_from(about&);
+        }
+    }
+    return null;
+};
+
+state_from := proc(about: *linux.Statx) -> State {
+    return .{
+        .dev = u64.from(about*.dev_major) << 32 | u64.from(about*.dev_minor),
+        .ino = about*.ino,
+        .size = about*.size,
+        .modified = about*.mtime.seconds * 1_000_000_000 + i64.from(about*.mtime.nanoseconds),
+        .changed = about*.ctime.seconds * 1_000_000_000 + i64.from(about*.ctime.nanoseconds),
+    };
 };
 
 // Gives the files at `one` and `other` each the other's name, at once: at
@@ -201,7 +311,7 @@ refused := proc(fd: c.int) -> ?*mut []u8 {
 changed_places := proc(a: Allocator, one: *str, other: *str) -> bool {
     if here {
         there := std.fs.stat(std.Stream.blocking(), other).ok orelse return false;
-        if there.size < SMALL {
+        if there.size < u64.from(small()) {
             return false;
         }
         x := f"{one}\0".allocate(a).ok orelse return false;
@@ -214,9 +324,8 @@ changed_places := proc(a: Allocator, one: *str, other: *str) -> bool {
 
 RENAME_EXCHANGE: usize = 2;
 
-// The number of the file `fd` in its file system; null if it can't be
-// written over.
-inode_to_write := proc(fd: c.int) -> ?u64 {
+// The state of the open file `fd`; null if it can't be written over.
+to_write := proc(fd: c.int) -> ?State {
     if here {
         about: linux.Statx = undefined;
         empty := "\0"&;
@@ -232,7 +341,7 @@ inode_to_write := proc(fd: c.int) -> ?u64 {
         }
         for good: in GOOD {
             if u64.from(good) == of[0] {
-                return about.ino;
+                return state_from(about&);
             }
         }
     }

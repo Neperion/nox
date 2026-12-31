@@ -24,7 +24,8 @@ using std.testing;
 test_literals := proc() -> Result(Error) {
     try expect(1_000_000 == 1000000);
     try expect(0xff == 255 and 0o17 == 15 and 0b1010 == 10);
-    try expect('A' == 65);                     // a character is its code point
+    a: u8 = 'A';                               // a character's number, where one is wanted
+    try expect(a == 65);
     try expect(u3.max == 7 and i24.min == -8388608);
     return .ok;
 };

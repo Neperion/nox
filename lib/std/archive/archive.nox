@@ -14,13 +14,14 @@ gzip := import("../compress/gzip.nox");
 fs := import("../fs.nox");
 path := import("../path.nox");
 
-export { tar, zip, Error, Kind, Format, format_of, Options, unpack }
+export { tar, zip, Error, Problem, Kind, Format, format_of, Options, unpack }
 
 // The formats, for reading members one by one.
 tar := tar_module;
 zip := zip_module;
 // Why an archive can't be read or unpacked.
 Error := shared.Error;
+Problem := shared.Problem;
 // What a member is: a file, a folder, a link...
 Kind := shared.Kind;
 Allocator := std.mem.Allocator;
@@ -49,43 +50,66 @@ format_of := proc(bytes: *[]u8) -> Format {
 // How `unpack` writes an archive out.
 Options := struct {
     strip: usize = 0,           // folders to leave out at the front of each name (a release's `name-1.2/`)
+    max_size: u64 = 4 << 30,    // bytes to write, all files together: more is `too_large` (a small archive can hold a huge file)
 };
 
 // Writes the archive's files and folders under `dir` (made if missing).
 // Names that would leave it (`..`, absolute) are an error; links become
 // copies of the file they name in the archive (none: left out).
-unpack := proc(s: Stream, a: Allocator, bytes: *[]u8, dir: *[]u8, options: Options) -> Result(Error) {
+unpack := proc(s: Stream, a: Allocator, bytes: *[]u8, dir: *[]u8, options: Options = .{ }) -> Result(Error) {
+    paths := std.heap.ArenaAllocator.new(a);     // names and paths, given back at the end
+    defer paths mut&.drop();
+    to := Unpacking{ .s = s, .a = paths mut&.allocator(), .dir = dir, .strip = options.strip, .left = options.max_size };
+    try make_path(s, to.a, dir);
     switch format_of(bytes) {
-        .tar do { return unpack_tar(s, a, bytes, dir, options) }
+        .tar do { return to mut&.tar(bytes) }
         .tar_gz do {
-            inner := gzip.decompress(a, bytes);
+            inner := gzip.decompress(a, bytes, .{ .max_size = with_headers(options.max_size) });
             if inner.err => e: {
+                if e == .too_large {
+                    return .{ .err = .{ .archive = .too_large } };
+                }
                 return Error{ .compress = e };
             }
             plain := inner.ok;
             defer a.free(plain);
-            return unpack_tar(s, a, plain, dir, options);
+            return to mut&.tar(plain);
         }
-        .zip do { return unpack_zip(s, a, bytes, dir, options) }
-        .unknown do { return .{ .err = .corrupt } }
+        .zip do { return to mut&.zip(a, bytes) }
+        .unknown do { return .{ .err = .{ .archive = .corrupt } } }
     }
 };
 
-Link := struct { at: *[]u8, target: *[]u8 };
+// The size of a tar archive with `size` bytes in its files: headers come on
+// top, half a kilobyte or more for each file.
+with_headers := proc(size: u64) -> usize {
+    if size > u64.from(usize.max / 2) {
+        return usize.max;
+    }
+    return usize.from(size + size / 4) + (1 << 24);
+};
 
-unpack_tar := proc(s: Stream, a: Allocator, bytes: *[]u8, dir: *[]u8, options: Options) -> Result(Error) {
-    try make_path(s, a, dir);
+// An archive on its way to a folder.
+Unpacking := struct {
+    s: Stream,
+    a: Allocator,                // an arena's
+    dir: *[]u8,
+    strip: usize,
+    left: u64,                   // bytes it may still write
+};
+
+// Writes a tar archive's members.
+Unpacking.tar := proc(this: *mut Self, bytes: *[]u8) -> Result(Error) {
+    a := this*.a;
     files: std.HashMap(*[]u8, *[]u8) = .{ };     // by name in the archive, for links
-    defer files mut&.drop(a);
-    links: List(Link) = .{ };
-    defer links mut&.drop(a);
+    links: std.HashMap(*[]u8, *[]u8) = .{ };     // what each one names
     it := tar.iterate(bytes);
     while (try it mut&.next())? => entry: {
-        name := (try stripped(entry.name, options.strip))? orelse continue;
+        name := (try stripped(entry.name, this*.strip))? orelse continue;
         switch entry.kind {
-            .directory do { try make_path(s, a, try path.join(a, [dir, name]&[..])) }
+            .directory do { try this.folder(name) }
             .file do {
-                try write_at(s, a, dir, name, entry.data);
+                try this.write(name, entry.data);
                 try files mut&.put(a, try a.dupe(name), entry.data);
             }
             .symlink do {
@@ -97,54 +121,68 @@ unpack_tar := proc(s: Stream, a: Allocator, bytes: *[]u8, dir: *[]u8, options: O
                         target[i]* = '/';   // (Windows's `\`: the archive's names have `/`)
                     }
                 }
-                try links mut&.append(a, .{ .at = try a.dupe(name), .target = target });
+                try links mut&.put(a, try a.dupe(name), target);
             }
             .hard_link do {
-                target := (try stripped(entry.link, options.strip))? orelse continue;
-                try links mut&.append(a, .{ .at = try a.dupe(name), .target = try a.dupe(target) });
+                target := (try stripped(entry.link, this*.strip))? orelse continue;
+                try links mut&.put(a, try a.dupe(name), try a.dupe(target));
             }
             .other do { }
         }
     }
-    for l: in links.elems {
+    with each := links&.iterator() while each mut&.next()? => link: {
         // a link to a link: followed a few times
-        target := l*.target;
+        target := link.value*;
         for _ in 0..8 {
-            found := false;
-            for other: in links.elems {
-                if other*.at.eq(target) {
-                    target = other*.target;
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                break;
-            }
+            target = links&.get(target)? orelse break;
         }
         data := files&.get(target)? orelse continue;
-        try write_at(s, a, dir, l*.at, data);
+        try this.write(link.key*, data);
     }
     return .ok;
 };
 
-unpack_zip := proc(s: Stream, a: Allocator, bytes: *[]u8, dir: *[]u8, options: Options) -> Result(Error) {
-    try make_path(s, a, dir);
+// Writes a ZIP archive's members, each through memory from `a`.
+Unpacking.zip := proc(this: *mut Self, a: Allocator, bytes: *[]u8) -> Result(Error) {
     archive := try zip.open(bytes);
     it := archive&.iterator();
     while (try it mut&.next())? => entry: {
-        name := (try stripped(entry.name, options.strip))? orelse continue;
+        name := (try stripped(entry.name, this*.strip))? orelse continue;
         switch entry.kind {
-            .directory do { try make_path(s, a, try path.join(a, [dir, name]&[..])) }
+            .directory do { try this.folder(name) }
             .file do {
+                if entry.size > this*.left {
+                    return .{ .err = .{ .archive = .too_large } };
+                }
                 contents := try archive&.extract(a, entry);
                 defer a.free(contents);
-                try write_at(s, a, dir, name, contents);
+                try this.write(name, contents);
             }
             else { }
         }
     }
     return .ok;
+};
+
+// Makes the folder `name` of the archive.
+Unpacking.folder := proc(this: *mut Self, name: *[]u8) -> Result(Error) {
+    return make_path(this*.s, this*.a, try path.join(this*.a, [this*.dir, name]&[..]));
+};
+
+// Writes the file `name` of the archive, and makes the folders it is in.
+Unpacking.write := proc(this: *mut Self, name: *[]u8, data: *[]u8) -> Result(Error) {
+    if u64.from(data.len) > this*.left {
+        return .{ .err = .{ .archive = .too_large } };
+    }
+    this*.left -= u64.from(data.len);
+    full := try path.join(this*.a, [this*.dir, name]&[..]);
+    if path.parent(full)? => parent: {
+        try make_path(this*.s, this*.a, parent);
+    }
+    switch fs.write_file(this*.s, full, data) {
+        .ok do { return .ok }
+        .err => e: do { return Error{ .os = e } }
+    }
 };
 
 // `name` without its first `strip` folders (null: nothing left), checked
@@ -159,25 +197,14 @@ stripped := proc(name: *[]u8, strip: usize) -> Result(Error, ?*[]u8) {
         return null;
     }
     if rest[0]* == '/' or rest[0]* == '\\' or (rest.len >= 2 and rest[1]* == ':') {
-        return .{ .err = .unsafe_path };
+        return .{ .err = .{ .archive = .unsafe_path } };
     }
     with parts := rest.split("/"&) while parts mut&.next()? => part: {
         if part.eq(".."&) or part.index_of_scalar('\\') != null {
-            return .{ .err = .unsafe_path };
+            return .{ .err = .{ .archive = .unsafe_path } };
         }
     }
     return rest;
-};
-
-write_at := proc(s: Stream, a: Allocator, dir: *[]u8, name: *[]u8, data: *[]u8) -> Result(Error) {
-    full := try path.join(a, [dir, name]&[..]);
-    if path.parent(full)? => parent: {
-        try make_path(s, a, parent);
-    }
-    switch fs.write_file(s, full, data) {
-        .ok do { return .ok }
-        .err => e: do { return Error{ .os = e } }
-    }
 };
 
 // Makes `dir` and the folders above it that are missing.

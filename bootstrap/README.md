@@ -56,6 +56,11 @@ the C compiler takes the declarations and an eighth of the procedures.
 compiler that doesn't optimize (`-O0`) is what makes this short: the first
 compiler runs once, for ten seconds.
 
+A seed knows only the language of its day. What the compiler reaches in
+`lib/std` has to be written so that it can be built by one; `for_older_compilers`
+in `compiler/nox.nox` tells std to leave out what is only faster with
+something newer (`LEVELS` in `lib/std/scan.nox`).
+
 The first compiler must be in `bin/` to find `lib/`. A seed may also be
 kept compressed, as `ARCH-OS.c.xz`; `build.sh` then unpacks it with `xz`.
 

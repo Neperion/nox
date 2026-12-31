@@ -30,7 +30,7 @@ test_properties := proc() -> Result(Error) {
 ```
 
 Every type has `name`, `size`, `align` and `kind` (a `builtin.TypeKind`:
-`.int`, `.float`, `.struct`, `.union`, `.pointer`, ...). The rest depends
+`.int`, `.float`, `.char`, `.struct`, `.union`, `.pointer`, ...). The rest depends
 on the kind:
 
 | Property | Of | Gives |
@@ -163,7 +163,8 @@ overflow checks; the unrolled loop makes each a direct call.
 ## Unions, by variant
 
 `T.variants` works the same way for unions, and `u.tag_name()` gives the
-active variant's name at run time:
+active variant's name at run time (`T.from_tag_name(name)` goes the other
+way, null for a name there isn't):
 
 ```nox
 std := import("std.nox");

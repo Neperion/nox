@@ -15,11 +15,11 @@ the reader can't see. A library doesn't ask for syntax that would.
    (`std.testing.fuzz`), run for some seconds on every change and for long
    each week.
 2. **Huge input is refused before memory is taken.** Every reader takes a
-   limit, and what a file claims about its size is checked before anything
-   is allocated for it.
+   limit (`max_size` in the options), and what a file claims about its size
+   is checked before anything is allocated for it.
 3. **Nothing leaks, and running out of memory is an error.** Tests use
-   `std.testing.allocator`, and the main entry points also run with
-   `std.heap.FailingAllocator`.
+   `std.testing.allocator`, and the main entry points also run in
+   `std.testing.run_out_of_memory`.
 4. **Tests run on every system the README names.** One that is only built
    for is listed as that.
 5. **It reads like `std`.** `T.new` and `T.from` make a value and `drop`
@@ -38,6 +38,8 @@ the reader can't see. A library doesn't ask for syntax that would.
     `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD_PARTY.md` when
     parts of it come from elsewhere, and a `build.nox` whose `nox_version`
     is the oldest Nox it builds with.
+    If its `build.nox` has [steps](tooling.md#steps), the files they make are
+    in the repository too: they don't run for those who import the package.
 11. **Versions are tagged**, and the changelog names what breaks.
 12. **Speed and limits are public**: timings against the usual C library,
     and a list of what is missing.

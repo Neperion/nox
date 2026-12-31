@@ -77,7 +77,7 @@ from there to a window of your own.
 (`%LOCALAPPDATA%\Programs\Nox` on Windows, `~/.local/share/nox`
 elsewhere), and puts it on your `PATH`, so your projects and editor use it
 while `bin/nox` stays the one you work on. A project's `build.nox` can say
-which Nox it needs: `nox_version := "0.1.0-dev.1";`.
+which Nox it needs: `nox_version := "0.1.0-dev.2";`.
 
 Nox still needs a C compiler for what is C in a program (a header, a `.c`
 file) and to build for most other systems. A program that uses no C is
@@ -87,8 +87,10 @@ any system.
 ## Using it
 
 ```
+nox init  hello               start a program in a new folder
 nox run   file.nox            compile and run (program arguments after --)
 nox build file.nox -o app     build an executable (-O debug|safe|fast|small)
+nox build                     build every program that build.nox names
 nox test  file.nox            run its test procedures
 nox check file.nox            type-check without building
 nox fmt   file.nox            format in place
@@ -105,6 +107,8 @@ nox c     file.nox -o out.c   write it as C
 - [The guided tour](https://neperion.github.io/noxlang/tour/index.html): short lessons
   with exercises, in the browser.
 - [Nox by example](docs/learn/tour.md): the whole language in small programs.
+- [More than a hundred everyday tasks](docs/learn/everyday.md): how each is
+  done, ready to copy.
 - [What to use for what](docs/learn/what-to-use.md): which part of the library
   does which job, and when to use threads, an event loop or the graphics card.
   If an AI model writes your Nox, have it read this page first.

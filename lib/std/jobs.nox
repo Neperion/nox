@@ -19,9 +19,14 @@
 // is free; `wait` runs waiting jobs on the calling thread too, so a job
 // can spawn jobs and wait for them without tying up a worker.
 //
-// The allocator holds each job's arguments until it runs and is used
-// from every worker: it must be safe across threads (`std.heap.allocator`
-// is). Where the target has no threads (WebAssembly, a chip) the pool
+// The allocator holds the arguments of each job spawned until it runs and
+// is used from every worker: it must be safe across threads
+// (`std.heap.allocator` is). `each` takes no memory, and a part of its loop
+// costs next to nothing to hand out. A worker with nothing to do looks for
+// some 50 microseconds more before it sleeps, since waking one takes as long:
+// a program that shares one short loop after another keeps its workers.
+//
+// Where the target has no threads (WebAssembly, a chip) the pool
 // has no workers and `spawn` runs the job right away, so the same code
 // works there, one job at a time.
 
@@ -29,6 +34,7 @@ export { Pool, Options, Group }
 
 std := import("../std.nox");
 builtin := import("builtin");
+atomic := import("atomic.nox");
 mem := import("mem.nox");
 thread := import("thread.nox");
 
@@ -48,36 +54,45 @@ Options := struct {
 // Stays where it is while its jobs run.
 Group := struct { pending: usize = 0 };
 
-// What the queue holds: a job's header, first in its own task (Pool.spawn).
+// What the queue holds: a job's header, first in its own task (Pool.spawn,
+// Pool.each).
 Job := struct {
     run: *proc(job: *mut Job),           // runs it, and frees it
     group: *mut Group,
+    copies: usize = 1,                   // how many workers may still take it
+    loop: bool = false,                  // Pool.each's
     next: ?*mut Job = null,
 };
+
+// How often a thread with nothing to do looks for something before it
+// sleeps.
+LOOKS: u32 = 1000;
 
 // Worker threads and the jobs waiting for them.
 Pool := struct {
     a: Allocator,
     lock: thread.Mutex,
     wake: thread.Condition,              // a job queued, a group done, or stopping
+    asleep: usize = 0,                   // the threads that wait for that
+    done: thread.Condition,              // a loop done (Pool.each)
+    loops: usize = 0,                    // the threads that wait for that
+    news: atomic.Value(u32) = .{ .raw = 0 },  // counts all of these
+    looks: u32 = 0,                      // LOOKS, or 0 with a single processor
     first: ?*mut Job = null,             // the queue, first in first out
     last: ?*mut Job = null,
     stopping: bool = false,
     workers: *mut []Thread = undefined,
     count: usize = 0,                    // the workers
-    // how many threads sleep on `wake` (at most: those one signal woke are
-    // still counted until they run), and how many of them for a group
-    asleep: usize = 0,
-    waiting: usize = 0,
 };
 
 // Starts the workers. The pool is made with `a`; `stop()` ends it.
-Pool.start := proc(a: Allocator, options: Options) -> Result(SpawnError, *mut Self) {
+Pool.start := proc(a: Allocator, options: Options = .{ }) -> Result(SpawnError, *mut Self) {
     pool := a.create(Self).ok orelse return .out_of_memory;
     count: usize = 0;
     if has_threads {
-        pool* = .{ .a = a, .lock = thread.Mutex.new(), .wake = thread.Condition.new() };
-        count = options.threads? orelse thread.cpu_count() - 1;
+        cpus := thread.cpu_count();
+        pool* = .{ .a = a, .lock = thread.Mutex.new(), .wake = thread.Condition.new(), .done = thread.Condition.new(), .looks = LOOKS if cpus > 1 else 0 };
+        count = options.threads? orelse cpus - 1;
     } else {
         // (no lock and no condition to make: their fields stay unset)
         pool* = undefined;
@@ -86,8 +101,6 @@ Pool.start := proc(a: Allocator, options: Options) -> Result(SpawnError, *mut Se
         pool*.last = null;
         pool*.stopping = false;
         pool*.count = 0;
-        pool*.asleep = 0;
-        pool*.waiting = 0;
     }
     if count == 0 {
         return pool;
@@ -134,7 +147,7 @@ Pool.stop := proc(this: *mut Self) {
     if has_threads {
         this*.lock mut&.lock();
         this*.stopping = true;
-        this*.wake mut&.broadcast();
+        this.tell(.all);
         this*.lock mut&.unlock();
         for t: in this*.workers[0..this*.count] {
             t*.join();
@@ -151,6 +164,7 @@ Pool.stop := proc(this: *mut Self) {
 Pool.drop_parts := proc(this: *mut Self) {
     if has_threads {
         this*.wake mut&.drop();
+        this*.done mut&.drop();
         this*.lock mut&.drop();
     }
     this*.a.destroy(this);
@@ -165,6 +179,12 @@ Pool.thread_count := proc(this: *Self) -> usize {
 // of `spawn`: the compiler's cache can name it, and keep what uses it.)
 JobTask := proc(A: type) -> type {
     return struct { job: Job, args: A, a: Allocator };
+};
+
+// The same for a loop (Pool.each): the parts from `next` on are nobody's
+// yet.
+LoopTask := proc(A: type) -> type {
+    return struct { job: Job, next: atomic.Value(usize) = .{ .raw = 0 }, count: usize, step: usize, parts: usize, args: A };
 };
 
 with A: type {
@@ -186,40 +206,61 @@ with A: type {
             task := try this*.a.create(Task);
             task* = .{ .job = .{ .run = run&, .group = group }, .args = args, .a = this*.a };
             this*.lock mut&.lock();
-            group*.pending += 1;
-            if this*.last? => last: {
-                last*.next = task*.job mut&;
-            } else {
-                this*.first = task*.job mut&;
-            }
-            this*.last = task*.job mut&;
-            if this*.asleep > 0 {
-                this*.wake mut&.signal();
-            }
+            this.queue(task*.job mut&);
             this*.lock mut&.unlock();
         }
         return .ok;
     };
 
-    // `f(start, end, args)` over `0..count` cut into jobs of `grain` items
+    // `f(start, end, args)` over `0..count` cut into parts of `grain` items
     // (the last one shorter), and waits for them all. The calling thread
     // takes its share. `args` is one parameter of `f`, whatever it is: for
     // several things, a struct, or a tuple that `f` takes apart
-    // (`(items:, light:) = args;`). A job costs some 10 microseconds, so
-    // `grain` is best a few hundred microseconds of work or more.
+    // (`(items:, light:) = args;`). (No error comes back: it takes no memory.)
     Pool.each := proc(this: *mut Self, count: usize, grain: usize, f: compl, args: A) -> Result(AllocError) {
-        step := grain if grain > 0 else 1;
-        group := Group{ };
-        start: usize = 0;
-        while start < count {
-            end := start + step if count - start > step else count;
-            if this.spawn(group mut&, f, (start, end, args)).err => e: {
-                this.wait(group mut&);
-                return e;
+        step := std.math.max(grain, 1);
+        parts := count / step + (1 if count % step != 0 else 0);
+        if this*.count == 0 or parts <= 1 {
+            for part: in 0..parts {
+                _ = builtin.call(f, (part * step, std.math.min(count - part * step, step) + part * step, args));
             }
-            start = end;
+            return .ok;
         }
-        this.wait(group mut&);
+        if has_threads { // (else no workers: count is 0)
+            Task := LoopTask(A);
+            // one job, which several workers take: each does parts until
+            // there are none
+            run := proc(job: *mut Job) {
+                task := (*mut Task).from(([*mut]u8).from(job));
+                while true {
+                    part := task*.next mut&.fetch_add(1, .relaxed);
+                    if part >= task*.parts {
+                        return;
+                    }
+                    start := part * task*.step;
+                    _ = builtin.call(f, (start, start + std.math.min(task*.count - start, task*.step), task*.args));
+                }
+            };
+            group := Group{ };
+            task := Task{
+                .job = .{ .run = run&, .group = group mut&, .copies = std.math.min(this*.count, parts - 1), .loop = true },
+                .count = count,
+                .step = step,
+                .parts = parts,
+                .args = args,
+            };
+            this*.lock mut&.lock();
+            this.queue(task.job mut&);
+            this*.lock mut&.unlock();
+            run(task.job mut&);
+            // (the workers that haven't begun aren't needed any more)
+            this*.lock mut&.lock();
+            this.forget(task.job mut&);
+            while group.pending > 0 {
+                this.sleep(true);
+            }
+            this*.lock mut&.unlock();
+        }
         return .ok;
     };
 }
@@ -236,30 +277,61 @@ Pool.wait := proc(this: *mut Self, group: *mut Group) {
             if this.take()? => job: {
                 this.run(job);
             } else {
-                this*.waiting += 1;
-                this.sleep();
-                this*.waiting -= 1;
+                this.sleep(false);
             }
         }
         this*.lock mut&.unlock();
     }
 };
 
-// (locked) Until a job is queued or a group done, or the pool stops.
-Pool.sleep := proc(this: *mut Self) {
-    this*.asleep += 1;
-    this*.wake mut&.wait(this*.lock mut&);
-    this*.asleep -= 1;
+// (locked) `job` at the end of the queue, for as many workers as it has
+// copies.
+Pool.queue := proc(this: *mut Self, job: *mut Job) {
+    job*.group*.pending += job*.copies;
+    if this*.last? => last: {
+        last*.next = job;
+    } else {
+        this*.first = job;
+    }
+    this*.last = job;
+    this.tell(.all if job*.copies > 1 else .one);
 };
 
-// (locked) The first job queued, taken off the queue.
+// (locked) The first job queued, taken off the queue once it has been
+// taken as often as it has copies.
 Pool.take := proc(this: *mut Self) -> ?*mut Job {
     job := this*.first? orelse return null;
-    this*.first = job*.next;
-    if this*.first == null {
-        this*.last = null;
+    job*.copies -= 1;
+    if job*.copies == 0 {
+        this*.first = job*.next;
+        if this*.first == null {
+            this*.last = null;
+        }
     }
     return job;
+};
+
+// (locked) Takes `job` off the queue if it is still there: no worker takes
+// the copies left.
+Pool.forget := proc(this: *mut Self, job: *mut Job) {
+    job*.group*.pending -= job*.copies;
+    before: ?*mut Job = null;
+    at := this*.first;
+    while at? => it: {
+        if it == job {
+            if before? => b: {
+                b*.next = job*.next;
+            } else {
+                this*.first = job*.next;
+            }
+            if job*.next == null {
+                this*.last = before;
+            }
+            return;
+        }
+        before = it;
+        at = it*.next;
+    }
 };
 
 // (locked) Runs `job` unlocked, then counts it done in its group, waking
@@ -267,12 +339,65 @@ Pool.take := proc(this: *mut Self) -> ?*mut Job {
 Pool.run := proc(this: *mut Self, job: *mut Job) {
     group := job*.group;
     run := job*.run;
+    loop := job*.loop;
     this*.lock mut&.unlock();
     run*(job);
     this*.lock mut&.lock();
     group*.pending -= 1;
-    if group*.pending == 0 and this*.waiting > 0 {
-        this*.wake mut&.broadcast();
+    if group*.pending == 0 {
+        this.tell(.loops if loop else .all);
+    }
+};
+
+// (locked) Something changed that threads wait for: wakes one of those
+// that take jobs, all of them, or those that wait for a loop.
+Pool.tell := proc(this: *mut Self, whom: union { one:, all:, loops: }) {
+    _ = this*.news mut&.fetch_add(1, .release);
+    switch whom {
+        .one do {
+            if this*.asleep > 0 {
+                this*.wake mut&.signal();
+            }
+        }
+        .all do {
+            if this*.asleep > 0 {
+                this*.wake mut&.broadcast();
+            }
+        }
+        .loops do {
+            if this*.loops > 0 {
+                this*.done mut&.broadcast();
+            }
+        }
+    }
+};
+
+// (locked) Waits, unlocked, for something to change (`loop`: for a loop to
+// be done, else for anything else): awake for a moment, then asleep. It may
+// come back for no reason.
+Pool.sleep := proc(this: *mut Self, loop: bool) {
+    seen := this*.news&.load(.relaxed);
+    if this*.looks > 0 {
+        this*.lock mut&.unlock();
+        for _ in 0..this*.looks {
+            if this*.news&.load(.acquire) != seen {
+                break;
+            }
+            atomic.spin_hint();
+        }
+        this*.lock mut&.lock();
+    }
+    if this*.news&.load(.relaxed) != seen {
+        return;
+    }
+    if loop {
+        this*.loops += 1;
+        this*.done mut&.wait(this*.lock mut&);
+        this*.loops -= 1;
+    } else {
+        this*.asleep += 1;
+        this*.wake mut&.wait(this*.lock mut&);
+        this*.asleep -= 1;
     }
 };
 
@@ -285,7 +410,7 @@ work := proc(this: *mut Pool) {
         } else if this*.stopping {
             break;
         } else {
-            this.sleep();
+            this.sleep(false);
         }
     }
     this*.lock mut&.unlock();
