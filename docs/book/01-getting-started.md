@@ -34,7 +34,8 @@ The build compiles the compiler from C (a copy of it kept in
 `compiler/`, into `bin/nox` (`bin\nox.exe` on Windows). The standard
 library, also written in Nox, is in `lib/`; `bin/nox` finds it there from
 any folder. The examples below write `bin/nox`; `bin/nox install` puts
-`nox` on your `PATH`, and then `nox` is enough, in any folder.
+`nox` on your `PATH`, and then `nox` is enough, in any folder. `nox init
+hello` starts a program of your own in a new folder, `hello`.
 
 ## Hello, world
 

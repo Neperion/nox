@@ -94,6 +94,34 @@ needs the new compiler to compile itself, regenerate the seeds with
   repository, the tree-sitter grammar in tree-sitter-nox: send changes to
   them there.
 
+## Labels
+
+The same labels are in every repository of the project. If you can't set
+them on GitHub, the maintainer does it for you.
+
+Each issue and pull request has one label for its kind, the first that fits:
+
+| Label | For |
+|---|---|
+| `miscompilation` | a program that builds and gives a wrong result |
+| `bug` | anything else that doesn't work: a crash, a wrong error, a correct program refused |
+| `proposal` | an issue that asks for a change to the language |
+| `performance` | faster, smaller or less memory, with the same results |
+| `enhancement` | something new, or something made better |
+| `docs` | only documentation, examples or the website's text |
+| `internal` | tests, CI, tools and clean-ups that no user notices |
+
+In this repository it also has the part it is about: `compiler` (with its
+commands), `std`, `gpu kernels` or `editor`. `docs` and `internal` need none.
+
+A pull request has these as well where they are true:
+
+- `breaking`: programs that worked before may have to change.
+- `merge after another`: another pull request has to be merged first. The
+  description says which. Take the label off once that one is merged.
+- `part of another`: a larger open pull request contains this one, so only
+  the larger one needs to be merged. The description says which.
+
 ## Conduct
 
 Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
