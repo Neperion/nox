@@ -1135,6 +1135,10 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
     `count := proc(T: type) -> usize`, called as `count(Shape)`.
   - `List(T).method := proc(self: Self) ...` adds methods to every type
     made by `List`, matching `T` against the receiver's type.
+  - A type function that only gives a type others make too is seen
+    through: with `Matrix := proc(T: type) -> type { return Array(T, 2) };`,
+    a parameter `m: Matrix(T)` takes an `Array(f64, 2)` and infers
+    `T = f64`.
   - The `require(...)` calls inside a generic block are its **guards**,
     checked at compile time for every instance before anything is built
     (see Guards). Any other expression there does nothing, and a warning

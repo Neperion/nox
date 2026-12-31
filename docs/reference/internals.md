@@ -1005,7 +1005,12 @@ its own linker.
   (`reach.naming`, from the record) lead from a procedure to those that
   name it, up to a method, a test, `main`, a value of the top level or one
   known to be used (`is_used.nox`). Only for a procedure that none names
-  are the texts searched.
+  are the texts searched. What isn't used that way, but only by pruned
+  code, or by nothing, is told as `held_errors` does, from the bodies
+  that have its name in their texts and those that have theirs
+  (`diagnose.left_out`): only these are checked, at most 60. A
+  namespace is looked for by its name, and by those of what it has
+  only if it isn't left out.
   Otherwise it looks at what the modules it skipped declare, which may
   name it, and at last checks the bodies too.
   The declarations of a module whose key is the same (types,
