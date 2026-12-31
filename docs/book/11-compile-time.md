@@ -107,7 +107,9 @@ test_compl := proc() -> Result(Error) {
 
 A procedure whose *result* is marked `compl` (`-> compl bool`) always
 runs at compile time, wherever it's called: the predicates of the next
-chapter are written that way.
+chapter are written that way. The result can be any plain value: a number,
+a text (`-> compl str`), a union, a struct, an array. A table made that way
+is part of the program's data, so indexing it costs what a constant's does.
 
 ## Types are values
 

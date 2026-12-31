@@ -1130,7 +1130,7 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
 
   A declaration's `value_type` is the type of its value: a method's is its
   procedure type (`i32.decls` includes `add: proc(i32, i32) -> i32`), a
-  nested type's is `type`.
+  nested type's is `type`. `d.get(x&)(...)` calls the method on `x`.
 
   so `f.type` is `builtin.Field` (like any value, `.type` is its own type)
   and `f.value_type` is the type the field holds (`()` for a variant
@@ -1220,7 +1220,17 @@ add := proc(a: i32, b: i32 = 1) -> i32 { return a + b; };
 - Ordinary procedures run at compile time when their result is needed
   there (constants, array lengths, constraints). One whose return type is
   marked `compl` (`-> compl bool`) always does: its result is known at
-  compile time wherever it is called, like a parameter marked `compl`.
+  compile time wherever it is called, like a parameter marked `compl`. It
+  can be a number, a bool, a text (`compl str`, or `compl *str` for a
+  pointer), a type, a procedure, or a union, optional, struct, tuple or
+  array of these. An array or a struct is data of the program: `table(T)[i]`
+  copies one item, and `table(T)&` may be kept. So what is worked out once
+  for each `T` serves the compiler and the program alike:
+
+  ```nox
+  letters := proc(T: type) -> compl [count(T)]u8 { ... };
+  signature_of := proc(T: type) -> *str { return (*str).from_unchecked(letters(T)&[..]) };
+  ```
 - `and` and `or` don't compile their right side when the left one decides
   at compile time: `T.kind == .int and T.signed` is false for `bool`
   without asking `bool.signed`. The interpreter handles
