@@ -116,4 +116,27 @@ int tagged_type(const struct tagged *t);
 /* arguments go in as written, without added parentheses */
 #define SHAPES_TWICE(x) x * 2
 #define SHAPES_UNGROUPED SHAPES_TWICE(1 + 1)
+
+/* a macro's parameter with the name of a Nox type (Python.h's `str`) */
+#define SHAPES_ADD_ONE(str) ((str) + 1)
+
+/* a table of procedures, one of them with a va_list Nox can't pass
+   (jni.h's JNINativeInterface_): the others can still be called */
+#include <stdarg.h>
+typedef va_list shape_arguments;
+struct shape_table {
+    int (*first)(int x);
+    int (*with_arguments)(int x, shape_arguments arguments);
+    int (*last)(int x);
+};
+const struct shape_table *shape_procedures(void);
+
+/* structs and arrays of numbers with their value (Windows' DEFINE_GUID) */
+struct shape_id { unsigned a; unsigned short b[2]; unsigned char c[4]; };
+const struct shape_id SHAPE_ID = { 0x1cb9ad4c, { 0xdbfa, 0x4c32 }, { 1, 2, 1 + 2, 0xff } };
+static const struct { struct shape_id id; double scale; int below; } shape_nested = { { 1, { 2, 3 }, { 4, 5, 6, 7 } }, 0.5, -8 };
+static const float shape_scales[3] = { 0.5f, 1, -2.0f };
+/* (only a part is given: declared, without its value) */
+extern const struct shape_id SHAPE_PART;
+struct shape_id shape_next_id(const struct shape_id *id);
 #endif

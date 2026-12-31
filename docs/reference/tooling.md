@@ -15,7 +15,7 @@ bin/nox build file.nox --test -o tests    the program `nox test` would run, to r
 bin/nox test  file.nox                    run its `test...` procedures (--fuzz, --coverage, --bench: see Tests)
 bin/nox check file.nox                    type-check every declaration
 bin/nox audit file.nox                    list the unsafe sites (--std: the library's too)
-bin/nox stack file.nox -O small           the most stack it can use (gcc; --limit BYTES, --all)
+bin/nox stack file.nox -O small           the most stack it can use (--limit BYTES, --all)
 bin/nox size  file.nox -O small           its flash and RAM, and what takes the most (--all)
 bin/nox c     file.nox -o out.c           emit the C code (its second line names the -l libraries, if any)
 bin/nox translate-c a.c b.c -o out        translate C source files into Nox (see Translating C)
@@ -23,6 +23,7 @@ bin/nox fmt   file.nox|dir ...            format in place (--check: only report)
 bin/nox lsp                               the language server for editors (stdin/stdout)
 bin/nox fetch                             download the packages build.nox names (see Packages)
 bin/nox fetch --save NAME URL             add a package to build.nox with its hash (--target T: one target's download)
+bin/nox init [DIR]                        start a program: main.nox, build.nox and AGENTS.md (see below)
 bin/nox setup                             give .nox files the Nox icon for this user (--remove: undo)
 bin/nox install                           install this compiler for this user, on the PATH (--into DIR: the files only)
 bin/nox version                           the release and the system it runs on (also --version)
@@ -47,9 +48,10 @@ usual way: a branch on `builtin.target.os` that can't be taken isn't
 compiled, nor is a procedure that only such branches use (a Linux-only
 helper in a build for Windows), and a C header (`posix_poll :=
 import("poll.h");`) is imported only where it's used, so `check` on
-Windows doesn't need `poll.h`. `check --target` checks for another
-system. A procedure that nothing uses at all is still checked, and so
-is a method (the library calls some by name alone: `format` for `{x}`).
+Windows doesn't need `poll.h`. A `namespace { }` that only such a branch
+names is left out whole. `check --target` checks for another system. A
+procedure that nothing uses at all is still checked, and so is a method
+(the library calls some by name alone: `format` for `{x}`).
 `check` keeps what it found in the cache described below: the next one
 looks again only at the files that changed and those that use what
 changed in them, and says the same as a whole check. On the compiler
@@ -160,6 +162,16 @@ the type. `nox setup --remove` undoes it, and `nox setup --into DIR`
 writes the two Linux files under `DIR` (a package's `usr/share`)
 without registering anything.
 
+`nox init` starts a program in the current folder, and `nox init DIR` in
+`DIR`, which it makes: `main.nox`, a program that says hello; `build.nox`,
+with the `nox_version` it was made with; and `AGENTS.md`, instructions
+that AI coding tools read by themselves. It tells them what they can't
+know of Nox: to read [what to use for what](../learn/what-to-use.md), where
+the library is, and how to get `media`, `gpu` and `ui`. Add what is special
+about your program, or delete it if no such tool works on it. Files that are
+there already stay as they are, and a folder that has `.nox` files gets no
+`main.nox`, so it can be run in an older project too.
+
 `nox install` installs the compiler that runs it, and its standard
 library, for the current user, so that every project and the editor use
 one nox, as Go, Zig and rustup do: on Windows in
@@ -241,19 +253,25 @@ deepest calls (bytes, procedure):
 not counted: calls into C (memmove, write): their own stack use comes on top
 ```
 
-In a program built through C the frames are the C compiler's
-(`-fstack-usage`, which gcc and Clang both have; for Clang on x86-64 the
-return address and, in a procedure that calls nothing, the 128-byte red
-zone are added, since it counts neither), measured on the build that
-would be made, so inlining and optimization are counted. The calls are
-those the program makes as written, read from its C after the
+The program is the one `nox build` makes, so inlining and optimization
+are counted, and what earlier builds kept is taken from the cache; asked
+again when nothing changed, the report is told again. Where nox makes the
+machine code itself, the procedures count their own frames (the return
+address, the saved frame pointer, the locals and what a call passes on the
+stack) and the calls they make, and no C compiler is needed. Without an
+OS, the start-up in C is measured as below, once (the cache keeps its
+frames).
+
+In a program built through C, or with procedures that need C, the frames
+are the C compiler's (`-fstack-usage`, which gcc and Clang both have; for
+Clang on x86-64 the return address and, in a procedure that calls
+nothing, the 128-byte red zone are added, since it counts neither). The
+calls are those the program makes as written, read from its C after the
 preprocessor (`cc -E -C`), so a call the C compiler turns into a loop
-still counts as recursion. Where nox makes the machine code itself, the
-procedures count their own frames (the return address, the saved frame
-pointer, the locals and what a call passes on the stack) and the calls
-they make; what stays in C, the start-up and the runtime's C procedures,
-is measured as above. A call through a procedure pointer can reach every
-procedure taken as a pointer of its type (`f&`, an `Allocator`'s
+still counts as recursion.
+
+A call through a procedure pointer can reach every procedure taken as a
+pointer of its type (`f&`, an `Allocator`'s
 procedures); a Format can run only Formats made by the procedures above
 it, since a Format can't be kept. A panic counts with its printing, and
 a panic while printing one stops at once.
@@ -551,6 +569,9 @@ list goes one item per line by ending it with a trailing `,` or `;`.
   way on four cores, and 14 s through C. `NOX_NATIVE_REPORT=1` prints
   how many procedures it made, and why any others are C; `NOX_TIME=1`
   how long each step of the build took.
+- **Windows without a console**: `--cflag -mwindows` makes a program with
+  windows of its own, in any mode and without a C compiler
+  ([A Windows program](../learn/windows.md)).
 - **The C compiler**: `--cc NAME`, else the first of `gcc`, `cc`, `clang`
   found on the `PATH` (a program that uses no C needs none on x86-64
   Linux, nor for WebAssembly). On Windows, when none is, nox looks in MSYS2's
@@ -1011,21 +1032,29 @@ before. Each dependency is one of:
 `deps` is in that package. A folder of the same name next to the
 importing file makes that an error (rename one), so a path never means
 two things. A package's own files import each other by path, and its
-own `build.nox`, if it has one, names its packages. For a native
+own `build.nox`, if it has one, names its packages. When two `build.nox`
+files take one package from different places, the program has it twice,
+and the types of one copy aren't those of the other: where the two meet,
+the error says which `build.nox` takes which. For a native
 library, `.include` (folders for `import("x.h")` and C files, `-I`),
 `.lib` (folders of its libraries, `-L`, and the run-time search path on
 Linux and macOS) and `.link` (libraries to link, `-l`) take a string or
 a list of strings, relative to the package's folder.
 
 `build`, `run`, `test`, `check` and the other commands that compile
-download what is missing before they start (`fetching NAME: URL`).
+download what is missing before they start (`fetching NAME: URL`), and
+only what the program uses: a package when one of the program's files
+imports it, and a native library (one with `.include`, `.lib` or `.link`)
+when a file below its `build.nox` is in the program. So a library may
+name a package that only one of its files needs, and a program that
+doesn't import that file neither downloads nor links it.
 A server that is busy or out of order (429, 500, 502, 503, 504) is asked
 again after one second and after three more.
 `check` and `audit` go on when that fails, as the language server does:
 a `build.nox` that can't be read is an error in it (`nox check
 build.nox`) and where its packages are imported.
-`nox fetch` downloads it without building (`--target T` for another
-system), and `nox fetch --save NAME URL` downloads URL, works out its
+`nox fetch` downloads all that `build.nox` names, used or not, without
+building (`--target T` for another system), and `nox fetch --save NAME URL` downloads URL, works out its
 hash and whether it has one top folder, and writes the entry into
 `build.nox` (creating the file if there is none); for a name already
 there it replaces the URL and the hash. With `--target T` it writes the
@@ -1033,6 +1062,9 @@ download into the entry's `.targets`. Downloads go through
 `HTTPS_PROXY`/`HTTP_PROXY` like `std.http.Client`'s. Archives are
 unpacked by `std.archive`: paths with `..` or absolute paths are refused,
 and links become copies of their target.
+
+What a library for others should have, and the tool that checks it, are in
+[What a Nox library promises](libraries.md).
 
 ## Editors
 

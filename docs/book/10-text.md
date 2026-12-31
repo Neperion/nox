@@ -22,12 +22,12 @@ using std.testing;
 
 test_slices_of_text := proc() -> Result(Error) {
     line := "  key = value  "&;
-    trimmed := line.trim(" "&);                  // a part of `line`, not a copy
+    trimmed := line.trim();                      // a part of `line`, not a copy
     try expect(trimmed.eq("key = value"&));
     try expect(trimmed.starts_with("key"&) and trimmed.ends_with("value"&));
     eq := trimmed.index_of_scalar('=')?;
-    key := trimmed.part(0, eq).trim(" "&);       // text; `trimmed[..eq]` is bytes
-    value := trimmed.part(eq + 1, trimmed.len).trim(" "&);
+    key := trimmed.part(0, eq).trim();           // text; `trimmed[..eq]` is bytes
+    value := trimmed.part(eq + 1, trimmed.len).trim();
     try expect(key.eq("key"&) and value.eq("value"&));
     try expect("a,b,,c"&.count(","&) == 3 and "banana"&.index_of("na"&)? == 2);
     return .ok;
@@ -35,7 +35,7 @@ test_slices_of_text := proc() -> Result(Error) {
 
 test_split := proc() -> Result(Error) {
     words := 0;
-    with it := "the quick  brown fox"&.tokenize(" "&) while it mut&.next()? => w: {
+    with it := "the quick  brown fox"&.tokenize() while it mut&.next()? => w: {
         try expect(w.len > 0);
         words += 1;
     }
@@ -49,7 +49,30 @@ test_split := proc() -> Result(Error) {
 
 None of these allocate: `trim` and `part` give parts of the original
 text, and `split`/`tokenize` are iterators that hand out parts one at a
-time. The result is only valid while the original text is.
+time (`lines()` too). The result is only valid while the original text is.
+
+What makes a new text, or a list, takes an allocator: `text.replace(a, from,
+to)`, `parts.join(a, ", "&)`, and `collect(a)` for all the parts at once:
+
+```nox
+std := import("std.nox");
+using std.prelude;
+using std.testing;
+
+test_new_text := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    names := try "ada, grace, alan"&.split(", "&).collect(a);
+    defer a.free(names);
+    try expect(names.len == 3 and names.has("grace"&));
+    again := try names.join(a, " & "&);
+    defer a.free(again);
+    try expect_equal_strings("ada & grace & alan"&, again);
+    slashes := try "src\\main.nox"&.replace(a, "\\"&, "/"&);
+    defer a.free(slashes);
+    try expect_equal_strings("src/main.nox"&, slashes);
+    return .ok;
+};
+```
 
 `text.part(a, b)` is the text between two byte positions; both must fall
 between characters (in `debug` and `safe` builds, one that cuts a
@@ -161,7 +184,46 @@ test_graphemes := proc() -> Result(Error) {
 
 Cursor movement and deletion in an editor go by clusters, and laying text
 out in a terminal goes by `text_width` (or `grapheme_width` cluster by
-cluster). Tables come from the Unicode Character Database, version
+cluster).
+
+Where a line may end isn't only at spaces: Chinese and Japanese have
+none, a line may end after a hyphen, and never before a comma or between
+`$` and `5`. `unicode.line_breaks` walks the places the rules of UAX #14
+allow, so wrapping text is keeping the last one that fits:
+
+```nox
+std := import("std.nox");
+using std.prelude;
+using std.testing;
+unicode := std.unicode;
+
+// `text` in lines of at most `columns` columns.
+wrap := proc(out: *mut List(u8), a: Allocator, text: *str, columns: usize) -> Result(Error) {
+    line: usize = 0;        // where the line starts,
+    fits: usize = 0;        // and the last place it may end
+    with it := unicode.line_breaks(text) while it mut&.next()? => b: {
+        if fits > line and unicode.text_width(text[line..b.at].trim_end(" "&)) > columns {
+            try out.extend(a, text[line..fits].trim_end(" "&));
+            try out.append(a, '\n');
+            line = fits;
+        }
+        fits = b.at;
+    }
+    try out.extend(a, text[line..]);
+    return .ok;
+};
+
+test_wrap := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    out: List(u8) = .{ };
+    defer out mut&.drop(a);
+    try wrap(out mut&, a, "A well-known price: $5, or 百円です。"&, 10);
+    try expect(out.elems.eq("A well-\nknown\nprice: $5,\nor 百円で\nす。"&));
+    return .ok;
+};
+```
+
+Tables come from the Unicode Character Database, version
 `unicode.VERSION`.
 
 ## `String`: text that grows
