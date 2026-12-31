@@ -346,7 +346,8 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `read_file(s, a, path)`, `write_file(s, path, bytes)`, `delete_file`,
   `delete_dir`, `make_dir`, `make_dirs(s, path)` (with the folders above
   it; one that is there is fine), `rename`, `copy_file(s, from, to)` (a
-  program stays one), `copy_tree(s, a, from, to)` (a folder with all it
+  program stays one; Linux does it by itself, in no time where the file
+  system lets both files share their bytes), `copy_tree(s, a, from, to)` (a folder with all it
   holds, into one that may be there), `stat` (a `Stat`: `kind`, `size`),
   `exists`; `Dir.open(s, path)` then `d mut&.next(s)` (an `Entry`: `name`,
   `kind`: `.file`, `.directory`, `.sym_link`, `.other`, `.unknown`) and
@@ -712,6 +713,7 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `read`, ...) is in `std.Error`.
 - `base64`: `standard` and `url` codecs (`encode`, `decode`, with
   `_alloc` forms and `encoded_length`/`decoded_length`), RFC 4648.
+  `decode` may write onto the text it reads.
 - `archive`: reading `.tar` (ustar, pax headers, GNU long names,
   base-256 sizes), `.tar.gz` and `.zip` (stored or deflated, ZIP64,
   CRC-checked). `tar.iterate(bytes)` and `zip.open(bytes)` walk the
