@@ -14,7 +14,7 @@
   `try`), `utf8_decode` gives a `Decoded` with `char` in place of
   `code_point`, `s.pop()` a `?char`, a key pressed is `.{ .char = 'q' }`.
   `std.json` reads and writes a `char` as a string of one character, and
-  `std.cli` takes an option of one. `c.ascii()` is the byte of an ASCII
+  `std.cli` takes an option of one, `std.csv` a field. `c.ascii()` is the byte of an ASCII
   character, for the procedures of `std.ascii`.
 - **A top-level constant can be a character** (`SEPARATOR := ',';`), which
   was "not supported yet".

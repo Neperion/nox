@@ -743,7 +743,7 @@ with a binding: `with it := map&.iterator() while it mut&.next()? => e: { }`.
   `read`, ...) is in `std.Error`.
 - `csv`: tables as text (RFC 4180; UTF-8, a mark before it skipped).
   `parse(T, a, text)` reads each row into a struct, the columns found by
-  the names in the first row; a value can be text, a number, a `bool`, a
+  the names in the first row; a value can be text, a `char`, a number, a `bool`, a
   union without payloads, or an optional (null when nothing is there; so
   is a field with a default its default). It gives a `Parsed(T)`: the rows
   in `value`, all freed by `drop()`. `write(w, items)` writes them back,
