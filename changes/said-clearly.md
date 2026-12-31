@@ -1,10 +1,10 @@
-- **Numbers without a written type can be swapped and unpacked.** (#NNN)
+- **Numbers without a written type can be swapped and unpacked.** (#460)
   `a := 0; b := 1; (a, b) = (b, a + b);` was "not supported yet", and so
   was `(c:, d:) = (a, b)`. A local can also be declared with the type of
   another value: `last: items.type = [6, 7];`, and a `static` of a
   procedure takes its value's type as one at the top level does:
   `static seen := Seen{ .count = 1 };`, `static odd: [.]i32 = [1, 3];`.
-- **Clear errors instead of "not supported yet".** (#NNN) For a procedure
+- **Clear errors instead of "not supported yet".** (#460) For a procedure
   given to a parameter with other types than it asks for, or none
   (`std.sort.sort_by(v, proc(a: *u32, ...) ...)`), default values and
   compile-time parameters of a procedure made in a procedure,
